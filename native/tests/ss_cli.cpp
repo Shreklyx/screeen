@@ -7,8 +7,10 @@
 //   host: [--resume CODE:TOKEN (take that room back)] [--keep (leave the room open at the end, as an app quitting)]
 //         [--kbps N (sets the raw fixture size for transport benchmarks)] [--relay] [--tcp] [--permanent] [--access PASSWORD (to enter)]
 //         [--tone (a 440/660 Hz stereo tone as the sound: lossless, FLAC)]
+//         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
 //   both: [--chacha] (ChaCha20-Poly1305 first, as a browser – else AES-128-GCM between two apps)
 //   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
+//         [--verify-pattern [--bars] (every picture exactly the host's fixture)]
 //   ss-cli ws-bench --url ws://127.0.0.1:8095 [--count 240]   (round trips through an echo server; SS_NAGLE=1:
 //                                                             with Nagle's algorithm on, as a control)
 //   ss-cli ws-echo --port 8195 [--slow-acks]                   (that echo server, acknowledging late on Windows)
@@ -59,6 +61,23 @@ static Bytes pattern(unsigned w, unsigned h) {
     sample = uint8_t(state >> 24);
   }
   for (size_t i = 3; i < raster.size(); i += 4) raster[i] = 255;
+  return raster;
+}
+
+// Six full-height colour bars (BGRA) – red, green, yellow, blue, magenta, cyan – what the apps' own UI
+// tests look for on the screen (the noise fixture has no colour to find).
+static Bytes bars(unsigned w, unsigned h) {
+  static const uint8_t kBgr[6][3] = {{0, 0, 255}, {0, 255, 0}, {0, 255, 255}, {255, 0, 0}, {255, 0, 255}, {255, 255, 0}};
+  Bytes raster(size_t(w) * h * 4);
+  for (unsigned y = 0; y < h; y++)
+    for (unsigned x = 0; x < w; x++) {
+      uint8_t* p = &raster[(size_t(y) * w + x) * 4];
+      const uint8_t* c = kBgr[size_t(x) * 6 / w];
+      p[0] = c[0];
+      p[1] = c[1];
+      p[2] = c[2];
+      p[3] = 255;
+    }
   return raster;
 }
 
@@ -141,14 +160,15 @@ static int host(int argc, char** argv) {
   const double kbpsMax = std::stod(arg(argc, argv, "--kbps", "0"));
   if (fps < 1 || fps > 240 || !std::isfinite(kbpsMax) || kbpsMax < 0 || kbpsMax > 100000) return 2;
   const bool tiled = flag(argc, argv, "--8k-pq");
-  const unsigned width = tiled ? pq8k().width : 64;
-  const unsigned height = tiled ? pq8k().height : kbpsMax ? std::max(1u, unsigned(kbpsMax * 1000 / (8 * fps * width * 4))) : 16;
+  const bool colourBars = !tiled && flag(argc, argv, "--bars");
+  const unsigned width = tiled ? pq8k().width : colourBars ? 1280 : 64;
+  const unsigned height = tiled ? pq8k().height : colourBars ? 720 : kbpsMax ? std::max(1u, unsigned(kbpsMax * 1000 / (8 * fps * width * 4))) : 16;
   Bytes raster, frame;
   if (tiled) {
     raster.resize(size_t(width) * height * 4);
     checkRamp(raster, true);
   } else {
-    raster = pattern(width, height);
+    raster = colourBars ? bars(width, height) : pattern(width, height);
     frame = pixel::encode(raster.data(), width, height, size_t(width) * 4);
   }
   std::atomic<bool> streaming{false};
@@ -245,6 +265,7 @@ static int view(int argc, char** argv) {
   std::mutex mu;
   uint64_t frames = 0, keys = 0, bytes = 0, audio = 0, lossless = 0, losslessBad = 0;
   const bool verifyPattern = flag(argc, argv, "--verify-pattern");
+  const bool verifyBars = flag(argc, argv, "--bars");
   const bool verifyTone = flag(argc, argv, "--verify-tone");
   const bool tiled = flag(argc, argv, "--8k-pq");
   Bytes surface;
@@ -322,7 +343,7 @@ static int view(int argc, char** argv) {
       if (expectedWidth != decoded.width || expectedHeight != decoded.height) {
         expectedWidth = decoded.width;
         expectedHeight = decoded.height;
-        expected = pattern(expectedWidth, expectedHeight);
+        expected = verifyBars ? bars(expectedWidth, expectedHeight) : pattern(expectedWidth, expectedHeight);
       }
       if (expected != decoded.pixels) { ++pixelErrors; return; }
     }
