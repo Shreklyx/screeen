@@ -6,6 +6,7 @@
 #include <winhttp.h>
 
 #include <vector>
+#include <cstdint>
 
 #include "gpu.h"
 #include "json.h"

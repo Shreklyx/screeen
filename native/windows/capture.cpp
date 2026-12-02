@@ -5,6 +5,7 @@
 #include <cwchar>
 
 #include <algorithm>
+#include <cstdint>
 
 #include "clock.h"
 
