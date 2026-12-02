@@ -36,6 +36,8 @@ jobs:
       # Lossless sound: what our FLAC encoder makes, ffmpeg's FLAC decoder plays back bit for bit
       - name: "Lossless sound: standard FLAC"
         run: |
+          # (the package list first: the image's own one can name packages no longer on the mirror)
+          sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q ffmpeg > /dev/null
           c++ -O2 -std=c++17 -Inative/common native/tests/flac_file.cpp native/common/lossless.cpp -o flac_file
           for ch in 1 2 6 8; do
