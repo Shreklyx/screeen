@@ -9,12 +9,29 @@ import { signalingBackend } from './signaling-backend.js';
 
 const wire = ref._test;
 const profile = 'slp1-flac-f32-v1';
+// Every signaling message kept from the moment the socket exists: messages arriving together (one
+// read, emitted back to back) must not slip past while a waiter is being set up again.
+const inboxes = new WeakMap();
+function inbox(ws) {
+  let box = inboxes.get(ws);
+  if (!box) {
+    box = { messages: [], wake: null };
+    ws.on('message', bytes => { box.messages.push(JSON.parse(bytes)); box.wake?.(); });
+    inboxes.set(ws, box);
+  }
+  return box;
+}
 async function next(ws, type) {
-  const signal = AbortSignal.timeout(3000);
+  const box = inbox(ws), deadline = performance.now() + 3000;
   for (;;) {
-    const [bytes] = await once(ws, 'message', { signal });
-    const m = JSON.parse(bytes);
-    if (m.t === type) return m;
+    const at = box.messages.findIndex(m => m.t === type);
+    if (at >= 0) return box.messages.splice(at, 1)[0];
+    const left = deadline - performance.now();
+    if (left <= 0) throw new Error('no ' + type + ' message within 3 s');
+    await new Promise(resolve => {
+      const timer = setTimeout(resolve, left);
+      box.wake = () => { clearTimeout(timer); box.wake = null; resolve(); };
+    });
   }
 }
 async function request(ws, message, type) {
@@ -33,6 +50,7 @@ test('signaled UDP and WebSocket relays forward authenticated protocol packets e
   async function connect(route) {
     const ws = new WebSocket('ws://' + app.address + route);
     clients.push(ws);
+    if (route === '/ws') inbox(ws); // (JSON signaling; /direct carries the binary packets)
     await once(ws, 'open', {signal: AbortSignal.timeout(3000)});
     return ws;
   }

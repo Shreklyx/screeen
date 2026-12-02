@@ -6,7 +6,7 @@ name: Server and website
 on:
   push:
     branches: [claude/elegant-gauss-mi4rl5, main]
-    paths: ['server/**', 'public/**', 'test/**', 'native/web/**', 'native/core/crypto_core.*', 'native/common/pixel_lossless.*', 'native/common/lossless.*', 'native/common/spatial.*', 'package.json', 'package-lock.json', '.github/workflows/web.yml']
+    paths: ['server/**', 'server-cpp/**', 'public/**', 'test/**', 'native/web/**', 'native/core/crypto_core.*', 'native/core/crypto.*', 'native/core/bytes.h', 'native/common/pixel_lossless.*', 'native/common/lossless.*', 'native/common/spatial.*', 'package.json', 'package-lock.json', '.github/workflows/web.yml']
   workflow_dispatch:
 
 jobs:
@@ -35,3 +35,24 @@ jobs:
           python -m pip install playwright==1.51.0
           python -m playwright install --with-deps chromium
           python test/browser/pixel_session.py
+
+  # The native server (server-cpp – not deployed yet, the Node server stays until this matches it):
+  # built, and the very same server tests run against it.
+  cpp-server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build server-cpp
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q libboost-dev libicu-dev > /dev/null
+          cmake -S server-cpp -B build-server -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-server -j4
+      - name: The server tests against the native server
+        run: SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js

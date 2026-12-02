@@ -186,6 +186,7 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
     beast::flat_buffer buffer(16<<10);
     bool direct=false;
     http::request<http::empty_body> req;
+    std::string path; // (after the loop too: the upgrade's origin check answers with it)
     for (;;) {
     transport.expires_after(10s);
     http::request_parser<http::empty_body> parser;
@@ -193,7 +194,7 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
     parser.body_limit(0);
     co_await http::async_read(transport,buffer,parser,use_awaitable);
     req=parser.release();
-    std::string path(req.target());
+    path=std::string(req.target());
     path=path.substr(0,path.find('?'));
     direct=path=="/direct";
     if (!ws::is_upgrade(req) || (!direct && path!="/ws")) {
