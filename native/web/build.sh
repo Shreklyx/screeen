@@ -1,28 +1,31 @@
 #!/bin/sh
-# Builds public/ss-web.wasm (see ss_web.cpp): our lossless sound (FLAC), spatial sound and cryptography for
-# browsers (and the server) – the apps' own C++ code, no library.
-#
-#   native/web/build.sh [out.wasm]
-#
-# Needs clang with wasm-ld, wasi-libc and clang's wasm32 runtime
-# (Ubuntu: apt install clang lld wasi-libc libclang-rt-18-dev-wasm32).
+# Reproducible browser module using wasi-sdk 25.0 (see .github/workflows/web.yml).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${1:-$root/public/ss-web.wasm}
-cc=${CC:-clang}
+cxx=${CXX:-${WASI_SDK_PATH:-/opt/wasi-sdk}/bin/clang++}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-flags="--target=wasm32-wasi -O2 -DNDEBUG -w"
-$cc $flags -I$root/native/common -I$root/native/core -std=c++17 -fno-exceptions -fno-rtti -c "$here/ss_web.cpp" -o "$tmp/ss_web.o"
-# the lossless sound: the apps' own FLAC code
-$cc $flags -std=c++17 -fno-exceptions -fno-rtti -c "$root/native/common/lossless.cpp" -o "$tmp/lossless.o"
-# spatial sound: the apps' own head model
-$cc $flags -std=c++17 -fno-exceptions -fno-rtti -c "$root/native/common/spatial.cpp" -o "$tmp/spatial.o"
-# our own cryptography: the apps' code (AES bitsliced on WebAssembly's SIMD – every browser that has
-# WebCodecs has that too)
-$cc $flags -O3 -msimd128 -std=c++17 -fno-exceptions -fno-rtti -c "$root/native/core/crypto_core.cpp" -o "$tmp/crypto_core.o"
-$cc --target=wasm32-wasi -mexec-model=reactor -nostdlib++ -Wl,--gc-sections -Wl,--strip-all -Wl,-z,stack-size=1048576 \
-  -o "$out" "$tmp/ss_web.o" "$tmp/lossless.o" "$tmp/spatial.o" "$tmp/crypto_core.o"
+compile() {
+    src=$1
+    obj=$2
+    shift 2
+    "$cxx" --target=wasm32-wasi -O2 -DNDEBUG \
+        '-D_LIBCPP_VERBOSE_ABORT(...)=__builtin_trap()' -std=c++17 -fno-exceptions -fno-rtti \
+        -I"$root/native/common" -I"$root/native/core" -c "$src" -o "$tmp/$obj.o" "$@"
+}
+
+compile "$here/ss_web.cpp" ss_web
+compile "$here/pixel_web.cpp" pixel_web
+compile "$root/native/common/pixel_lossless.cpp" pixel_lossless -msimd128
+compile "$root/native/common/lossless.cpp" lossless
+compile "$root/native/common/spatial.cpp" spatial
+compile "$root/native/core/crypto_core.cpp" crypto_core -O3 -msimd128
+
+"$cxx" --target=wasm32-wasi -mexec-model=reactor -fno-exceptions -Wl,--gc-sections \
+    -Wl,--strip-all -Wl,-z,stack-size=1048576 -Wl,--max-memory=536870912 \
+    -o "$tmp/ss-web.wasm" "$tmp"/*.o
+cp "$tmp/ss-web.wasm" "$out"
 echo "$out: $(wc -c <"$out") bytes"

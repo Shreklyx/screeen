@@ -3,8 +3,8 @@
 // headphones (native/common/spatial.cpp, the apps' head model) and our own cryptography
 // (native/core/crypto_core.cpp, the apps' too: X25519, HKDF, ChaCha20-Poly1305 and AES-128-GCM, HMAC – the
 // server's scrypt).
-// No library. public/ss-web.js loads it (the server too: server/own-crypto.js); build: native/web/build.sh.
-// (C headers: there is no C++ library for wasm32-wasi here, and none is needed)
+// pixel_web.cpp exports the shared native picture codec. Build the combined module with native/web/build.sh.
+// This translation unit only needs C runtime headers.
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

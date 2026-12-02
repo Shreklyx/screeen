@@ -27,6 +27,7 @@ jobs:
       - name: Core tests
         run: |
           build/sscore_test
+          build/pixel_lossless_test
           build/crypto_test --expect hardware
           build/crypto_portable_test --expect portable
           build/lossless_test
@@ -53,14 +54,14 @@ jobs:
             flag=""; aead=aegis-128l
             case "$path" in tcp*) flag="--tcp" ;; esac
             case "$path" in *chacha) flag="$flag --chacha"; aead=chacha20-poly1305 ;; esac
-            build/ss-cli host --server http://127.0.0.1:8090 --password ci --h264 native/tests/data/test.h264 --seconds 12 --tone $flag > host.log &
+            build/ss-cli host --server http://127.0.0.1:8090 --password ci --pattern --seconds 12 --tone $flag > host.log &
             host=$!
             for i in $(seq 1 50); do grep -q '^ROOM' host.log && break; sleep 0.2; done
             # the room as the link has it (code.key: the sharer proves the key, it goes into the keys)
             code=$(grep '^ROOM' host.log | awk '{print $2}')
-            build/ss-cli view --server http://127.0.0.1:8090 --code "$code" --seconds 5 $flag | tee view.log | grep RESULT
+            build/ss-cli view --server http://127.0.0.1:8090 --code "$code" --seconds 5 --verify-pattern --verify-tone $flag | tee view.log | grep RESULT
             # (and the sound, lossless: every FLAC frame whole – 400 a second)
-            node -e "const r=JSON.parse(require('fs').readFileSync('view.log','utf8').split('\n').find(l=>l.startsWith('RESULT ')).slice(7)); if(!(r.frames>100&&r.firstKey)) {console.error('too few frames', r); process.exit(1)} if(!(r.lossless>1000)||r.losslessBad) {console.error('the lossless sound did not come whole', r); process.exit(1)} if(r.aead!=='$aead') {console.error('the cipher is not $aead', r); process.exit(1)}"
+            node -e "const r=JSON.parse(require('fs').readFileSync('view.log','utf8').split('\n').find(l=>l.startsWith('RESULT ')).slice(7)); if(!(r.frames>100&&r.firstKey&&r.pixelErrors===0&&r.firstPixelSha256.length===64)) {console.error('too few frames', r); process.exit(1)} if(!(r.lossless>1000)||r.losslessBad) {console.error('the lossless sound did not come whole', r); process.exit(1)} if(r.aead!=='$aead') {console.error('the cipher is not $aead', r); process.exit(1)}"
             wait $host # (not the server: that one runs on)
           done
       # End to end: a viewer with the link takes only a sharer that proves the room's key – one whose key does
@@ -69,7 +70,7 @@ jobs:
         run: |
           PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 node server/server.js &
           sleep 2
-          build/ss-cli host --server http://127.0.0.1:8097 --password ci --h264 native/tests/data/test.h264 --seconds 14 > e2e-host.log &
+          build/ss-cli host --server http://127.0.0.1:8097 --password ci --pattern --seconds 14 > e2e-host.log &
           for i in $(seq 1 50); do grep -q '^ROOM' e2e-host.log && break; sleep 0.2; done
           code=$(grep '^CODE' e2e-host.log | awk '{print $2}')
           build/ss-cli view --server http://127.0.0.1:8097 --code "$code.aaaaaaaaaaaaaaaaaaaaaaaaaa" --seconds 4 > e2e-wrong.log
@@ -92,7 +93,7 @@ jobs:
           PORT=8093 HOST_PASSWORD=ci DIRECT_PORT=3493 DATA_DIR=$data node server/server.js > rs-srv1.log 2>&1 &
           srv=$!
           sleep 2
-          build/ss-cli host --server http://127.0.0.1:8093 --password ci --h264 native/tests/data/test.h264 --seconds 26 > rs-host.log &
+          build/ss-cli host --server http://127.0.0.1:8093 --password ci --pattern --seconds 26 > rs-host.log &
           host=$!
           for i in $(seq 1 50); do grep -q '^ROOM' rs-host.log && break; sleep 0.2; done
           room=$(grep '^ROOM' rs-host.log | awk '{print $2}')
@@ -105,7 +106,7 @@ jobs:
           srv=$!
           wait $viewer
           wait $host
-          build/ss-cli host --server http://127.0.0.1:8093 --password ci --h264 native/tests/data/test.h264 --seconds 12 --permanent --access mozi > perm-host.log &
+          build/ss-cli host --server http://127.0.0.1:8093 --password ci --pattern --seconds 12 --permanent --access mozi > perm-host.log &
           for i in $(seq 1 50); do grep -q '^ROOM' perm-host.log && break; sleep 0.2; done
           proom=$(grep '^ROOM' perm-host.log | awk '{print $2}')
           build/ss-cli view --server http://127.0.0.1:8093 --code "$proom" --seconds 3 > perm-none.log
@@ -129,14 +130,14 @@ jobs:
         run: |
           PORT=8098 HOST_PASSWORD=ci DIRECT_PORT=3498 node server/server.js &
           sleep 2
-          build/ss-cli host --server http://127.0.0.1:8098 --password ci --h264 native/tests/data/test.h264 --seconds 6 --keep > keep-host1.log &
+          build/ss-cli host --server http://127.0.0.1:8098 --password ci --pattern --seconds 6 --keep > keep-host1.log &
           for i in $(seq 1 50); do grep -q '^TOKEN' keep-host1.log && break; sleep 0.2; done
           code=$(grep '^CODE' keep-host1.log | awk '{print $2}')
           token=$(grep '^TOKEN' keep-host1.log | awk '{print $2}')
           build/ss-cli view --server http://127.0.0.1:8098 --code "$code" --seconds 18 > keep-view.log &
           viewer=$!
           sleep 8 # (the first sharer is gone; the room waits)
-          build/ss-cli host --server http://127.0.0.1:8098 --password wrong --resume "$code:$token" --h264 native/tests/data/test.h264 --seconds 6 --keep > keep-host2.log
+          build/ss-cli host --server http://127.0.0.1:8098 --password wrong --resume "$code:$token" --pattern --seconds 6 --keep > keep-host2.log
           wait $viewer
           node -e '
             const fs = require("fs");
@@ -156,7 +157,7 @@ jobs:
         run: |
           PORT=8096 HOST_PASSWORD=ci DIRECT_PORT=3496 node server/server.js &
           sleep 2
-          build/ss-cli host --server http://127.0.0.1:8096 --password ci --h264 native/tests/data/test.h264 --seconds 12 --name "Tamás" --chat-reply "Szia, {name}!" > chat-host.log &
+          build/ss-cli host --server http://127.0.0.1:8096 --password ci --pattern --seconds 12 --name "Tamás" --chat-reply "Szia, {name}!" > chat-host.log &
           for i in $(seq 1 50); do grep -q '^CODE' chat-host.log && break; sleep 0.2; done
           code=$(grep '^CODE' chat-host.log | awk '{print $2}')
           build/ss-cli view --server http://127.0.0.1:8096 --code "$code" --seconds 4 --name "Anna" --chat "Hali, indulhat?" > chat-view.log
@@ -189,7 +190,7 @@ jobs:
           sudo ip link set lo mtu 1500
           measure() { # name, netem, legs, host flags, viewer flags
             sudo tc qdisc replace dev lo root netem $2
-            build/ss-cli host --server http://127.0.0.1:8099 --password ci --h264 native/tests/data/test.h264 --seconds 16 --kbps 12000 $4 > path-host.log &
+            build/ss-cli host --server http://127.0.0.1:8099 --password ci --pattern --seconds 16 --kbps 12000 $4 > path-host.log &
             host=$!
             for i in $(seq 1 80); do grep -q '^CODE' path-host.log 2>/dev/null && break; sleep 0.25; done
             code=$(grep '^CODE' path-host.log | awk '{print $2}')
@@ -249,7 +250,7 @@ jobs:
           sudo ip link set lo mtu 1500
           stall() { # name, viewer flags
             sudo tc qdisc replace dev lo root netem delay 20ms
-            build/ss-cli host --server http://127.0.0.1:8089 --password ci --h264 native/tests/data/test.h264 --seconds 22 --kbps 12000 > stall-host.log &
+            build/ss-cli host --server http://127.0.0.1:8089 --password ci --pattern --seconds 22 --kbps 12000 > stall-host.log &
             host=$!
             for i in $(seq 1 80); do grep -q '^CODE' stall-host.log 2>/dev/null && break; sleep 0.25; done
             code=$(grep '^CODE' stall-host.log | awk '{print $2}')
@@ -301,6 +302,7 @@ jobs:
         shell: bash
         run: |
           build/sscore_test.exe
+          build/pixel_lossless_test.exe
           build/crypto_test.exe --expect hardware
           build/crypto_portable_test.exe --expect portable
           build/audio_ring_test.exe
@@ -316,7 +318,7 @@ jobs:
           for i in $(seq 1 80); do grep -q '^CODE' host.log 2>/dev/null && break; sleep 0.25; done
           code=$(grep '^CODE' host.log 2>/dev/null | awk '{print $2}' | tr -d '\r' || true)
           echo "room $code"
-          "$cli" view --server http://127.0.0.1:8090 --code "$code" --seconds 8 --out from-app.h264 | tee view.log | grep -E 'RESULT' || true
+          "$cli" view --server http://127.0.0.1:8090 --code "$code" --seconds 8 --out from-app.slp1 | tee view.log | grep -E 'RESULT' || true
           wait $appPid || true
           tail -8 host.log || true
           # the same over the server's WebSocket (the way to a browser, and where UDP is blocked)
@@ -326,7 +328,7 @@ jobs:
           code=$(grep '^CODE' host-tcp.log 2>/dev/null | awk '{print $2}' | tr -d '\r' || true)
           "$cli" view --server http://127.0.0.1:8090 --code "$code" --seconds 8 --tcp | tee view-tcp.log | grep -E 'RESULT' || true
           wait $appPid || true
-          "$cli" host --server http://127.0.0.1:8090 --password ci --h264 native/tests/data/test.h264 --seconds 25 > cli-host.log &
+          "$cli" host --server http://127.0.0.1:8090 --password ci --pattern --seconds 25 > cli-host.log &
           cliPid=$!
           for i in $(seq 1 80); do grep -q '^CODE' cli-host.log 2>/dev/null && break; sleep 0.25; done
           code=$(grep '^CODE' cli-host.log 2>/dev/null | awk '{print $2}' | tr -d '\r' || true)
@@ -343,7 +345,7 @@ jobs:
             console.log('app as viewer:', JSON.stringify(view));
             const problems = [];
             if (!host.width) problems.push('the app captured nothing: ' + host.error);
-            if (!(got.frames > 10 && got.firstKey)) problems.push('the native viewer got too few frames from the app');
+            if (!(got.frames > 10 && got.firstKey && got.pixelErrors === 0 && tcp.frames > 0 && tcp.pixelErrors === 0)) problems.push('the native viewer got too few frames from the app');
             if (!(view.received > 100)) problems.push('the app received too few frames');
             if (!(view.shownFps > 10)) problems.push('the app did not decode / show the picture');
             if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
@@ -356,7 +358,7 @@ jobs:
         run: |
           PORT=8094 HOST_PASSWORD=ci DIRECT_PORT=3484 node server/server.js &
           sleep 3
-          build/ss-cli.exe host --server http://127.0.0.1:8094 --password ci --h264 native/tests/data/test.h264 --seconds 40 > six-host.log &
+          build/ss-cli.exe host --server http://127.0.0.1:8094 --password ci --pattern --seconds 40 > six-host.log &
           for i in $(seq 1 80); do grep -q '^CODE' six-host.log 2>/dev/null && break; sleep 0.25; done
           code=$(grep '^CODE' six-host.log | awk '{print $2}' | tr -d '\r')
           pids=""
@@ -388,7 +390,7 @@ jobs:
         run: |
           PORT=8093 HOST_PASSWORD=ci DIRECT_PORT=3483 node server/server.js &
           sleep 3
-          build/ss-cli.exe host --server http://127.0.0.1:8093 --password ci --h264 native/tests/data/test.h264 --seconds 50 > watch-host.log &
+          build/ss-cli.exe host --server http://127.0.0.1:8093 --password ci --pattern --seconds 50 > watch-host.log &
           for i in $(seq 1 80); do grep -q '^CODE' watch-host.log 2>/dev/null && break; sleep 0.25; done
           code=$(grep '^CODE' watch-host.log | awk '{print $2}' | tr -d '\r')
           build/windows/ScreenShare.exe --ui-watch http://127.0.0.1:8093 "$code" "$(cygpath -w "$PWD/ui-shots")" || { cat ui-shots/ui-watch.txt; exit 1; }
@@ -466,7 +468,7 @@ jobs:
           name: screenshare-native-windows
           path: |
             ScreenShare-Native-Setup.exe
-            from-app.h264
+            from-app.slp1
           if-no-files-found: error
 
   # The native Mac app: built for Apple silicon only (M1 and later, tuned for it; signed ad hoc), then on
@@ -505,6 +507,7 @@ jobs:
       - name: Core tests
         run: |
           build-arm64/sscore_test
+          build-arm64/pixel_lossless_test
           build-arm64/crypto_test --expect hardware
           build-arm64/crypto_portable_test --expect portable
           build-arm64/audio_ring_test
@@ -592,7 +595,7 @@ jobs:
           sleep 3
           app="dist/Screen Share.app/Contents/MacOS/Screen Share"
           cli=build-arm64/ss-cli
-          "$cli" host --server http://127.0.0.1:8090 --password ci --h264 native/tests/data/test.h264 --seconds 25 > cli-host.log &
+          "$cli" host --server http://127.0.0.1:8090 --password ci --pattern --seconds 25 > cli-host.log &
           cliPid=$!
           for i in $(seq 1 80); do grep -q '^CODE' cli-host.log 2>/dev/null && break; sleep 0.25; done
           code=$(grep '^CODE' cli-host.log | awk '{print $2}')
@@ -604,7 +607,7 @@ jobs:
           for i in $(seq 1 80); do grep -q '^CODE' host.log 2>/dev/null && break; sleep 0.25; done
           code=$(grep '^CODE' host.log | awk '{print $2}')
           echo "room $code"
-          "$cli" view --server http://127.0.0.1:8090 --code "$code" --seconds 8 --out from-app.h264 | tee view.log | grep -E 'RESULT' || true
+          "$cli" view --server http://127.0.0.1:8090 --code "$code" --seconds 8 --out from-app.slp1 | tee view.log | grep -E 'RESULT' || true
           wait $appPid || true
           grep -E 'RESULT|error' host.log || true
           # the same over the server's WebSocket (the way to a browser, and where UDP is blocked)
@@ -629,7 +632,7 @@ jobs:
             if (host.error === 'permission' || host.error === 'no-screen-access') console.log('::warning::this runner may not record the screen (' + host.error + ') – sharing not checked');
             else {
               if (!host.width) problems.push('the app captured nothing: ' + host.error);
-              if (!(got.frames > 10 && got.firstKey)) problems.push('the native viewer got too few frames from the app');
+              if (!(got.frames > 10 && got.firstKey && got.pixelErrors === 0 && tcp.frames > 0 && tcp.pixelErrors === 0)) problems.push('the native viewer got too few frames from the app');
               if (host.audioBuffers > 0 && !(got.audio > 100)) problems.push('the system sound did not reach the native viewer: ' + host.audioNote);
             }
             if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
@@ -642,7 +645,7 @@ jobs:
         run: |
           PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 node server/server.js &
           sleep 3
-          build-arm64/ss-cli host --server http://127.0.0.1:8097 --password ci --h264 native/tests/data/test.h264 --seconds 40 --name "Tamás" --chat-reply "Szia, {name}!" > chat-host.log &
+          build-arm64/ss-cli host --server http://127.0.0.1:8097 --password ci --pattern --seconds 40 --name "Tamás" --chat-reply "Szia, {name}!" > chat-host.log &
           for i in $(seq 1 80); do grep -q '^CODE' chat-host.log 2>/dev/null && break; sleep 0.25; done
           code=$(grep '^CODE' chat-host.log | awk '{print $2}')
           echo "room $code"
@@ -663,9 +666,9 @@ jobs:
         run: |
           PORT=8092 HOST_PASSWORD=ci DIRECT_PORT=3482 node server/server.js &
           sleep 3
-          build-arm64/ss-cli host --server http://127.0.0.1:8092 --password ci --h264 native/tests/data/test.h264 --seconds 60 > restore-watched.log &
+          build-arm64/ss-cli host --server http://127.0.0.1:8092 --password ci --pattern --seconds 60 > restore-watched.log &
           # (the room the app shared: its sharer went away, the server keeps it)
-          build-arm64/ss-cli host --server http://127.0.0.1:8092 --password ci --h264 native/tests/data/test.h264 --seconds 3 --keep > restore-shared.log
+          build-arm64/ss-cli host --server http://127.0.0.1:8092 --password ci --pattern --seconds 3 --keep > restore-shared.log
           for i in $(seq 1 80); do grep -q '^CODE' restore-watched.log 2>/dev/null && break; sleep 0.25; done
           watched=$(grep '^CODE' restore-watched.log | awk '{print $2}')
           shared=$(grep '^CODE' restore-shared.log | awk '{print $2}')
@@ -713,7 +716,7 @@ jobs:
         run: |
           PORT=8094 HOST_PASSWORD=ci DIRECT_PORT=3484 node server/server.js &
           sleep 3
-          build-arm64/ss-cli host --server http://127.0.0.1:8094 --password ci --h264 native/tests/data/test.h264 --seconds 40 > six-host.log &
+          build-arm64/ss-cli host --server http://127.0.0.1:8094 --password ci --pattern --seconds 40 > six-host.log &
           for i in $(seq 1 80); do grep -q '^CODE' six-host.log 2>/dev/null && break; sleep 0.25; done
           code=$(grep '^CODE' six-host.log | awk '{print $2}')
           SS_VIEWERS=6 "dist/Screen Share.app/Contents/MacOS/Screen Share" --smoke-view http://127.0.0.1:8094 "$code" 15 six.log

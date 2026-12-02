@@ -268,7 +268,7 @@ class PlainWebSocket : public WebSocket, public std::enable_shared_from_this<Pla
         len = 0;
         for (int i = 0; i < 8; i++) len = len << 8 | e[i];
       }
-      if (len > (64u << 20)) break;
+      if (len > ((64u << 20) + 128)) break;
       Bytes payload(static_cast<size_t>(len));
       if (len && !recvAll(payload.data(), payload.size())) break;
       if (op == 8) break; // close

@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(ScreeenServer LANGUAGES CXX)
+find_package(Boost 1.81 REQUIRED)
+find_package(ICU REQUIRED COMPONENTS uc)
+find_package(Threads REQUIRED)
+add_executable(screeen-server main.cpp rooms.cpp relay.cpp support.cpp
+  ../native/core/crypto.cpp ../native/core/crypto_core.cpp)
+target_compile_features(screeen-server PRIVATE cxx_std_20)
+target_compile_options(screeen-server PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(screeen-server PRIVATE ../native/core)
+target_link_libraries(screeen-server PRIVATE Boost::headers ICU::uc Threads::Threads)

@@ -34,6 +34,7 @@ class AudioPlayer {
   ~AudioPlayer();
   /** One sound packet (FLAC): sub = pair | channels << 4 (as sent), ts in µs – any thread. */
   void push(int sub, const uint8_t* data, size_t n, double tsUs);
+  std::string status() const;
   void setVolume(float volume); // 0..1
   /** Spatial sound for headphones (common/spatial.h). */
   void setSpatial(bool on);

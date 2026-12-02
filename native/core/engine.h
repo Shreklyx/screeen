@@ -11,6 +11,8 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include "../common/pixel_tiles.h"
 #include <string>
 
 #include "direct.h"
@@ -23,8 +25,11 @@ namespace ss {
 struct EngineConfig {
   std::string server = "https://mozizas.hu"; // http(s)://host[:port]
   WebSocketFactory webSocket;                // wss:// (and ws://) connections
-  std::string encoderName = "hardveres";     // shown to the viewers ("NVENC", "VideoToolbox", …)
-  bool hardware = true;
+  std::string encoderName = "SLP1";     // shown to the viewers ("NVENC", "VideoToolbox", …)
+  bool hardware = false;
+  bool losslessVideo = true; // retained for source compatibility; only lossless video is accepted
+  // Opt in only with a matching tiled capture or receive surface.
+  std::optional<tiles::Format> tileFormat;
   // tests / troubleshooting (noAcks: a viewer that does not confirm its frames, as an older one)
   bool forceRelay = false, forceTurn = false, forceTcp = false, noAcks = false;
   bool preferChaCha = false; // (tests: ChaCha20-Poly1305 first – as a browser)
@@ -54,7 +59,7 @@ struct EngineCallbacks {
   std::function<void()> keyframe;           // the encoder's next frame must be a keyframe
   std::function<void(double bps)> bitrate;  // new encoder bitrate
   // viewer
-  std::function<void(const MediaMeta& meta, const uint8_t* data, size_t n)> media; // H.264 Annex B / FLAC
+  std::function<void(const MediaMeta& meta, const uint8_t* data, size_t n)> media; // SLP1 / lossless audio
 };
 
 class Engine {
@@ -80,8 +85,8 @@ class Engine {
   void setRoomOptions(bool permanent, const std::string& access);
   /** Sharer: the encoder's target, to start with and as an upper limit (kbit/s; 0 = automatic). */
   void setTargetKbps(double kbps);
-  /** Sharer: an encoded H.264 frame (Annex B) – any thread. */
-  void sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs);
+  /** Sharer: independent SLP1 frame or one tile of the negotiated SLP2 format. */
+  void sendLosslessVideo(std::vector<uint8_t> data, double captureMs, double tsUs);
   /** Sharer: one sound packet (FLAC) of channel pair `pair` (of `channels`) – any thread. */
   void sendAudio(int pair, int channels, const uint8_t* data, size_t n, double tsUs);
   /** Sharer: what the encoder measured, for the viewers' statistics – and the picture's size and frame

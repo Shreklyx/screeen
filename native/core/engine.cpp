@@ -15,13 +15,19 @@ namespace ss {
 
 namespace {
 
-const char* kCodec = "avc1.640034"; // H.264 High 5.2 (up to 4K 60): every GPU decodes it
+constexpr char kMediaProfile[] = "slp1-flac-f32-v1";
+
+bool strictAudio(int sub) {
+  const int channels = sub >> 4;
+  return (sub & 8) && channels >= 1 && channels <= 8 && (sub & 3) < (channels + 1) / 2;
+}
 
 // why a viewer is not served, or why a connection is made again – the page's WHY_TEXT
 const std::map<std::string, std::string> kWhy = {
     {"viewer-browser", "a néző böngészője nem tud közvetlen módban fogadni (régebbi böngésző vagy iPhone)"},
-    {"server", "a szerver még nem ismeri – futtasd rajta újra: sudo bash deploy/install.sh"},
-    {"encoder", "nincs használható H.264 kódoló"},
+    {"server", "a szerver frissítése szükséges"},
+    {"encoder", "nincs használható veszteségmentes RGB képrögzítés"},
+    {"profile", "a két végpont nem támogat közös veszteségmentes médiaformátumot"},
     {"udp", "a két gép nem érte el egymást"},
     {"udp-blocked", "sem UDP-n, sem a szerveren át nem jött létre kapcsolat – tűzfal?"},
     {"timeout", "a közvetlen kapcsolat nem jött létre időben"},
@@ -147,6 +153,15 @@ std::optional<TurnInfo> turnInfo(const Json& iceServers) {
 
 struct Engine::Impl {
   EngineConfig cfg;
+  const std::string mediaProfile = cfg.tileFormat ? tiles::profile(*cfg.tileFormat) : kMediaProfile;
+  const char* videoCodec() const { return cfg.tileFormat ? "SLP2" : "SLP1"; }
+  bool strictMedia(const Json& data) const {
+    return !mediaProfile.empty() && data["codec"].str() == videoCodec() && data["profile"].str() == mediaProfile;
+  }
+  bool validVideo(const uint8_t* data, size_t len) const {
+    if (cfg.tileFormat) return tiles::matches(*cfg.tileFormat, data, len);
+    return data && len >= 13 && len <= (64u << 20) + 13 && std::memcmp(data, "SLP1", 4) == 0;
+  }
   EngineCallbacks cb;
   Loop loop;
   std::string wsUrl, tcpUrl, serverHost, site;
@@ -187,6 +202,9 @@ struct Engine::Impl {
   int seq = 0;
   std::unique_ptr<DirectEndpoint> ep;
   double kbps = 0, targetKbps = 0, sentKbps = 0;
+  std::atomic<bool> losslessPending{false};
+  std::atomic<uint64_t> captureSkips{0}, audioQueueSkips{0};
+  std::atomic<unsigned> audioPending{0};
   bool roomOptions = false, permanent = false; // (set: sent with "host")
   std::string access;                          // the room's entry password (sharer: to set; viewer: to give)
   Bytes roomKey; // the room's own key (see roomkey): the sharer's – or the viewer's, from the link
@@ -213,6 +231,7 @@ struct Engine::Impl {
     Json report;
     uint64_t frames = 0;
     bool picture = false;
+    bool negotiated = false;
   };
   std::unique_ptr<View> view;
   Json pendingOffer;
@@ -523,10 +542,10 @@ struct Engine::Impl {
       it = viewers.emplace(id, v).first;
     }
     Viewer& v = it->second;
-    if (!serverDirect || !v.caps["direct"].b(false)) {
+    if (!serverDirect || !v.caps["direct"].b(false) || v.caps["profile"].str() != mediaProfile) {
       // only WebRTC there – this app has none
       v.unsupported = true;
-      v.why = !serverDirect ? "server" : "viewer-browser";
+      v.why = !serverDirect ? "server" : !v.caps["direct"].b(false) ? "viewer-browser" : "profile";
       Json data = Json::object();
       data.set("type", "unsupported").set("why", v.why);
       send(Json::object().set("t", "signal").set("to", id).set("data", data));
@@ -557,7 +576,7 @@ struct Engine::Impl {
     v.rtt = NAN;
     v.minRtt = INFINITY;
     v.report = Json();
-    send(Json::object().set("t", "direct").set("to", v.id));
+    send(Json::object().set("t", "direct").set("profile", mediaProfile).set("session", v.session).set("to", v.id));
     std::string id = v.id;
     // no direct picture in time: try again
     v.directTimer = loop.setTimer(12000, [this, id] {
@@ -577,6 +596,12 @@ struct Engine::Impl {
   void directFailed(Viewer& v, const std::string& why) {
     stopDirectViewer(v);
     v.why = why;
+    if (why == "profile") {
+      loop.cancel(v.retryTimer);
+      v.unsupported = true;
+      emitViewers();
+      return;
+    }
     v.retries++;
     loop.cancel(v.retryTimer);
     std::string id = v.id;
@@ -604,7 +629,7 @@ struct Engine::Impl {
       if (!ok) return directFailed(vi->second, "unavailable");
       vi->second.state = "connecting";
       Json data = offer.toJson();
-      data.set("type", "direct-offer").set("session", session).set("udp", double(udp)).set("codec", kCodec);
+      data.set("type", "direct-offer").set("session", session).set("udp", double(udp)).set("codec", videoCodec()).set("profile", mediaProfile);
       data.set("proof", roomkey::proof(roomKey, "host", session, offer.pub)); // (it holds the room's key)
       send(Json::object().set("t", "signal").set("to", id).set("data", data));
       emitViewers();
@@ -622,6 +647,7 @@ struct Engine::Impl {
     }
     if (data["session"].str() != v.session) return;
     if (type == "direct-answer" && v.direct && v.state == "connecting") {
+      if (!strictMedia(data)) return directFailed(v, "profile");
       // a viewer with the link proves it holds the room's key – then the key is in the keys too; a wrong
       // proof is someone in between. (Without one: a viewer that typed only the code – unchecked.)
       Bytes psk;
@@ -680,23 +706,10 @@ struct Engine::Impl {
     adaptBitrate();
   }
 
-  // The bitrate the picture needs – fixed, never lowered: the same quality all the time, whatever a line
-  // does. 0.16 bit a pixel a frame in H.264 (sharp text, clean motion even in a film's dark scenes):
-  // 1080p60 20 Mbit/s, 1080p120 40, 1440p60 35, 4K60 80, 4K120 120 – across the internet up to 80 (120
-  // at 120 FPS), on the local network up to 200. A viewer whose line cannot carry it misses frames (only
-  // that one, see direct.cpp); nobody's picture gets worse. (Asked for: setTargetKbps.)
   double target() const {
     if (targetKbps > 0) return targetKbps;
-    int fps = encFps > 0 ? encFps : 60;
-    double need = encW > 0 && encH > 0 ? double(encW) * encH * fps * 0.16 / 1000 : 20000;
-    double internet = fps > 90 ? 120000 : 80000;
-    bool lan = false;
-    for (auto& kv : viewers) {
-      if (!kv.second.direct || kv.second.state != "connected") continue;
-      if (kv.second.path != "lan") return std::clamp(need, 5000.0, internet);
-      lan = true;
-    }
-    return std::clamp(need, 5000.0, lan ? 200000.0 : internet);
+    for (auto& kv : viewers) if (kv.second.direct && kv.second.state == "connected" && kv.second.path != "lan") return 80000;
+    return 400000;
   }
 
   /** The bitrate is the target – fixed: it follows the picture's size and which lines carry it, never a
@@ -744,7 +757,7 @@ struct Engine::Impl {
         Viewer& v = kv.second;
         if (!v.direct || v.state != "connected") continue;
         Json data = Json::object();
-        data.set("type", "stats").set("session", v.session).set("hw", cfg.hardware).set("encoder", cfg.hardware ? Json(cfg.encoderName) : Json()).set("codec", "H264");
+        data.set("type", "stats").set("session", v.session).set("hw", cfg.hardware).set("encoder", Json(cfg.encoderName)).set("codec", videoCodec());
         data.set("encodeMs", std::isnan(encodeMs) ? Json() : Json(encodeMs));
         send(Json::object().set("t", "signal").set("to", v.id).set("data", data));
       }
@@ -764,6 +777,7 @@ struct Engine::Impl {
       if (v.state == "connected") o.set("verified", v.verified); // (came with the link: the room's key checked)
       const Json& r = v.report;
       if (r.isObject() && v.state == "connected") o.set("fps", r["fps"]).set("kbps", r["kbps"]).set("loss", r["loss"]);
+      o.set("droppedVideo", r["droppedVideo"].num() + double(captureSkips.load())).set("droppedAudio", r["droppedAudio"].num() + double(audioQueueSkips.load()));
       if (!std::isnan(v.rtt)) o.set("rtt", r["rtt"].isNumber() ? r["rtt"] : Json(v.rtt));
       if (v.remote["lat"].isNumber()) o.set("lat", v.remote["lat"]);
       if (!v.why.empty()) o.set("why", v.why).set("whyText", whyText(v.why));
@@ -776,6 +790,8 @@ struct Engine::Impl {
   }
 
   void clearHost() {
+    captureSkips = 0;
+    audioQueueSkips = 0;
     std::vector<std::string> ids;
     for (auto& kv : viewers) ids.push_back(kv.first);
     for (auto& id : ids) dropViewer(id);
@@ -819,7 +835,7 @@ struct Engine::Impl {
     loop.cancel(retryJoin);
     joinPending = true;
     Json caps = Json::object();
-    caps.set("direct", true);
+    caps.set("direct", true).set("profile", mediaProfile);
     Json m = Json::object();
     m.set("t", "join").set("code", viewCode).set("caps", caps);
     if (!access.empty()) m.set("access", access);
@@ -916,6 +932,9 @@ struct Engine::Impl {
     const std::string& type = data["type"].str();
     if (type == "direct-offer") {
       onDirectOffer(data);
+    } else if (type == "unsupported") {
+      closeView();
+      viewState(whyText(data["why"].str("profile")));
     } else if (type == "offer") {
       // the sharer chose WebRTC (it shares from a browser that cannot do direct mode)
       closeView();
@@ -926,6 +945,13 @@ struct Engine::Impl {
   }
 
   void onDirectOffer(const Json& data) {
+    if (!strictMedia(data)) {
+      viewSession = data["session"].str();
+      closeView();
+      sendToHost(Json::object().set("type", "direct-fail").set("why", "profile"));
+      viewState(whyText("profile"));
+      return;
+    }
     uint32_t udp = uint32_t(data["udp"].num());
     if (!view || view->udp != udp || view->ready == 0) {
       // the server's session message normally comes first; wait a moment if not
@@ -964,10 +990,11 @@ struct Engine::Impl {
       }
       psk = roomKey;
     }
+    view->negotiated = true;
     view->state = "connecting";
     ep->connectPeer("host", Offer::fromJson(data), psk);
     Json answer = view->mine.toJson();
-    answer.set("type", "direct-answer");
+    answer.set("type", "direct-answer").set("codec", videoCodec()).set("profile", mediaProfile);
     if (!psk.empty()) answer.set("proof", roomkey::proof(roomKey, "viewer", viewSession, view->mine.pub));
     sendToHost(answer);
     if (!view->picture) viewState("Közvetlen kapcsolat…");
@@ -1001,7 +1028,21 @@ struct Engine::Impl {
   }
 
   void onViewMedia(const MediaMeta& m, const uint8_t* d, size_t n) {
-    if (!view) return;
+    if (!view || !view->negotiated) return;
+    bool valid = m.stream == 0 ? validVideo(d, n)
+                               : m.stream == 1 && strictAudio(m.sub);
+    if (!valid) {
+      // Removing a peer inside its receive callback would invalidate the active dispatch.
+      view->negotiated = false;
+      auto session = viewSession;
+      loop.post([this, session] {
+        if (!view || view->negotiated || viewSession != session) return;
+        closeView();
+        sendToHost(Json::object().set("type", "direct-fail").set("why", "profile"));
+        viewState(whyText("profile"));
+      });
+      return;
+    }
     if (m.stream == 0) {
       view->frames++;
       if (!view->picture) {
@@ -1123,24 +1164,31 @@ void Engine::setTargetKbps(double kbps) {
   });
 }
 
-void Engine::sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs) {
-  auto copy = std::make_shared<Bytes>(data, data + n);
+void Engine::sendLosslessVideo(std::vector<uint8_t> data, double captureMs, double tsUs) {
   Impl* impl = impl_.get();
-  impl->loop.post([impl, copy, key, captureMs, tsUs] {
-    if (!impl->ep || impl->mode != "host") return;
-    MediaMeta m;
-    m.stream = 0;
-    m.key = key;
-    m.ts = tsUs;
-    m.capture = captureMs;
-    impl->ep->sendMedia(m, copy->data(), copy->size());
+  if (!impl->validVideo(data.data(), data.size())) return;
+  if (impl->losslessPending.exchange(true)) { ++impl->captureSkips; return; }
+  auto copy = std::make_shared<Bytes>(std::move(data));
+  impl->loop.post([impl, copy, captureMs, tsUs] {
+    if (impl->ep && impl->mode == "host") {
+      MediaMeta m; m.stream = 0; m.key = true; m.independent = true; m.ts = tsUs; m.capture = captureMs;
+      impl->ep->sendIndependent(m, copy);
+    }
+    impl->losslessPending = false;
   });
 }
 
 void Engine::sendAudio(int pair, int channels, const uint8_t* data, size_t n, double tsUs) {
-  auto copy = std::make_shared<Bytes>(data, data + n);
+  if (!data || n < 2 || n > 1100 || pair < 0 || pair > 15 || channels < 1 || channels > 8 || !strictAudio((channels << 4) | pair)) return;
   Impl* impl = impl_.get();
+  if (impl->audioPending.fetch_add(1) >= 128) {
+    --impl->audioPending;
+    ++impl->audioQueueSkips;
+    return;
+  }
+  auto copy = std::make_shared<Bytes>(data, data + n);
   impl->loop.post([impl, copy, pair, channels, tsUs] {
+    --impl->audioPending;
     if (!impl->ep || impl->mode != "host") return;
     MediaMeta m;
     m.stream = 1;

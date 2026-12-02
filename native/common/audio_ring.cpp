@@ -1,10 +1,11 @@
 #include "audio_ring.h"
 
-#include "lossless.h"
+#include "flac_sender.h"
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstring>
 
 namespace ss {
 
@@ -19,11 +20,13 @@ size_t wrap(long long a) { return size_t(((a % kRing) + kRing) % kRing); }
 float soft(float x) { return x > 0.9f ? 0.9f + 0.1f * std::tanh((x - 0.9f) / 0.1f) : x < -0.9f ? -0.9f + 0.1f * std::tanh((x + 0.9f) / 0.1f) : x; }
 }  // namespace
 
-AudioRing::AudioRing() : read_(LLONG_MIN), end_(LLONG_MIN) {}
+AudioRing::AudioRing(bool strict) : strict_(strict), read_(LLONG_MIN), end_(LLONG_MIN) {}
 
 AudioRing::~AudioRing() = default;
 
-void AudioRing::configure(int ch) {
+void AudioRing::configure(int ch, int rate) {
+  rate_ = rate;
+  if (strict_) present_.assign(kRing, 0);
   channels_ = ch;
   ring_.assign(size_t(ch), std::vector<float>(kRing, 0.0f));
   read_ = end_ = LLONG_MIN;
@@ -38,6 +41,11 @@ void AudioRing::configure(int ch) {
 }
 
 void AudioRing::restart(long long at) {
+  if (strict_) {
+    if (end_ > read_) overflowFrames_ += uint64_t(end_ - std::max(read_, sourceStart_));
+    std::fill(present_.begin(), present_.end(), 0);
+    sourceStart_ = at;
+  }
   for (std::vector<float>& r : ring_) std::fill(r.begin(), r.end(), 0.0f);
   read_ = at - target_;
   end_ = at;
@@ -46,27 +54,46 @@ void AudioRing::restart(long long at) {
 }
 
 void AudioRing::push(int sub, const uint8_t* data, size_t n, double tsUs) {
-  int ch = std::max(1, std::min(8, sub >> 4));
-  int pair = sub & 15;
-  if (!(pair & kLossless)) return; // (only lossless sound is sent: an older sharer's Opus is not played)
-  pair &= 7;
-  if (pair * 2 >= ch) return;
-  std::lock_guard<std::mutex> l(mu_);
-  if (ch != channels_) configure(ch);
-  int pc = std::min(2, ch - pair * 2);
-  // lossless (FLAC): [this frame's length][this frame][the one before it, again] – a lost packet's sound
-  // comes with the next one (its time is one frame earlier; the older one first, as it was played)
-  if (n < 2) return;
-  size_t len = size_t(data[0] | data[1] << 8);
-  if (len > n - 2) return;
-  float pcm[lossless::kMaxFrames * 2];
-  int got = 0;
-  if (n - 2 - len > 0) {
-    int frames = lossless::decode(data + 2 + len, n - 2 - len, pcm, lossless::kMaxFrames, &got);
-    if (frames > 0 && got == pc) place(pair, pc, pcm, frames, tsUs - frames * 1e6 / kRate);
+  const int channels = sub >> 4;
+  const int pair = sub & 3;
+  if (!data || !std::isfinite(tsUs) || std::abs(tsUs) > 1e15 || n > FlacSender::kMaxPayload ||
+      !(sub & kLossless) || channels < 1 || channels > 8 || pair * 2 >= channels) return;
+  int rate = 48000;
+  if (sub & kExplicitRate) {
+    if (n < 6) return;
+    uint32_t advertised = readAudioWord(data);
+    if (advertised > 192000 || !supportedAudioRate(int(advertised))) return;
+    rate = int(advertised);
+    n -= 4;
+    data += 4;
   }
-  int frames = lossless::decode(data + 2, len, pcm, lossless::kMaxFrames, &got);
-  if (frames > 0 && got == pc) place(pair, pc, pcm, frames, tsUs);
+  if (n < 2) return;
+  const uint16_t header = uint16_t(data[0] | data[1] << 8);
+  const size_t current = header & 0x3fff;
+  if (!current || current > n - 2) return;
+  const int pc = std::min(2, channels - pair * 2);
+  std::lock_guard<std::mutex> l(mu_);
+  auto play = [&](const uint8_t* d, size_t bytes, bool raw, bool previous) {
+    float pcm[lossless::kMaxFrames * 2];
+    int frames = 0;
+    if (raw) {
+      if (!bytes || bytes % (pc * 4) || bytes > size_t(lossless::kMaxFrames * pc * 4)) return;
+      frames = int(bytes / (pc * 4));
+      for (size_t i = 0; i < bytes / 4; ++i) {
+        uint32_t word = readAudioWord(d + i * 4);
+        std::memcpy(&pcm[i], &word, 4);
+      }
+    } else {
+      int got = 0;
+      if (rate != 48000 || !lossless::info(d, bytes, &got, &frames) || got != pc || frames > lossless::kMaxFrames) return;
+      frames = lossless::decode(d, bytes, pcm, lossless::kMaxFrames, &got);
+      if (frames <= 0) return;
+    }
+    if (channels != channels_ || rate != rate_) configure(channels, rate);
+    place(pair, pc, pcm, frames, tsUs - (previous ? frames * 1e6 / rate : 0));
+  };
+  if (n > 2 + current) play(data + 2 + current, n - 2 - current, header & 0x4000, true);
+  play(data + 2, current, header & 0x8000, false);
 }
 
 void AudioRing::write(int sub, const float* pcm, int frames, double tsUs) {
@@ -79,10 +106,13 @@ void AudioRing::write(int sub, const float* pcm, int frames, double tsUs) {
 }
 
 void AudioRing::place(int pair, int pc, const float* pcm, int frames, double tsUs) {
-  if (!std::isfinite(tsUs)) return;
+  if (!std::isfinite(tsUs) || std::abs(tsUs) > 1e15 || !pcm || frames <= 0 || frames > lossless::kMaxFrames) return;
   lastPacket_ = frames;
-  long long at = llround(tsUs * kRate / 1e6);
-  if (read_ == LLONG_MIN) read_ = at - target_;
+  long long at = llround(tsUs * rate_ / 1e6);
+  if (read_ == LLONG_MIN) {
+    sourceStart_ = at;
+    read_ = at - (strict_ ? rate_ / 200 : target_);
+  }
   if (at + frames <= read_) {
     // too late, already played – but many far behind in a row: the sharer's time went back (it
     // started again), so from these on (before, the sound stayed away until its time caught up)
@@ -105,16 +135,68 @@ void AudioRing::place(int pair, int pc, const float* pcm, int frames, double tsU
     std::vector<float>& r = ring_[size_t(pair * 2 + c)];
     for (int i = 0; i < frames; i++) {
       long long a = at + i;
-      if (a >= read_) r[wrap(a)] = pcm[size_t(i * pc + c)];
+      if (a >= read_) {
+        size_t idx = wrap(a);
+        std::memcpy(&r[idx], pcm + i * pc + c, sizeof(float));
+        if (strict_) present_[idx] |= uint8_t(1u << (pair * 2 + c));
+      }
     }
   }
   if (at + frames > end_) end_ = at + frames;
 }
 
-void AudioRing::pull(float* out, int outs, int n) {
+// Only timestamped source samples enter the ring. At an underrun the device
+// receives silence; the source cursor stops at end_, so the next packet can
+// still be delivered in order. Holes below end_ are counted per channel.
+void AudioRing::pullExact(float* out, int outs, int n, int deviceRate) {
+  deviceRate_ = deviceRate;
+  deviceChannels_ = outs;
+  if (rate_ != deviceRate || (outs < channels_ && !spatialOn_)) return;
+  const bool spatial = spatialOn_ && rate_ == 48000 && outs >= 2;
+  if (spatialOn_ && !spatial) return;
+  const int count = int(std::min<long long>(n, std::max(0LL, end_ - read_)));
+  if (spatial) {
+    spatialIn_.resize(size_t(count * channels_));
+    spatialOut_.resize(size_t(count * 2));
+    if (spatial_.channels() != channels_) spatial_.configure(channels_);
+    spatial_.setYaw(yaw_);
+  }
+  const float volume = volume_;
+  for (int i = 0; i < count; ++i) {
+    const size_t idx = wrap(read_ + i);
+    for (int c = 0; c < channels_; ++c) {
+      const bool valid = present_[idx] & (1u << c);
+      if (!valid && read_ + i >= sourceStart_) ++unavailable_;
+      const float sample = valid ? ring_[c][idx] : 0.0f;
+      if (spatial) spatialIn_[i * channels_ + c] = sample;
+      else out[i * outs + c] = volume == 1 ? sample : (volume == 0 ? 0.0f : sample * volume);
+    }
+    present_[idx] = 0;
+  }
+  if (spatial && count) {
+    spatial_.process(spatialIn_.data(), count, spatialOut_.data());
+    for (int i = 0; i < count; ++i)
+      for (int c = 0; c < 2; ++c) out[i * outs + c] = volume == 0 ? 0 : spatialOut_[2 * i + c] * volume;
+  }
+  read_ += count;
+}
+
+std::string AudioRing::status() {
+  std::lock_guard<std::mutex> l(mu_);
+  if (!channels_) return {};
+  std::string s = std::to_string(rate_) + " Hz, " + std::to_string(channels_) + " csatorna";
+  if (!deviceRate_ || deviceRate_ != rate_ || (deviceChannels_ < channels_ && !spatialOn_) ||
+      (spatialOn_ && (rate_ != 48000 || deviceChannels_ < 2))) s += " · nem támogatott hangkimenet";
+  if (unavailable_) s += " · hiányzó minta: " + std::to_string(unavailable_);
+  if (overflowFrames_) s += " · átugrott hangkeret: " + std::to_string(overflowFrames_);
+  return s;
+}
+
+void AudioRing::pull(float* out, int outs, int n, int deviceRate) {
   std::fill(out, out + size_t(n) * size_t(outs), 0.0f);
   std::lock_guard<std::mutex> l(mu_);
   if (read_ == LLONG_MIN || !channels_) return;
+  if (strict_) return pullExact(out, outs, n, deviceRate);
   // The least wait there can be: one period of the device and one packet (and a hair) – with less, the
   // device would ask for sound whose packet is not here yet, every time. No more than that is kept
   // unless the network makes it run dry: a 2.7 ms period (Mac, Windows' low-latency engine) and 2.5 ms
@@ -213,11 +295,20 @@ void AudioRing::pull(float* out, int outs, int n) {
   read_ += skip + n;
 }
 
+void AudioRing::setSpatial(bool on) {
+  std::lock_guard<std::mutex> l(mu_);
+  if (on != spatialOn_) {
+    spatial_.reset();
+    spatialOn_ = on;
+  }
+}
+
 void AudioRing::setVolume(float v) { volume_ = std::max(0.0f, std::min(1.0f, v)); }
 
 void AudioRing::reset() {
   std::lock_guard<std::mutex> l(mu_);
-  configure(std::max(1, channels_));
+  configure(std::max(1, channels_), rate_);
+  unavailable_ = overflowFrames_ = 0;
 }
 
 }  // namespace ss

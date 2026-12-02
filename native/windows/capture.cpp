@@ -1,5 +1,6 @@
 #include "capture.h"
 
+#include <dxgi1_6.h>
 #include <d3d10.h> // ID3D10Multithread
 #include <cwchar>
 
@@ -156,6 +157,15 @@ std::string ScreenCapture::open(const RECT& monitor, int maxW, int maxH) {
     }
   }
   if (!s.output) return "display-not-found";
+  // Desktop Duplication's BGRA8 surface can be an OS tone-mapped copy.
+  // Refuse an advanced-color output before asking DXGI for that copy.
+  ComPtr<IDXGIOutput6> colorOutput;
+  if (SUCCEEDED(s.output.As(&colorOutput))) {
+    DXGI_OUTPUT_DESC1 color{};
+    if (FAILED(colorOutput->GetDesc1(&color))) return "display-color-unavailable";
+    if (color.BitsPerColor > 8 || color.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+      return "hdr-or-high-depth-display-requires-slp2";
+  }
   const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
   if (FAILED(D3D11CreateDevice(s.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, 3,
                                D3D11_SDK_VERSION, &s.dev, nullptr, &s.ctx)) &&
@@ -179,9 +189,9 @@ std::string ScreenCapture::open(const RECT& monitor, int maxW, int maxH) {
     double mw = landscape ? maxW : maxH, mh = landscape ? maxH : maxW;
     scale = std::max({1.0, s.srcW / mw, s.srcH / mh});
   }
-  scale = std::max({scale, s.srcW / 4096.0, s.srcH / 4096.0}); // H.264 hardware limit
-  s.outW = std::max<UINT>(16, UINT(s.srcW / scale) & ~1u);
-  s.outH = std::max<UINT>(16, UINT(s.srcH / scale) & ~1u);
+  s.outW = std::max<UINT>(1, UINT(s.srcW / scale));
+  s.outH = std::max<UINT>(1, UINT(s.srcH / scale));
+  if (uint64_t(s.outW) * s.outH > (64u << 20) / 4) return "lossless-frame-too-large";
   DXGI_FORMAT fmt = dd.ModeDesc.Format == DXGI_FORMAT_UNKNOWN ? DXGI_FORMAT_B8G8R8A8_UNORM : dd.ModeDesc.Format;
   s.copy = makeTexture(s.dev.Get(), s.srcW, s.srcH, fmt, D3D11_BIND_SHADER_RESOURCE);
   s.frame = makeTexture(s.dev.Get(), s.outW, s.outH, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
@@ -232,11 +242,14 @@ void ScreenCapture::render() {
   Impl& s = *impl_;
   if (!s.haveImage) return;
   ID3D11RenderTargetView* rtv = s.frameRtv.Get();
+  const bool sameSize = s.srcW == s.outW && s.srcH == s.outH;
+  if (sameSize) s.ctx->CopyResource(s.frame.Get(), s.copy.Get());
+  if (sameSize && !(s.pointer.visible && s.pointer.srv)) return;
   s.ctx->OMSetRenderTargets(1, &rtv, nullptr);
   D3D11_VIEWPORT vp = {0, 0, float(s.outW), float(s.outH), 0, 1};
   s.ctx->RSSetViewports(1, &vp);
   const float full[4] = {0, 0, 1, 1};
-  s.painter.draw(s.ctx.Get(), s.copySrv.Get(), full, false);
+  if (!sameSize) s.painter.draw(s.ctx.Get(), s.copySrv.Get(), full, false);
   if (s.pointer.visible && s.pointer.srv) {
     const float r[4] = {float(s.pointer.x) / s.srcW, float(s.pointer.y) / s.srcH, float(s.pointer.x + long(s.pointer.width)) / s.srcW,
                         float(s.pointer.y + long(s.pointer.height)) / s.srcH};

@@ -161,7 +161,7 @@ class WinHttpSocket : public std::enable_shared_from_this<WinHttpSocket> {
       if (WinHttpWebSocketReceive(ws, buf.data(), DWORD(buf.size()), &read, &type) != NO_ERROR) break;
       if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
       message.insert(message.end(), buf.begin(), buf.begin() + read);
-      if (message.size() > (64u << 20)) break;
+      if (message.size() > ((64u << 20) + 128)) break;
       if (type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE || type == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE) continue;
       fire([&](const WebSocketEvents& ev) {
         if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {

@@ -9,7 +9,7 @@ class CaptureAudio extends AudioWorkletProcessor {
     const input = inputs[0];
     if (input?.length) {
       const planes = input.map((channel) => channel.slice());
-      this.port.postMessage({ planes }, planes.map((p) => p.buffer));
+      this.port.postMessage({ planes, startFrame: currentFrame }, planes.map((p) => p.buffer));
     }
     return true;
   }

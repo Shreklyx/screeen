@@ -1,0 +1,20 @@
+name: screeen-cpp-staging
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: server-cpp/Dockerfile
+    environment:
+      HOST_PASSWORD: ${SCREEEN_STAGE_PASSWORD:?set a dedicated staging password}
+      DIRECT_PORT: 13479
+    ports:
+      - "127.0.0.1:18087:8080"
+      - "127.0.0.1:13479:13479/udp"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    volumes:
+      - room-data:/data
+volumes:
+  room-data:

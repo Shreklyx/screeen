@@ -1,11 +1,11 @@
 'use strict';
 
 // The website's WebAssembly (ss-web.wasm, built from the apps' own C++ code – native/web): the lossless
-// sound (FLAC, our own encoder and decoder – the apps' code), the spatial sound's head model, and our own
+// picture codec (SLP1), sound codec (FLAC), spatial audio head model, and our own
 // cryptography (the apps' native/core/crypto_core.cpp: X25519, HKDF, ChaCha20-Poly1305 and AES-128-GCM,
 // HMAC – and scrypt, which the server uses through the same file).
 //
-// ScreenShareWasm.load() → Promise<{ flac, crypto, module, bytes }>
+// ScreenShareWasm.load() → Promise<{ pixel, flac, crypto, module, bytes }>
 
 (() => {
   let loading = null;
@@ -15,6 +15,7 @@
     const bytes = () => new Uint8Array(x.memory.buffer); // (anew each time: the memory may grow)
 
     return {
+      pixel: pixelCodec(x, bytes),
       /** FLAC (ours, 48 kHz 24-bit): decode(frame) → { channels, pcm (interleaved) } or null; encode(pcm,
        *  channels, frames, number) → the frame's bytes (null when it does not fit). */
       flac: (() => {
@@ -42,6 +43,83 @@
 
       crypto: ourCrypto(x, bytes),
     };
+  }
+
+  const pixelLimit = 64 * 1024 * 1024;
+  function pixelBytes(w, h) {
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0 || w * h > pixelLimit / 4)
+      throw Error('SLP1 dimensions');
+    return w * h * 4;
+  }
+
+  const isPixelFrame = a => a.length >= 4 && a[0] === 83 && a[1] === 76 && a[2] === 80 && a[3] === 49;
+
+  function pixelCodec(x, bytes) {
+    let area = 0, capacity = 0;
+    function buffers(input, outputSize) {
+      const total = input.byteLength + outputSize;
+      if (total > capacity) {
+        x.ss_free(area);
+        area = x.ss_malloc(total);
+        capacity = area ? total : 0;
+        if (!area) throw Error('SLP1 memory');
+      }
+      bytes().set(input, area);
+      return area + input.byteLength;
+    }
+    return {
+      encode(input, w, h) {
+        const size = pixelBytes(w, h);
+        if (!(input instanceof Uint8Array) || input.length !== size) throw Error('SLP1 source length');
+        const out = buffers(input, size + 13);
+        const length = x.ss_pixel_encode(area, size, w, h, out, size + 13);
+        if (!length) throw Error('SLP1 encode failed');
+        return bytes().slice(out, out + length);
+      },
+      decode(input) {
+        if (!(input instanceof Uint8Array) || input.length < 13 || !isPixelFrame(input)) throw Error('SLP1 header');
+        const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+        const w = view.getUint32(4, true), h = view.getUint32(8, true);
+        const size = pixelBytes(w, h), payload = input.length - 13, mode = input[12];
+        // Inspect sizes before reserving decoded storage. The shared decoder checks every token.
+        if (payload > size || (mode === 0 && payload !== size) ||
+            (mode === 1 && (payload % 5 || payload / 5 * 1020 < size)) ||
+            (mode === 2 && (payload >= size || payload * 256 < size)) || mode > 2)
+          throw Error('SLP1 packet length');
+        const out = buffers(input, size);
+        if (!x.ss_pixel_decode(area, input.length, out, size)) throw Error('SLP1 invalid frame');
+        return { w, h, pixels: bytes().slice(out, out + size) };
+      },
+    };
+  }
+
+  // One outstanding request per pipeline. Transfer the underlying buffer to the worker.
+  function createPixelWorker() {
+    const worker = new Worker('/pixel-worker.js');
+    let pending = null, closed = false;
+    function finish(value, error) {
+      const job = pending;
+      pending = null;
+      if (error) job?.reject(error);
+      else job?.resolve(value);
+    }
+    function close(error = new Error('SLP1 worker closed')) {
+      closed = true;
+      worker.terminate();
+      finish(null, error);
+    }
+    worker.onmessage = ({ data }) => finish(data.result, data.error && new Error(data.error));
+    worker.onerror = event => close(new Error(event.message || 'SLP1 worker failed'));
+    worker.onmessageerror = () => close(new Error('SLP1 worker message failed'));
+    function run(action, input, w, h) {
+      if (pending || closed) return Promise.reject(Error('SLP1 worker unavailable'));
+      return new Promise((resolve, reject) => {
+        pending = { resolve, reject };
+        try { worker.postMessage({ action, input, w, h }, [input.buffer]); }
+        catch (error) { finish(null, error); }
+      });
+    }
+    return { encode: (input, w, h) => run('encode', input, w, h), decode: input => run('decode', input), close };
   }
 
   /** Our own cryptography – synchronous: no waiting on promises between the packets. Byte arrays in and
@@ -215,5 +293,7 @@
       return loading;
     },
     wrap, // (the tests)
+    isPixelFrame,
+    createPixelWorker,
   };
 })();

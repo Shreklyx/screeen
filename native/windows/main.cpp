@@ -116,14 +116,14 @@ struct Quality {
   int w, h, fps;
 };
 const Quality kQualities[] = {
-    {L"Automatikus", L"A képernyő saját felbontása (akár 4K), 60 FPS – fix minőség, nem romlik.", 3840, 2160, 60},
-    {L"4K · 60 FPS", L"3840×2160, 60 FPS – kb. 80 Mbit/s.", 3840, 2160, 60},
-    {L"4K · 120 FPS", L"3840×2160, 120 FPS – 120 Hz-es kijelzőhöz, kb. 120 Mbit/s.", 3840, 2160, 120},
-    {L"1440p · 60 FPS", L"2560×1440, 60 FPS – kb. 35 Mbit/s.", 2560, 1440, 60},
-    {L"1440p · 120 FPS", L"2560×1440, 120 FPS – kb. 70 Mbit/s.", 2560, 1440, 120},
-    {L"1080p · 60 FPS", L"1920×1080, 60 FPS – kb. 20 Mbit/s.", 1920, 1080, 60},
-    {L"1080p · 120 FPS", L"1920×1080, 120 FPS – játékhoz, gyors mozgáshoz, kb. 40 Mbit/s.", 1920, 1080, 120},
-    {L"720p · 60 FPS", L"1280×720, 60 FPS – gyenge internetre.", 1280, 720, 60},
+    {L"Eredeti RGB · 60 FPS", L"Veszteségmentes SDR, eredeti rögzítési méret. A hálózat az FPS-t korlátozhatja.", 0, 0, 60},
+    {L"4K · 60 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 3840, 2160, 60},
+    {L"4K · 120 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 3840, 2160, 120},
+    {L"1440p · 60 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 2560, 1440, 60},
+    {L"1440p · 120 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 2560, 1440, 120},
+    {L"1080p · 60 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1920, 1080, 60},
+    {L"1080p · 120 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1920, 1080, 120},
+    {L"720p · 60 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1280, 720, 60},
     {L"Eredeti", L"A képernyő saját felbontása, 60 FPS.", 0, 0, 60},
 };
 // (the list before 4K and 1440p at 120: its saved place → the same choice in this one)
@@ -777,6 +777,10 @@ void viewerRow(const Json& v, const Rect& r) {
   if (connected) {
     char b[48];
     if (v["fps"].isNumber()) parts.push_back({std::to_wstring(int(v["fps"].num())) + L" FPS", cMuted});
+    if (v["droppedVideo"].num() || v["droppedAudio"].num()) {
+      parts.push_back({L"Kihagyva: " + std::to_wstring(uint64_t(v["droppedVideo"].num())) + L" kép, " +
+          std::to_wstring(uint64_t(v["droppedAudio"].num())) + L" hangcsomag", cMuted});
+    }
     if (v["kbps"].isNumber()) {
       std::snprintf(b, sizeof b, "%.1f Mbit/s", v["kbps"].num() / 1000);
       parts.push_back({toW(b), cMuted});
@@ -1713,6 +1717,7 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   EngineConfig cfg;
   cfg.server = g.server;
   cfg.webSocket = openAppWebSocket;
+  cfg.losslessVideo = true; cfg.hardware = false; cfg.encoderName = "SLP1 RGB lossless";
   EngineCallbacks cb = callbacks(session);
   // the pipeline exists before the engine can call it
   auto host = std::make_shared<HostPipeline*>(nullptr);
@@ -1983,6 +1988,7 @@ void tick() {
     } else {
       s = "A kép indul…";
     }
+    if (!i.audioError.empty()) s += " · " + i.audioError;
     s += i.audioLayout.empty() ? " · hang nélkül" : " · hang: " + i.audioLayout;
     g.info = toW(s);
     invalidate();
@@ -1998,6 +2004,7 @@ void tick() {
       if (st.latencyMs >= 0) s += " · késés " + std::to_string(int(std::lround(st.latencyMs))) + " ms";
       if (v["path"].isString()) s += " · " + narrow(pathName(v["path"].str()).c_str());
       if (g.stats) {
+        if (g.audioOut) s += " · " + g.audioOut->status();
         if (v["kbps"].isNumber()) {
           std::snprintf(b, sizeof b, " · %.1f Mbit/s", v["kbps"].num() / 1000);
           s += b;
@@ -2967,6 +2974,7 @@ int smoke(int argc, wchar_t** argv) {
   };
   Json result = Json::object();
   if (mode == "--smoke-host") {
+    cfg.losslessVideo = true; cfg.hardware = false; cfg.encoderName = "SLP1 RGB lossless";
     HostPipeline* hostPtr = nullptr;
     cb.streaming = [&](bool on) { if (hostPtr) hostPtr->setStreaming(on); };
     cb.keyframe = [&] { if (hostPtr) hostPtr->keyframe(); };

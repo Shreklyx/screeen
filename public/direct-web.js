@@ -23,6 +23,7 @@
   const ROLE = { host: 1, viewer: 2 };
   const HEADER = 14;
   const MEDIA_HEADER = 32;
+  const MAX_FRAME = 64 * 1024 * 1024 + 13;
   const WHOLE = 4; // media flag: the whole frame in this one packet
   // how long frames may queue on their way to a viewer that confirms them (a keyframe longer: it is big,
   // and what comes after it needs it) – beyond that they are dropped, not delayed. Only a line clearly
@@ -81,12 +82,7 @@
   function supported() {
     support ||= (async () => {
       const no = { ok: false };
-      if (typeof WebSocket !== 'function' || typeof VideoDecoder !== 'function' || typeof WebAssembly !== 'object') return no;
-      try {
-        if ((await VideoDecoder.isConfigSupported({ codec: 'avc1.640034' })).supported !== true) return no;
-      } catch {
-        return no;
-      }
+      if (typeof WebSocket !== 'function' || typeof VideoFrame !== 'function' || typeof WebAssembly !== 'object') return no;
       if (!(await loadWasm())) return no;
       const audio = typeof AudioWorkletNode === 'function' ? 'wasm' : null;
       return { ok: true, keys: 'ours', audio };
@@ -119,6 +115,8 @@
       // sending
       this.seq = 0;
       this.dropping = false;
+      this.droppedVideo = 0;
+      this.droppedAudio = 0;
       this.bps = 0;
       // a viewer that confirms its frames (ACK): those still on their way – a queue anywhere between
       // (the server, its proxy, the sockets) shows as frames confirmed late
@@ -128,9 +126,7 @@
       this.ackMin = [Infinity, Infinity]; // the least time a frame took to be confirmed, in two 5 s windows
       this.ackWindowAt = 0;
       // receiving video
-      this.frames = new Map();
       this.next = null;
-      this.minNext = 0;
       this.lastPli = 0;
       this.stats = { packets: 0, bytes: 0, frames: 0, skips: 0 };
       this.prevStats = null;
@@ -299,6 +295,8 @@
       if (packet.length < HEADER + 16 || packet[0] !== PEER || !peer.recvKey) return null;
       const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
       if (view.getUint32(2) !== peer.session) return null;
+      const limit = packet[1] === T.MEDIA ? MAX_FRAME + MEDIA_HEADER + HEADER + 16 : 1200;
+      if (packet.byteLength > limit) return null;
       const iv = new Uint8Array(12);
       iv[0] = peer.recvDir;
       iv.set(packet.subarray(6, 14), 4);
@@ -350,7 +348,7 @@
           break;
         case T.REPORT:
           try {
-            this.emit('report', peer.id, JSON.parse(new TextDecoder().decode(body)));
+            this.emit('report', peer.id, { ...JSON.parse(new TextDecoder().decode(body)), droppedVideo: peer.droppedVideo, droppedAudio: peer.droppedAudio });
           } catch {
             // ignore
           }
@@ -385,6 +383,9 @@
       const capture = bv.getFloat64(16);
       const ts = bv.getFloat64(24);
       const data = body.subarray(MEDIA_HEADER);
+      // TCP peers send one complete frame per ordered message. Fragment vectors
+      // belong to native UDP reassembly and are never allocated on this path.
+      if (!(body[1] & WHOLE) || index !== 0 || count !== 1 || stream > 1 || data.length > MAX_FRAME) return;
       peer.stats.packets++;
       if (stream === 1) {
         if (count === 1) this.emit('media', { stream: 1, sub: body[2], ts, capture, key: true }, data);
@@ -395,58 +396,16 @@
       new DataView(ack.buffer).setUint32(0, frameId);
       peer.send(T.ACK, ack);
       if (peer.next != null && ((frameId - peer.next) | 0) < 0) return;
-      let f = peer.frames.get(frameId);
-      if (!f) {
-        if (count < 1 || peer.frames.size > 600) return;
-        f = { id: frameId, count, parts: new Array(count), got: 0, bytes: 0, key: Boolean(body[1] & 1), ts, capture, first: t };
-        peer.frames.set(frameId, f);
+      const key = Boolean(body[1] & 1);
+      const independent = Boolean(body[1] & 8);
+      if (peer.next !== frameId && !key && !independent) {
+        this.requestKeyframe(peer, t);
+        return;
       }
-      if (count !== f.count || index >= count || f.parts[index]) return;
-      f.parts[index] = data;
-      f.got++;
-      f.bytes += data.length;
-      this.deliver(peer, t);
-    }
-
-    /** Complete frames to the page, in order. In a TCP stream nothing comes late: a frame missing
-     *  when a later one is here was dropped – skip it and continue from a keyframe. */
-    deliver(peer, t) {
-      for (;;) {
-        if (peer.next == null) {
-          let key = null;
-          for (const f of peer.frames.values()) {
-            if (f.key && f.got === f.count && ((f.id - peer.minNext) | 0) >= 0 && (!key || ((f.id - key.id) | 0) < 0)) key = f;
-          }
-          if (!key) {
-            this.requestKeyframe(peer, t);
-            for (const [id, f] of peer.frames) if (!f.key && t - f.first > 1000) peer.frames.delete(id);
-            return;
-          }
-          peer.next = key.id;
-          for (const id of [...peer.frames.keys()]) if (((id - key.id) | 0) < 0) peer.frames.delete(id);
-        }
-        const f = peer.frames.get(peer.next);
-        if (f && f.got === f.count) {
-          peer.frames.delete(f.id);
-          peer.next = (peer.next + 1) >>> 0;
-          peer.stats.frames++;
-          let data = f.parts[0];
-          if (f.count > 1) {
-            data = new Uint8Array(f.bytes);
-            let at = 0;
-            for (const p of f.parts) {
-              data.set(p, at);
-              at += p.length;
-            }
-          }
-          this.emit('media', { stream: 0, key: f.key, ts: f.ts, capture: f.capture, id: f.id }, data);
-          continue;
-        }
-        if (![...peer.frames.keys()].some((id) => ((id - peer.next) | 0) > 0)) return;
-        peer.stats.skips++;
-        peer.minNext = (peer.next + 1) >>> 0;
-        peer.next = null;
-      }
+      if (peer.next != null) peer.stats.skips += (frameId - peer.next) >>> 0;
+      peer.next = (frameId + 1) >>> 0;
+      peer.stats.frames++;
+      this.emit('media', { stream: 0, key, independent, ts, capture, id: frameId }, data);
     }
 
     /** Host: the viewer has this frame – and every one before it. */
@@ -484,6 +443,11 @@
       for (const peer of this.peers.values()) {
         if (peer.state !== 'connected' || !peer.ws) continue;
         const queued = peer.ws.bufferedAmount;
+        if (data.byteLength > MAX_FRAME) {
+          if (video) peer.droppedVideo++;
+          else peer.droppedAudio++;
+          continue;
+        }
         if (video) {
           // a viewer that confirms its frames: how long the oldest one still on its way has waited beyond
           // the path's own time – what queues between here and the viewer, where this socket does not see it
@@ -495,7 +459,8 @@
             const oldest = peer.inFlight[0];
             late = t - oldest.at - (Number.isFinite(base) ? base : 0) > (oldest.key ? KEY_QUEUE_MS : QUEUE_MS);
           }
-          const full = queued > limit || late;
+          const full = queued > limit || late || (meta.independent && queued > 0);
+          if (meta.independent && full) { peer.droppedVideo++; continue; }
           if (full || (peer.dropping && !meta.key)) {
             // dropped: the viewer's picture goes on only from a keyframe – asked for as the dropping starts,
             // and again once there is room (the one asked for may have come while there was none, and the
@@ -504,17 +469,19 @@
               peer.keyAsked = t;
               this.emit('keyframe', peer.id);
             }
+            peer.droppedVideo++;
             peer.dropping = true;
             continue;
           }
           peer.dropping = false;
         } else if (queued > limit * 4) {
+          peer.droppedAudio++;
           continue;
         }
         const p = new Uint8Array(MEDIA_HEADER + data.byteLength);
         const v = new DataView(p.buffer);
         p[0] = video ? 0 : 1;
-        p[1] = (meta.key ? 1 : 0) | WHOLE;
+        p[1] = (meta.key ? 1 : 0) | WHOLE | (meta.independent ? 8 : 0);
         p[2] = Number(meta.sub) & 0xff;
         v.setUint32(4, peer.seq);
         peer.seq = (peer.seq + 1) >>> 0;

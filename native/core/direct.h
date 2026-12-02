@@ -79,6 +79,7 @@ extern const char* const kChaCha20Poly1305; // "chacha20-poly1305": a browser's 
 struct MediaMeta {
   int stream = 0; // 0 video, 1 audio
   bool key = false;
+  bool independent = false;
   int sub = 0; // audio: pair | channels << 4
   double ts = 0;
   double capture = 0;
@@ -122,6 +123,10 @@ class DirectEndpoint {
   void setBitrate(double bps);
   /** Host: one encoded frame (video) or sound packet (FLAC) to every connected viewer. */
   void sendMedia(const MediaMeta& meta, const uint8_t* data, size_t n);
+
+  /** Takes ownership of a complete independent frame. Slow UDP peers retain the active
+   * frame and the most recent waiting frame; fragments are built during paced sends. */
+  void sendIndependent(const MediaMeta& meta, std::shared_ptr<const Bytes> frame);
 
   // tests / troubleshooting: only the server's relay, only TURN, only the WebSocket
   bool forceRelay = false;
@@ -179,6 +184,7 @@ class DirectEndpoint {
   void sendNacks(Peer& p, double t);
   void sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId, const uint8_t* data, size_t n);
   void enqueue(Peer& p, std::shared_ptr<const Bytes> payload, bool urgent, uint8_t type);
+  size_t sendIndependentPacket(Peer& p);
   void drain();
   void onNack(Peer& p, const uint8_t* body, size_t n);
   void onAck(Peer& p, const uint8_t* body, size_t n, double t);

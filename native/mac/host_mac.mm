@@ -1,6 +1,7 @@
 #include "host_mac.h"
 
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -8,6 +9,7 @@
 #include <mach/mach_time.h>
 
 #include "flac_sender.h"
+#include "pixel_lossless.h"
 
 #include <algorithm>
 #include <atomic>
@@ -34,6 +36,25 @@ double machToMs(uint64_t t) {
 /** A mach time (as ScreenCaptureKit's display times) on the engine's clock. */
 double machToNowMs(uint64_t t) { return nowMs() - (machToMs(mach_absolute_time()) - machToMs(t)); }
 
+// Request the default output's mix rate and channel count from ScreenCaptureKit.
+// It may reject them or return another format. Both cases disable this audio path.
+bool outputMixFormat(int& rate, int& channels) {
+  AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  AudioDeviceID id = kAudioObjectUnknown;
+  UInt32 size = sizeof id;
+  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, &id) != noErr) return false;
+  addr = {kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
+  AudioStreamBasicDescription fmt = {};
+  size = sizeof fmt;
+  if (AudioObjectGetPropertyData(id, &addr, 0, nullptr, &size, &fmt) != noErr ||
+      !std::isfinite(fmt.mSampleRate) || fmt.mSampleRate < 8000 || fmt.mSampleRate > 192000 ||
+      std::trunc(fmt.mSampleRate) != fmt.mSampleRate || fmt.mChannelsPerFrame < 1 || fmt.mChannelsPerFrame > 2) return false;
+  rate = int(fmt.mSampleRate);
+  channels = int(fmt.mChannelsPerFrame);
+  // ScreenCaptureKit's documented audio capture rates.
+  return rate == 8000 || rate == 16000 || rate == 24000 || rate == 48000;
+}
+
 std::pair<int, int> pixelSize(CGDirectDisplayID id) {
   CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
   if (!mode) return {int(CGDisplayPixelsWide(id)), int(CGDisplayPixelsHigh(id))};
@@ -42,45 +63,7 @@ std::pair<int, int> pixelSize(CGDirectDisplayID id) {
   return s;
 }
 
-/** H.264 as the encoder gives it (length-prefixed) → Annex B, with SPS/PPS before a keyframe. */
-bool annexB(CMSampleBufferRef sample, std::vector<uint8_t>& out, bool& key) {
-  CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
-  if (!block) return false;
-  key = true;
-  CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sample, false);
-  if (atts && CFArrayGetCount(atts) > 0) {
-    CFDictionaryRef d = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(atts, 0));
-    CFBooleanRef notSync = static_cast<CFBooleanRef>(CFDictionaryGetValue(d, kCMSampleAttachmentKey_NotSync));
-    key = !(notSync && CFBooleanGetValue(notSync));
-  }
-  static const uint8_t start[4] = {0, 0, 0, 1};
-  out.clear();
-  if (key) {
-    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
-    size_t count = 0;
-    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, nullptr, nullptr, &count, nullptr);
-    for (size_t i = 0; i < count; i++) {
-      const uint8_t* p = nullptr;
-      size_t n = 0;
-      if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &p, &n, nullptr, nullptr) == noErr) {
-        out.insert(out.end(), start, start + 4);
-        out.insert(out.end(), p, p + n);
-      }
-    }
-  }
-  size_t length = CMBlockBufferGetDataLength(block);
-  std::vector<uint8_t> bytes(length);
-  if (CMBlockBufferCopyDataBytes(block, 0, length, bytes.data()) != noErr) return false;
-  for (size_t i = 0; i + 4 <= length;) {
-    size_t n = size_t(bytes[i]) << 24 | size_t(bytes[i + 1]) << 16 | size_t(bytes[i + 2]) << 8 | bytes[i + 3];
-    i += 4;
-    if (!n || i + n > length) break;
-    out.insert(out.end(), start, start + 4);
-    out.insert(out.end(), bytes.begin() + long(i), bytes.begin() + long(i + n));
-    i += n;
-  }
-  return true;
-}
+
 
 }  // namespace
 
@@ -138,22 +121,25 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   dispatch_queue_t audioQueue = dispatch_queue_create("ss.audio", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
   SCStream* stream = nil;
   SSStreamOutput* output = nil;
-  VTCompressionSessionRef encoder = nullptr;
   dispatch_source_t timer = nil;
   std::atomic<bool> streaming{false}, wantKey{true}, running{false};
-  std::atomic<int> inFlight{0}; // frames in VideoToolbox, not out yet
   int restarts = 0;
   double restartsSince = 0;
   std::atomic<double> bitrate{20e6};
-  double sentBitrate = 0;
+  double nextSend = 0;
   // on the video queue
   CVPixelBufferRef lastImage = nullptr;
+  bool pendingImage = false;
+  double pendingCapture = 0;
+  size_t captureWidth = 0, captureHeight = 0;
   double lastEncode = -1e9, lastKey = -1e9, interval = 1000.0 / 60;
   int64_t lastPts = 0;
   int encoded = 0;
   double encSum = 0, statsAt = 0;
   // sound
   std::vector<float> pending, raw;
+  int captureRate = 0, captureChannels = 0;
+  double nextSourceTs = -1;
   double pendingTs = -1;
   std::unique_ptr<FlacSender> flac; // the sound: lossless (FLAC, our own encoder)
   mutable std::mutex mu;
@@ -161,45 +147,12 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
 
   explicit Impl(Engine& e) : engine(e) {}
   ~Impl() override {
-    if (encoder) {
-      VTCompressionSessionInvalidate(encoder);
-      CFRelease(encoder);
-    }
     if (lastImage) CVPixelBufferRelease(lastImage);
   }
 
   void setInfo(const std::function<void(Info&)>& fn) {
     std::lock_guard<std::mutex> l(mu);
     fn(info);
-  }
-
-  bool makeEncoder(int w, int h) {
-    NSDictionary* spec = @{(__bridge NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl : @YES};
-    if (VTCompressionSessionCreate(nullptr, w, h, kCMVideoCodecType_H264, (__bridge CFDictionaryRef)spec, nullptr, nullptr, nullptr, nullptr, &encoder) != noErr) return false;
-    auto set = [&](CFStringRef k, id v) { VTSessionSetProperty(encoder, k, (__bridge CFTypeRef)v); };
-    set(kVTCompressionPropertyKey_RealTime, @YES);
-    set(kVTCompressionPropertyKey_ProfileLevel, (__bridge id)kVTProfileLevel_H264_ConstrainedHigh_AutoLevel);
-    set(kVTCompressionPropertyKey_AllowFrameReordering, @NO); // no B-frames
-    set(kVTCompressionPropertyKey_MaxKeyFrameInterval, @(opts.fps * 600)); // keyframes when a viewer needs one
-    set(kVTCompressionPropertyKey_ExpectedFrameRate, @(opts.fps));
-    // 120 FPS: the media engine's fastest way (each frame within its 8 ms; the bitrate keeps the quality)
-    if (opts.fps > 60) set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, @YES);
-    set(kVTCompressionPropertyKey_AverageBitRate, @(int64_t(bitrate.load())));
-    set(kVTCompressionPropertyKey_ColorPrimaries, (__bridge id)kCVImageBufferColorPrimaries_ITU_R_709_2);
-    set(kVTCompressionPropertyKey_TransferFunction, (__bridge id)kCVImageBufferTransferFunction_ITU_R_709_2);
-    set(kVTCompressionPropertyKey_YCbCrMatrix, (__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-    VTCompressionSessionPrepareToEncodeFrames(encoder);
-    sentBitrate = bitrate;
-    CFBooleanRef hw = nullptr;
-    if (VTSessionCopyProperty(encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, nullptr, &hw) == noErr && hw) {
-      bool isHw = CFBooleanGetValue(hw);
-      CFRelease(hw);
-      setInfo([&](Info& i) {
-        i.hardware = isHw;
-        i.encoder = isHw ? "VideoToolbox" : "szoftveres";
-      });
-    }
-    return true;
   }
 
   void start(const Options& o) {
@@ -238,26 +191,28 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       double mw = landscape ? opts.maxWidth : opts.maxHeight, mh = landscape ? opts.maxHeight : opts.maxWidth;
       scale = std::max({1.0, srcW / mw, srcH / mh});
     }
-    scale = std::max({scale, srcW / 4096.0, srcH / 4096.0}); // H.264 hardware limit
-    int w = std::max(16, int(srcW / scale) & ~1), h = std::max(16, int(srcH / scale) & ~1);
-    if (!makeEncoder(w, h)) return restarts > 0 ? retry() : fail("no-hw-encoder");
+    int w = std::max(1, int(srcW / scale)), h = std::max(1, int(srcH / scale));
+    if (uint64_t(w) * h * 4 > 64u * 1024 * 1024) return fail("lossless-frame-too-large");
+    setInfo([](Info& i) { i.hardware = false; i.encoder = "SLP1 · BGRA8 sRGB SDR"; });
     SCStreamConfiguration* cfg = [SCStreamConfiguration new];
-    cfg.width = size_t(w); // scaled on the GPU
-    cfg.height = size_t(h);
+    captureWidth = size_t(w);
+    captureHeight = size_t(h);
+    cfg.width = captureWidth;
+    cfg.height = captureHeight;
     // a bit under the frame time, so that a screen frame that comes a hair early (timing jitter) is
     // not left out – that would be a gap, and the next image a frame late
     cfg.minimumFrameInterval = CMTimeMake(9, opts.fps * 10);
-    cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; // what the encoder takes as it is
-    cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    cfg.colorSpaceName = kCGColorSpaceSRGB;
     cfg.showsCursor = YES;
-    cfg.queueDepth = 4;
+    cfg.queueDepth = 3;
     bool audio = false;
     if (@available(macOS 13.0, *)) {
-      if (opts.audio) {
+      if (opts.audio && outputMixFormat(captureRate, captureChannels)) {
         cfg.capturesAudio = YES;
         cfg.excludesCurrentProcessAudio = YES;
-        cfg.sampleRate = 48000;
-        cfg.channelCount = 2;
+        cfg.sampleRate = captureRate;
+        cfg.channelCount = captureChannels;
         audio = true;
       }
     }
@@ -268,16 +223,18 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     NSError* err = nil;
     if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:videoQueue error:&err]) return fail("capture-failed");
     if (audio) {
-      if (@available(macOS 13.0, *)) [stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audioQueue error:nil];
-      flac.reset(new FlacSender(2));
+      if (@available(macOS 13.0, *)) audio = [stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audioQueue error:&err];
+      if (audio) flac.reset(new FlacSender(captureChannels, captureRate));
     }
     setInfo([&](Info& i) {
       i.width = w;
       i.height = h;
-      i.audioLayout = audio ? "sztereó" : "";
+      i.audioLayout = audio ? std::to_string(captureRate) + " Hz, " + std::to_string(captureChannels) + " csatorna" : "";
+      i.audioNote = opts.audio && !audio ? "A rendszerhang formátuma nem rögzíthető veszteségmentesen." : "";
       i.error.clear(); // (started again after a stop)
     });
-    engine.setEncoder("VideoToolbox", true);
+    engine.setEncoder("SLP1 RGB lossless", false);
+    engine.setEncoderStats(0, w, h, opts.fps);
     auto self = shared_from_this();
     [stream startCaptureWithCompletionHandler:^(NSError* error) {
       if (!error) return;
@@ -294,7 +251,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       auto s = weak.lock();
       if (!s || !s->streaming || !s->lastImage) return;
       double since = nowMs() - s->lastEncode;
-      if (since >= s->interval * 0.95 || (s->wantKey && since >= s->interval * 0.5)) s->encode(s->lastImage, nowMs());
+      if (s->pendingImage || since >= 1000 || s->wantKey) s->encode(s->lastImage, s->pendingCapture);
     });
     dispatch_resume(timer);
   }
@@ -308,48 +265,41 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     if (!status || status.integerValue != SCFrameStatusComplete) return; // idle / blank frames carry no image
     CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
     if (!image) return;
+    if (CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA ||
+        CVPixelBufferGetWidth(image) != captureWidth || CVPixelBufferGetHeight(image) != captureHeight) {
+      // The captured format changed. Never reuse an earlier image as a new capture.
+      if (lastImage) { CVPixelBufferRelease(lastImage); lastImage = nullptr; }
+      pendingImage = false;
+      fail("unexpected-capture-raster-or-format");
+      return;
+    }
+    if (streaming && pendingImage) setInfo([](Info& i) { ++i.dropped; });
     NSNumber* shown = info[SCStreamFrameInfoDisplayTime];
     double capture = shown ? machToNowMs(shown.unsignedLongLongValue) : nowMs();
     if (lastImage) CVPixelBufferRelease(lastImage);
     lastImage = CVPixelBufferRetain(image);
+    pendingImage = true; pendingCapture = capture;
     if (streaming) encode(image, capture);
   }
 
   void encode(CVPixelBufferRef image, double capture) {
-    // the encoder still works on two: this one is left out – waiting in a queue is only delay (an
-    // encoder that cannot keep up, as 4K 60 on a busy or older Mac, would add up a lag otherwise)
-    if (inFlight.load() >= 2) return;
-    double started = nowMs();
-    double bps = bitrate;
-    if (std::fabs(bps - sentBitrate) > 1) {
-      sentBitrate = bps;
-      VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef) @(int64_t(bps)));
-    }
-    // at most 4 keyframes a second (each is big)
-    bool key = wantKey && started - lastKey >= 250;
-    if (key) {
-      wantKey = false;
-      lastKey = started;
-    }
+    const double started = nowMs();
+    if (started < nextSend || started - lastEncode < interval * 0.90) return;
+    if (CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA) return;
+    if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return fail("capture-surface-unavailable");
+    auto data = pixel::encode(static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(image)),
+                              uint32_t(CVPixelBufferGetWidth(image)), uint32_t(CVPixelBufferGetHeight(image)), CVPixelBufferGetBytesPerRow(image));
+    CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+    if (data.empty()) { fail("lossless-encode-failed"); return; }
+    wantKey = false; pendingImage = false;
     lastEncode = started;
-    int64_t pts = int64_t(started * 1000);
-    if (pts <= lastPts) pts = lastPts + 1;
+    const double budget = std::max(1e6, bitrate.load());
+    nextSend = started + std::max(interval, data.size() * 8000.0 / budget);
+    int64_t pts = std::max(lastPts + 1, int64_t(started * 1000));
     lastPts = pts;
-    NSDictionary* props = key ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
-    std::weak_ptr<Impl> weak = shared_from_this();
-    inFlight++;
-    OSStatus queued = VTCompressionSessionEncodeFrameWithOutputHandler(encoder, image, CMTimeMake(pts, 1000000), kCMTimeInvalid, (__bridge CFDictionaryRef)props, nullptr,
-                                                    ^(OSStatus status, VTEncodeInfoFlags, CMSampleBufferRef out) {
-                                                      auto s = weak.lock();
-                                                      if (s) s->inFlight--;
-                                                      if (!s || !s->running || status != noErr || !out) return;
-                                                      std::vector<uint8_t> data;
-                                                      bool isKey = false;
-                                                      if (!annexB(out, data, isKey)) return;
-                                                      s->engine.sendVideo(data.data(), data.size(), isKey, capture, double(pts));
-                                                      s->stats(nowMs() - started);
-                                                    });
-    if (queued != noErr) inFlight--;
+    const double encodeMs = nowMs() - started;
+    engine.sendLosslessVideo(std::move(data), capture, double(pts));
+    stats(encodeMs);
   }
 
   void stats(double ms) {
@@ -376,7 +326,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     const AudioStreamBasicDescription* asbd = fmt ? CMAudioFormatDescriptionGetStreamBasicDescription(fmt) : nullptr;
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
     if (!asbd || !block || asbd->mFormatID != kAudioFormatLinearPCM || !(asbd->mFormatFlags & kAudioFormatFlagIsFloat) || asbd->mBitsPerChannel != 32 ||
-        std::lround(asbd->mSampleRate) != 48000) {
+        (asbd->mFormatFlags & kAudioFormatFlagIsBigEndian) || asbd->mSampleRate != captureRate || asbd->mChannelsPerFrame != UInt32(captureChannels)) {
       if (asbd) {
         char note[96];
         snprintf(note, sizeof note, "format %u/%x/%u bit/%.0f Hz", unsigned(asbd->mFormatID), unsigned(asbd->mFormatFlags), unsigned(asbd->mBitsPerChannel), asbd->mSampleRate);
@@ -386,28 +336,38 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     }
     int channels = std::max<int>(1, int(asbd->mChannelsPerFrame));
     bool planar = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
-    raw.resize(CMBlockBufferGetDataLength(block) / sizeof(float));
+    CMItemCount count = CMSampleBufferGetNumSamples(sample);
+    if (count < 1 || count > captureRate || CMBlockBufferGetDataLength(block) != size_t(count) * channels * sizeof(float)) {
+      setInfo([](Info& i) { i.audioNote = "Nem támogatott PCM elrendezés."; });
+      return;
+    }
+    raw.resize(size_t(count) * channels);
     if (raw.empty() || CMBlockBufferCopyDataBytes(block, 0, raw.size() * sizeof(float), raw.data()) != noErr) return;
     size_t frames = raw.size() / size_t(channels);
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
-    double ageMs = (CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - CMTimeGetSeconds(pts)) * 1000;
-    // (no time, or one it cannot have: now – an invalid one made every timestamp NaN, no sound)
-    if (!CMTIME_IS_NUMERIC(pts) || !(ageMs >= 0 && ageMs < 1000)) ageMs = 0;
-    if (!(pendingTs >= 0) || pending.empty()) pendingTs = (nowMs() - ageMs) * 1000;
-    for (size_t i = 0; i < frames; i++) {
-      for (int c = 0; c < 2; c++) {
-        size_t ch = size_t(std::min(c, channels - 1));
-        pending.push_back(planar ? raw[ch * frames + i] : raw[i * size_t(channels) + ch]);
-      }
+    if (!CMTIME_IS_NUMERIC(pts)) return;
+    double sourceTs = CMTimeGetSeconds(pts) * 1e6;
+    if (nextSourceTs < 0 || std::abs(sourceTs - nextSourceTs) > 1e6 / captureRate) {
+      // Timestamp discontinuity. Redundancy must never place a previous
+      // block into a gap with an invented timestamp.
+      if (!pending.empty()) setInfo([&](Info& i) { i.audioNote = "Megszakadt a rögzítés, kihagyott minták: " + std::to_string(pending.size()); });
+      pending.clear();
+      flac.reset(new FlacSender(channels, captureRate));
+      pendingTs = sourceTs;
     }
-    while (pending.size() >= 240) {
-      // 2.5 ms packets, lossless
-      double ts = pendingTs;
-      flac->send(pending.data(), 120, [&](int pair, const uint8_t* d, size_t n) { engine.sendAudio(pair, 2, d, n, ts); });
+    nextSourceTs = sourceTs + frames * 1e6 / captureRate;
+    for (size_t i = 0; i < frames; ++i)
+      for (int c = 0; c < channels; ++c) pending.push_back(planar ? raw[size_t(c) * frames + i] : raw[i * channels + c]);
+    const size_t blockSamples = FlacSender::kPacketFrames * channels;
+    size_t at = 0;
+    for (; pending.size() - at >= blockSamples; at += blockSamples) {
+      flac->send(pending.data() + at, FlacSender::kPacketFrames, [&](int pair, const uint8_t* d, size_t n) {
+        engine.sendAudio(pair, channels, d, n, pendingTs);
+      });
       setInfo([](Info& i) { i.audioPackets++; });
-      pending.erase(pending.begin(), pending.begin() + 240);
-      pendingTs += 2500;
+      pendingTs += FlacSender::kPacketFrames * 1e6 / captureRate;
     }
+    pending.erase(pending.begin(), pending.begin() + at);
   }
 
   void onStopped(NSError* error) override {
@@ -435,16 +395,13 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       if (self->timer) dispatch_source_cancel(self->timer);
       self->timer = nil;
       self->stream = nil;
-      if (self->encoder) {
-        VTCompressionSessionInvalidate(self->encoder);
-        CFRelease(self->encoder);
-        self->encoder = nullptr;
-      }
-      self->inFlight = 0;
+      self->nextSend = 0;
+      if (self->lastImage) { CVPixelBufferRelease(self->lastImage); self->lastImage = nullptr; }
+      self->pendingImage = false;
       dispatch_sync(self->audioQueue, ^{ // (the sound's encoder is used there)
         self->flac.reset();
         self->pending.clear();
-        self->pendingTs = -1;
+        self->nextSourceTs = self->pendingTs = -1;
       });
       self->wantKey = true;
       self->start(self->opts);
@@ -462,7 +419,6 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       stream = nil;
     });
     dispatch_sync(audioQueue, ^{});
-    if (encoder) VTCompressionSessionCompleteFrames(encoder, kCMTimeInvalid);
   }
 };
 

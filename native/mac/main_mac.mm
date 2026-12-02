@@ -66,14 +66,14 @@ struct Quality {
   int w, h, fps;
 };
 static const Quality kQualities[] = {
-    {"Automatikus", "A képernyő saját felbontása (akár 4K), 60 FPS – fix minőség, nem romlik.", 3840, 2160, 60},
-    {"4K · 60 FPS", "3840×2160, 60 FPS – kb. 80 Mbit/s.", 3840, 2160, 60},
-    {"4K · 120 FPS", "3840×2160, 120 FPS – ProMotion (120 Hz) kijelzőhöz, kb. 120 Mbit/s.", 3840, 2160, 120},
-    {"1440p · 60 FPS", "2560×1440, 60 FPS – kb. 35 Mbit/s.", 2560, 1440, 60},
-    {"1440p · 120 FPS", "2560×1440, 120 FPS – kb. 70 Mbit/s.", 2560, 1440, 120},
-    {"1080p · 60 FPS", "1920×1080, 60 FPS – kb. 20 Mbit/s.", 1920, 1080, 60},
-    {"1080p · 120 FPS", "1920×1080, 120 FPS – játékhoz, gyors mozgáshoz, kb. 40 Mbit/s.", 1920, 1080, 120},
-    {"720p · 60 FPS", "1280×720, 60 FPS – gyenge internetre.", 1280, 720, 60},
+    {"Eredeti RGB · 60 FPS", "Veszteségmentes SDR, eredeti rögzítési méret. A hálózat az FPS-t korlátozhatja.", 0, 0, 60},
+    {"4K · 60 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 3840, 2160, 60},
+    {"4K · 120 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 3840, 2160, 120},
+    {"1440p · 60 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 2560, 1440, 60},
+    {"1440p · 120 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 2560, 1440, 120},
+    {"1080p · 60 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1920, 1080, 60},
+    {"1080p · 120 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1920, 1080, 120},
+    {"720p · 60 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1280, 720, 60},
     {"Eredeti", "A képernyő saját felbontása, 60 FPS.", 0, 0, 60},
 };
 // (the list before 4K and 1440p at 120: its saved place → the same choice in this one)
@@ -703,6 +703,7 @@ static NSColor* latencyColor(double ms) {
   };
   if (connected) {
     if (v["fps"].isNumber()) add([NSString stringWithFormat:@"%d FPS", int(v["fps"].num())], plain);
+    if (v["droppedVideo"].num() || v["droppedAudio"].num()) add([NSString stringWithFormat:@"Kihagyva: %.0f kép, %.0f hangcsomag", v["droppedVideo"].num(), v["droppedAudio"].num()], plain);
     if (v["kbps"].isNumber()) add([NSString stringWithFormat:@"%.1f Mbit/s", v["kbps"].num() / 1000], plain);
     if (v["rtt"].isNumber()) add([NSString stringWithFormat:@"RTT %d ms", int(std::lround(v["rtt"].num()))], plain);
     if (v["lat"].isNumber()) {
@@ -1103,7 +1104,9 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
     _stats = !_stats;
     [self tick];
   } else if ([k isEqualToString:@"m"]) [self setMuted:!_muted];
-  else if ([k isEqualToString:@"h"]) [self toggleSpatial];
+  else if ([k isEqualToString:@"h"]) {
+    if (!e.isARepeat) [self toggleSpatial];
+  }
   else return e;
   [self moved];
   return nil;
@@ -1559,8 +1562,8 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   _muteButton.toolTip = @"Némítás (M)";
   _spatial = [NSUserDefaults.standardUserDefaults boolForKey:@"spatial"];
   _spatialButton = iconButton(@"headphones", self, @selector(toggleSpatial));
-  _spatialButton.toolTip = @"Térhatású hang fejhallgatóhoz (H) – AirPods-szal követi a fejed, késés nélkül. (A Vezérlőközpont "
-                           @"térhangja csak az Apple lejátszóinak szól, ~0,3–1 s előre pufferelve: élő képhez túl késő.)";
+  [_spatialButton setButtonType:NSButtonTypeToggle];
+  [_spatialButton setAccessibilityLabel:@"Térhang fejhallgatóhoz"];
   NSButton* more = iconButton(@"plus.rectangle.on.rectangle", self, @selector(newWindow));
   more.toolTip = @"Új ablak – még egy szoba nézése (⌘N)";
   NSButton* leave = button(@"Kilépés", nil, self, @selector(stopToHome));
@@ -1844,7 +1847,9 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   EngineConfig cfg;
   cfg.server = _server.empty() ? kServer : _server;
   cfg.webSocket = openMacWebSocket;
-  cfg.encoderName = "VideoToolbox";
+  cfg.encoderName = "SLP1 RGB lossless";
+  cfg.hardware = false;
+  cfg.losslessVideo = true;
   EngineCallbacks cb = [self callbacks:session];
   auto host = std::make_shared<MacHost*>(nullptr);
   cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
@@ -2081,6 +2086,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
  *  looks – in the output with the least delay), and the button's look. */
 - (void)applySpatial {
   if (_audioOut) _audioOut->setSpatial(_spatial);
+  _spatialButton.state = _spatial ? NSControlStateValueOn : NSControlStateValueOff;
+  _spatialButton.toolTip = _spatial ? @"Térhang bekapcsolva · Kikapcsolás (H)" : @"Térhang kikapcsolva · Bekapcsolás (H)";
   _spatialButton.contentTintColor = _spatial ? NSColor.controlAccentColor : nil;
   _spatialButton.image = symbol(_spatial ? @"headphones.circle.fill" : @"headphones", 15);
 }
@@ -2281,6 +2288,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
     } else {
       s = "A kép indul…";
     }
+    if (!i.audioNote.empty()) s += " · " + i.audioNote;
+    if (i.dropped) s += " · kihagyott kép: " + std::to_string(i.dropped);
     s += i.audioLayout.empty() ? " · hang nélkül" : " · hang: " + i.audioLayout;
     NSString* text = S(s);
     if (![text isEqualToString:_info.stringValue]) {
@@ -2300,17 +2309,24 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
       const Json& v = _viewStats;
       if (v["path"].isString()) s += " · " + U(pathName(v["path"].str()));
       if (_stats) {
+        if (_audioOut) s += " · " + _audioOut->status();
         if (v["kbps"].isNumber()) {
           snprintf(b, sizeof b, " · %.1f Mbit/s", v["kbps"].num() / 1000);
           s += b;
         }
         if (v["rtt"].isNumber()) s += " · RTT " + std::to_string(int(std::lround(v["rtt"].num()))) + " ms";
         if (v["encoder"].isString()) s += " · küldő: " + v["encoder"].str();
-        s += std::string(" · dekódolás: ") + (st.hardware ? "hardveres" : "szoftveres");
+        s += st.metal ? " · CPU → Metal" : " · CPU → Core Animation";
+        if (st.latency95Ms >= 0) {
+          snprintf(b, sizeof b, " · p95/p99 %.0f/%.0f ms", st.latency95Ms, st.latency99Ms);
+          s += b;
+        }
       }
     } else {
       s = "Várakozás a képre…";
     }
+    if (st.dropped) s += " · kihagyott kép: " + std::to_string(st.dropped);
+    if (st.rejected) s += " · elutasított kép: " + std::to_string(st.rejected);
     _viewInfo.stringValue = S(s);
   }
 }
@@ -2757,6 +2773,7 @@ static int smoke(NSArray<NSString*>* args) {
     while ([until timeIntervalSinceNow] > 0) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
   };
   if (mode == "--smoke-host") {
+    cfg.losslessVideo = true; cfg.hardware = false; cfg.encoderName = "SLP1 RGB lossless";
     MacHost* hostPtr = nullptr;
     cb.streaming = [&](bool on) { if (hostPtr) hostPtr->setStreaming(on); };
     cb.keyframe = [&] { if (hostPtr) hostPtr->keyframe(); };
@@ -2819,7 +2836,8 @@ static int smoke(NSArray<NSString*>* args) {
     for (auto& v : viewers) v->player->detach();
     const Viewer& f = *viewers[0];
     result.set("received", f.frames.load()).set("audioPackets", f.sounds.load()).set("shownFps", f.best).set("width", f.st.width).set("height", f.st.height).set("latencyMs", f.st.latencyMs);
-    result.set("metal", f.st.metal);
+    result.set("metal", f.st.metal).set("latency95Ms", f.st.latency95Ms).set("latency99Ms", f.st.latency99Ms)
+          .set("dropped", double(f.st.dropped)).set("rejected", double(f.st.rejected));
     if (n > 1) {
       Json each = Json::array();
       int fewest = INT_MAX;

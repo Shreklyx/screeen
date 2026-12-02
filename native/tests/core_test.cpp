@@ -1,5 +1,6 @@
 // Core tests: JSON, packets, room keys, and two endpoints exchanging frames over loopback (with lost
 // packets asked for again). The cryptography's own tests: crypto_test.cpp.
+#include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -109,12 +110,16 @@ static void roomKeyTests() {
 
 /** Two endpoints in one loop exchange frames over loopback. `lossy`: the third packet of every frame
  *  never arrives (nor when it is asked for again) – only the parity can bring it back. */
-static void endpointTest(bool lossy, bool chacha = false) {
+static void endpointTest(bool lossy, bool chacha = false, bool independent = false) {
   Loop loop;
   loop.start();
   std::mutex mu;
   std::condition_variable cv;
   std::vector<std::pair<uint32_t, size_t>> got;
+  std::vector<double> latencies;
+  bool exact = true, audioFirst = false;
+  size_t dropped = 0;
+  size_t retransmitted = 0;
   std::string hostState, viewState, hostAead, viewAead;
   int keyframes = 0;
   DirectEndpoint *host = nullptr, *view = nullptr;
@@ -127,6 +132,11 @@ static void endpointTest(bool lossy, bool chacha = false) {
       hostAead = i["aead"].str(hostAead);
       cv.notify_all();
     };
+    he.report = [&](const std::string&, const Json& r) {
+      std::lock_guard<std::mutex> l(mu);
+      dropped = size_t(r["droppedVideo"].num());
+      cv.notify_all();
+    };
     he.keyframe = [&](const std::string&) { keyframes++; };
     ve.state = [&](const std::string&, const Json& i) {
       std::lock_guard<std::mutex> l(mu);
@@ -136,7 +146,15 @@ static void endpointTest(bool lossy, bool chacha = false) {
     };
     ve.media = [&](const MediaMeta& m, const uint8_t* d, size_t n) {
       std::lock_guard<std::mutex> l(mu);
-      if (m.stream == 0) got.push_back({d[0] | d[1] << 8, n});
+      if (m.stream == 0) {
+        const double delivered = nowMs();
+        int id = d[0] | d[1] << 8;
+        got.push_back({uint32_t(id), n});
+        for (size_t i = 2; i < n; ++i) exact &= d[i] == uint8_t(i * 7 + id);
+        if (independent && id >= 10) latencies.push_back(delivered - m.capture);
+      } else {
+        audioFirst = got.empty() && n == 4 && !std::memcmp(d, "pcm!", 4);
+      }
       cv.notify_all();
     };
     host = new DirectEndpoint(loop, DirectEndpoint::Role::Host, "127.0.0.1", "", nullptr, he);
@@ -145,6 +163,15 @@ static void endpointTest(bool lossy, bool chacha = false) {
     if (lossy) {
       host->forceFec = 5;
       view->dropIncoming = [](uint8_t type, const uint8_t* b, size_t n) { return type == 3 && n >= kMediaHeader && b[0] == 0 && getU16(b + 12) == 2; };
+    }
+    if (independent) {
+      host->forceFec = lossy ? 5 : 0;
+      view->dropIncoming = [&](uint8_t type, const uint8_t* b, size_t n) {
+        if (type != 3 || n < kMediaHeader || b[0] != 0 || getU32(b + 8) != 0 || getU16(b + 12) != 2) return false;
+        // Hold one fragment behind its successors until encrypted repair.
+        if (b[1] & 2) ++retransmitted;
+        return lossy || !(b[1] & 2);
+      };
     }
     host->open();
     view->open();
@@ -172,39 +199,80 @@ static void endpointTest(bool lossy, bool chacha = false) {
   CHECK(ready && hostState.rfind("connected", 0) == 0 && viewState == "connected", ("endpoints connect (" + hostState + ")").c_str());
   const std::string want = chacha || !crypto::hasAesInstructions() ? kChaCha20Poly1305 : kAegis128L;
   CHECK(hostAead == want && viewAead == want, ("both use " + want).c_str());
-  // 30 frames of ~5 packets each
-  loop.post([&] {
-    for (int n = 0; n < 30; n++) {
-      Bytes frame(5 * kMaxData + 17 + n);
-      for (size_t i = 0; i < frame.size(); i++) frame[i] = uint8_t(i * 7 + n);
-      frame[0] = uint8_t(n);
-      frame[1] = 0;
+  if (independent) {
+    auto sendFrame = [&](int id, size_t bytes) {
+      auto frame = std::make_shared<Bytes>(bytes);
+      for (size_t i = 0; i < bytes; ++i) (*frame)[i] = uint8_t(i * 7 + id);
+      (*frame)[0] = uint8_t(id);
+      (*frame)[1] = 0;
       MediaMeta m;
-      m.stream = 0;
-      m.key = n == 0;
-      m.ts = n;
+      m.key = m.independent = true;
       m.capture = nowMs();
-      host->sendMedia(m, frame.data(), frame.size());
-    }
-  });
-  {
-    std::unique_lock<std::mutex> l(mu);
-    cv.wait_for(l, std::chrono::seconds(5), [&] { return got.size() >= 30; });
-  }
-  bool inOrder = got.size() == 30;
-  for (size_t i = 0; inOrder && i < got.size(); i++) inOrder = got[i].first == i && got[i].second == 5 * kMaxData + 17 + i;
-  if (!lossy) {
-    CHECK(inOrder, "30 frames arrive whole and in order");
-  } else {
-    std::atomic<uint64_t> rebuilt{0};
-    std::atomic<bool> asked{false};
+      host->sendIndependent(m, frame);
+    };
     loop.post([&] {
-      rebuilt = view->fecRebuilt();
-      asked = true;
+      sendFrame(0, 2u << 20);
+      for (int id = 1; id < 10; ++id) sendFrame(id, 8192);
+      MediaMeta m;
+      m.stream = 1;
+      host->sendMedia(m, reinterpret_cast<const uint8_t*>("pcm!"), 4);
     });
-    while (!asked) std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    CHECK(inOrder && rebuilt >= 30, ("a lost packet in every frame: parity rebuilds them, the frames arrive whole and in order (" + std::to_string(got.size()) + " frames, " +
-                                     std::to_string(rebuilt.load()) + " rebuilt)").c_str());
+    {
+      std::unique_lock<std::mutex> l(mu);
+      cv.wait_for(l, std::chrono::seconds(5), [&] { return got.size() >= 2 && dropped == 8; });
+      CHECK(got == (std::vector<std::pair<uint32_t, size_t>>{{0, 2u << 20}, {9, 8192}}) && dropped == 8, "busy peer finishes active frame, cancels eight stale waiting frames and delivers latest");
+      CHECK(audioFirst, "audio arrives before paced video completes");
+    }
+    // A serial dispatch measures socket+packetization+decryption+reassembly on
+    // this loopback path. It excludes device capture, codec and display time.
+    for (int id = 10; id < 110; id++) {
+      loop.post([&, id] { sendFrame(id, 8192); });
+      std::unique_lock<std::mutex> l(mu);
+      if (!cv.wait_for(l, std::chrono::seconds(2), [&] { return !got.empty() && got.back().first == uint32_t(id); })) break;
+    }
+    std::lock_guard<std::mutex> l(mu);
+    CHECK(exact && latencies.size() == 100, "independent frame bytes match before and after repair and pacing");
+    if (latencies.size() == 100) {
+      std::sort(latencies.begin(), latencies.end());
+      std::printf("loopback 8192-byte independent transport, FEC=%d, n=100: p50 %.3f p95 %.3f p99 %.3f ms\n",
+                  lossy, latencies[49], latencies[94], latencies[98]);
+    }
+    if (!lossy) CHECK(retransmitted > 0, "missing fragment arrives after successors by encrypted NACK");
+  } else {
+    // 30 frames of ~5 packets each
+    loop.post([&] {
+      for (int n = 0; n < 30; n++) {
+        Bytes frame(5 * kMaxData + 17 + n);
+        for (size_t i = 0; i < frame.size(); i++) frame[i] = uint8_t(i * 7 + n);
+        frame[0] = uint8_t(n);
+        frame[1] = 0;
+        MediaMeta m;
+        m.stream = 0;
+        m.key = n == 0;
+        m.ts = n;
+        m.capture = nowMs();
+        host->sendMedia(m, frame.data(), frame.size());
+      }
+    });
+    {
+      std::unique_lock<std::mutex> l(mu);
+      cv.wait_for(l, std::chrono::seconds(5), [&] { return got.size() >= 30; });
+    }
+    bool inOrder = got.size() == 30;
+    for (size_t i = 0; inOrder && i < got.size(); i++) inOrder = got[i].first == i && got[i].second == 5 * kMaxData + 17 + i;
+    if (!lossy) {
+      CHECK(inOrder, "30 frames arrive whole and in order");
+    } else {
+      std::atomic<uint64_t> rebuilt{0};
+      std::atomic<bool> asked{false};
+      loop.post([&] {
+        rebuilt = view->fecRebuilt();
+        asked = true;
+      });
+      while (!asked) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      CHECK(inOrder && rebuilt >= 30, ("a lost packet in every frame: parity rebuilds them, the frames arrive whole and in order (" + std::to_string(got.size()) + " frames, " +
+                                       std::to_string(rebuilt.load()) + " rebuilt)").c_str());
+    }
   }
   std::atomic<bool> closed{false};
   loop.post([&] {
@@ -223,6 +291,8 @@ int main() {
   roomKeyTests();
   endpointTest(false);
   endpointTest(true);
+  endpointTest(false, false, true);
+  endpointTest(true, true, true);
   endpointTest(false, true); // (with ChaCha20-Poly1305, as with a browser)
   std::printf(failures ? "%d FAILED\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;

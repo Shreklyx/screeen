@@ -28,8 +28,8 @@ namespace {
 // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT (not linked in every toolchain)
 const GUID kFloatFormat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 
-const int kRate = 48000;
-const int kFrame = 120; // 2.5 ms a packet
+const GUID kPcmFormat = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+const int kFrame = 60; // 1.25 ms a packet
 
 /** Samples of the device's mix format as float (most devices already are). */
 float sampleAt(const BYTE* p, const WAVEFORMATEX* f, size_t frame, int channel) {
@@ -81,7 +81,8 @@ struct AudioCapture::Impl {
   Packet packet;
   std::thread thread;
   std::atomic<bool> quit{false};
-  std::string layoutName = "sztereó";
+  std::mutex statusMu;
+  std::string layoutName;
   std::string error;
   std::atomic<int> started{0};
 
@@ -119,9 +120,24 @@ struct AudioCapture::Impl {
       return "no-device";
     WAVEFORMATEX* mix = nullptr;
     if (FAILED(client->GetMixFormat(&mix))) return "no-format";
-    int channels = std::min<int>(8, mix->nChannels);
+    const int channels = mix->nChannels;
+    const auto* ext = mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->cbSize >= 22
+                          ? reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix) : nullptr;
+    const bool ieee = mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (ext && ext->SubFormat == kFloatFormat);
+    const bool integer = mix->wFormatTag == WAVE_FORMAT_PCM || (ext && ext->SubFormat == kPcmFormat);
+    const int bits = mix->wBitsPerSample;
+    const int valid = ext ? ext->Samples.wValidBitsPerSample : bits;
+    if (channels < 1 || channels > 8 || !supportedAudioRate(int(mix->nSamplesPerSec)) ||
+        mix->nBlockAlign != channels * (bits / 8) ||
+        !((ieee && bits == 32) || (integer && (bits == 16 || bits == 24 || bits == 32) && valid > 0 && valid <= 24 && valid <= bits))) {
+      CoTaskMemFree(mix);
+      return "nem támogatott veszteségmentes hangformátum";
+    }
     int deviceRate = int(mix->nSamplesPerSec);
-    layoutName = channels >= 8 ? "7.1" : channels >= 6 ? "5.1" : "sztereó";
+    {
+      std::lock_guard<std::mutex> l(statusMu);
+      layoutName = std::to_string(deviceRate) + " Hz, " + std::to_string(channels) + " csatorna";
+    }
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 100000, 0, mix, nullptr);
     if (FAILED(hr)) {
@@ -133,14 +149,13 @@ struct AudioCapture::Impl {
     ComPtr<IAudioCaptureClient> capture;
     client->GetService(IID_PPV_ARGS(&capture));
     // lossless: FLAC, our own encoder – a channel pair at a time, 2.5 ms frames
-    FlacSender flac(channels);
+    FlacSender flac(channels, deviceRate);
     DWORD task = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
     client->Start();
     started = 1;
-    // resampled to 48 kHz (linear: loopback is usually 48 kHz already) and cut into 5 ms frames
-    std::vector<float> pending; // interleaved, `channels` wide, at 48 kHz
-    double pos = 0;             // position in the device's samples (resampling)
+    std::vector<float> pending;
+    UINT64 nextPosition = 0;
     double streamUs = -1;       // timestamp of pending[0]
     bool lost = false;
     while (!quit && !watch.changed && !lost) {
@@ -152,14 +167,16 @@ struct AudioCapture::Impl {
         BYTE* data = nullptr;
         UINT32 frames = 0;
         DWORD flags = 0;
-        UINT64 qpcPos = 0;
-        HRESULT got = capture->GetBuffer(&data, &frames, &flags, nullptr, &qpcPos);
+        UINT64 qpcPos = 0, position = 0;
+        HRESULT got = capture->GetBuffer(&data, &frames, &flags, &position, &qpcPos);
         if (got == AUDCLNT_S_BUFFER_EMPTY) break;
         if (FAILED(got)) { // the device went away (unplugged, gone to sleep): the default one again
           lost = true;
           break;
         }
-        if (streamUs < 0 || pending.empty()) {
+        if (streamUs < 0 || position != nextPosition || (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) {
+          pending.clear();
+          flac = FlacSender(channels, deviceRate);
           // the timestamp: when this packet was captured (QPC, 100 ns) on the engine's clock
           LARGE_INTEGER now;
           QueryPerformanceCounter(&now);
@@ -172,23 +189,14 @@ struct AudioCapture::Impl {
           streamUs = (nowMs() - ageMs) * 1000;
         }
         bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-        double step = double(deviceRate) / kRate;
-        // linear resampling from the device rate to 48 kHz
-        for (; pos < frames; pos += step) {
-          size_t i0 = size_t(pos);
-          double fr = pos - double(i0);
-          for (int c = 0; c < channels; c++) {
-            float a = silent ? 0 : sampleAt(data, mix, i0, c);
-            float b = silent ? 0 : sampleAt(data, mix, std::min<size_t>(i0 + 1, frames - 1), c);
-            pending.push_back(float(a + (b - a) * fr));
-          }
-        }
-        pos -= frames;
+        nextPosition = position + frames;
+        for (size_t i = 0; i < frames; ++i)
+          for (int c = 0; c < channels; ++c) pending.push_back(silent ? 0 : sampleAt(data, mix, i, c));
         capture->ReleaseBuffer(frames);
         while (pending.size() >= size_t(kFrame * channels)) {
           flac.send(pending.data(), kFrame, [&](int pair, const uint8_t* d, size_t n) { packet(pair, channels, d, n, streamUs); });
           pending.erase(pending.begin(), pending.begin() + kFrame * channels);
-          streamUs += kFrame * 1e6 / kRate;
+          streamUs += kFrame * 1e6 / deviceRate;
         }
       }
     }
@@ -217,7 +225,7 @@ void AudioCapture::stop() {
   if (impl_->thread.joinable()) impl_->thread.join();
 }
 
-std::string AudioCapture::layout() const { return impl_->layoutName; }
+std::string AudioCapture::layout() const { std::lock_guard<std::mutex> l(impl_->statusMu); return impl_->layoutName; }
 
 /* ------------------------------------------------ the viewer: FLAC → ring (audio_ring.cpp) → speakers */
 
@@ -226,7 +234,7 @@ struct AudioPlayer::Impl {
   std::thread thread;
   std::atomic<bool> quit{false};
 
-  void pull(float* out, int outs, int n) { ring.pull(out, outs, n); }
+
 
   void run() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -255,10 +263,17 @@ struct AudioPlayer::Impl {
     // mode) – float at 48 kHz, what most devices mix in; otherwise the usual way below.
     bool lowLatency = false;
     UINT32 period = 480;
-    bool float48 = mix->nSamplesPerSec == UINT32(kRate) && mix->wBitsPerSample == 32 &&
-                   (mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mix)->SubFormat == kFloatFormat));
+    const int rate = int(mix->nSamplesPerSec);
+    const int outs = mix->nChannels;
+    bool isFloat = mix->wBitsPerSample == 32 &&
+                   (mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+                    mix->cbSize >= 22 && reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mix)->SubFormat == kFloatFormat));
+    if (!isFloat || outs < 1 || outs > 32 || !supportedAudioRate(rate)) {
+      CoTaskMemFree(mix);
+      return false;
+    }
     ComPtr<IAudioClient3> c3;
-    if (float48 && SUCCEEDED(client.As(&c3))) {
+    if (SUCCEEDED(client.As(&c3))) {
       UINT32 def = 0, fundamental = 0, minP = 0, maxP = 0;
       if (SUCCEEDED(c3->GetSharedModeEnginePeriod(mix, &def, &fundamental, &minP, &maxP)) && minP && minP < def) {
         if (SUCCEEDED(c3->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, minP, mix, nullptr))) {
@@ -270,24 +285,10 @@ struct AudioPlayer::Impl {
         }
       }
     }
-    // our own format: float at 48 kHz with the device's channels (Windows converts if needed)
-    WAVEFORMATEXTENSIBLE fmt = {};
-    fmt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    fmt.Format.nChannels = mix->nChannels;
-    fmt.Format.nSamplesPerSec = kRate;
-    fmt.Format.wBitsPerSample = 32;
-    fmt.Format.nBlockAlign = WORD(4 * mix->nChannels);
-    fmt.Format.nAvgBytesPerSec = fmt.Format.nBlockAlign * kRate;
-    fmt.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-    fmt.Samples.wValidBitsPerSample = 32;
-    fmt.dwChannelMask = mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE ? reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mix)->dwChannelMask : (mix->nChannels == 2 ? 3 : 0);
-    fmt.SubFormat = kFloatFormat;
-    int outs = mix->nChannels;
-    CoTaskMemFree(mix);
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    HRESULT hr = lowLatency ? S_OK
-                            : client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                                 100000, 0, &fmt.Format, nullptr);
+    HRESULT hr = lowLatency ? S_OK : client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                        100000, 0, mix, nullptr);
+    CoTaskMemFree(mix);
     if (FAILED(hr)) {
       CloseHandle(event);
       return false;
@@ -310,7 +311,7 @@ struct AudioPlayer::Impl {
       if (!want) continue;
       BYTE* data = nullptr;
       if (FAILED(render->GetBuffer(want, &data))) break;
-      pull(reinterpret_cast<float*>(data), outs, int(want));
+      ring.pull(reinterpret_cast<float*>(data), outs, int(want), rate);
       render->ReleaseBuffer(want, 0);
     }
     client->Stop();
@@ -330,6 +331,8 @@ AudioPlayer::~AudioPlayer() {
 }
 
 void AudioPlayer::push(int sub, const uint8_t* data, size_t n, double tsUs) { impl_->ring.push(sub, data, n, tsUs); }
+
+std::string AudioPlayer::status() const { return impl_->ring.status(); }
 
 void AudioPlayer::setVolume(float volume) { impl_->ring.setVolume(volume); }
 

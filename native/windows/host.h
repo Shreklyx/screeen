@@ -16,7 +16,7 @@ class HostPipeline {
  public:
   struct Options {
     RECT monitor{};
-    int maxWidth = 3840, maxHeight = 2160; // the picture is never larger (keeps the aspect)
+    int maxWidth = 0, maxHeight = 0; // the picture is never larger (keeps the aspect)
     int fps = 60;
     bool audio = true;
   };

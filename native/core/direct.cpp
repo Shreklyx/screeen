@@ -18,12 +18,62 @@ const uint8_t REG = 0x52;  // 'R': registration at the server
 const uint8_t REG_ACK = 0x41;
 // (FEC: parity for a group of a frame's packets – a type of its own, which older viewers ignore)
 enum T : uint8_t { PROBE = 1, PROBE_ACK = 2, MEDIA = 3, NACK = 4, PLI = 5, PING = 6, PONG = 7, REPORT = 8, BYE = 9, FEC = 10, ACK = 11 };
+const uint8_t INDEPENDENT = 8;
 const uint8_t WHOLE = 4; // media flag: the whole frame in this one packet (the WebSocket path)
 // the WebSocket path: how long frames may queue on their way to a viewer that confirms them (a keyframe
 // longer: it is big, and what comes after it needs it) – beyond that they are dropped, not delayed. Only
 // a line clearly slower than the picture: every drop costs that viewer a keyframe.
 const double kTcpQueueMs = 250, kKeyQueueMs = 1000;
-const size_t RING = 1 << 14; // video packets kept for retransmission
+constexpr size_t kMaxFrame = (64u << 20) + 13;
+constexpr size_t kMaxParts = (kMaxFrame + kMaxData - 1) / kMaxData;
+constexpr size_t kDrainPackets = 64;
+constexpr size_t kRepairQueue = 280;
+
+struct OutgoingFrame {
+  std::shared_ptr<const Bytes> data;
+  MediaMeta meta;
+  uint32_t id, seq;
+  uint16_t count;
+
+  Bytes fragment(size_t index, bool repair = false) const {
+    const size_t offset = index * kMaxData;
+    const size_t len = std::min(kMaxData, data->size() - offset);
+    Bytes b(kMediaHeader + len);
+    b[1] = uint8_t(1 | INDEPENDENT | (repair ? 2 : 0));
+    putU32(&b[4], seq + uint32_t(index));
+    putU32(&b[8], id);
+    putU16(&b[12], uint16_t(index));
+    putU16(&b[14], count);
+    putF64(&b[16], meta.capture);
+    putF64(&b[24], meta.ts);
+    std::memcpy(&b[kMediaHeader], data->data() + offset, len);
+    return b;
+  }
+
+  Bytes parity(size_t first, size_t end) const {
+    const size_t longest = std::min(kMaxData, data->size() - first * kMaxData);
+    Bytes b(kMediaHeader + longest);
+    putU32(&b[0], id);
+    putU16(&b[4], count);
+    putU16(&b[6], uint16_t(first));
+    b[8] = uint8_t(end - first);
+    b[9] = 1 | INDEPENDENT;
+    putU32(&b[10], seq + uint32_t(first));
+    putF64(&b[16], meta.capture);
+    putF64(&b[24], meta.ts);
+    uint16_t lens = 0;
+    for (size_t i = first; i < end; i++) {
+      const size_t offset = i * kMaxData;
+      const size_t len = std::min(kMaxData, data->size() - offset);
+      lens ^= uint16_t(len);
+      for (size_t j = 0; j < len; j++) b[kMediaHeader + j] ^= (*data)[offset + j];
+    }
+    putU16(&b[14], lens);
+    return b;
+  }
+};
+
+const size_t RING = 1 << 16; // video packets kept for retransmission
 const size_t MAX_CANDS = 8;
 const char* INFO = "screenshare-direct-v1";
 const char* INFO2 = "screenshare-direct-v2"; // (the room's own key mixed in)
@@ -54,7 +104,7 @@ std::vector<std::shared_ptr<const Bytes>> makeParity(const std::vector<std::shar
     putU16(&par[4], uint16_t(count));
     putU16(&par[6], uint16_t(first));
     par[8] = uint8_t(k);
-    par[9] = meta.key ? 1 : 0;
+    par[9] = uint8_t((meta.key ? 1 : 0) | (meta.independent ? INDEPENDENT : 0));
     putU32(&par[10], seq0 + uint32_t(first));
     putU16(&par[14], lens);
     putF64(&par[16], meta.capture);
@@ -563,8 +613,9 @@ struct DirectEndpoint::Peer {
     std::vector<Bytes> parts;
     std::vector<bool> have;
     uint16_t got = 0;
-    size_t bytes = 0;
+    size_t bytes = 0, reserved = 0;
     bool key;
+    bool independent = false;
     double ts, capture, first;
     std::map<uint16_t, Parity> fec; // by the group's first index
   };
@@ -591,6 +642,15 @@ struct DirectEndpoint::Peer {
   int tcpGen = 0;
   double tcpAt = -1e9;
   // sending (pacing)
+  std::optional<OutgoingFrame> active, latest;
+  uint32_t nextIndependentSeq = 0;
+  size_t index = 0, parityFirst = 0;
+  unsigned group = 0;
+  bool parityDue = false;
+  std::deque<OutgoingFrame> history;
+  size_t historyBytes = 0;
+  std::deque<Bytes> repairs;
+  uint64_t droppedVideo = 0, droppedAudio = 0;
   std::deque<std::pair<uint8_t, std::shared_ptr<const Bytes>>> out; // (type, payload)
   double fecUntil = 0, fecLoss = 0; // parity for this viewer: while it loses packets (and a while after)
   size_t outBytes = 0;
@@ -615,6 +675,13 @@ struct DirectEndpoint::Peer {
   std::map<uint32_t, Missing> missing;
   std::set<uint32_t> rebuilt; // rebuilt from parity before their gap was seen: not to be asked for
   std::map<uint32_t, Frame> frames;
+  bool fitsFrame(size_t bytes) const {
+    // Includes whole WebSocket frames and the worst-case payload of UDP frames.
+    // FEC has disjoint groups, so cannot retain more than one extra MTU per part.
+    if (frames.size() >= 64) return false;
+    for (const auto& entry : frames) bytes += entry.second.reserved;
+    return bytes <= (96u << 20);
+  }
   std::optional<uint32_t> next;
   uint32_t minNext = 0;
   double waitSince = 0, lastPli = -1e9;
@@ -670,7 +737,7 @@ DirectEndpoint::Peer* DirectEndpoint::bySession(uint32_t s) {
 
 void DirectEndpoint::onReadable() {
   static thread_local std::vector<uint8_t> buf(65536);
-  for (int i = 0; i < 4096; i++) {
+  for (int i = 0; i < 256; i++) {
     Rinfo from;
     int n = socket_.recvFrom(buf.data(), buf.size(), from.address, from.port);
     if (n < 0) break;
@@ -1046,6 +1113,7 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
     return;
   }
   if (msg[0] != PEER || n < kHeader + kTag) return;
+  if (n > kMtu && (!from.tcp || msg[1] != MEDIA || n > kMaxFrame + kMediaHeader + kTag + kHeader)) return;
   Peer* pp = bySession(getU32(msg + 2));
   if (!pp || !pp->recvKey) return;
   Peer& p = *pp;
@@ -1100,6 +1168,7 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
           p.fecLoss = loss;
         }
       }
+      r.set("droppedVideo", double(p.droppedVideo)).set("droppedAudio", double(p.droppedAudio));
       if (ev_.report) ev_.report(p.id, r);
       break;
     }
@@ -1138,6 +1207,8 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
   double ts = getF64(body + 24);
   const uint8_t* data = body + kMediaHeader;
   size_t len = n - kMediaHeader;
+  if (stream > 1 || !count || index >= count || count > kMaxParts ||
+      ((flags & WHOLE) ? count != 1 || len > kMaxFrame : len > kMaxData)) return;
   p.stats.packets++;
   if (stream == 1) {
     // audio: one packet per sound frame, played as it comes (late audio is useless)
@@ -1161,33 +1232,42 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
     send(p, ACK, ack, 4);
   }
   if (p.next && int32_t(frameId - *p.next) < 0) return; // already delivered or skipped
+  if (flags & INDEPENDENT) {
+    for (auto old = p.frames.begin(); old != p.frames.end();) {
+      if (old->second.independent && int32_t(frameId - old->first) > 2) old = p.frames.erase(old); else ++old;
+    }
+  }
   auto it = p.frames.find(frameId);
   if (it == p.frames.end()) {
-    if (count < 1 || p.frames.size() > 600) return;
+    size_t reserved = flags & WHOLE ? len : size_t(count) * kMaxData;
+    if (!p.fitsFrame(reserved) || ((flags & INDEPENDENT) && p.frames.size() >= 4)) return;
     Peer::Frame f;
+    f.reserved = reserved;
     f.id = frameId;
     f.count = count;
     f.parts.resize(count);
     f.have.assign(count, false);
     f.key = flags & 1;
+    f.independent = flags & INDEPENDENT;
     f.ts = ts;
     f.capture = capture;
     f.first = t;
     it = p.frames.emplace(frameId, std::move(f)).first;
   }
   Peer::Frame& f = it->second;
-  if (count != f.count || index >= count || f.have[index]) return;
+  if (count != f.count || f.have[index] || f.independent != bool(flags & INDEPENDENT) || len > kMaxFrame - f.bytes) return;
   f.parts[index].assign(data, data + len);
   f.have[index] = true;
   f.got++;
+  f.first = t;
   f.bytes += len;
   bool done = f.got == f.count;
   // the rest of its group here and the parity too: the one still missing is rebuilt now
-  for (auto& kv : f.fec)
-    if (!done && index >= kv.first && index < kv.first + kv.second.k) {
-      done = rebuild(p, frameId, kv.first);
-      break;
-    }
+  auto group = f.fec.upper_bound(index);
+  if (!done && group != f.fec.begin()) {
+    --group;
+    if (index < group->first + group->second.k) done = rebuild(p, frameId, group->first);
+  }
   if (done) deliver(p, t);
 }
 
@@ -1196,23 +1276,33 @@ void DirectEndpoint::onFec(Peer& p, const uint8_t* body, size_t n, double t) {
   uint32_t frameId = getU32(body);
   uint16_t count = getU16(body + 4), first = getU16(body + 6);
   uint8_t k = body[8];
-  if (!count || !k || first >= count || first + k > count) return;
+  if (!count || count > kMaxParts || !k || k > 10 || first + k > count || n > kMediaHeader + kMaxData) return;
   if (p.next && int32_t(frameId - *p.next) < 0) return; // already delivered or skipped
   auto it = p.frames.find(frameId);
   if (it == p.frames.end()) {
-    if (p.frames.size() > 600) return;
+    size_t reserved = size_t(count) * kMaxData;
+    if (!p.fitsFrame(reserved) || ((body[9] & INDEPENDENT) && p.frames.size() >= 4)) return;
     Peer::Frame f;
+    f.reserved = reserved;
     f.id = frameId;
     f.count = count;
     f.parts.resize(count);
     f.have.assign(count, false);
     f.key = body[9] & 1;
+    f.independent = body[9] & INDEPENDENT;
     f.capture = getF64(body + 16);
     f.ts = getF64(body + 24);
     f.first = t;
     it = p.frames.emplace(frameId, std::move(f)).first;
   }
-  if (it->second.count != count) return;
+  if (it->second.count != count || it->second.independent != bool(body[9] & INDEPENDENT)) return;
+  auto& parity = it->second.fec;
+  auto after = parity.lower_bound(first);
+  if (after != parity.end() && after->first < first + k) return;
+  if (after != parity.begin()) {
+    auto before = std::prev(after);
+    if (before->first + before->second.k > first) return;
+  }
   Peer::Parity& par = it->second.fec[first];
   par.k = k;
   par.firstSeq = getU32(body + 10);
@@ -1244,7 +1334,7 @@ bool DirectEndpoint::rebuild(Peer& p, uint32_t frameId, uint16_t first) {
       for (size_t j = 0; j < d.size(); j++) data[j] ^= d[j];
       len ^= uint16_t(d.size());
     }
-    if (len > data.size()) return false;
+    if (len > data.size() || len > kMaxFrame - f.bytes) return false;
     data.resize(len);
     uint32_t seq = par.firstSeq + uint32_t(lost - first);
     if (p.missing.erase(seq)) p.stats.recovered++;
@@ -1276,7 +1366,7 @@ void DirectEndpoint::trackSequence(Peer& p, uint32_t seq, double t) {
   if (d == 0) {
     p.expect = seq + 1;
   } else if (d > 0) {
-    if (d < 4000) {
+    if (d < 4000 && p.missing.size() + size_t(d) <= 4096) {
       for (uint32_t s = *p.expect; s != seq; s++)
         if (!p.rebuilt.erase(s)) p.missing[s] = {t, 0, 0}; // (one rebuilt already is not asked for)
       p.stats.lost += uint64_t(d);
@@ -1298,6 +1388,19 @@ double DirectEndpoint::giveUpMs(Peer& p) {
 /** Hands complete frames over in order; skips to the next keyframe when one cannot be completed. */
 void DirectEndpoint::deliver(Peer& p, double t) {
   for (;;) {
+    const Peer::Frame* newest = nullptr;
+    for (auto& kv : p.frames) {
+      const auto& f = kv.second;
+      if (f.independent && f.got == f.count && (!p.next || int32_t(f.id - *p.next) >= 0) && (!newest || int32_t(f.id - newest->id) > 0)) newest = &f;
+    }
+    if (newest) {
+      uint32_t id = newest->id;
+      if (p.next) p.stats.skips += id - *p.next;
+      p.next = id;
+      for (auto it = p.frames.begin(); it != p.frames.end();) {
+        if (int32_t(it->first - id) < 0) it = p.frames.erase(it); else ++it;
+      }
+    }
     if (!p.next) {
       const Peer::Frame* key = nullptr;
       for (auto& kv : p.frames) {
@@ -1331,6 +1434,7 @@ void DirectEndpoint::deliver(Peer& p, double t) {
         MediaMeta m;
         m.stream = 0;
         m.key = f.key;
+        m.independent = f.independent;
         m.ts = f.ts;
         m.capture = f.capture;
         m.id = f.id;
@@ -1424,7 +1528,11 @@ void DirectEndpoint::setBitrate(double bps) {
 }
 
 void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_t n) {
-  if (role_ != Role::Host) return;
+  if (role_ != Role::Host || n > kMaxFrame || (n && !data)) return;
+  if (meta.independent && meta.stream == 0) {
+    if (n) sendIndependent(meta, std::make_shared<Bytes>(data, data + n));
+    return;
+  }
   bool video = meta.stream == 0;
   size_t count = std::max<size_t>(1, (n + kMaxData - 1) / kMaxData);
   if (count > 65535) return;
@@ -1435,6 +1543,7 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
     Peer& p = *kv.second;
     if (p.state != "connected" || !p.path) continue;
     if (p.path->kind == "tcp") sendWhole(p, meta, frameId, data, n);
+    else if (!video && count > 1) p.droppedAudio++; // UDP audio has one packet per block
     else ready.push_back(&p);
   }
   if (ready.empty() && video) {
@@ -1454,7 +1563,7 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
     auto p = std::make_shared<Bytes>(kMediaHeader + len);
     Bytes& b = *p;
     b[0] = video ? 0 : 1;
-    b[1] = meta.key ? 1 : 0;
+    b[1] = uint8_t((meta.key ? 1 : 0) | (meta.independent ? INDEPENDENT : 0));
     b[2] = uint8_t(meta.sub);
     b[3] = 0;
     uint32_t seq = video ? videoSeq_++ : audioSeq_++;
@@ -1470,7 +1579,9 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
       ringSeq_[seq & (RING - 1)] = seq;
     }
     if (fec) pkts.push_back(p);
-    for (Peer* peer : ready) enqueue(*peer, p, !video, MEDIA);
+    for (Peer* peer : ready) {
+      enqueue(*peer, p, !video, MEDIA);
+    }
   }
   // the parity right after the frame's packets, in the same queue (made once for each group size)
   std::map<int, std::vector<std::shared_ptr<const Bytes>>> parity;
@@ -1478,15 +1589,71 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
     if (groups[r] <= 0) continue;
     auto& par = parity[groups[r]];
     if (par.empty()) par = makeParity(pkts, frameId, seq0, meta, groups[r]);
-    for (auto& b : par) enqueue(*ready[r], b, false, FEC);
+    for (auto& b : par) {
+      enqueue(*ready[r], b, false, FEC);
+    }
   }
   drain();
+}
+
+void DirectEndpoint::sendIndependent(const MediaMeta& meta, std::shared_ptr<const Bytes> frame) {
+  if (role_ != Role::Host || !frame || frame->empty() || frame->size() > kMaxFrame) return;
+  const auto count = uint16_t((frame->size() + kMaxData - 1) / kMaxData);
+  const uint32_t id = videoFrame_++;
+  for (auto& kv : peers_) {
+    Peer& p = *kv.second;
+    if (p.state != "connected" || !p.path) continue;
+    if (p.path->kind == "tcp") {
+      sendWhole(p, meta, id, frame->data(), frame->size());
+      continue;
+    }
+    if (p.latest) p.droppedVideo++;
+    p.latest = OutgoingFrame{frame, meta, id, 0, count};
+  }
+  drain();
+}
+
+// Finish the active frame even when capture outruns the path. Replacing a partly
+// sent frame on every capture would prevent a slow viewer displaying any picture.
+size_t DirectEndpoint::sendIndependentPacket(Peer& p) {
+  if (!p.active) {
+    p.active = std::move(p.latest);
+    p.latest.reset();
+    p.active->seq = p.nextIndependentSeq;
+    p.nextIndependentSeq += p.active->count;
+    p.index = p.parityFirst = 0;
+    p.parityDue = false;
+    p.group = unsigned(std::clamp(forceFec ? forceFec : fecGroup(p, nowMs()), 0, 10));
+  }
+  OutgoingFrame& frame = *p.active;
+  Bytes payload;
+  if (p.parityDue) {
+    payload = frame.parity(p.parityFirst, p.index);
+    send(p, FEC, payload.data(), payload.size());
+    p.parityFirst = p.index;
+    p.parityDue = false;
+  } else {
+    payload = frame.fragment(p.index++);
+    send(p, MEDIA, payload.data(), payload.size());
+    p.parityDue = p.group && (p.index - p.parityFirst == p.group || p.index == frame.count);
+  }
+  if (p.index == frame.count && !p.parityDue) {
+    while (!p.history.empty() && (p.history.size() >= 128 || p.historyBytes + frame.data->size() > kMaxFrame)) {
+      p.historyBytes -= p.history.front().data->size();
+      p.history.pop_front();
+    }
+    p.historyBytes += frame.data->size();
+    p.history.push_back(std::move(frame));
+    p.active.reset();
+  }
+  return payload.size();
 }
 
 /** The WebSocket path: the frame as one packet, at once – or dropped when the socket is full. */
 void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId, const uint8_t* data, size_t n) {
   bool video = meta.stream == 0;
   if (!p.tcp || !p.tcpReady) return;
+
   // what may wait in the socket: ~150 ms of video; more is only delay
   double limit = std::max(256.0 * 1024, bitrate_ / 8 * 0.15);
   double queued = double(p.tcp->bufferedAmount());
@@ -1502,7 +1669,8 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
       const Peer::Sent& oldest = p.inFlight.front();
       late = t - oldest.at - (base < 1e8 ? base : 0) > (oldest.key ? kKeyQueueMs : kTcpQueueMs);
     }
-    bool full = queued > limit || late;
+    bool full = queued > limit || late || (meta.independent && queued > 0);
+    if (meta.independent && full) { ++p.droppedVideo; return; }
     if (full || (p.dropping && !meta.key)) {
       // dropped: the viewer's picture goes on only from a keyframe – asked for as the dropping starts, and
       // again once there is room (the one asked for may have come while there was none, and the viewer,
@@ -1511,16 +1679,18 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
         p.keyAsked = t;
         ev_.keyframe(p.id);
       }
+      ++p.droppedVideo;
       p.dropping = true;
       return;
     }
     p.dropping = false;
   } else if (queued > limit * 4) {
+    ++p.droppedAudio;
     return;
   }
   Bytes b(kMediaHeader + n);
   b[0] = video ? 0 : 1;
-  b[1] = uint8_t((meta.key ? 1 : 0) | WHOLE);
+  b[1] = uint8_t((meta.key ? 1 : 0) | WHOLE | (meta.independent ? INDEPENDENT : 0));
   b[2] = uint8_t(meta.sub);
   b[3] = 0;
   putU32(&b[4], ++p.wholeSeq);
@@ -1579,22 +1749,43 @@ void DirectEndpoint::drain() {
   double wait = -1; // until the first viewer waiting for its turn has one (ms)
   for (auto& kv : peers_) {
     Peer& p = *kv.second;
-    // on the local network a frame goes out at (up to) gigabit speed: a 4K frame in ~2 ms
+    if (!p.path || p.path->kind == "tcp") {
+      if (p.active) ++p.droppedVideo;
+      if (p.latest) ++p.droppedVideo;
+      p.active.reset();
+      p.latest.reset();
+      p.repairs.clear();
+      p.out.clear();
+      p.outBytes = 0;
+      continue;
+    }
+    // Credits cap bursts. A per-peer work quota yields the event loop to control and audio.
     bool lan = p.path && p.path->kind == "lan";
     double rate = lan ? std::max(paceRate_ * 4, 125000.0) : paceRate_;
     p.tokens = std::min(lan ? 256.0 * 1024 : 64.0 * 1024, p.tokens + (t - p.lastFill) * rate);
     p.lastFill = t;
-    while (!p.out.empty() && p.tokens > 0) {
-      uint8_t type = p.out.front().first;
-      std::shared_ptr<const Bytes> b = std::move(p.out.front().second);
-      p.out.pop_front();
-      p.outBytes -= b->size();
-      p.tokens -= double(b->size() + kHeader + kTag + 28);
-      p.sentBytes += b->size();
-      send(p, type, b->data(), b->size());
+    auto pending = [&] { return p.active || p.latest || !p.repairs.empty() || !p.out.empty(); };
+    for (size_t i = 0; i < kDrainPackets && pending() && p.tokens > 0; ++i) {
+      size_t bytes;
+      if (!p.repairs.empty()) {
+        auto packet = std::move(p.repairs.front());
+        p.repairs.pop_front();
+        bytes = packet.size();
+        send(p, MEDIA, packet.data(), bytes);
+      } else if (p.active || p.latest) {
+        bytes = sendIndependentPacket(p);
+      } else {
+        auto packet = std::move(p.out.front());
+        p.out.pop_front();
+        bytes = packet.second->size();
+        p.outBytes -= bytes;
+        send(p, packet.first, packet.second->data(), bytes);
+      }
+      p.tokens -= double(bytes + kHeader + kTag + 28);
+      p.sentBytes += bytes;
     }
-    if (!p.out.empty()) {
-      double w = -p.tokens / rate;
+    if (pending()) {
+      double w = std::max(0.0, -p.tokens / rate);
       wait = wait < 0 ? w : std::min(wait, w);
     }
   }
@@ -1611,14 +1802,26 @@ void DirectEndpoint::drain() {
 }
 
 void DirectEndpoint::onNack(Peer& p, const uint8_t* body, size_t n) {
-  for (size_t i = 0; i + 4 <= n && i < 4 * 1000; i += 4) {
+  if (!p.path || p.path->kind == "tcp" || n > 280 * 4 || n % 4) return;
+  for (size_t i = 0; i < n && p.repairs.size() < kRepairQueue; i += 4) {
     uint32_t seq = getU32(body + i);
-    auto& b = ring_[seq & (RING - 1)];
-    if (!b || ringSeq_[seq & (RING - 1)] != seq) continue;
-    auto again = std::make_shared<Bytes>(*b);
-    (*again)[1] |= 2; // retransmission
-    enqueue(p, again, true, MEDIA);
+    const OutgoingFrame* found = nullptr;
+    if (p.active && seq - p.active->seq < p.index) found = &*p.active;
+    if (!found) {
+      for (auto it = p.history.rbegin(); it != p.history.rend(); ++it) {
+        if (seq - it->seq < it->count) { found = &*it; break; }
+      }
+    }
+    if (found) {
+      p.repairs.push_back(found->fragment(seq - found->seq, true));
+    } else {
+      auto& b = ring_[seq & (RING - 1)];
+      if (!b || ringSeq_[seq & (RING - 1)] != seq) continue;
+      p.repairs.push_back(*b);
+      p.repairs.back()[1] |= 2;
+    }
   }
+  drain();
 }
 
 /* ---- timers */
@@ -1641,6 +1844,12 @@ void DirectEndpoint::tick() {
       continue;
     }
     if (role_ == Role::Viewer) {
+      // Abandoned partial frames must release their reservation even before the
+      // first complete keyframe arrives. Keep long, actively receiving frames.
+      for (auto it = p.frames.begin(); it != p.frames.end();) {
+        if (t - it->second.first > 5000 && it->second.got != it->second.count) it = p.frames.erase(it);
+        else ++it;
+      }
       if (t - p.lastPing >= 500) {
         p.lastPing = t;
         uint8_t ping[8];

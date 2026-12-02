@@ -1,6 +1,3 @@
-// The sharer's pipeline on macOS: ScreenCaptureKit hands over each new image of the display (scaled
-// and converted to YUV on the GPU), VideoToolbox encodes that surface on the media engine (low-latency
-// rate control, no B-frames, keyframes on request); the system sound (macOS 13+) beside, lossless (FLAC).
 #pragma once
 
 #include <cstdint>
@@ -23,15 +20,16 @@ class MacHost {
  public:
   struct Options {
     uint32_t display = 0; // 0: the main display
-    int maxWidth = 3840, maxHeight = 2160;
+    int maxWidth = 0, maxHeight = 0;
     int fps = 60;
     bool audio = true;
   };
   struct Info {
-    std::string encoder = "VideoToolbox";
-    bool hardware = true;
+    std::string encoder = "SLP1 RGB lossless";
+    bool hardware = false;
     int width = 0, height = 0;
     double fps = 0, encodeMs = 0;
+    uint64_t dropped = 0; // captured frames superseded before encoding
     std::string error;
     std::string audioLayout;
     int audioBuffers = 0, audioPackets = 0; // what ScreenCaptureKit gave / what went out

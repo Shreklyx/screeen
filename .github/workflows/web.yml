@@ -6,7 +6,7 @@ name: Server and website
 on:
   push:
     branches: [claude/elegant-gauss-mi4rl5, main]
-    paths: ['server/**', 'public/**', 'test/**', 'native/web/**', 'native/core/crypto_core.*', 'native/common/lossless.*', 'native/common/spatial.*', 'package.json', 'package-lock.json', '.github/workflows/web.yml']
+    paths: ['server/**', 'public/**', 'test/**', 'native/web/**', 'native/core/crypto_core.*', 'native/common/pixel_lossless.*', 'native/common/lossless.*', 'native/common/spatial.*', 'package.json', 'package-lock.json', '.github/workflows/web.yml']
   workflow_dispatch:
 
 jobs:
@@ -22,8 +22,15 @@ jobs:
       - run: npm ci
       - name: ss-web.wasm from its source
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32
-          CC=clang-18 native/web/build.sh "$RUNNER_TEMP/ss-web.wasm"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wasi.tgz" https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz
+          echo "52640dde13599bf127a95499e61d6d640256119456d1af8897ab6725bcf3d89c  $RUNNER_TEMP/wasi.tgz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/wasi"
+          tar -xzf "$RUNNER_TEMP/wasi.tgz" --strip-components=1 -C "$RUNNER_TEMP/wasi"
+          WASI_SDK_PATH="$RUNNER_TEMP/wasi" native/web/build.sh "$RUNNER_TEMP/ss-web.wasm"
           cmp "$RUNNER_TEMP/ss-web.wasm" public/ss-web.wasm || { echo '::error::public/ss-web.wasm is not what native/web builds – run native/web/build.sh'; exit 1; }
       - run: npm test
+      - name: Synthetic browser host and viewer over the encrypted relay
+        run: |
+          python -m pip install playwright==1.51.0
+          python -m playwright install --with-deps chromium
+          python test/browser/pixel_session.py

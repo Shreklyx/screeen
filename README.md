@@ -1,3 +1,5 @@
+> **Lossless Engine V0.2:** az új kiadás tényleges működését, korlátait és fordítását a [LOSSLESS_ENGINE.md](LOSSLESS_ENGINE.md) írja le. Az alábbi eredeti README H.264-re, bitrátára és hangra vonatkozó részei a korábbi kiadásra érvényesek.
+
 # Screen Share – 4K képernyőmegosztás hanggal
 
 Saját szerveren futó képernyőmegosztó oldal: **4K / 60 FPS**, **rendszerhang** (sztereó, az asztali alkalmazással
@@ -302,7 +304,7 @@ A `build/ss-cli` parancssoros megosztó / néző (teszteléshez: `ss-cli host --
 npm install
 HOST_PASSWORD=titok123 npm start     # http://localhost:8080
 npm test                              # szerver, közvetlen mód (UDP-átvitel, relé, hang), WebAssembly tesztek
-native/web/build.sh                   # public/ss-web.wasm újraépítése (clang, lld, wasi-libc kell)
+WASI_SDK_PATH=/opt/wasi-sdk native/web/build.sh  # wasi-sdk 25.0, lásd .github/workflows/web.yml
 ```
 
 A képernyőmegosztás csak HTTPS-en vagy `localhost`-on működik. TURN nélkül (üres `TURN_SECRET`) az alkalmazások a

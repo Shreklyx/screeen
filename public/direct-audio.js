@@ -23,9 +23,17 @@ class DirectAudio extends AudioWorkletProcessor {
     super();
     this.channels = Math.max(1, Math.min(8, processorOptions.channels | 0));
     this.ring = Array.from({ length: this.channels }, () => new Float32Array(SIZE));
+    this.strict = processorOptions.strict === true;
+    this.rate = processorOptions.rate || RATE;
+    if (this.strict) {
+      this.present = new Uint8Array(SIZE);
+      this.words = this.ring.map(plane => new Uint32Array(plane.buffer));
+      this.missing = this.skipped = this.reportFrames = 0;
+      this.target = Math.floor(this.rate / 200);
+    }
     this.read = null; // absolute sample index of the next output sample
     this.end = -Infinity; // one past the newest written sample
-    this.target = MIN_TARGET; // the least to start with: it grows only if the network makes it run dry
+    this.target = this.strict ? Math.floor(this.rate / 200) : MIN_TARGET; // the least to start with: it grows only if the network makes it run dry
     this.calm = 0; // samples played since the last underrun
     this.since = -1; // samples since it ran dry (-1: long enough ago)
     this.dryLen = 0; // for how long it was dry
@@ -64,9 +72,12 @@ class DirectAudio extends AudioWorkletProcessor {
   }
 
   write({ pair, ts, frames, planes }) {
+    if (!Number.isFinite(ts) || Math.abs(ts) > 1e15 || !Number.isInteger(frames) || frames < 1 || frames > 512 ||
+        !Number.isInteger(pair) || pair < 0 || pair * 2 >= this.channels ||
+        planes.length !== Math.min(2, this.channels - pair * 2) || planes.some(p => p.length !== frames)) return;
     this.lastPacket = frames;
-    const at = Math.round((ts * RATE) / 1e6);
-    if (this.read == null) this.read = at - this.target;
+    const at = Math.round((ts * this.rate) / 1e6);
+    if (this.read == null) { this.start = at; this.read = at - this.target; }
     if (at + frames <= this.read) {
       // too late, already played – but many far behind in a row: the sharer's time went back (it
       // started again), so from these on (before, the sound stayed away until its time caught up)
@@ -88,15 +99,26 @@ class DirectAudio extends AudioWorkletProcessor {
     planes.forEach((plane, c) => {
       const ring = this.ring[pair * 2 + c];
       if (!ring) return;
+      const source = this.strict ? new Uint32Array(plane.buffer, plane.byteOffset, frames) : plane;
       for (let i = 0; i < frames; i++) {
         const a = at + i;
-        if (a >= this.read) ring[((a % SIZE) + SIZE) % SIZE] = plane[i];
+        if (a < this.read) continue;
+        const idx = ((a % SIZE) + SIZE) % SIZE;
+        if (this.strict) {
+          this.words[pair * 2 + c][idx] = source[i];
+          this.present[idx] |= 1 << (pair * 2 + c);
+        } else ring[idx] = plane[i];
       }
     });
     if (at + frames > this.end) this.end = at + frames;
   }
 
   restart(at) {
+    if (this.strict) {
+      this.skipped += Math.max(0, this.end - Math.max(this.start, this.read));
+      this.present.fill(0);
+      this.start = at;
+    }
     for (const r of this.ring) r.fill(0);
     this.read = at - this.target;
     this.end = at;
@@ -104,10 +126,40 @@ class DirectAudio extends AudioWorkletProcessor {
     this.lowFor = 0;
   }
 
+  pullExact(out, n) {
+    const ch = this.channels;
+    const spatial = this.spatialOn && this.rate === RATE && this.spatial && n <= 128 && out.length >= 2 ? this.spatial : null;
+    if (!spatial && out.length < ch) return;
+    const count = Math.min(n, Math.max(0, this.end - this.read));
+    const spIn = spatial && new Float32Array(spatial.x.memory.buffer, spatial.input, n * ch);
+    for (let c = 0; c < ch; ++c) {
+      const dest = spatial ? null : new Uint32Array(out[c].buffer, out[c].byteOffset, n);
+      for (let i = 0; i < count; ++i) {
+        const idx = (((this.read + i) % SIZE) + SIZE) % SIZE;
+        const valid = this.present[idx] & (1 << c);
+        if (!valid && this.read + i >= this.start) ++this.missing;
+        if (spatial) spIn[i * ch + c] = valid ? this.ring[c][idx] : 0;
+        else dest[i] = valid ? this.words[c][idx] : 0;
+        if (c === ch - 1) this.present[idx] = 0;
+      }
+    }
+    if (spatial && count) {
+      spatial.x.ss_spatial_process(spatial.r, spatial.input, count, spatial.output);
+      const ears = new Float32Array(spatial.x.memory.buffer, spatial.output, count * 2);
+      for (let i = 0; i < count; ++i) { out[0][i] = ears[2*i]; out[1][i] = ears[2*i+1]; }
+    }
+    this.read += count;
+    if ((this.reportFrames += n) >= this.rate) {
+      this.reportFrames = 0;
+      this.port.postMessage({ missing: this.missing, skipped: this.skipped });
+    }
+  }
+
   process(_inputs, outputs) {
     const out = outputs[0];
     const n = out[0].length;
     if (this.read == null) return true;
+    if (this.strict) { this.pullExact(out, n); return true; }
     // the least wait there can be: one render quantum and one packet (and a hair) – with less, the next
     // quantum would ask for sound whose packet is not here yet (as the apps' buffer, audio_ring.cpp)
     const floor = Math.min(MAX_TARGET, n + Math.max(48, this.lastPacket || 120) + 16);

@@ -4,7 +4,7 @@
  * Screen Share – the website: share a screen with its sound, or watch one, with the least delay.
  *
  * No WebRTC. The picture and the sound go with our own protocol – the one the Windows and Mac
- * apps speak (native/core): H.264 from WebCodecs and lossless sound (FLAC, the apps' own C++ code as
+ * apps speak (native/core): SLP1 RGB and lossless sound (FLAC, the apps' own C++ code as
  * WebAssembly – ss-web.js), encrypted end to end with our own cryptography (X25519, AES-128-GCM – the
  * apps' C++ code too, as WebAssembly), every frame passed on the moment it is ready, through the server's
  * WebSocket (direct-web.js).
@@ -18,9 +18,10 @@ const DEFAULT_SETTINGS = { res: 'auto', fps: 'auto', kbps: 'auto', mode: 'motion
 const SETTINGS_VERSION = 3; // older saved settings are dropped so everyone starts from the best defaults
 const NUMERIC_SETTINGS = new Set(['fps', 'kbps']);
 // "auto": a GPU encoder up to 4K 60 – the processor what it manages without falling behind
-const HW_TARGET = { res: '2160', fps: 60 };
-const SW_TARGET = { res: '1080', fps: 30 };
-const DIRECT_CODEC = 'avc1.640034'; // H.264 High 5.2 (up to 4K 60): every GPU decodes it
+const HW_TARGET = { res: 'native', fps: 60 };
+const SW_TARGET = { res: 'native', fps: 60 };
+const MEDIA_PROFILE = 'slp1-flac-f32-v1';
+const strictMedia = (data) => data.profile === MEDIA_PROFILE && data.codec === 'SLP1';
 // in an audio packet's sub (pair | channels << 4): the pair's sound is lossless – FLAC, our own encoder
 // (native/common/lossless.cpp, here as WebAssembly): [this frame's length][this frame][the one before]
 const LOSSLESS = 8;
@@ -47,8 +48,9 @@ const PATH_LABEL = { lan: 'helyi hálózat', internet: 'interneten át', relay: 
 // why a viewer gets no picture (yet) – shown to both sides
 const WHY_TEXT = {
   'viewer-browser': 'a néző böngészője túl régi (friss Chrome, Edge, Firefox vagy Safari kell)',
-  server: 'a szerver még nem ismeri – futtasd rajta újra: sudo bash deploy/install.sh',
-  encoder: 'nincs használható H.264 kódoló',
+  server: 'a szerver frissítése szükséges',
+  profile: 'a két végpont nem támogat közös veszteségmentes médiaformátumot',
+  encoder: 'nincs használható RGB képrögzítés',
   udp: 'a két gép nem érte el egymást',
   'udp-blocked': 'semmilyen úton nem jött létre kapcsolat – tűzfal?',
   timeout: 'a kapcsolat nem jött létre időben',
@@ -261,15 +263,9 @@ let directReady = Promise.resolve();
 /** Sharing: the screen, an H.264 encoder and the transport. null when it works, else why not. */
 async function shareProblem() {
   if (!navigator.mediaDevices?.getDisplayMedia) return 'display';
-  if (typeof VideoEncoder !== 'function' || typeof VideoFrame !== 'function') return 'encoder';
+  if (typeof VideoFrame !== 'function') return 'encoder';
   await directReady;
   if (!canDirect.ok) return 'encoder';
-  try {
-    const c = { codec: DIRECT_CODEC, width: 1920, height: 1080, bitrate: 8e6, framerate: 30, avc: { format: 'annexb' } };
-    if ((await VideoEncoder.isConfigSupported(c)).supported !== true) return 'encoder';
-  } catch {
-    return 'encoder';
-  }
   return null;
 }
 
@@ -306,7 +302,7 @@ const hwEncoding = () => direct.hw !== false; // until it is known: the GPU (Vid
 const autoTarget = () => (hwEncoding() ? HW_TARGET : SW_TARGET);
 const captureFps = () => (settings.fps === 'auto' ? HW_TARGET.fps : settings.fps);
 
-const RAW_AUDIO = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 }, sampleRate: { ideal: 48000 } };
+const RAW_AUDIO = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
 const useDeviceAudio = () => settings.audio && settings.audioSource !== 'display';
 
 // Audio from an input device instead of the shared screen (the Hangforrás list).
@@ -569,9 +565,10 @@ function ensureViewer(id, caps, name) {
     v = { id, n: ++host.seq, caps: caps || null, name: typeof name === 'string' ? name : '', stats: null, direct: null, remote: null };
     host.viewers.set(id, v);
   }
-  if (!v.caps?.direct || !host.serverDirect) {
+  if (!v.caps?.direct || !host.serverDirect || v.caps.profile !== MEDIA_PROFILE) {
     // an old browser (or an old server): it cannot get the picture – it is told why
-    v.directWhy = !host.serverDirect ? 'server' : 'viewer-browser';
+    v.unsupported = true;
+    v.directWhy = !host.serverDirect ? 'server' : !v.caps?.direct ? 'viewer-browser' : 'profile';
     host.signal.send({ t: 'signal', to: v.id, data: { type: 'unsupported', why: v.directWhy } });
   } else {
     startDirectViewer(v);
@@ -593,11 +590,12 @@ async function onViewerSignal(id, data) {
   const v = host.viewers.get(id);
   if (!v || !data || typeof data !== 'object') return;
   if (data.type === 'recall') {
-    if (Date.now() - (v.createdAt || 0) > 3000) startDirectViewer(v);
+    if (!v.unsupported && Date.now() - (v.createdAt || 0) > 3000) startDirectViewer(v);
     return;
   }
   if (data.session !== v.session) return;
   if (data.type === 'direct-answer' && v.direct?.state === 'connecting') {
+    if (!strictMedia(data)) return directFailed(v, 'profile');
     // a viewer with the link proves it holds the room's key – then the key is in the keys too; a wrong proof
     // is someone in between. (Without one: a viewer that typed only the code – unchecked.)
     const d = v.direct;
@@ -696,7 +694,7 @@ function renderAutoProfile() {
   const t = autoTarget();
   const res = settings.res === 'auto' ? t.res : settings.res;
   const fps = settings.fps === 'auto' ? t.fps : settings.fps;
-  const why = direct.hw === false ? 'a processzor kódol' : direct.hw ? 'a videókártya kódol' : 'a videókártya kódol, ha tud';
+  const why = 'C++ WebAssembly RGB-kódoló';
   $('#autoProfile').textContent = `Most: ${RES_LABEL[res] || res} · ${fps} FPS · ${fmtKbps(directTargetKbps())} – ${why}.`;
 }
 
@@ -716,8 +714,10 @@ function updateCaptureInfo() {
     el.textContent = 'Ez a böngésző nem tud hangot küldeni: a nézők hang nélkül kapják a képet. Hanghoz oszd meg friss Chrome-ból, Edge-ből vagy az asztali alkalmazásból.';
     el.className = 'hint warn';
   } else if (host.audio) {
-    el.textContent = 'Hang megosztva (sztereó). A csík mutatja, hogy jön-e hang.';
-    el.className = 'hint ok';
+    el.textContent = direct.audio?.error || (direct.audio?.flac
+      ? `Hang: ${direct.audio.flac.rate} Hz, ${direct.audio.flac.channels} csatorna (böngészős rögzítés).`
+      : 'Hangforrás csatlakoztatva.');
+    el.className = direct.audio?.error ? 'hint warn' : 'hint ok';
   } else if (!settings.audio) {
     el.textContent = 'A hangmegosztás ki van kapcsolva a beállításokban.';
     el.className = 'hint';
@@ -797,7 +797,7 @@ function hostStatsTick() {
     v.stats = v.direct ? directStats(v) : null;
     if (v.stats && host.tick % 2 === 0) {
       const { encodeMs, hw } = v.stats;
-      host.signal?.send({ t: 'signal', to: v.id, data: { type: 'stats', session: v.session, encodeMs, hw, encoder: hw ? 'videókártya (WebCodecs)' : null, codec: 'H264' } });
+      host.signal?.send({ t: 'signal', to: v.id, data: { type: 'stats', session: v.session, encodeMs, hw, encoder: 'SLP1 RGB lossless', codec: 'SLP1' } });
     }
   }
   host.tick++;
@@ -810,19 +810,14 @@ function renderEncoderStatus() {
   const el = $('#encoderStatus');
   const pipe = direct.video;
   if (!isLive() || !pipe?.config) {
-    el.textContent = direct.failed ? `A kép nem kódolható: ${direct.failed}` : 'Az első néző csatlakozásakor indul a kódolás (H.264).';
+    el.textContent = direct.failed ? `A kép nem kódolható: ${direct.failed}` : 'Az első néző csatlakozásakor indul a veszteségmentes RGB-kódolás.';
     el.className = direct.failed ? 'hint warn' : 'hint';
     return;
   }
   const ms = pipe.encodeMs != null ? ` · ${nf1.format(pipe.encodeMs)} ms/kép` : '';
   const size = `${pipe.config.width}×${pipe.config.height}`;
-  if (direct.hw) {
-    el.textContent = `Hardveres kódolás (videókártya) · H.264 · ${size}${ms}`;
-    el.className = 'hint ok';
-  } else {
-    el.textContent = `Szoftveres kódolás (processzor) · H.264 · ${size}${ms}. Ez lassabb: kapcsold be a böngészőben a grafikus gyorsítást, vagy oszd meg az asztali alkalmazásból.`;
-    el.className = 'hint warn';
-  }
+  el.textContent = `SLP1 RGB · veszteségmentes · ${size}${ms}. Kihagyott képkockák (ütemezés): ${pipe.skipped}.`;
+  el.className = 'hint ok';
 }
 
 function renderViewers() {
@@ -838,14 +833,14 @@ function renderViewers() {
     const state = document.createElement('span');
     if (!isLive()) { state.textContent = 'vár (szünet)'; state.className = 'viewer-state'; }
     else if (v.direct?.state === 'connected') { state.textContent = `néz · ${PATH_LABEL[v.direct.path] || ''}`; state.className = 'viewer-state ok'; }
-    else if (!v.direct && v.directWhy && !v.caps?.direct) { state.textContent = 'nem tud nézni'; state.className = 'viewer-state warn'; }
+    else if (!v.direct && v.unsupported) { state.textContent = 'nem tud nézni'; state.className = 'viewer-state warn'; }
     else { state.textContent = 'kapcsolódik…'; state.className = 'viewer-state'; }
     head.append(name, state);
     li.append(head);
     if (isLive() && !v.direct && v.directWhy) {
       const note = document.createElement('div');
       note.className = 'viewer-stats warn';
-      note.textContent = v.caps?.direct ? `Kapcsolat újra… (${WHY_TEXT[v.directWhy] || v.directWhy})` : `Nem kap képet: ${WHY_TEXT[v.directWhy]}`;
+      note.textContent = !v.unsupported ? `Kapcsolat újra… (${WHY_TEXT[v.directWhy] || v.directWhy})` : `Nem kap képet: ${WHY_TEXT[v.directWhy]}`;
       li.append(note);
     }
     const s = v.stats;
@@ -855,8 +850,13 @@ function renderViewers() {
       const line1 = document.createElement('div');
       line1.textContent = `${s.w || '?'}×${s.h || '?'} · ${s.fps != null ? Math.round(s.fps) : '–'} FPS · ${fmtKbps(s.kbps)}`;
       const line2 = document.createElement('div');
-      line2.textContent = `H.264 · ${s.hw === true ? 'videókártya' : s.hw === false ? 'szoftveres' : '…'} · RTT ${fmtMs(s.rtt)}`;
+      line2.textContent = `SLP1 · ${s.hw === true ? 'videókártya' : s.hw === false ? 'szoftveres' : '…'} · RTT ${fmtMs(s.rtt)}`;
       stats.append(line1, line2);
+      if (s.droppedVideo || s.droppedAudio) {
+        const drops = document.createElement('div');
+        drops.textContent = `Kihagyva: ${s.droppedVideo} kép · ${s.droppedAudio} hangcsomag`;
+        stats.append(drops);
+      }
       if (v.remote?.lat != null) {
         // measured end to end (capture → on the viewer's screen)
         const total = v.remote.measured ? v.remote.lat : v.remote.lat + (s.encodeMs || 0);
@@ -948,7 +948,7 @@ async function initHostUi() {
     } else if (problem === 'display') {
       note.textContent = 'Ez a böngésző nem tud képernyőt megosztani. Számítógépen használj friss Chrome-ot, Edge-et, Firefoxot vagy Safarit – vagy az asztali alkalmazást.';
     } else {
-      note.textContent = 'Ez a böngésző nem tud H.264 képet kódolni (WebCodecs), ami a megosztáshoz kell. Frissítsd, vagy használj Chrome-ot, Edge-et – vagy az asztali alkalmazást.';
+      note.textContent = 'Ez a böngésző nem támogatja a szükséges képkocka-hozzáférést. Próbáld a Chrome-ot, Edge-et vagy az asztali alkalmazást.';
     }
   } else if (IS_MAC) {
     $('#macHint').hidden = false;
@@ -993,7 +993,7 @@ function startDirectViewer(v) {
   v.stats = null;
   v.remote = null;
   v.direct = { state: 'starting', path: null, rtt: null, report: null, minRtt: Infinity };
-  host.signal?.send({ t: 'direct', to: v.id });
+  host.signal?.send({ t: 'direct', to: v.id, profile: MEDIA_PROFILE, session: v.session });
   v.directTimer = setTimeout(() => { if (v.direct && v.direct.state !== 'connected') directFailed(v, 'timeout'); }, 12000);
 }
 
@@ -1010,6 +1010,12 @@ function directFailed(v, why = 'failed') {
   if (host.viewers.get(v.id) !== v) return;
   stopDirectViewer(v);
   v.directWhy = why;
+  if (why === 'profile') {
+    v.unsupported = true;
+    clearTimeout(v.retryTimer);
+    renderViewers();
+    return;
+  }
   v.directRetries = (v.directRetries || 0) + 1;
   clearTimeout(v.retryTimer);
   v.retryTimer = setTimeout(() => {
@@ -1031,7 +1037,7 @@ async function onDirectSession(msg) {
   d.state = 'connecting';
   const proof = await e2eProof(host.key, 'host', v.session, res.pub); // (it holds the room's key)
   if (v.direct !== d) return;
-  host.signal.send({ t: 'signal', to: v.id, data: { type: 'direct-offer', session: v.session, udp: msg.session, pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, codec: DIRECT_CODEC, proof } });
+  host.signal.send({ t: 'signal', to: v.id, data: { type: 'direct-offer', session: v.session, udp: msg.session, pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, profile: MEDIA_PROFILE, codec: 'SLP1', proof } });
 }
 
 function onHostDirectEvent(name, id, info) {
@@ -1071,13 +1077,8 @@ const directViewers = () => [...host.viewers.values()].filter((v) => v.direct?.s
 // 0.16 bit a pixel a frame (1080p60 20 Mbit/s, 1080p120 40, 1440p60 35, 4K60 80, 4K120 120) – across the
 // internet up to 80 (120 at 120 FPS), on the local network up to 200; or what was set. A viewer whose line
 // cannot carry it misses frames (only that one); nobody's picture gets worse.
-function directTargetKbps(config = direct.video?.config) {
-  if (settings.kbps !== 'auto') return settings.kbps;
-  const fps = config?.framerate || 60;
-  const need = config ? (config.width * config.height * fps * 0.16) / 1000 : 20000;
-  const viewers = directViewers();
-  const lan = viewers.length > 0 && viewers.every((v) => v.direct.path === 'lan');
-  return Math.min(lan ? 200000 : fps > 90 ? 120000 : 80000, Math.max(5000, need));
+function directTargetKbps() {
+  return settings.kbps !== 'auto' ? settings.kbps : 80000;
 }
 
 /** The bitrate is the target – fixed: it follows the picture's size and which lines carry it, never a
@@ -1171,6 +1172,7 @@ function readFrames(track, onFrame) {
 function startDirectVideo(track) {
   stopDirectVideo();
   if (!track || track.readyState !== 'live') return;
+  direct.failed = '';
   const pipe = { track, stop: null, encoder: null, config: null, sizeKey: '', captured: new Map(), encodeMs: null, inFlight: 0, limit: 2, lastOutput: performance.now(), scale: 1, fed: 0, skipped: 0, sizeAt: 0, startedAt: 0, settled: false, stopped: false };
   direct.video = pipe;
   direct.forceKey = true;
@@ -1184,7 +1186,10 @@ function startDirectVideo(track) {
     } catch (err) {
       if (pipe.stopped) return;
       console.warn('direct video', err);
-      direct.failed = 'nincs használható H.264 kódoló ebben a böngészőben';
+      direct.failed = err?.message || WHY_TEXT.encoder;
+      for (const v of host.viewers.values()) {
+        if (v.direct) host.signal?.send({ t: 'signal', to: v.id, data: { type: 'unsupported', why: 'encoder' } });
+      }
       stopDirectVideo();
       renderEncoderStatus();
     }
@@ -1197,203 +1202,118 @@ function stopDirectVideo() {
   direct.video = null;
   pipe.stopped = true;
   pipe.stop?.();
+  pipe.codecWorker?.close();
   try { pipe.encoder?.close(); } catch { /* already closed */ }
-}
-
-function directVideoConfig(pipe, frame) {
-  const w = frame.displayWidth;
-  const h = frame.displayHeight;
-  const target = RES_TARGETS[settings.res === 'auto' ? autoTarget().res : settings.res];
-  let scale = 1;
-  if (target) {
-    const [tw, th] = w >= h ? target : [target[1], target[0]];
-    scale = Math.max(1, w / tw, h / th);
-  }
-  scale *= pipe.scale; // the encoder could not keep up at the full size
-  const size = { width: evenPx(w / scale), height: evenPx(h / scale), framerate: settings.fps === 'auto' ? autoTarget().fps : settings.fps };
-  const kbps = directTargetKbps(size);
-  return {
-    codec: DIRECT_CODEC,
-    ...size,
-    bitrate: Math.round(Math.min(direct.kbps || kbps, kbps) * 1000),
-    latencyMode: 'realtime',
-    bitrateMode: 'variable',
-    avc: { format: 'annexb' },
-    ...(CONTENT_HINT[settings.mode] ? { contentHint: CONTENT_HINT[settings.mode] } : {}),
-  };
-}
-
-async function configureDirectEncoder(pipe, want) {
-  const supported = async (c) => {
-    try {
-      return (await VideoEncoder.isConfigSupported(c)).supported === true;
-    } catch {
-      return false;
-    }
-  };
-  let config = { ...want, hardwareAcceleration: 'prefer-hardware' };
-  // 4K 120 is more macroblocks a second than level 5.2's 2 073 600: level 6.0 where the encoder knows it
-  const mbs = Math.ceil(want.width / 16) * Math.ceil(want.height / 16) * want.framerate;
-  if (mbs > 2073600 && (await supported({ ...config, codec: 'avc1.64003C' }))) config.codec = 'avc1.64003C';
-  const hw = direct.hw !== false && (await supported(config));
-  if (!hw) {
-    // no GPU encoder: the processor manages at most 1080p 30 without falling behind
-    const scale = Math.sqrt(Math.max(1, (want.width * want.height) / (1920 * 1080)));
-    config = { ...want, width: evenPx(want.width / scale), height: evenPx(want.height / scale), framerate: Math.min(want.framerate, 30), hardwareAcceleration: 'no-preference' };
-    if (!(await supported(config))) {
-      delete config.contentHint; // (a browser that does not know it)
-      if (!(await supported(config))) throw new Error('no H.264 encoder');
-    }
-  }
-  if (pipe.stopped) return;
-  if (!pipe.encoder || pipe.encoder.state === 'closed') {
-    pipe.encoder = new VideoEncoder({
-      output: (chunk) => onDirectChunk(pipe, chunk),
-      error: (err) => {
-        console.warn('direct encoder', err);
-        if (direct.hw) direct.hw = false; // a GPU encoder that fails while running: the processor from now on
-        pipe.encoder = null;
-        pipe.sizeKey = '';
-      },
-    });
-  }
-  pipe.encoder.configure(config);
-  pipe.config = config;
-  pipe.inFlight = 0;
-  pipe.lastOutput = performance.now();
-  direct.hw = hw;
-  direct.failed = null;
 }
 
 async function encodeDirectFrame(pipe, frame) {
   try {
-    const want = directVideoConfig(pipe, frame);
-    const sizeKey = `${want.width}x${want.height}@${want.framerate}`;
-    if (!pipe.encoder || pipe.encoder.state !== 'configured' || sizeKey !== pipe.sizeKey) {
-      await configureDirectEncoder(pipe, want);
-      pipe.sizeKey = sizeKey;
-      direct.forceKey = true;
-      // a new size: its own bitrate at once
-      if (pipe.config && direct.kbps) {
-        direct.kbps = directTargetKbps(pipe.config);
-        DIRECT.bitrate(direct.kbps * 1000);
+    const start=performance.now();
+    if (pipe.stopped) return;
+    if (start < (pipe.nextAt || 0)) { pipe.skipped++; return; }
+    const rect = frame.visibleRect;
+    const w = rect?.width, h = rect?.height;
+    if (!w || !h || w * h > 16777216) throw Error('A képméret meghaladja az SLP1 korlátját.');
+    if (frame.displayWidth !== w || frame.displayHeight !== h || frame.rotation || frame.flip)
+      throw Error('A képkocka méretezést vagy forgatást igényel.');
+    const limit = RES_TARGETS[settings.res];
+    if (limit && (Math.max(w,h) > limit[0] || Math.min(w,h) > limit[1]))
+      throw Error('A forrás nagyobb a kiválasztott korlátnál. Válaszd a natív felbontást.');
+    if (!['BGRA', 'RGBA', 'BGRX', 'RGBX'].includes(frame.format))
+      throw Error(`Nem támogatott képpontformátum: ${frame.format || '?'} (8 bites RGB szükséges).`);
+    const cs = frame.colorSpace;
+    if ((cs?.primaries && cs.primaries !== 'bt709') ||
+        (cs?.transfer && cs.transfer !== 'iec61966-2-1') ||
+        (cs?.matrix && cs.matrix !== 'rgb') || cs?.fullRange === false)
+      throw Error('Az SLP1 csak teljes tartományú sRGB színteret visz át.');
+    const pixels = new Uint8Array(w * h * 4);
+    // Keep the frame's own layout and color encoding. Requesting a target format can invoke color conversion.
+    await frame.copyTo(pixels, { rect, layout: [{ offset: 0, stride: w * 4 }] });
+    const rgba = frame.format.startsWith('R');
+    const opaque = frame.format.endsWith('X');
+    if (rgba || opaque) {
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (rgba) {
+          const red = pixels[i];
+          pixels[i] = pixels[i + 2];
+          pixels[i + 2] = red;
+        }
+        if (opaque) pixels[i + 3] = 255;
       }
-    } else if (Math.abs(want.bitrate - pipe.config.bitrate) > pipe.config.bitrate * 0.1) {
-      pipe.config = { ...pipe.config, bitrate: want.bitrate };
-      pipe.encoder.configure(pipe.config);
     }
-    if (pipe.stopped || !pipe.encoder) return;
-    pipe.fed++;
-    adaptDirectSize(pipe);
-    // The encoder is still busy: a frame that waits is only delay – skip it. (Two may be in it at once:
-    // a GPU encoder works on the next while the last comes out – with one, a Mac's left out every third
-    // at 60 FPS; one that holds more back before its first output gets that much room.)
-    if (pipe.inFlight >= pipe.limit || pipe.encoder.encodeQueueSize > 1) {
-      pipe.skipped++;
-      if (performance.now() - pipe.lastOutput > 250 && pipe.limit < 4) pipe.limit++;
-      return;
-    }
-    const now = Date.now();
-    const keyFrame = direct.forceKey || (direct.wantKey && now - direct.lastKey >= 250);
-    if (keyFrame) {
-      direct.forceKey = false;
-      direct.wantKey = false;
-      direct.lastKey = now;
-    }
-    pipe.captured.set(frame.timestamp, { at: clockNow(), start: performance.now() });
-    if (pipe.captured.size > 30) pipe.captured.delete(pipe.captured.keys().next().value);
-    pipe.inFlight++;
-    pipe.encoder.encode(frame, { keyFrame });
-  } finally {
-    frame.close();
-  }
-}
-
-function onDirectChunk(pipe, chunk) {
-  if (pipe.stopped) return;
-  const data = new Uint8Array(chunk.byteLength);
-  chunk.copyTo(data);
-  const c = pipe.captured.get(chunk.timestamp);
-  pipe.captured.delete(chunk.timestamp);
-  pipe.inFlight = Math.max(0, pipe.inFlight - 1);
-  pipe.lastOutput = performance.now();
-  if (c) {
-    const ms = performance.now() - c.start;
-    pipe.encodeMs = pipe.encodeMs == null ? ms : pipe.encodeMs * 0.9 + ms * 0.1;
-  }
-  DIRECT.send({ stream: 0, key: chunk.type === 'key', ts: chunk.timestamp, capture: c?.at ?? clockNow() }, data);
-}
-
-// The size on automatic: the most this machine's encoder keeps up with, found in the first seconds (a
-// quarter of the frames left out because it is still busy – a slow processor, 4K on a weak GPU: one step
-// smaller) – then it stays: the picture never gets worse while it is shared. Not by the time one frame
-// takes (a Mac's GPU encoder takes 20–40 ms and keeps up all the same). A size set by hand never changes.
-function adaptDirectSize(pipe) {
-  const now = performance.now();
-  if (!pipe.sizeAt) pipe.sizeAt = pipe.startedAt = now;
-  if (now - pipe.sizeAt < 2000 || pipe.settled) return;
-  const left = pipe.fed ? pipe.skipped / pipe.fed : 0;
-  if (left > 0.25 && settings.res === 'auto' && pipe.scale < 2.25) pipe.scale *= 1.5;
-  else if (now - pipe.startedAt > 6000) pipe.settled = true;
-  pipe.sizeAt = now;
-  pipe.fed = 0;
-  pipe.skipped = 0;
+    if(pipe.stopped)return;
+    pipe.codecWorker ||= ScreenShareWasm.createPixelWorker();
+    const data = await pipe.codecWorker.encode(pixels, w, h);
+    if (pipe.stopped) return;
+    const fps=captureFps(), budget=directTargetKbps()*1000;
+    pipe.nextAt=start+Math.max(1000/fps,data.length*8000/budget);
+    pipe.config={width:w,height:h,framerate:fps,bitrate:budget};
+    pipe.encodeMs=performance.now()-start;pipe.lastOutput=performance.now();direct.hw=false;
+    DIRECT.send({stream:0,key:true,independent:true,ts:frame.timestamp,capture:clockNow()-pipe.encodeMs},data);
+  } finally { frame.close(); }
 }
 
 /* ---- the sharer's sound (lossless: FLAC, 2.5 ms packets) ---- */
 
-/** The track's sound as AudioData at 48 kHz (what the lossless sound and every player take):
- *  MediaStreamTrackProcessor where the track is 48 kHz already, else an AudioWorklet in a 48 kHz context
- *  (Firefox, Safari – and a 44.1 kHz sound card: the browser converts it). onData owns (closes) each.
- *  Returns a stop function (async). */
-async function readAudio(track, onData, worklet = false) {
-  const rate = track.getSettings?.().sampleRate;
-  if (!worklet && typeof MediaStreamTrackProcessor === 'function' && (rate === 48000 || rate == null)) {
-    const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+const supportedAudioRate = (rate) => Number.isInteger(rate) && rate >= 8000 && rate <= 192000;
+
+async function readAudio(track, onData, onError) {
+  const settings = track.getSettings();
+  if (settings.echoCancellation || settings.autoGainControl || settings.noiseSuppression)
+    throw new Error('A böngésző hangfeldolgozást alkalmaz.');
+  let reader;
+  try {
+    if (typeof MediaStreamTrackProcessor === 'function')
+      reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+  } catch { /* Some implementations only accept video tracks. */ }
+  if (reader) {
     let stopped = false;
     (async () => {
       try {
         for (;;) {
           const { value, done } = await reader.read();
-          if (done || stopped) {
-            value?.close();
-            break;
-          }
+          if (done || stopped) { value?.close(); break; }
           onData(value);
         }
       } catch (err) {
-        if (!stopped) console.warn('sound', err);
+        if (!stopped) onError(err);
       }
     })();
-    return () => {
-      stopped = true;
-      reader.cancel().catch(() => {});
-    };
+    return () => { stopped = true; reader.cancel().catch(() => {}); };
   }
-  const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-  await ctx.audioWorklet.addModule('/capture-audio.js');
-  const src = ctx.createMediaStreamSource(new MediaStream([track]));
-  const node = new AudioWorkletNode(ctx, 'capture-audio', { numberOfOutputs: 1 });
-  const mute = ctx.createGain();
-  mute.gain.value = 0; // (connected only so that the browser runs it)
-  src.connect(node).connect(mute).connect(ctx.destination);
-  let next = null; // the next sample's time, µs: a sample-accurate timeline
-  node.port.onmessage = ({ data: { planes } }) => {
-    const frames = planes[0]?.length || 0;
-    if (!frames) return;
-    const arrived = performance.now() * 1000 - (frames / 48000) * 1e6;
-    if (next == null || Math.abs(next - arrived) > 20000) next = arrived;
-    const data = new Float32Array(frames * planes.length);
-    planes.forEach((p, c) => data.set(p, c * frames));
-    onData(new AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: frames, numberOfChannels: planes.length, timestamp: Math.round(next), data }));
-    next += (frames / 48000) * 1e6;
-  };
-  ctx.resume().catch(() => {});
-  return () => {
-    node.port.onmessage = null;
-    src.disconnect();
+  const rate = settings.sampleRate;
+  if (!supportedAudioRate(rate) || !Number.isInteger(settings.channelCount) || settings.channelCount < 1 || settings.channelCount > 8)
+    throw new Error('A hangforrás mintavétele vagy csatornaszáma ismeretlen.');
+  const ctx = new AudioContext({ sampleRate: rate, latencyHint: 'interactive' });
+  try {
+    if (ctx.sampleRate !== rate) throw new Error('Eltérő mintavétel.');
+    await ctx.audioWorklet.addModule('/capture-audio.js');
+    const src = ctx.createMediaStreamSource(new MediaStream([track]));
+    const node = new AudioWorkletNode(ctx, 'capture-audio', {
+      numberOfOutputs: 1, channelCountMode: 'max', channelInterpretation: 'discrete',
+    });
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    src.connect(node).connect(mute).connect(ctx.destination);
+    node.port.onmessage = ({ data: { planes, startFrame } }) => {
+      if (!planes[0]?.length) return;
+      const actual = track.getSettings();
+      if (actual.sampleRate !== rate || planes.length !== actual.channelCount) {
+        onError(new Error('Megváltozott a hangforrás formátuma.'));
+        return;
+      }
+      const frames = planes[0].length;
+      const data = new Float32Array(frames * planes.length);
+      planes.forEach((plane, c) => data.set(plane, c * frames));
+      onData(new AudioData({ format: 'f32-planar', sampleRate: rate, numberOfFrames: frames, numberOfChannels: planes.length,
+        timestamp: Math.round(startFrame * 1e6 / rate), data }));
+    };
+    ctx.resume().catch(onError);
+    return () => { node.port.onmessage = null; src.disconnect(); ctx.close().catch(() => {}); };
+  } catch (err) {
     ctx.close().catch(() => {});
-  };
+    throw err;
+  }
 }
 
 function startDirectAudio(track) {
@@ -1401,29 +1321,25 @@ function startDirectAudio(track) {
   if (!track || track.readyState !== 'live') return;
   const pipe = { track, stop: null, stopped: false, wasm: null, flac: null };
   direct.audio = pipe;
-  // the lossless sound: our FLAC encoder (WebAssembly – nothing is sent until it is there, a moment)
-  globalThis.ScreenShareWasm?.load().then((w) => { pipe.wasm = w; }, () => {});
+  const fail = (err) => {
+    if (pipe.stopped || direct.audio !== pipe) return;
+    pipe.stopped = true;
+    pipe.stop?.();
+    pipe.error = `A veszteségmentes hang nem küldhető: ${err.message}`;
+    updateCaptureInfo();
+  };
   const onData = (data) => {
     try {
       if (!pipe.stopped) encodeDirectAudio(pipe, data);
-    } catch (err) {
-      console.warn('direct audio', err);
-    } finally {
-      data.close();
-    }
+    } catch (err) { fail(err); }
+    finally { data.close(); }
   };
-  const read = (worklet) => readAudio(track, onData, worklet).then((stop) => {
-    pipe.stop = stop;
-    if (pipe.stopped) stop();
-  }, (err) => console.warn('direct audio', err));
-  // (a track that turns out not to be 48 kHz: read again through the 48 kHz worklet – encodeDirectAudio)
-  pipe.restart = () => {
-    const old = pipe.stop;
-    pipe.stop = null;
-    old?.();
-    read(true);
-  };
-  read(false);
+  (async () => {
+    pipe.wasm = await ScreenShareWasm.load();
+    if (pipe.stopped) return;
+    pipe.stop = await readAudio(track, onData, fail);
+    if (pipe.stopped) pipe.stop();
+  })().catch(fail);
 }
 
 function stopDirectAudio() {
@@ -1435,36 +1351,34 @@ function stopDirectAudio() {
 }
 
 function encodeDirectAudio(pipe, data) {
-  if (!pipe.wasm) return; // (our FLAC encoder is still loading)
-  if (data.sampleRate === 48000) {
-    encodeLossless(pipe, data, Math.min(8, data.numberOfChannels));
-    return;
+  if (!supportedAudioRate(data.sampleRate) || data.numberOfChannels < 1 || data.numberOfChannels > 8 ||
+      !['f32', 'f32-planar', 's16', 's16-planar', 'u8', 'u8-planar'].includes(data.format)) {
+    throw new Error(`Nem támogatott forrás: ${data.format}, ${data.sampleRate} Hz, ${data.numberOfChannels} csatorna.`);
   }
-  if (!pipe.resampled && pipe.restart) {
-    // (the track said nothing of its rate and is not 48 kHz: read again through the 48 kHz worklet)
-    pipe.resampled = true;
-    pipe.restart();
-  }
+  encodeLossless(pipe, data, data.numberOfChannels);
 }
 
 /** Lossless: 2.5 ms FLAC frames a channel pair at a time, each with the pair's frame before it again while
  *  both fit in one packet (as the apps send – native/common/flac_sender.h). */
 function encodeLossless(pipe, data, channels) {
-  const FRAMES = 120;
+  const FRAMES = 60;
   const MAX_PAYLOAD = 1100;
   let f = pipe.flac;
-  if (!f || f.channels !== channels) {
-    f = pipe.flac = { channels, pending: new Float32Array(0), ts: 0, last: [], number: 0 };
+  const rate = data.sampleRate;
+  if (!f || f.channels !== channels || f.rate !== rate || Math.abs(data.timestamp - f.next) > 1e6 / rate) {
+    f = pipe.flac = { channels, rate, pending: new Float32Array(0), ts: 0, last: [], number: 0 };
   }
   const frames = data.numberOfFrames;
-  const inter = new Float32Array(frames * channels);
+  f.next = data.timestamp + frames * 1e6 / rate;
+  const inter = new Uint32Array(frames * channels);
   const plane = new Float32Array(frames);
+  const bits = new Uint32Array(plane.buffer);
   for (let c = 0; c < channels; c++) {
     data.copyTo(plane, { planeIndex: c, format: 'f32-planar' });
-    for (let i = 0; i < frames; i++) inter[i * channels + c] = plane[i];
+    for (let i = 0; i < frames; i++) inter[i * channels + c] = bits[i];
   }
   if (!f.pending.length) f.ts = data.timestamp;
-  const all = new Float32Array(f.pending.length + inter.length);
+  const all = new Uint32Array(f.pending.length + inter.length);
   all.set(f.pending);
   all.set(inter, f.pending.length);
   let at = 0;
@@ -1473,22 +1387,31 @@ function encodeLossless(pipe, data, channels) {
     for (let pair = 0; pair < pairs; pair++) {
       const ch = Math.min(2, channels - pair * 2);
       const pcm = new Float32Array(FRAMES * ch);
+      const words = new Uint32Array(pcm.buffer);
       for (let i = 0; i < FRAMES; i++)
-        for (let c = 0; c < ch; c++) pcm[i * ch + c] = all[at + i * channels + pair * 2 + c];
-      const frame = pipe.wasm.flac.encode(pcm, ch, FRAMES, f.number);
-      if (!frame) continue;
+        for (let c = 0; c < ch; c++) words[i * ch + c] = all[at + i * channels + pair * 2 + c];
+      const prefix = rate === 48000 ? 0 : 4;
+      const exact24 = !prefix && pcm.every(x => Number.isInteger(x * 8388608) && x >= -1 && x < 1 && !Object.is(x, -0));
+      let frame = exact24 ? pipe.wasm.flac.encode(pcm, ch, FRAMES, f.number) : null;
+      const raw = !frame;
+      if (raw) {
+        frame = new Uint8Array(words.byteLength);
+        const v = new DataView(frame.buffer);
+        words.forEach((word, i) => v.setUint32(i * 4, word, true));
+      }
       const prev = f.last[pair];
-      const withPrev = prev && 2 + frame.length + prev.length <= MAX_PAYLOAD;
-      const out = new Uint8Array(2 + frame.length + (withPrev ? prev.length : 0));
-      out[0] = frame.length & 255;
-      out[1] = frame.length >> 8;
-      out.set(frame, 2);
-      if (withPrev) out.set(prev, 2 + frame.length);
-      f.last[pair] = frame;
-      DIRECT.send({ stream: 1, sub: pair | LOSSLESS | (channels << 4), ts: f.ts, capture: clockNow() }, out);
+      const withPrev = prev && prefix + 2 + frame.length + prev.data.length <= MAX_PAYLOAD;
+      const out = new Uint8Array(prefix + 2 + frame.length + (withPrev ? prev.data.length : 0));
+      const v = new DataView(out.buffer);
+      if (prefix) v.setUint32(0, rate, true);
+      v.setUint16(prefix, frame.length | (raw ? 0x8000 : 0) | (withPrev && prev.raw ? 0x4000 : 0), true);
+      out.set(frame, prefix + 2);
+      if (withPrev) out.set(prev.data, prefix + 2 + frame.length);
+      f.last[pair] = { data: frame, raw };
+      DIRECT.send({ stream: 1, sub: pair | (prefix ? 4 : 0) | LOSSLESS | (channels << 4), ts: f.ts, capture: clockNow() }, out);
     }
     f.number++;
-    f.ts += (FRAMES * 1e6) / 48000;
+    f.ts += (FRAMES * 1e6) / rate;
   }
   f.pending = all.slice(at);
 }
@@ -1510,6 +1433,8 @@ function directStats(v) {
     h: cfg?.height,
     fps: r?.fps ?? null,
     kbps: r?.kbps ?? null,
+    droppedVideo: r?.droppedVideo || 0,
+    droppedAudio: r?.droppedAudio || 0,
     hw: direct.hw,
     encodeMs: direct.video?.encodeMs ?? null,
     rtt: r?.rtt ?? d.rtt,
@@ -1669,7 +1594,7 @@ async function startViewing(code, key = null, access = '') {
     });
     return;
   }
-  viewer.caps = { direct: true, ...(surroundSpeakers() ? { surround: true } : {}) };
+  viewer.caps = { direct: true, profile: MEDIA_PROFILE, ...(surroundSpeakers() ? { surround: true } : {}) };
   viewer.signal = createSignal({
     onMessage: onViewerMessage,
     onOpen: joinRoom,
@@ -1818,8 +1743,10 @@ async function onHostSignal(data) {
     await onDirectOffer(data);
   } else if (data.type === 'unsupported') {
     clearTimeout(viewer.offerTimer);
-    setOverlay(data.why === 'server'
-      ? 'A szerver még nem ismeri a saját átvitelt – a szervert frissíteni kell (sudo bash deploy/install.sh).'
+    closeDirectView();
+    setLive(false);
+    setOverlay(data.why === 'profile' ? WHY_TEXT.profile : data.why === 'encoder' ? WHY_TEXT.encoder : data.why === 'server'
+      ? 'A szerver frissítése szükséges.'
       : 'Ez a böngésző nem tudja fogadni a képet. Nyisd meg friss Chrome-ban, Edge-ben, Firefoxban vagy Safariban, vagy az alkalmazásban.', { spinner: false });
   } else if (data.type === 'stats') {
     if (data.session === viewer.session) viewer.hostStats = data;
@@ -1898,7 +1825,7 @@ function toggleSpatial() {
  *  its head model (only then: nothing extra in the sound's thread while it is off). Not on iPhone / iPad
  *  (WebKit's sound thread is no place for it). */
 function sendSpatial(a) {
-  if (!a || IS_IOS) return;
+  if (!a || IS_IOS || a.rate !== 48000) return;
   // the sound's thread says whether the head model plays (direct-audio.js): where the compiled module
   // could not go there (a browser that cannot send one), its bytes go once more; not even then – said
   a.node.port.onmessage ||= ({ data }) => {
@@ -2046,7 +1973,7 @@ function onViewerDirectSession(msg) {
     udp: msg.session,
     state: 'starting',
     ready: DIRECT.add('viewer', 'host', { session: msg.session, secret: msg.secret, port: msg.port, turn: turnInfo(viewer.iceServers) }),
-    codec: DIRECT_CODEC,
+    negotiated: false,
     decoder: null,
     needKey: true,
     ctx: null,
@@ -2081,7 +2008,7 @@ async function onDirectOffer(data) {
     sendToHost({ type: 'direct-fail', why: 'unavailable' });
     return;
   }
-  if (typeof data.codec === 'string') d.codec = data.codec;
+  if (!strictMedia(data)) return rejectViewProfile();
   // the link's key: the sharer has to prove it holds it, else it is not the sharer (someone in between – the
   // server or whoever took its place); then it is in the keys, and this side proves it too
   let psk;
@@ -2099,9 +2026,10 @@ async function onDirectOffer(data) {
     proof = await e2eProof(psk, 'viewer', data.session, res.pub);
     if (viewer.direct !== d) return;
   }
+  d.negotiated = true;
   d.state = 'connecting';
   DIRECT.connect('host', { pub: data.pub, cands: data.cands, tcp: data.tcp === true, aead: data.aead, psk });
-  sendToHost({ type: 'direct-answer', pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, ...(proof ? { proof } : {}) });
+  sendToHost({ type: 'direct-answer', profile: MEDIA_PROFILE, codec: 'SLP1', pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, ...(proof ? { proof } : {}) });
   if (!hasPicture()) setOverlay('Kapcsolódás a megosztóhoz…');
 }
 
@@ -2109,6 +2037,8 @@ function closeDirectView() {
   const d = viewer.direct;
   if (!d) return;
   viewer.direct = null;
+  d.codecWorker?.close();
+  d.nextPicture = null;
   try { d.decoder?.close(); } catch { /* already closed */ }
   d.latest?.close();
   d.latest = null;
@@ -2141,46 +2071,53 @@ function onViewerDirectEvent(name, id, info) {
   }
 }
 
-function decodeDirectVideo(d, meta, data) {
-  if (!d.decoder || d.decoder.state === 'closed') {
-    d.decoder = new VideoDecoder({
-      output: (frame) => queueDirectFrame(d, frame),
-      error: (err) => {
-        console.warn('direct decoder', err);
-        d.decoder = null;
-        DIRECT.keyframe();
-      },
+async function decodeLatestPicture(d, meta, data) {
+  if (d.decodingPicture) {
+    if (d.nextPicture) d.decodeDrops = (d.decodeDrops || 0) + 1;
+    d.nextPicture = { meta, data };
+    return;
+  }
+  d.decodingPicture = true;
+  try {
+    d.codecWorker ||= ScreenShareWasm.createPixelWorker();
+    const { pixels, w, h } = await d.codecWorker.decode(data);
+    if (viewer.direct !== d) return;
+    const frame = new VideoFrame(pixels, {
+      format: 'BGRA', codedWidth: w, codedHeight: h, timestamp: Math.round(meta.ts),
+      colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
     });
-    d.decoder.configure({ codec: d.codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' });
-    d.needKey = true;
+    d.pending.set(frame.timestamp, meta.capture);
+    queueDirectFrame(d, frame);
+  } catch (error) {
+    if (viewer.direct === d) rejectViewProfile();
+  } finally {
+    d.decodingPicture = false;
+    const next = d.nextPicture;
+    d.nextPicture = null;
+    if (next && viewer.direct === d) decodeLatestPicture(d, next.meta, next.data);
   }
-  if (d.needKey && !meta.key) {
-    if (!(performance.now() - (d.lagKeyAt || 0) < 1000)) DIRECT.keyframe(); // (asked already: wait for it)
+}
+
+function rejectViewProfile() {
+  closeDirectView();
+  sendToHost({ type: 'direct-fail', why: 'profile' });
+  setLive(false);
+  setOverlay(WHY_TEXT.profile, { spinner: false });
+}
+
+function decodeDirectVideo(d, meta, data) {
+  if (ScreenShareWasm.isPixelFrame(data)) {
+    decodeLatestPicture(d, meta, data);
     return;
   }
-  // the decoder falls behind (a slow computer, a picture too big for it): the frames up to the next
-  // keyframe are left out – the picture stays live instead of the delay growing. (More than ~150 ms of
-  // frames waiting; a keyframe asked for at most once a second for this – at 4K each is big, and a
-  // phone asking again and again only fell further behind: the picture flickered.)
-  if (d.decoder.decodeQueueSize > 10 && !meta.key) {
-    d.needKey = true;
-    const t = performance.now();
-    if (!(t - (d.lagKeyAt || 0) < 1000)) {
-      d.lagKeyAt = t;
-      DIRECT.keyframe();
-    }
-    return;
-  }
-  d.needKey = false;
-  d.pending.set(meta.ts, meta.capture);
-  if (d.pending.size > 60) d.pending.delete(d.pending.keys().next().value);
-  d.decoder.decode(new EncodedVideoChunk({ type: meta.key ? 'key' : 'delta', timestamp: meta.ts, data }));
+  rejectViewProfile();
 }
 
 // Only the newest decoded frame is drawn: when drawing falls behind (a busy computer), older
 // frames are dropped instead of waiting in line.
 function queueDirectFrame(d, frame) {
   if (d.latest) {
+    d.drawDrops = (d.drawDrops || 0) + 1;
     d.pending.delete(d.latest.timestamp);
     d.latest.close();
   }
@@ -2208,21 +2145,9 @@ function drawDirectFrame(d, frame) {
     return;
   }
   const el = canvas();
-  // drawn at most at the screen's own pixels (a 4K picture on a phone's screen: a quarter of the memory
-  // and the work – a 4K canvas made iPhones' Safari give up); looked at again each second (a resize)
-  const now = performance.now();
-  if (frame.displayWidth !== d.srcW || frame.displayHeight !== d.srcH || !(now - (d.fitAt || 0) < 1000)) {
-    d.srcW = frame.displayWidth;
-    d.srcH = frame.displayHeight;
-    d.fitAt = now;
-    const dpr = window.devicePixelRatio || 1;
-    const box = el.clientWidth > 0 ? el : el.parentElement; // (the first frame: the canvas is still hidden – the player's size)
-    const fit = box.clientWidth > 0 && box.clientHeight > 0 ? Math.min(1, (box.clientWidth * dpr) / d.srcW, (box.clientHeight * dpr) / d.srcH) : 1;
-    d.drawW = Math.max(2, Math.round(d.srcW * fit));
-    d.drawH = Math.max(2, Math.round(d.srcH * fit));
-  }
-  const w = d.drawW;
-  const h = d.drawH;
+  // Keep the backing raster at the negotiated size. CSS fits it to the viewer's window.
+  const w = d.srcW = frame.displayWidth;
+  const h = d.srcH = frame.displayHeight;
   const capture = d.pending.get(frame.timestamp);
   d.pending.delete(frame.timestamp);
   try {
@@ -2234,7 +2159,8 @@ function drawDirectFrame(d, frame) {
       }
       const r = pictureRenderer(target, frame);
       try {
-        r?.draw(frame, w, h);
+        if (!r) throw Error('A képkocka megjelenítéséhez nincs rajzfelület.');
+        r.draw(frame, w, h);
         break;
       } catch (err) {
         if (r?.kind !== 'gl') throw err;
@@ -2243,7 +2169,10 @@ function drawDirectFrame(d, frame) {
       }
     }
   } catch (err) {
-    console.warn('picture', err); // (this frame is not shown; the next one is)
+    d.drawDrops = (d.drawDrops || 0) + 1;
+    setOverlay('A böngésző nem tudta megjeleníteni a teljes képméretet.', { spinner: false });
+    d.drawn = false;
+    return;
   } finally {
     frame.close(); // always: a frame not given back holds the decoder's memory (4K: 12 MB each)
   }
@@ -2267,21 +2196,20 @@ function drawDirectFrame(d, frame) {
 
 /* ---- the viewer's sound: lossless (FLAC – our decoder, WebAssembly) ---- */
 
-async function openDirectAudio(d, channels) {
+async function openDirectAudio(d, channels, rate) {
   closeDirectAudio(d);
-  // (latencyHint 0: the device's least latency the browser gives – where it takes a number)
-  let ctx;
-  try {
-    ctx = new AudioContext({ sampleRate: 48000, latencyHint: 0 });
-  } catch {
-    ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+  const ctx = new AudioContext({ latencyHint: 'interactive' });
+  const max = ctx.destination.maxChannelCount || ctx.destination.channelCount;
+  const spatial = viewer.spatial && !IS_IOS && rate === 48000 && max >= 2;
+  if (ctx.sampleRate !== rate || (channels > max && !spatial)) {
+    ctx.close().catch(() => {});
+    throw new Error(`A kimenet ${ctx.sampleRate} Hz / ${max} csatorna, a forrás ${rate} Hz / ${channels} csatorna.`);
   }
   try {
     await ctx.audioWorklet.addModule('/direct-audio.js');
   } catch (err) {
-    console.warn('direct audio', err);
     ctx.close().catch(() => {});
-    return null;
+    throw err;
   }
   // our WebAssembly: the lossless sound (FLAC)
   const wasm = await globalThis.ScreenShareWasm?.load().catch(() => null) ?? null;
@@ -2289,14 +2217,20 @@ async function openDirectAudio(d, channels) {
     ctx.close().catch(() => {});
     return null;
   }
-  const max = ctx.destination.maxChannelCount;
-  const out = channels >= 8 && max >= 8 ? 8 : channels >= 6 && max >= 6 ? 6 : 2;
+  const out = Math.min(max, Math.max(Math.min(2, max), channels));
   ctx.destination.channelCount = out;
   ctx.destination.channelInterpretation = 'discrete';
-  const node = new AudioWorkletNode(ctx, 'direct-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [out], processorOptions: { channels } });
+  const node = new AudioWorkletNode(ctx, 'direct-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [out], processorOptions: { channels, rate, strict: true } });
   const gain = ctx.createGain();
+  gain.channelInterpretation = 'discrete';
   node.connect(gain).connect(ctx.destination);
-  d.audio = { ctx, node, gain, channels, out, wasm };
+  d.audio = { ctx, node, gain, channels, rate, out, wasm, missing: 0, skipped: 0 };
+  node.port.addEventListener('message', ({ data }) => {
+    if (d.audio?.ctx !== ctx || !('missing' in data)) return;
+    d.audio.missing = data.missing;
+    d.audio.skipped = data.skipped;
+  });
+  node.port.start();
   sendSpatial(d.audio);
   syncDirectVolume();
   ctx.resume().catch(() => {});
@@ -2321,38 +2255,57 @@ function syncDirectVolume() {
  *  one – planes to the player (it places them by their time: what it has already is the same). */
 function playLossless(a, pair, meta, data) {
   if (!a.wasm || data.length < 2) return;
-  const len = data[0] | (data[1] << 8);
-  if (len > data.length - 2) return;
-  const play = (frame, ts) => {
-    const out = a.wasm.flac.decode(frame);
-    if (!out) return;
-    const frames = out.pcm.length / out.channels;
-    const planes = Array.from({ length: out.channels }, (_, c) => {
-      const plane = new Float32Array(frames);
-      for (let i = 0; i < frames; i++) plane[i] = out.pcm[i * out.channels + c];
-      return plane;
+  const header=data[0]|data[1]<<8,len=header&0x3fff;
+  if(!len||len>data.length-2)return;
+  const play=(packet,raw,previous)=>{
+    let pcm,ch,frames;
+    const pc = Math.min(2, a.channels - pair * 2);
+    if(raw){
+      ch = pc;
+      if(ch<1||!packet.length||packet.length%(ch*4)||packet.length/(ch*4)>512)return;
+      frames=packet.length/(ch*4);pcm=new Float32Array(frames*ch);
+      const v=new DataView(packet.buffer,packet.byteOffset,packet.byteLength);
+      const words = new Uint32Array(pcm.buffer);
+      for (let i = 0; i < words.length; ++i) words[i] = v.getUint32(i * 4, true);
+    }else{const decoded=a.wasm.flac.decode(packet);if(!decoded || a.rate !== 48000 || decoded.channels !== pc)return;pcm=decoded.pcm;ch=decoded.channels;frames=pcm.length/ch;}
+    const words = new Uint32Array(pcm.buffer, pcm.byteOffset, pcm.length);
+    const planes = Array.from({ length: ch }, (_, c) => {
+      const out = new Uint32Array(frames);
+      for (let i = 0; i < frames; ++i) out[i] = words[i * ch + c];
+      return new Float32Array(out.buffer);
     });
-    a.node.port.postMessage({ pair, ts: ts(frames), frames, planes }, planes.map((p) => p.buffer));
+    a.node.port.postMessage({pair,ts:meta.ts-(previous?frames*1e6/a.rate:0),frames,planes},planes.map(p=>p.buffer));
   };
-  if (data.length > 2 + len) play(data.subarray(2 + len), (frames) => meta.ts - (frames * 1e6) / 48000);
-  play(data.subarray(2, 2 + len), () => meta.ts);
+  if(data.length>2+len)play(data.subarray(2+len),Boolean(header&0x4000),true);
+  play(data.subarray(2,2+len),Boolean(header&0x8000),false);
 }
 
 async function playDirectAudio(d, meta, data) {
   if (!canDirect.audio) return; // this browser has no way to play it
-  const channels = Math.max(1, Math.min(8, meta.sub >> 4));
-  if (!(meta.sub & LOSSLESS)) return; // (only lossless sound is sent: an older sharer's Opus is not played)
-  const pair = meta.sub & 7;
-  if (pair * 2 >= channels) return;
+  const channels = meta.sub >> 4, pair = meta.sub & 3;
+  if (!(meta.sub & LOSSLESS) || channels < 1 || channels > 8 || pair * 2 >= channels || data.length > 1100) return;
+  let rate = 48000;
+  if (meta.sub & 4) {
+    if (data.length < 6) return;
+    rate = new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(0, true);
+    if (!supportedAudioRate(rate)) return;
+    data = data.subarray(4);
+  }
   let a = d.audio;
-  if (!a || a.channels !== channels) {
-    if (d.audioOpening) return; // the first packets while the player starts
+  if (!a || a.channels !== channels || a.rate !== rate) {
+    const key = `${rate}/${channels}/${viewer.spatial}`;
+    if (d.audioOpening || (d.audioErrorKey === key && performance.now() < d.audioRetry)) return;
     d.audioOpening = true;
     try {
-      a = await openDirectAudio(d, channels);
-    } finally {
-      d.audioOpening = false;
-    }
+      a = await openDirectAudio(d, channels, rate);
+      d.audioError = '';
+    } catch (err) {
+      if (!d.audioError || d.audioErrorKey !== key) toast(err.message, 'warn', 6000);
+      d.audioError = err.message;
+      d.audioErrorKey = key;
+      d.audioRetry = performance.now() + 5000;
+      return;
+    } finally { d.audioOpening = false; }
     if (!a) return;
   }
   playLossless(a, pair, meta, data);
@@ -2360,9 +2313,10 @@ async function playDirectAudio(d, meta, data) {
 
 function onDirectMedia(meta, data) {
   const d = viewer.direct;
-  if (!d || host.code || !meta) return;
+  if (!d?.negotiated || host.code || !meta) return;
   if (meta.stream === 0) decodeDirectVideo(d, meta, data);
-  else playDirectAudio(d, meta, data);
+  else if (meta.stream === 1 && (meta.sub & 8) && (meta.sub >> 4) >= 1 && (meta.sub >> 4) <= 8 && (meta.sub & 3) < Math.ceil((meta.sub >> 4) / 2)) playDirectAudio(d, meta, data);
+  else rejectViewProfile();
 }
 
 function onDirectEvent(name, id, info) {
@@ -2407,13 +2361,15 @@ function directStatsTick() {
     ['Felbontás', res],
     ['FPS', d.drawn ? String(Math.round(fps)) : '–'],
     ['Bitráta', fmtKbps(r?.kbps ?? null)],
-    ['Kodek', 'H.264'],
+    ['Kodek', 'SLP1'],
     ['Küldő kódolója', senderEncoderText(viewer.hostStats), viewer.hostStats?.hw === false],
     ['Késés (mért)', lat != null ? `${Math.round(lat)} ms` : '–', lat > 100],
     ['RTT', fmtMs(d.rtt)],
     ['Kihagyott képek', String(r?.skips ?? 0), (r?.skips ?? 0) > 0],
+    ['Kirajzoláskor kihagyott képek', String(d.drawDrops || 0), Boolean(d.drawDrops)],
+    ['Dekódoláskor kihagyott képek', String(d.decodeDrops || 0), Boolean(d.decodeDrops)],
     ['Kapcsolat', PATH_LABEL[d.path] || '–'],
-    ['Hang', !canDirect.audio ? 'ez a böngésző nem tudja lejátszani' : a ? `FLAC, veszteségmentes · ${own} · ${a.channels > 2 ? `${a.channels} csatorna → ${a.out} hangszóró` : 'sztereó'}` : 'nincs', !canDirect.audio],
+    ['Hang', !canDirect.audio ? 'ez a böngésző nem tudja lejátszani' : a ? `FLAC / PCM · ${a.rate} Hz · ${a.channels} csatorna · hiányzó minta: ${a.missing} · átugrott keret: ${a.skipped}` : d.audioError || 'nincs', !canDirect.audio || Boolean(d.audioError)],
   ]);
 }
 

@@ -1,6 +1,7 @@
 #include "host.h"
 
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <mutex>
 #include <thread>
@@ -8,7 +9,7 @@
 #include "audio.h"
 #include "capture.h"
 #include "clock.h"
-#include "encoder.h"
+#include "pixel_lossless.h"
 
 namespace ss {
 
@@ -29,158 +30,63 @@ struct HostPipeline::Impl {
     fn(info);
   }
 
-  /** The encoder for this capture: NVENC on NVIDIA, the GPU's own, or software. */
-  std::unique_ptr<VideoEncoder> openEncoder(ScreenCapture& cap, std::string& why) {
-    int bps = int(bitrate.load());
-    if (cap.nvidia()) {
-      auto nv = createNvencEncoder();
-      why = nv->open(cap.device(), cap.context(), cap.frame(), cap.width(), cap.height(), opts.fps, bps);
-      if (why.empty()) return nv;
-    }
-    auto hw = createMfEncoder(cap.adapterLuid(), true);
-    why = hw->open(cap.device(), cap.context(), cap.frame(), cap.width(), cap.height(), opts.fps, bps);
-    if (why.empty()) return hw;
-    return nullptr;
-  }
-
   void run() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     ScreenCapture cap;
-    std::unique_ptr<VideoEncoder> enc;
-    int failures = 0, gpuTries = 0;
-    bool software = false, hadGpu = false;
-    double lastBitrate = 0;
+    int failures = 0;
     while (!quit) {
-      // (re)open: at the start, after a display mode change, a UAC prompt, a full-screen game …
-      int maxW = software ? std::min(opts.maxWidth, 1920) : opts.maxWidth;
-      int maxH = software ? std::min(opts.maxHeight, 1080) : opts.maxHeight;
-      int fps = software ? std::min(opts.fps, 30) : opts.fps;
-      std::string why = cap.open(opts.monitor, maxW, maxH);
+      std::string why = cap.open(opts.monitor, opts.maxWidth, opts.maxHeight);
       if (!why.empty()) {
         setInfo([&](Info& i) { i.error = why; });
         if (++failures > 50) break;
-        Sleep(200);
-        continue;
+        cap.close(); Sleep(200); continue;
       }
-      // The GPU's encoder – tried again at every (re)open: one that would not open for a moment (a display
-      // mode change, a UAC prompt, a game starting, another app's encoder session) works a moment later.
-      // Before, one such moment left the share on the processor until it ended: 1080p 30, pixelated.
-      enc = openEncoder(cap, why);
-      if (enc) {
-        gpuTries = 0;
-        hadGpu = true;
-        if (software) { // the GPU's encoder works again: its full size and frame rate
-          software = false;
-          enc.reset();
-          continue;
-        }
-      } else if (!software && hadGpu && ++gpuTries <= 5) {
-        Sleep(300); // (again in a moment)
-        continue;
-      } else if (!software) {
-        software = true; // (the capture again at the processor's size)
-        continue;
+      if (uint64_t(cap.width()) * cap.height() > (64u << 20) / 4) {
+        setInfo([](Info& i) { i.error = "lossless-frame-too-large"; }); break;
       }
-      if (!enc) {
-        // no GPU encoder: Windows' software encoder, at most 1080p 30
-        enc = createMfEncoder(cap.adapterLuid(), false);
-        why = enc->open(cap.device(), cap.context(), cap.frame(), cap.width(), cap.height(), fps, int(bitrate.load()));
-        if (!why.empty()) {
-          setInfo([&](Info& i) { i.error = "encoder: " + why; });
-          break;
-        }
+      D3D11_TEXTURE2D_DESC desc{}; cap.frame()->GetDesc(&desc);
+      desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0; desc.MiscFlags = 0;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ComPtr<ID3D11Texture2D> staging;
+      if (FAILED(cap.device()->CreateTexture2D(&desc, nullptr, &staging))) {
+        setInfo([](Info& i) { i.error = "lossless-staging-failed"; }); break;
       }
       failures = 0;
-      std::string name = enc->name();
-      engine.setEncoder(name, enc->hardware());
-      setInfo([&](Info& i) {
-        i.encoder = name;
-        i.hardware = enc->hardware();
-        i.width = cap.width();
-        i.height = cap.height();
-        i.error.clear();
-      });
-      wantKey = true;
-      lastBitrate = bitrate;
-      double interval = 1000.0 / fps, lastEncode = -1e9, captureMs = nowMs(), encSum = 0, statsAt = nowMs();
-      // The frame rate: a new image is encoded the moment it comes if its turn is near (within a
-      // quarter frame), and the turns are one interval apart on average – counted from when the
-      // last one was due, not from when its encoding ended, which held back an image that came in
-      // time (a 60 Hz screen at 60 FPS waited part of a frame, and every few frames one was lost).
-      const double slack = interval / 4;
-      const double openedAt = nowMs();
-      double nextAt = -1e9;
-      int encoded = 0;
-      bool pending = false, have = false;
-      uint64_t frameNo = 0;
-      bool lost = false;
-      while (!quit && !lost) {
-        if (std::fabs(bitrate - lastBitrate) > 1) {
-          lastBitrate = bitrate;
-          enc->setBitrate(int(lastBitrate));
-        }
-        // on the processor although the GPU's encoder worked in this share: it is tried again every 15 s
-        if (software && hadGpu && nowMs() - openedAt > 15000) break;
-        // waiting for the next image – while someone watches, only until the next frame's turn (a still
-        // screen gives no new image: the last one goes again then, below)
-        unsigned timeout = streaming && (pending || have) ? unsigned(std::max(0.0, std::ceil(nextAt - slack - nowMs()))) : 50;
+      engine.setEncoder("SLP1 RGB lossless", false);
+      engine.setEncoderStats(0, cap.width(), cap.height(), opts.fps);
+      setInfo([&](Info& i) { i.encoder = "SLP1 RGB lossless"; i.hardware = false; i.width = cap.width(); i.height = cap.height(); i.error.clear(); });
+      double interval = 1000.0 / std::max(1, opts.fps), nextAt = 0, last = -1e9, capture = 0, statsAt = nowMs(), total = 0;
+      int count = 0; bool have = false, pending = false;
+      while (!quit) {
         double t = 0;
-        int r = cap.acquire(timeout, t);
-        if (r < 0) {
-          lost = true;
-          break;
-        }
-        if (r > 0) {
-          captureMs = t;
-          have = true;
-          pending = true;
-        }
-        // the screen stands still: the last image again at its turn – a steady frame rate (the viewers'
-        // FPS does not fall to 0; a still picture costs a few hundred bytes a frame), a keyframe asked for
-        // goes at once. Still what the screen shows, so captured now (its old time would count the still
-        // seconds as delay).
-        if (have && !pending && streaming && (nowMs() >= nextAt - slack || (wantKey && nowMs() - lastEncode >= interval))) {
-          pending = true;
-          captureMs = nowMs();
-        }
-        if (!pending || !streaming || nowMs() < nextAt - slack) continue;
-        double started = nowMs();
-        nextAt = std::max(nextAt, started) + interval; // (late, or after a still screen: from now)
+        unsigned wait = streaming && have ? unsigned(std::clamp(nextAt - nowMs(), 1.0, 20.0)) : 50;
+        int result = cap.acquire(wait, t);
+        if (result < 0) break;
+        if (result > 0) { have = pending = true; capture = t; }
+        double start = nowMs();
+        if (!streaming || !have || start < nextAt || (!pending && !wantKey && start-last < 1000)) continue;
         cap.render();
-        bool key = wantKey.exchange(false);
-        bool ok = enc->encode(key, captureMs, [&](const uint8_t* d, size_t n, bool isKey, double capture) {
-          engine.sendVideo(d, n, isKey, capture, double(frameNo) * 1e6 / fps);
-        });
-        frameNo++;
-        lastEncode = nowMs();
-        pending = false;
-        if (!ok) {
-          lost = true; // a broken encoder: open everything again
-          break;
-        }
-        encSum += lastEncode - started;
-        encoded++;
-        if (lastEncode - statsAt >= 1000) {
-          double ms = encSum / std::max(1, encoded);
-          double rate = encoded * 1000.0 / (lastEncode - statsAt);
-          engine.setEncoderStats(ms, cap.width(), cap.height(), fps);
-          setInfo([&](Info& i) {
-            i.encodeMs = ms;
-            i.fps = rate;
-          });
-          encSum = 0;
-          encoded = 0;
-          statsAt = lastEncode;
+        cap.context()->CopyResource(staging.Get(), cap.frame());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (FAILED(cap.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) break;
+        auto bytes = pixel::encode(static_cast<const uint8_t*>(map.pData), cap.width(), cap.height(), map.RowPitch);
+        cap.context()->Unmap(staging.Get(), 0);
+        if (bytes.empty()) { setInfo([](Info& i) { i.error = "lossless-encode-failed"; }); break; }
+        nextAt = start + std::max(interval, bytes.size() * 8000.0 / std::max(1e6, bitrate.load()));
+        engine.sendLosslessVideo(std::move(bytes), pending ? capture : start, start * 1000);
+        pending = false; wantKey = false; last = start;
+        total += nowMs()-start; ++count;
+        if (start-statsAt >= 1000) {
+          double ms = total / count, rate = count * 1000.0 / (start-statsAt);
+          engine.setEncoderStats(ms, cap.width(), cap.height(), opts.fps);
+          setInfo([&](Info& i) { i.encodeMs=ms; i.fps=rate; });
+          total=0; count=0; statsAt=start;
         }
       }
-      enc.reset();
-      cap.close();
-      if (!quit) Sleep(50);
+      staging.Reset(); cap.close(); if (!quit) Sleep(50);
     }
-    enc.reset();
-    cap.close();
-    CoUninitialize();
+    cap.close(); CoUninitialize();
   }
 };
 
@@ -223,7 +129,9 @@ void HostPipeline::setBitrate(double bps) { impl_->bitrate = bps; }
 
 HostPipeline::Info HostPipeline::info() const {
   std::lock_guard<std::mutex> l(impl_->mu);
-  return impl_->info;
+  Info result = impl_->info;
+  if (impl_->audio) result.audioLayout = impl_->audio->layout();
+  return result;
 }
 
 }  // namespace ss

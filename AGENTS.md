@@ -1,0 +1,24 @@
+# Screeen — persistent Codex instructions
+
+## Mission
+Continue the existing V0.3 Screeen working tree, not a fresh application or upstream checkout. Deliver maximum source-faithful image and audio quality, strictly lossless media transport, and the lowest measured capture-to-display/audio-output latency. Prioritize Apple Silicon M4, then Windows and browsers. The website must use the shared C++ engine compiled to WebAssembly; the separate SSH-accessible Linux server should migrate to a native C++ backend after compatibility is demonstrated. Preserve the existing UI, room/chat/authentication and encrypted transport behavior.
+
+## Read before editing
+- `CODEX_HANDOFF.md`: authoritative detailed baseline, P0–P3 roadmap and SSH/C++ requirements.
+- `LOSSLESS_ENGINE.md`, `README.md`: implementation and operation notes; verify any stale claims against source.
+- `verification-v03/`: previous Linux test/benchmark evidence, not proof of macOS, browser or production success.
+- `CODEX_START.md`: first execution task and ordered deliverables.
+
+## Non-negotiable quality and safety rules
+- No lossy fallback, silent resolution/bit-depth reduction, chroma subsampling or sample alteration in strict mode. Negotiate capabilities and reject unsupported formats. Explicitly report dropped frames, missing samples and any source/display limitations. Do not equate transport fidelity with physical display or OS mixer fidelity.
+- C++ is the shared performance-critical codec/audio/protocol implementation. Browser JS remains only where needed for browser APIs, UI and a verified lossless reference/fallback. Build actual WASM, test interoperability, and keep a reproducible build.
+- Keep existing encryption behavior and validated test vectors; do not design replacement cryptography. Treat untrusted frames as hostile; enforce bounded memory, queues, dimensions and packet sizes. Relay ciphertext without transcoding.
+- Use real implementation, compile, test, profile and fix regressions. Never fabricate results or claim zero milliseconds, guaranteed recovery, HDR, 8K or zero-copy without evidence. Optimize using measured p50/p95/p99, throughput, frame drops and fidelity hashes.
+- Preserve user changes and existing features. No unrelated rewrites, upstream push, destructive operations, or live deployment without permission. No secrets in files, output, commits or logs.
+- SSH: use the user's authorized local SSH configuration/agent; verify host identity. Inventory read-only first once authorized. Do not run `deploy/install.sh` blindly (it can change other services/firewall). Stage releases separately, protect persistent data, prepare rollback, ask approval before live cutover or privileged changes. No `docker compose down -v`. Do not assume the default domain is authorized.
+
+## Working method
+1. Inspect actual source and working-tree status. Preserve a baseline checkpoint. Reproduce portable and target-platform tests; install locked dependencies when permitted.
+2. Follow the priorities in `CODEX_START.md` and the detailed handoff. Make small coherent changes and keep the application buildable. Continue independent tasks if platform SDKs or server access block a particular step.
+3. For each milestone, record modified paths, commands, actual pass/fail/skip counts, measured results, remaining risks and next tasks in `CODEX_HANDOFF.md`. Do not mark untested features complete. Keep user-facing feature claims aligned with evidence.
+4. Stop only at an actual permission boundary, an unavailable required dependency/platform, or a completed milestone. Report blockers and proceed with other unblocked work when possible.

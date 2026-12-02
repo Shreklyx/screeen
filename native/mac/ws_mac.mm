@@ -21,7 +21,7 @@ class MacWebSocket : public WebSocket, public std::enable_shared_from_this<MacWe
       cfg.timeoutIntervalForResource = 0x7fffffff;
       session_ = [NSURLSession sessionWithConfiguration:cfg];
       task_ = [session_ webSocketTaskWithURL:u];
-      task_.maximumMessageSize = 64 << 20;
+      task_.maximumMessageSize = (64 << 20) + 128;
     }
   }
 

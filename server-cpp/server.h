@@ -1,0 +1,148 @@
+#pragma once
+#include <boost/json.hpp>
+#include <chrono>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include "bytes.h"
+
+namespace sc {
+namespace json = boost::json;
+using Object = json::object;
+using Array = json::array;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using Time = Clock::time_point;
+using Packet = std::shared_ptr<std::string>;
+
+struct Config {
+  std::string host, hostPassword, roomSecret, turnHost, turnSecret;
+  int port, directPort, turnPort;
+  bool trustProxy;
+  std::filesystem::path dataDir, publicDir;
+  static Config load();
+};
+const json::value& field(const Object& obj, std::string_view key);
+const Object& object(const Object& obj, std::string_view key);
+std::string str(const Object& obj, std::string_view key);
+bool yes(const Object& obj, std::string_view key);
+std::optional<Object> parse(std::string_view data);
+std::string clean(std::string_view text, unsigned limit);
+bool validCode(std::string_view code);
+std::string lower(std::string text);
+std::string randomBytes(size_t len);
+std::string mac(std::string_view key, std::string_view data, bool sha1 = false);
+std::string b64(std::string_view s, bool url = false);
+std::string hash(std::string_view data, bool sha1 = false);
+bool equal(std::string_view a, std::string_view b);
+std::string signKey(const Config&);
+bool validAccess(const Object&);
+bool checkPassword(const Object&, const std::string&);
+std::string limitedPassword(std::string_view password);
+Object hashPassword(const std::string&);
+Array iceServers(const Config&);
+void atomicWrite(const std::filesystem::path&, std::string_view bytes);
+std::string readFile(const std::filesystem::path&, size_t limit);
+
+struct Budget {
+  size_t used = 0;
+  static constexpr size_t limit = 256 << 20;
+  Packet make();
+  bool append(Packet&, const char*, size_t);
+};
+
+struct Wire {
+  std::string ip;
+  virtual bool send(Packet, bool binary) = 0;
+  virtual void end() = 0;
+  virtual ~Wire() = default;
+  void message(const Object& obj) {
+    send(std::make_shared<std::string>(json::serialize(obj)), false);
+  }
+};
+
+struct Address {
+  uint32_t ip = 0;
+  uint16_t port = 0;
+  bool operator==(const Address&) const = default;
+};
+struct Session {
+  std::string room, viewer, secret;
+  Time created = Clock::now();
+  Wire* tcp[2]{};
+  Address udp[2]{};
+  Time seen[2]{};
+};
+struct Relay {
+  std::map<uint32_t, Session> sessions;
+  uint64_t forwarded = 0, dropped = 0;
+  Object create(const std::string& room, const std::string& viewer, int port);
+  void remove(const std::string& room, const std::string& viewer = {});
+  void sweep(Time now);
+  bool login(Wire&, const Object&);
+  void packet(Wire&, Packet);
+  void detach(Wire&);
+  // Returns an ack or the original ciphertext together with the verified destination.
+  bool datagram(std::string_view& payload, Address from, Address& to, std::string& ack);
+private:
+  std::map<Wire*, std::pair<uint32_t, int>> sockets;
+  void erase(uint32_t);
+};
+
+struct Bucket {
+  double tokens;
+  Time refill = Clock::now();
+  bool take(int burst, int perSecond);
+};
+struct Client {
+  Wire& wire;
+  std::string id, room, name;
+  bool host = false;
+  json::value caps = nullptr;
+  Bucket control{100}, chat{5};
+  uint32_t mediaId = 0;
+  std::string mediaTag, mediaProfile;
+  bool offered=false;
+};
+struct Room {
+  std::string code;
+  Client* host = nullptr;
+  bool live = false, permanent = false;
+  json::value access = nullptr;
+  std::map<std::string, Client*> viewers;
+  Array chat;
+  uint64_t chatSeq = 0, viewerSeq = 0;
+  Time expires = Time::max();
+};
+struct Window {
+  unsigned max;
+  Clock::duration span;
+  std::map<std::string, std::deque<Time>> hits;
+  bool limited(const std::string& key, bool record);
+  void sweep(Time now);
+};
+class Rooms {
+  const Config& cfg;
+  Relay& relay;
+  std::string signing;
+  std::map<std::string, Room> rooms;
+  std::map<Wire*, Client> clients;
+  Window auth{10, 15min, {}}, joins{30, 1min, {}};
+  uint64_t seq = 0;
+  void host(Client&, const Object&);
+  void join(Client&, const Object&);
+  void signal(Client&, Room&, const Object&);
+  void leave(Client&);
+  void close(Room&, const char* reason);
+  void save();
+public:
+  Rooms(const Config&, Relay&);
+  void connect(Wire&);
+  void disconnect(Wire&);
+  void message(Wire&, const Object&, size_t bytes);
+  void sweep(Time);
+};
+}

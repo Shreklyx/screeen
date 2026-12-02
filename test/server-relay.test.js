@@ -1,0 +1,95 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import crypto from 'node:crypto';
+import dgram from 'node:dgram';
+import WebSocket from 'ws';
+import ref from './direct-reference.cjs';
+import { signalingBackend } from './signaling-backend.js';
+
+const wire = ref._test;
+const profile = 'slp1-flac-f32-v1';
+async function next(ws, type) {
+  const signal = AbortSignal.timeout(3000);
+  for (;;) {
+    const [bytes] = await once(ws, 'message', { signal });
+    const m = JSON.parse(bytes);
+    if (m.t === type) return m;
+  }
+}
+async function request(ws, message, type) {
+  const reply = next(ws, type);
+  ws.send(JSON.stringify(message));
+  return reply;
+}
+test('signaled UDP and WebSocket relays forward authenticated protocol packets exactly', {timeout: 20000}, async t => {
+  const clients = [], sockets = [];
+  const reserve = dgram.createSocket('udp4');
+  reserve.bind(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const port = reserve.address().port;
+  await new Promise(resolve => reserve.close(resolve));
+  const app = await signalingBackend({directPort: port, host: '127.0.0.1', hostPassword: 'local'});
+  async function connect(route) {
+    const ws = new WebSocket('ws://' + app.address + route);
+    clients.push(ws);
+    await once(ws, 'open', {signal: AbortSignal.timeout(3000)});
+    return ws;
+  }
+  try {
+    const h = await connect('/ws'), v = await connect('/ws');
+    const {code} = await request(h, {t: 'host', password: 'local'}, 'hosted');
+    const {id} = await request(v, {t: 'join', code, caps: {direct:true, profile}}, 'joined');
+    const {session, secret} = await request(h, {t:'direct', to:id, profile, session:'fixture-1'}, 'direct');
+    const key = Buffer.from(secret, 'base64');
+    const mediaKey = crypto.randomBytes(16);
+    const raw = crypto.randomBytes(1200);
+    const packet = wire.seal(mediaKey, 1, wire.T.MEDIA, session, 1n, raw);
+    for (const role of ['host', 'viewer']) {
+      const sock = dgram.createSocket('udp4');
+      sockets.push(sock);
+      sock.bind(0, '127.0.0.1');
+      await once(sock, 'listening');
+      const ack = once(sock, 'message', {signal:AbortSignal.timeout(1000)});
+      sock.send(wire.registration(role, session, key), port, '127.0.0.1');
+      assert.deepEqual(wire.parseRegistrationAck((await ack)[0], () => key),
+        {session, address: '127.0.0.1', port: sock.address().port});
+    }
+    const udp = once(sockets[1], 'message', {signal:AbortSignal.timeout(1000)});
+    sockets[0].send(packet,port,'127.0.0.1');
+    assert.deepEqual((await udp)[0],packet);
+    const ends = [];
+    for (const role of [1,2]) {
+      const ws = await connect('/direct');
+      const nonce = crypto.randomBytes(12).toString('base64');
+      const mac = crypto.createHmac('sha256',key).update('tcp:'+session+':'+role+':'+nonce).digest().subarray(0,16).toString('base64');
+      const ready = once(ws,'message',{signal:AbortSignal.timeout(2000)});
+      ws.send(JSON.stringify({role, session, nonce, mac}));
+      assert.equal((await ready)[0].toString(),'ok');
+      ends.push(ws);
+    }
+    const payload = crypto.randomBytes(65536);
+    const latencies = [];
+    const start = performance.now();
+    for (let i=0;i<100;i++) {
+      const encrypted = wire.seal(mediaKey,1,wire.T.MEDIA,session,BigInt(i+2),payload);
+      const reply = once(ends[1],'message',{signal:AbortSignal.timeout(2000)});
+      const sent = performance.now();
+      ends[0].send(encrypted);
+      const [arrived, binary] = await reply;
+      latencies.push(performance.now()-sent);
+      assert.equal(binary,true);
+      assert.deepEqual(arrived,encrypted);
+      assert.deepEqual(wire.unseal(mediaKey,1,arrived),payload);
+    }
+    const duration = performance.now()-start;
+    latencies.sort((a,b)=>a-b);
+    t.diagnostic('localhost 100 × 64 KiB WS send→receive ms, p50 '+latencies[49].toFixed(3)+
+      ' p95 '+latencies[94].toFixed(3)+' p99 '+latencies[98].toFixed(3)+
+      ', sequential verified payload MiB/s '+(6.25e3/duration).toFixed(1));
+  } finally {
+    for (const sock of sockets) sock.close();
+    for (const ws of clients) ws.terminate();
+    await app.close();
+  }
+});

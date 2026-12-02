@@ -1,0 +1,11 @@
+**
+!server-cpp/
+!server-cpp/*.cpp
+!server-cpp/*.h
+!server-cpp/CMakeLists.txt
+!native/
+!native/core/
+!native/core/*.cpp
+!native/core/*.h
+!public/
+!public/*

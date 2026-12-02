@@ -5,15 +5,15 @@ import WebSocket from 'ws';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp, turnCredentials } from '../server/server.js';
+import { signalingBackend } from './signaling-backend.js';
+import { turnCredentials } from '../server/server.js';
 
 let app;
 let base;
 
 before(async () => {
-  app = createApp({ port: 0, hostPassword: 'titok123', turnSecret: 's3cret', turnHost: 'example.test', turnPort: 3478, trustProxy: false });
-  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
-  base = `127.0.0.1:${app.server.address().port}`;
+  app = await signalingBackend({ port: 0, hostPassword: 'titok123', turnSecret: 's3cret', turnHost: 'example.test', turnPort: 3478, trustProxy: false });
+  base = app.address;
 });
 
 after(() => app.close());
@@ -64,6 +64,9 @@ async function client(headers = {}, at = base) {
     close: () => ws.close(),
   };
 }
+
+const profile = 'slp1-flac-f32-v1';
+const negotiated = { profile, codec: 'SLP1', session: 'picture1' };
 
 const is = (t) => (m) => m.t === t;
 
@@ -167,18 +170,23 @@ test('full host/viewer flow with relay, state and close', async () => {
   assert.ok(turn.urls.some((u) => u.startsWith('turn:example.test:3478')));
 
   const v = await client();
-  v.send({ t: 'join', code: hosted.code.toUpperCase(), caps: { H264: { supported: true, hw: true }, junk: 1, surround: true, direct: true } });
+  v.send({ t: 'join', code: hosted.code.toUpperCase(), caps: { H264: { supported: true, hw: true }, junk: 1, surround: true, direct: true, profile } });
   const joined = await v.next(is('joined'));
   assert.equal(joined.hostPresent, true);
   const announced = await h.next(is('viewer'));
   assert.equal(announced.id, joined.id);
-  assert.deepEqual(announced.caps, { surround: true, direct: true });
+  assert.deepEqual(announced.caps, { surround: true, direct: true, profile });
   assert.equal((await v.next(is('count'))).n, 1);
 
-  h.send({ t: 'signal', to: joined.id, data: { type: 'direct-offer', pub: 'x' } });
-  assert.deepEqual(await v.next(is('signal')), { t: 'signal', from: 'host', data: { type: 'direct-offer', pub: 'x' } });
-  v.send({ t: 'signal', to: 'host', data: { type: 'direct-answer', pub: 'y' } });
-  assert.deepEqual(await h.next(is('signal')), { t: 'signal', from: joined.id, data: { type: 'direct-answer', pub: 'y' } });
+  h.send({ t: 'direct', to: joined.id, profile, session: negotiated.session });
+  const granted = await h.next(is('direct'));
+  await v.next(is('direct'));
+  const offer = { type: 'direct-offer', ...negotiated, pub: 'x', udp: granted.session };
+  const answer = { type: 'direct-answer', ...negotiated, pub: 'y' };
+  h.send({ t: 'signal', to: joined.id, data: offer });
+  assert.deepEqual(await v.next(is('signal')), { t: 'signal', from: 'host', data: offer });
+  v.send({ t: 'signal', to: 'host', data: answer });
+  assert.deepEqual(await h.next(is('signal')), { t: 'signal', from: joined.id, data: answer });
 
   h.send({ t: 'state', live: true });
   assert.deepEqual(await v.next(is('state')), { t: 'state', live: true });
@@ -267,11 +275,10 @@ test('direct mode: the host gets a UDP session for an app viewer; it ends when t
   await new Promise((r) => probe.bind(0, '127.0.0.1', r));
   const directPort = probe.address().port;
   probe.close();
-  const app2 = createApp({ port: 0, host: '127.0.0.1', hostPassword: 'titok123', turnSecret: '', directPort });
-  await new Promise((r) => app2.server.listen(0, '127.0.0.1', r));
-  assert.equal(await app2.relayReady, directPort);
+  const app2 = await signalingBackend({ port: 0, host: '127.0.0.1', hostPassword: 'titok123', turnSecret: '', directPort });
+  assert.equal(app2.relayPort, directPort);
   const saved = base;
-  base = `127.0.0.1:${app2.server.address().port}`;
+  base = app2.address;
   try {
     const h = await client();
     h.send({ t: 'host', password: 'titok123' });
@@ -281,16 +288,19 @@ test('direct mode: the host gets a UDP session for an app viewer; it ends when t
     const b = await browser.next(is('joined'));
     assert.deepEqual((await h.next(is('viewer'))).caps, {});
     h.send({ t: 'direct', to: b.id });
+    assert.equal((await browser.next(is('signal'))).data.why, 'profile');
+    assert.equal((await h.next(is('signal'))).data.why, 'profile');
+    assert.equal(await app2.sessions(), 0);
     await browser.nothing(is('direct'));
     await h.nothing(is('direct'));
 
     const v = await client();
-    v.send({ t: 'join', code, caps: { direct: true } });
+    v.send({ t: 'join', code, caps: { direct: true, profile } });
     const { id } = await v.next(is('joined'));
-    assert.deepEqual((await h.next(is('viewer'))).caps, { direct: true });
+    assert.deepEqual((await h.next(is('viewer'))).caps, { direct: true, profile });
     v.send({ t: 'direct', to: id }); // only the host may ask
     await v.nothing(is('direct'));
-    h.send({ t: 'direct', to: id });
+    h.send({ t: 'direct', to: id, profile, session: negotiated.session });
     const forHost = await h.next(is('direct'));
     const forViewer = await v.next(is('direct'));
     assert.equal(forHost.viewer, id);
@@ -298,23 +308,34 @@ test('direct mode: the host gets a UDP session for an app viewer; it ends when t
     assert.equal(forHost.secret, forViewer.secret);
     assert.equal(forViewer.port, directPort);
     assert.equal(Buffer.from(forViewer.secret, 'base64').length, 16);
-    assert.equal(app2.relay.sessions.size, 1);
+    assert.equal(await app2.sessions(), 1);
     // asking again replaces the session
-    h.send({ t: 'direct', to: id });
-    await h.next(is('direct'));
+    h.send({ t: 'direct', to: id, profile, session: negotiated.session });
+    const fresh = await h.next(is('direct'));
     await v.next(is('direct'));
-    assert.equal(app2.relay.sessions.size, 1);
-    // direct signals pass between the two
-    h.send({ t: 'signal', to: id, data: { type: 'direct-offer', pub: 'x' } });
+    assert.equal(await app2.sessions(), 1);
+    const offer = { type: 'direct-offer', pub: 'x', udp: fresh.session, ...negotiated };
+    const answer = { type: 'direct-answer', pub: 'y', ...negotiated };
+    h.send({ t: 'signal', to: id, data: { ...offer, codec: 'H264' } });
+    assert.equal((await v.next(is('signal'))).data.type, 'unsupported');
+    assert.equal((await h.next(is('signal'))).data.why, 'profile');
+    h.send({ t: 'signal', to: id, data: offer });
     assert.equal((await v.next(is('signal'))).data.type, 'direct-offer');
-    v.send({ t: 'signal', to: 'host', data: { type: 'direct-answer', pub: 'y' } });
+    v.send({ t: 'signal', to: 'host', data: { ...answer, session: 'stale' } });
+    await h.nothing(is('signal'));
+    v.send({ t: 'signal', to: 'host', data: { ...answer, profile: null } });
+    assert.equal((await h.next(is('signal'))).data.type, 'direct-fail');
+    assert.equal((await v.next(is('signal'))).data.type, 'unsupported');
+    h.send({ t: 'signal', to: id, data: offer });
+    await v.next(is('signal'));
+    v.send({ t: 'signal', to: 'host', data: answer });
     assert.equal((await h.next(is('signal'))).data.type, 'direct-answer');
     v.send({ t: 'signal', to: 'host', data: { type: 'direct-fail' } });
     assert.equal((await h.next(is('signal'))).data.type, 'direct-fail');
 
     v.close();
     await h.next(is('viewer-left'));
-    assert.equal(app2.relay.sessions.size, 0);
+    assert.equal(await app2.sessions(), 0);
     h.send({ t: 'close' });
     h.close();
     browser.close();
@@ -329,11 +350,10 @@ test('direct mode: the host gets a UDP session for an app viewer; it ends when t
 // each on a server of its own: the tests above used up this address's password and join limits
 let chatApp = null;
 async function chatServer() {
-  chatApp = createApp({ port: 0, hostPassword: 'titok123', turnSecret: '', turnHost: '', trustProxy: false });
-  await new Promise((r) => chatApp.server.listen(0, '127.0.0.1', r));
-  base = `127.0.0.1:${chatApp.server.address().port}`;
+  chatApp = await signalingBackend({ port: 0, hostPassword: 'titok123', turnSecret: '', turnHost: '', trustProxy: false });
+  base = chatApp.address;
 }
-const mainBase = () => `127.0.0.1:${app.server.address().port}`;
+const mainBase = () => app.address;
 async function chatTest(name, fn) {
   test(name, async () => {
     await chatServer();
@@ -467,9 +487,8 @@ chatTest('chat: those who come later get the last 50 messages; the sharer too, c
 /* ---- rooms that last: across a restart, permanent ones with an entry password */
 
 async function startServer(dataDir) {
-  const a = createApp({ port: 0, hostPassword: 'titok123', turnSecret: 's3cret', turnHost: 'example.test', turnPort: 3478, trustProxy: false, dataDir });
-  await new Promise((r) => a.server.listen(0, '127.0.0.1', r));
-  return { app: a, at: `127.0.0.1:${a.server.address().port}` };
+  const a = await signalingBackend({ port: 0, hostPassword: 'titok123', turnSecret: 's3cret', turnHost: 'example.test', turnPort: 3478, trustProxy: false, dataDir });
+  return { app: a, at: a.address };
 }
 
 test('a room keeps its code when the server starts again: the sharer takes it back with its token', async () => {

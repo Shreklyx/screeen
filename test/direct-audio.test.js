@@ -196,3 +196,30 @@ test('spatial sound from the module\'s bytes (a browser that cannot send a compi
   q.port.onmessage({ data: { wasm: new ArrayBuffer(8), spatial: true } });
   assert.equal(q.port.sent.at(-1)?.spatialReady, false);
 });
+
+test('strict playout preserves sample words, source clock and channels at four rates', () => {
+  for (const rate of [44100, 48000, 96000, 192000]) {
+    const p = new Processor({ processorOptions: { channels: 3, rate, strict: true } });
+    const bits = [0x80000000, 1, 0x7fc04321, 0xbf800000, 0x3f123456];
+    const expected = Uint32Array.from({ length: 240 }, (_, i) => bits[i % bits.length]);
+    const samples = new Float32Array(expected.buffer);
+    for (let pair = 0; pair < 2; ++pair) p.write({ pair, frames: 240, ts: 0, planes: pair ? [samples] : [samples, samples] });
+    const received = [];
+    while (p.read < p.end) {
+      const at = p.read;
+      const out = quantum(3);
+      p.process([], out);
+      for (let i = 0; i < Math.min(128, 240 - at); ++i) {
+        if (at + i < 0) continue;
+        for (const plane of out[0]) assert.equal(new Uint32Array(plane.buffer)[i], expected[at + i]);
+        received.push(at + i);
+      }
+    }
+    assert.equal(received.length, 240);
+    assert.equal(p.missing, 0);
+    // One absent frame from pair 0. Pair 1 explicitly carries zero, which remains a valid sample.
+    p.write({ pair: 1, ts: 240 * 1e6 / rate, frames: 1, planes: [new Float32Array(1)] });
+    p.process([], quantum(3));
+    assert.equal(p.missing, 2);
+  }
+});

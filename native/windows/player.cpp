@@ -1,4 +1,5 @@
 #include "player.h"
+#include "pixel_lossless.h"
 
 #include <codecapi.h>
 #include <d3d11.h>
@@ -115,6 +116,11 @@ struct VideoPlayer::Impl {
   ComPtr<ID3D11Buffer> quad;
   ComPtr<ID3D11SamplerState> sampler;
   ComPtr<ID3D11RasterizerState> raster;
+  QuadPainter rgbPainter;
+  ComPtr<ID3D11Texture2D> rgbTex;
+  ComPtr<ID3D11ShaderResourceView> rgbSrv;
+  UINT rgbW=0,rgbH=0;
+  bool rgbActive=false;
   ComPtr<ID3D11Texture2D> lumTex, chromaTex; // what is shown (copied out of the decoder)
   ComPtr<ID3D11ShaderResourceView> lumSrv, chromaSrv;
   UINT texW = 0, texH = 0;
@@ -202,7 +208,7 @@ struct VideoPlayer::Impl {
     rd.DepthClipEnable = TRUE;
     dev->CreateRasterizerState(&rd, &raster);
     makeTarget();
-    return true;
+    return rgbPainter.init(dev.Get());
   }
 
   void makeTarget() {
@@ -294,6 +300,20 @@ struct VideoPlayer::Impl {
   /* ---- decoding */
 
   void decode(Frame& f) {
+    if (f.data.size() >= 4 && std::memcmp(f.data.data(), "SLP1", 4)==0) {
+      pixel::Frame image;
+      if (!pixel::decode(f.data.data(), f.data.size(), image)) return;
+      if (!rgbSrv || rgbW!=image.width || rgbH!=image.height) {
+        rgbSrv.Reset(); rgbTex=makeTexture(dev.Get(),image.width,image.height,DXGI_FORMAT_B8G8R8A8_UNORM,D3D11_BIND_SHADER_RESOURCE);
+        if (!rgbTex || FAILED(dev->CreateShaderResourceView(rgbTex.Get(),nullptr,&rgbSrv))) return;
+        rgbW=image.width; rgbH=image.height;
+      }
+      ctx->UpdateSubresource(rgbTex.Get(),0,nullptr,image.pixels.data(),image.width*4,0);
+      showW=rgbW; showH=rgbH; rgbActive=true;
+      draw(); measure(f.capture); return;
+    }
+    rgbActive=false;
+    if (!decoder && !initDecoder()) return;
     if (needKey && !f.key) {
       if (owner->needKeyframe) owner->needKeyframe();
       return;
@@ -460,6 +480,16 @@ struct VideoPlayer::Impl {
     // compositor shows it at the next refresh – one still waiting for that refresh is replaced
     const float black[4] = {0, 0, 0, 1};
     ctx->ClearRenderTargetView(rtv.Get(), black);
+    if (rgbActive && rgbSrv && rgbW && rgbH) {
+      double k=std::min(double(winW)/rgbW,double(winH)/rgbH);
+      UINT dw=std::max<UINT>(1,UINT(std::lround(rgbW*k))),dh=std::max<UINT>(1,UINT(std::lround(rgbH*k)));
+      UINT x=(winW-std::min(winW,dw))/2,y=(winH-std::min(winH,dh))/2;
+      float rect[4]={float(x)/winW,float(y)/winH,float(x+dw)/winW,float(y+dh)/winH};
+      ID3D11RenderTargetView* target=rtv.Get();ctx->OMSetRenderTargets(1,&target,nullptr);
+      D3D11_VIEWPORT vp={0,0,float(winW),float(winH),0,1};ctx->RSSetViewports(1,&vp);
+      rgbPainter.draw(ctx.Get(),rgbSrv.Get(),rect,false);
+      swap->Present(0,tearing?DXGI_PRESENT_ALLOW_TEARING:0); pictured=true;return;
+    }
     if (lumSrv && chromaSrv && showW && showH && texW && texH) {
       // letterbox: the whole picture, its aspect kept, on whole pixels (at 1:1 each pixel its own)
       double s = std::min(double(winW) / showW, double(winH) / showH);
@@ -510,7 +540,7 @@ struct VideoPlayer::Impl {
       stats.width = int(showW);
       stats.height = int(showH);
       stats.fps = statsAt ? shown * 1000.0 / (now - statsAt) : 0;
-      stats.hardware = hardware;
+      stats.hardware = !rgbActive && hardware;
       if (!lat.empty()) {
         std::nth_element(lat.begin(), lat.begin() + long(lat.size() / 2), lat.end());
         stats.latencyMs = lat[lat.size() / 2];
@@ -526,7 +556,7 @@ struct VideoPlayer::Impl {
   void run() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    bool ok = initDevice() && initDecoder();
+    bool ok = initDevice();
     while (ok) {
       Frame f;
       {
@@ -584,20 +614,13 @@ VideoPlayer::~VideoPlayer() {
 }
 
 void VideoPlayer::push(const uint8_t* data, size_t n, bool key, double captureMs) {
-  bool ask = false;
+  if (!data || n < 13 || n > (64u << 20) + 13 || std::memcmp(data, "SLP1", 4) != 0) return;
   {
     std::lock_guard<std::mutex> l(impl_->mu);
-    // the decoder fell behind (a slow computer): what waits is dropped at the next keyframe – asked
-    // for at once (the sharer sends one only when asked), so the lag does not stay
-    if (impl_->queue.size() > 12) {
-      if (key) impl_->queue.clear();
-      else if (!impl_->askedKey) ask = impl_->askedKey = true;
-    }
-    if (key) impl_->askedKey = false;
+    impl_->queue.clear();
     impl_->queue.push_back(Frame{std::vector<uint8_t>(data, data + n), key, captureMs});
   }
   impl_->cv.notify_all();
-  if (ask && needKeyframe) needKeyframe();
 }
 
 void VideoPlayer::resized() {

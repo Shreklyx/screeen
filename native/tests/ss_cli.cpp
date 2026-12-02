@@ -1,11 +1,11 @@
-// ss-cli – the session engine without a window: shares a recorded H.264 stream, or watches a room
+// ss-cli – the session engine without a window: shares a deterministic SLP1 pixel fixture, or watches a room
 // and reports what arrived. For tests against the server, the Electron app and the browsers.
 //
-//   ss-cli host --server http://127.0.0.1:8090 --password titok123 --h264 file.h264 [--fps 60] [--seconds 30]
-//   ss-cli view --server http://127.0.0.1:8090 --code abc123 [--seconds 10] [--out received.h264]
+//   ss-cli host --server http://127.0.0.1:8090 --password titok123 --pattern [--fps 60] [--seconds 30]
+//   ss-cli view --server http://127.0.0.1:8090 --code abc123 [--seconds 10] [--out first.slp1]
 //   the room's chat, both: [--name NAME] [--chat TEXT (once in the room)] [--chat-reply TEXT ({name}: who wrote)]
 //   host: [--resume CODE:TOKEN (take that room back)] [--keep (leave the room open at the end, as an app quitting)]
-//         [--kbps N (frames padded to that bitrate)] [--relay] [--tcp] [--permanent] [--access PASSWORD (to enter)]
+//         [--kbps N (sets the raw fixture size for transport benchmarks)] [--relay] [--tcp] [--permanent] [--access PASSWORD (to enter)]
 //         [--tone (a 440/660 Hz stereo tone as the sound: lossless, FLAC)]
 //   both: [--chacha] (ChaCha20-Poly1305 first, as a browser – else AES-128-GCM between two apps)
 //   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
@@ -32,6 +32,8 @@
 #include "clock.h"
 #include "engine.h"
 #include "flac_sender.h"
+#include "pixel_lossless.h"
+#include "crypto.h"
 
 static const double kPi = 3.14159265358979323846;
 #include "ws_bench.h"
@@ -48,15 +50,53 @@ static bool flag(int argc, char** argv, const char* name) {
   return false;
 }
 
-/** Access units of an Annex B stream, split at the access unit delimiters (00 00 00 01 09). */
-static std::vector<Bytes> splitAccessUnits(const Bytes& data) {
-  std::vector<size_t> starts;
-  for (size_t i = 0; i + 4 < data.size(); i++) {
-    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 && (data[i + 4] & 0x1F) == 9) starts.push_back(i);
+// A reproducible full-range BGRA raster. Keep generation independent of the codec.
+static Bytes pattern(unsigned w, unsigned h) {
+  Bytes raster(size_t(w) * h * 4);
+  uint32_t state = 0x112233;
+  for (auto& sample : raster) {
+    state = state * 1664525u + 1013904223u;
+    sample = uint8_t(state >> 24);
   }
-  std::vector<Bytes> out;
-  for (size_t k = 0; k < starts.size(); k++) out.emplace_back(data.begin() + long(starts[k]), data.begin() + long(k + 1 < starts.size() ? starts[k + 1] : data.size()));
-  return out;
+  for (size_t i = 3; i < raster.size(); i += 4) raster[i] = 255;
+  return raster;
+}
+
+// A BT.2020 PQ ramp with exact packed 10-bit components and full alpha.
+static tiles::Format pq8k() {
+  tiles::Format f;
+  f.width = 7680; f.height = 4320; f.layout = tiles::Layout::RGB10A2;
+  f.primaries = tiles::Primaries::BT2020; f.transfer = tiles::Transfer::PQ;
+  f.alpha = tiles::Alpha::Opaque;
+  return f;
+}
+
+static uint32_t ramp(unsigned x, unsigned y) {
+  return 0xc0000000u | (x & 1023u) | ((y & 1023u) << 10) | (((x ^ y) & 1023u) << 20);
+}
+
+static bool checkRamp(Bytes& surface, bool initialize) {
+  const auto f = pq8k();
+  for (unsigned y = 0; y < f.height; ++y) {
+    for (unsigned x = 0; x < f.width; ++x) {
+      auto* p = surface.data() + (size_t(y) * f.width + x) * 4;
+      const uint32_t v = ramp(x, y);
+      for (unsigned b = 0; b < 4; ++b) {
+        const auto component = uint8_t(v >> (8 * b));
+        if (initialize) p[b] = component;
+        else if (p[b] != component) return false;
+      }
+    }
+  }
+  return true;
+}
+
+static float toneSample(long long sample, int channel) {
+  const double frequency = channel ? 660 : 440;
+  const double gain = channel ? 0.3 : 0.5;
+  const double phase = (sample % 48000) * 2 * kPi * frequency / 48000;
+  const auto v = float(std::round(gain * std::sin(phase) * 8388608) / 8388608);
+  return v == 0 ? 0.0f : v;
 }
 
 static std::mutex printMu;
@@ -92,28 +132,31 @@ struct Chat {
 };
 
 static int host(int argc, char** argv) {
-  std::ifstream f(arg(argc, argv, "--h264"), std::ios::binary);
-  Bytes data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  std::vector<Bytes> frames = splitAccessUnits(data);
-  if (frames.empty()) {
-    line("no frames in --h264");
+  if (!flag(argc, argv, "--pattern")) {
+    line("host requires --pattern (SLP1)");
     return 2;
   }
-  int fps = std::stoi(arg(argc, argv, "--fps", "60"));
-  double seconds = std::stod(arg(argc, argv, "--seconds", "30"));
-  // --kbps: every frame padded (zeros after its data, as trailing_zero bytes) to carry that many
-  // kilobits a second on average – as a real screen at that bitrate (the viewer does not decode); and as
-  // an encoder, it follows the bitrate the engine asks for (down to what the file carries itself)
-  double kbpsMax = std::stod(arg(argc, argv, "--kbps", "0"));
-  std::atomic<double> asked{kbpsMax};
-  double natural = 0;
-  for (const Bytes& f : frames) natural += double(f.size());
-  natural /= double(frames.size());
-  std::atomic<bool> streaming{false}, key{true};
+  const int fps = std::stoi(arg(argc, argv, "--fps", "60"));
+  const double seconds = std::stod(arg(argc, argv, "--seconds", "30"));
+  const double kbpsMax = std::stod(arg(argc, argv, "--kbps", "0"));
+  if (fps < 1 || fps > 240 || !std::isfinite(kbpsMax) || kbpsMax < 0 || kbpsMax > 100000) return 2;
+  const bool tiled = flag(argc, argv, "--8k-pq");
+  const unsigned width = tiled ? pq8k().width : 64;
+  const unsigned height = tiled ? pq8k().height : kbpsMax ? std::max(1u, unsigned(kbpsMax * 1000 / (8 * fps * width * 4))) : 16;
+  Bytes raster, frame;
+  if (tiled) {
+    raster.resize(size_t(width) * height * 4);
+    checkRamp(raster, true);
+  } else {
+    raster = pattern(width, height);
+    frame = pixel::encode(raster.data(), width, height, size_t(width) * 4);
+  }
+  std::atomic<bool> streaming{false};
   std::atomic<int> keyframes{0};
   EngineConfig cfg;
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
-  cfg.encoderName = "ss-cli";
+  if (tiled) cfg.tileFormat = pq8k();
+  cfg.encoderName = tiled ? "SLP2 RGB10A2" : "SLP1 BGRA8";
   cfg.forceTcp = flag(argc, argv, "--tcp");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
   cfg.forceRelay = flag(argc, argv, "--relay");
@@ -132,10 +175,9 @@ static int host(int argc, char** argv) {
     streaming = on;
     line(std::string("STREAMING ") + (on ? "on" : "off"));
   };
-  cb.keyframe = [&] { key = true; keyframes++; };
-  cb.bitrate = [&asked](double bps) {
+  cb.keyframe = [&] { keyframes++; };
+  cb.bitrate = [](double bps) {
     line("BITRATE " + std::to_string(int(bps)));
-    asked = bps / 1000;
   };
   Engine engine(cfg, cb);
   chat.engine = &engine;
@@ -151,7 +193,7 @@ static int host(int argc, char** argv) {
   if (toneOn) {
     tone = std::thread([&] {
       FlacSender flac(2);
-      double at = nowMs(), ts = at * 1000;
+      double at = nowMs(), ts = 0;
       long long sample = 0;
       std::vector<float> pcm(240);
       while (toneOn) {
@@ -159,8 +201,8 @@ static int host(int argc, char** argv) {
         double wait = at - nowMs();
         if (wait > 0) std::this_thread::sleep_for(std::chrono::microseconds(long(wait * 1000)));
         for (int i = 0; i < 120; i++, sample++) {
-          pcm[size_t(i) * 2] = float(std::round(0.5 * std::sin(sample * 2 * kPi * 440 / 48000) * 8388608) / 8388608);
-          pcm[size_t(i) * 2 + 1] = float(std::round(0.3 * std::sin(sample * 2 * kPi * 660 / 48000) * 8388608) / 8388608);
+          pcm[size_t(i) * 2] = toneSample(sample, 0);
+          pcm[size_t(i) * 2 + 1] = toneSample(sample, 1);
         }
         if (streaming) flac.send(pcm.data(), 120, [&](int pair, const uint8_t* d, size_t n) { engine.sendAudio(pair, 2, d, n, ts); });
         ts += 2500;
@@ -171,25 +213,22 @@ static int host(int argc, char** argv) {
   size_t n = 0;
   double lastViewers = 0;
   while (nowMs() - start < seconds * 1000) {
-    next += 1000.0 / fps;
+    // A tile is separately paced and recoverable. Keep the same frame identity
+    // when sweeping the same still, so a later copy can fill a missing tile.
+    next = std::max(next, nowMs()) + (tiled ? 2.5 : 1000.0 / fps);
     double wait = next - nowMs();
     if (wait > 0) std::this_thread::sleep_for(std::chrono::microseconds(long(wait * 1000)));
     if (!streaming) continue;
-    // a keyframe asked for: the stream again from its first (IDR) frame
-    if (key.exchange(false)) n = 0;
-    const Bytes& fr = frames[n % frames.size()];
-    double want = std::min(kbpsMax, asked.load()) * 1000 / 8 / fps;
-    if (kbpsMax > 0 && want > natural) {
-      Bytes padded(fr);
-      padded.resize(fr.size() + size_t(want - natural), 0);
-      engine.sendVideo(padded.data(), padded.size(), n % frames.size() == 0, nowMs(), double(n) * 1e6 / fps);
-    } else {
-      engine.sendVideo(fr.data(), fr.size(), n % frames.size() == 0, nowMs(), double(n) * 1e6 / fps);
-    }
+    if (tiled) {
+      const auto index = uint32_t(n % tiles::count(*cfg.tileFormat));
+      Bytes packet;
+      if (tiles::encode(*cfg.tileFormat, 1, index, raster.data(), raster.size(), width * 4, packet))
+        engine.sendLosslessVideo(std::move(packet), start, 0);
+    } else engine.sendLosslessVideo(frame, nowMs(), double(n) * 1e6 / fps);
     n++;
     if (nowMs() - lastViewers > 2000) {
       lastViewers = nowMs();
-      engine.setEncoderStats(1.0, 1280, 720, fps);
+      engine.setEncoderStats(0.0, width, height, fps);
     }
   }
   toneOn = false;
@@ -205,6 +244,21 @@ static int view(int argc, char** argv) {
   std::string out = arg(argc, argv, "--out");
   std::mutex mu;
   uint64_t frames = 0, keys = 0, bytes = 0, audio = 0, lossless = 0, losslessBad = 0;
+  const bool verifyPattern = flag(argc, argv, "--verify-pattern");
+  const bool verifyTone = flag(argc, argv, "--verify-tone");
+  const bool tiled = flag(argc, argv, "--8k-pq");
+  Bytes surface;
+  std::unique_ptr<tiles::Receiver> tiledReceiver;
+  if (tiled) {
+    const auto f = pq8k();
+    surface.resize(size_t(f.width) * f.height * 4);
+    tiledReceiver = std::make_unique<tiles::Receiver>(f, surface.data(), surface.size(), size_t(f.width) * 4);
+  }
+  uint64_t tilesReceived = 0;
+  uint64_t pixelErrors = 0;
+  Bytes expected;
+  unsigned expectedWidth = 0, expectedHeight = 0;
+  std::string firstHash;
   double skips = 0; // frames the transport could not complete (it went on from a keyframe)
   std::string aead;  // the connection's cipher
   bool firstKey = false, sawFrame = false;
@@ -214,6 +268,7 @@ static int view(int argc, char** argv) {
   if (!out.empty()) file.open(out, std::ios::binary);
   Engine* enginePtr = nullptr;
   EngineConfig cfg;
+  if (tiled) cfg.tileFormat = pq8k();
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
   cfg.forceTcp = flag(argc, argv, "--tcp");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
@@ -237,12 +292,45 @@ static int view(int argc, char** argv) {
         size_t len = n >= 2 ? size_t(d[0] | d[1] << 8) : 0;
         float pcm[lossless::kMaxFrames * 2];
         int ch = 0;
-        if (n >= 2 + len && len && lossless::decode(d + 2, len, pcm, lossless::kMaxFrames, &ch) == 120 && ch == 2) lossless++;
-        else losslessBad++;
+        bool ok = n >= 2 + len && len && lossless::decode(d + 2, len, pcm, lossless::kMaxFrames, &ch) == 120 && ch == 2;
+        if (ok && verifyTone) {
+          const auto start = std::llround(m.ts * 48000.0 / 1e6);
+          for (int i = 0; i < 240; ++i) ok &= pcm[i] == toneSample(start + i / 2, i % 2);
+        }
+        if (ok) ++lossless;
+        else ++losslessBad;
       }
       return;
     }
+    if (tiledReceiver) {
+      auto status = tiledReceiver->push(d, n);
+      if (status == tiles::Received::Rejected) { ++pixelErrors; return; }
+      ++tilesReceived;
+      bytes += n;
+      if (status != tiles::Received::Complete) return;
+      if (verifyPattern && !checkRamp(surface, false)) { ++pixelErrors; return; }
+      uint8_t digest[32];
+      sha256(surface.data(), surface.size(), digest);
+      firstHash = toHex(digest, sizeof digest);
+      ++frames;
+      if (file) file.write(reinterpret_cast<const char*>(surface.data()), std::streamsize(surface.size()));
+      return;
+    }
+    pixel::Frame decoded;
+    if (!pixel::decode(d, n, decoded)) { ++pixelErrors; return; }
+    if (verifyPattern) {
+      if (expectedWidth != decoded.width || expectedHeight != decoded.height) {
+        expectedWidth = decoded.width;
+        expectedHeight = decoded.height;
+        expected = pattern(expectedWidth, expectedHeight);
+      }
+      if (expected != decoded.pixels) { ++pixelErrors; return; }
+    }
     if (!sawFrame) {
+      uint8_t digest[32];
+      sha256(decoded.pixels.data(), decoded.pixels.size(), digest);
+      firstHash = toHex(digest, sizeof digest);
+      if (file) file.write(reinterpret_cast<const char*>(d), std::streamsize(n));
       sawFrame = true;
       firstKey = m.key;
     }
@@ -252,7 +340,6 @@ static int view(int argc, char** argv) {
     double at = nowMs();
     if (lastFrameAt) maxGap = std::max(maxGap, at - lastFrameAt);
     lastFrameAt = at;
-    if (file) file.write(reinterpret_cast<const char*>(d), std::streamsize(n));
     double off = enginePtr ? enginePtr->clockOffset() : NAN;
     if (!std::isnan(off)) lat.push_back(nowMs() + off - m.capture);
   };
@@ -268,15 +355,19 @@ static int view(int argc, char** argv) {
   std::sort(lat.begin(), lat.end());
   Json r = Json::object();
   r.set("frames", double(frames)).set("keyframes", double(keys)).set("bytes", double(bytes)).set("audio", double(audio)).set("firstKey", firstKey);
+  if (tiledReceiver) r.set("tilesReceived", double(tilesReceived)).set("incompleteFrames", double(tiledReceiver->incompleteFrames()));
+  r.set("pixelErrors", double(pixelErrors)).set("firstPixelSha256", firstHash);
   r.set("lossless", double(lossless)).set("losslessBad", double(losslessBad));
   r.set("latMedian", lat.empty() ? Json() : Json(std::round(lat[lat.size() / 2] * 10) / 10));
   r.set("latP90", lat.empty() ? Json() : Json(std::round(lat[lat.size() * 9 / 10] * 10) / 10));
+  r.set("latP95", lat.empty() ? Json() : Json(lat[lat.size() * 95 / 100]));
+  r.set("latP99", lat.empty() ? Json() : Json(lat[lat.size() * 99 / 100]));
   r.set("maxGap", std::round(maxGap)).set("lastGap", lastFrameAt ? Json(std::round(nowMs() - lastFrameAt)) : Json()).set("skips", skips);
   r.set("aead", aead);
   line("RESULT " + r.dump());
   enginePtr = nullptr;
   chat.engine = nullptr;
-  return 0;
+  return pixelErrors || (verifyTone && (!lossless || losslessBad)) || ((tiled || verifyPattern) && !frames) ? 1 : 0;
 }
 
 int main(int argc, char** argv) {

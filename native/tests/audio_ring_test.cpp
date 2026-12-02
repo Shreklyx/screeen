@@ -69,7 +69,7 @@ double delayAfter(AudioRing& r, Device& d, double& ms) {
 
 void pauseKeepsTheWait() {
   // the sharer had nothing to play (Windows sends nothing then): the sound after it is not later
-  AudioRing r;
+  AudioRing r(false);
   Device d;
   feed(r, 0, 0.5f, 4);
   d.play(r, 20);
@@ -81,7 +81,7 @@ void pauseKeepsTheWait() {
 
 void timeGoingBack() {
   // the sharer again (its clock 10 s earlier): the sound is back at once, not when its time catches up
-  AudioRing r;
+  AudioRing r(false);
   Device d;
   double ms = 10000;
   for (int i = 0; i < 40; i++, ms += 5) {
@@ -101,7 +101,7 @@ void timeGoingBack() {
 void noDelayStays() {
   // 40 ms more than the wait arrive at once (a burst after the network held them back), then packets
   // in real time: that delay is played past, the sound is not left behind the picture
-  AudioRing r;
+  AudioRing r(false);
   Device d;
   feed(r, 0, 0.5f, 8);
   double ms = 40;
@@ -114,7 +114,7 @@ void noDelayStays() {
 }
 
 void latePacketsDropped() {
-  AudioRing r;
+  AudioRing r(false);
   Device d;
   double ms = 0;
   for (int i = 0; i < 40; i++, ms += 5) {
@@ -128,7 +128,7 @@ void latePacketsDropped() {
 
 void skipsCrossfaded() {
   // a slow sine 60 ms ahead of what is needed, then in real time: no sample jumps where it is played past
-  AudioRing r;
+  AudioRing r(false);
   Device d;
   auto write = [&](double ms) {
     std::vector<float> pcm(240 * 2);
@@ -151,7 +151,7 @@ void skipsCrossfaded() {
 void losslessWithLostPackets() {
   // the sharer's lossless sound (FLAC with the frame before again): every fifth packet lost, yet what is
   // played is the sound, sample for sample (24-bit), without a gap
-  AudioRing r;
+  AudioRing r(false);
   Device d;
   ss::FlacSender sender(2);
   std::vector<float> sent;
@@ -164,6 +164,7 @@ void losslessWithLostPackets() {
       pcm[size_t(i) * 2 + 1] = float(std::round(0.3 * std::sin(t * 2 * kPi * 660) * 8388608) / 8388608);
     }
     for (int i = 0; i < 120; i++) sent.push_back(pcm[size_t(i) * 2]);
+    for(auto& x:pcm)if(x==0)x=0.0f; // canonical integer PCM zero
     sender.send(pcm.data(), 120, [&](int pair, const uint8_t* data, size_t n) {
       if (packets++ % 5 == 4) return; // (lost)
       r.push(pair | 2 << 4, data, n, ms * 1000);
@@ -193,10 +194,29 @@ void losslessWithLostPackets() {
   CHECK(sound > 70000 && runs <= 1, "lossless with every fifth packet lost: %zu gaps of silence", runs);
 }
 
+void float32LosslessPackets() {
+  AudioRing ring(false); ss::FlacSender sender(2);
+  const int samples=60; std::vector<float> pcm(samples*2);
+  const float value=0.123456791f;
+  for(int n=0;n<40;++n){
+    std::fill(pcm.begin(),pcm.end(),value);
+    sender.send(pcm.data(),samples,[&](int pair,const uint8_t* data,size_t bytes){
+      uint16_t head=uint16_t(data[0]|data[1]<<8);
+      CHECK((head&0x8000)&&((head&0x3fff)==480),"raw float32 payload exact");
+      CHECK(bytes<=1100,"packet fits MTU");
+      if(n>0)CHECK(head&0x4000,"raw previous packet present");
+      if(n%5!=4)ring.push(pair|2<<4,data,bytes,n*1250.0);
+    });
+  }
+  std::vector<float> out(480*2);ring.pull(out.data(),2,480);
+  size_t exact=0;for(float x:out)if(x==value)++exact;
+  CHECK(exact>300,"float32 recovered with exact values (%zu)",exact);
+}
+
 void spatialEars() {
   // spatial on: sound only in the left channel is heard by both ears – the left one louder (the right
   // one hears it around the head)
-  AudioRing r;
+  AudioRing r(false);
   r.setSpatial(true);
   std::vector<float> got;
   for (double ms = 0; ms < 200; ms += 5) {
@@ -216,11 +236,69 @@ void spatialEars() {
   CHECK(left > 0 && right > 0 && left > right * 2, "spatial: left %.3f, right %.3f", left, right);
 }
 
+// Exercise the strict playback path used by the macOS viewer. Switch while the
+// stream is running, then compare the bypass output with the original samples.
+void liveSpatialSwitch() {
+  AudioRing ring;
+  constexpr int frames = 480;
+  std::vector<float> pcm(2 * frames), out(2 * frames);
+  for (int i = 0; i < frames; ++i) pcm[2 * i] = 0.25f;
+  auto write = [&](int block) { ring.write(kStereo, pcm.data(), frames, block * 10000.0); };
+  CHECK(!ring.spatial(), "new viewer starts with spatial processing off");
+  write(0);
+  ring.pull(out.data(), 2, 240); // initial ring delay
+  ring.pull(out.data(), 2, frames);
+  CHECK(out == pcm, "initial stereo samples must be exact");
+  ring.setSpatial(true);
+  write(1);
+  ring.pull(out.data(), 2, frames);
+  bool rightEar = false;
+  for (int i = 0; i < frames; ++i) rightEar |= std::abs(out[2 * i + 1]) > 0.001f;
+  CHECK(rightEar, "switching on must feed the headphone renderer");
+  ring.setSpatial(false);
+  write(2);
+  ring.pull(out.data(), 2, frames);
+  CHECK(out == pcm, "switching off must restore exact stereo immediately");
+}
+
+void strictSourceRateRoundtrip() {
+  const uint32_t values[] = {0x80000000u, 0x7fc04321u, 1, 0x3f123456u, 0xbf800000u, 0};
+  for (int rate : {44100, 48000, 96000, 192000}) {
+    for (int ch : {1, 2, 6, 8}) {
+      AudioRing ring;
+      ss::FlacSender sender(ch, rate);
+      const int blocks = 10, frames = 60;
+      std::vector<float> original(size_t(blocks * frames * ch));
+      for (size_t i = 0; i < original.size(); ++i) std::memcpy(&original[i], &values[i % 6], 4);
+      for (int k = 0; k < blocks; ++k) {
+        sender.send(original.data() + k * frames * ch, frames, [&](int pair, const uint8_t* d, size_t n) {
+          CHECK(n <= ss::FlacSender::kMaxPayload, "bounded packet");
+          if (k != 4) ring.push(pair | (ch << 4), d, n, k * frames * 1e6 / rate);
+        });
+      }
+      const int lead = rate / 200;
+      std::vector<float> decoded(size_t((lead + blocks * frames) * ch));
+      ring.pull(decoded.data(), ch, lead + blocks * frames, rate);
+      CHECK(!std::memcmp(original.data(), decoded.data() + lead * ch, original.size() * 4),
+            "%d Hz, %d channels: exact F32 words including signed zero and NaN payload after packet loss", rate, ch);
+    }
+  }
+  AudioRing ring;
+  ss::FlacSender sender(2, 96000);
+  float stereo[120] = {};
+  sender.send(stereo, 60, [&](int pair, const uint8_t* d, size_t n) { ring.push(pair | (2 << 4), d, n, 0); });
+  ring.pull(stereo, 2, 60, 48000);
+  CHECK(ring.status().find("nem támogatott") != std::string::npos, "rate mismatch reported");
+}
+
 }  // namespace
 
 int main() {
+  strictSourceRateRoundtrip();
+  liveSpatialSwitch();
   spatialEars();
   losslessWithLostPackets();
+  float32LosslessPackets();
   pauseKeepsTheWait();
   timeGoingBack();
   noDelayStays();

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "spatial.h"
@@ -19,14 +20,15 @@ class AudioRing {
   /** In a packet's sub (pair | channels << 4): the pair's sound is lossless (FLAC, see lossless.h), with
    *  the frame before it again. */
   static const int kLossless = 8;
-  AudioRing();
+  explicit AudioRing(bool strict = true);
   ~AudioRing();
   /** One sound packet (FLAC, see kLossless): sub = pair | channels << 4 (as sent), ts in µs – any thread. */
   void push(int sub, const uint8_t* data, size_t n, double tsUs);
   /** Sound already decoded (interleaved, the pair's channels) – what push does next; tests. */
   void write(int sub, const float* pcm, int frames, double tsUs);
   /** Fills out (outs channels, n frames, interleaved float at 48 kHz) – the device's thread. */
-  void pull(float* out, int outs, int n);
+  void pull(float* out, int outs, int n, int deviceRate = 48000);
+  std::string status();
   void setVolume(float v);
   /** How many channels the sound has (as sent; 0 before the first packet). */
   int sourceChannels() {
@@ -35,18 +37,24 @@ class AudioRing {
   }
   /** Spatial sound for headphones (spatial.h): the channels as speakers around the listener, to the
    *  device's first two channels. */
-  void setSpatial(bool on) { spatialOn_ = on; }
+  void setSpatial(bool on);
   bool spatial() const { return spatialOn_; }
   /** Where the head looks (head tracking; radians, right positive): the speakers stay put. */
   void setYaw(float radians) { yaw_ = radians; }
   void reset();
 
  private:
-  void configure(int channels);
+  void configure(int channels, int rate = 48000);
+  void pullExact(float* out, int outs, int frames, int deviceRate);
   void place(int pair, int pc, const float* pcm, int frames, double tsUs);
   void restart(long long at);
   std::mutex mu_;
-  int channels_ = 0;
+  const bool strict_;
+  int channels_ = 0, rate_ = 48000;
+  int deviceRate_ = 0, deviceChannels_ = 0;
+  std::vector<uint8_t> present_;
+  long long sourceStart_ = 0;
+  uint64_t unavailable_ = 0, overflowFrames_ = 0;
   std::vector<std::vector<float>> ring_;
   long long read_, end_;
   int target_ = 240;

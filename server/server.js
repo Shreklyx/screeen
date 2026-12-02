@@ -19,6 +19,8 @@ const STATIC_FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/index.html': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/pixel-worker.js': ['pixel-worker.js', 'text/javascript; charset=utf-8'],
+  '/pixel-lossless.js': ['pixel-lossless.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/direct-audio.js': ['direct-audio.js', 'text/javascript; charset=utf-8'], // direct mode: audio playback worklet
   '/direct-web.js': ['direct-web.js', 'text/javascript; charset=utf-8'], // direct mode in the browser (WebSocket)
@@ -39,6 +41,14 @@ const STATIC_FILES = {
 const CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const CODE_RE = /^[a-z0-9]{4,12}$/;
 // what the two ends may tell each other (no WebRTC offers / answers / ICE candidates any more)
+const MEDIA_PROFILE = 'slp1-flac-f32-v1';
+function codecFor(profile) {
+  if (profile === MEDIA_PROFILE) return 'SLP1';
+  return typeof profile === 'string' && /^slp2-flac-f32-v1-[0-9a-f]{76}$/.test(profile) ? 'SLP2' : null;
+}
+function strictMedia(data, profile) {
+  return typeof data.codec === 'string' && data.profile === profile && data.codec === codecFor(profile);
+}
 const HOST_SIGNALS = new Set(['stats', 'direct-offer', 'unsupported']);
 const VIEWER_SIGNALS = new Set(['recall', 'stats', 'direct-answer', 'direct-fail']);
 
@@ -209,6 +219,7 @@ export function cleanText(value, max) {
 function sanitizeCaps(caps) {
   if (!caps || typeof caps !== 'object') return null;
   const out = {};
+  if (codecFor(caps.profile)) out.profile = caps.profile;
   if (caps.surround === true) out.surround = true; // 5.1/7.1 speakers
   if (caps.direct === true) out.direct = true; // speaks our protocol: an app, or a browser with WebCodecs
   return out;
@@ -395,7 +406,7 @@ export function createApp(config = loadConfig()) {
 
   // direct mode over the HTTPS port: browsers, and apps without UDP (see direct-relay.js);
   // a frame goes as one message there (a 4K keyframe can be a few MB)
-  const directWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+  const directWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 + 128 });
   server.on('upgrade', (req, socket, head) => {
     let pathname = '';
     try {
@@ -448,8 +459,14 @@ export function createApp(config = loadConfig()) {
       for (const v of room.viewers.values()) send(v, { t: 'host-away' });
       if (!closing && !room.permanent) room.awayTimer = setTimeout(() => closeRoom(room, 'timeout'), LIMITS.hostGraceMs);
     }
+    conn.mediaSession = null;
     conn.room = null;
     conn.role = null;
+  }
+
+  function rejectProfile(host, viewer, session) {
+    send(viewer, { t: 'signal', from: 'host', data: { type: 'unsupported', why: 'profile' } });
+    send(host, { t: 'signal', from: viewer.id, data: { type: 'direct-fail', session, why: 'profile' } });
   }
 
   function attachHost(conn, room) {
@@ -563,8 +580,19 @@ export function createApp(config = loadConfig()) {
       if (!room || !data || typeof data !== 'object' || size > LIMITS.maxSignal) return;
       if (conn.role === 'host' && room.host === conn) {
         const target = room.viewers.get(msg.to);
-        if (target && HOST_SIGNALS.has(data.type)) send(target, { t: 'signal', from: 'host', data });
+        if (!target || !HOST_SIGNALS.has(data.type)) return;
+        if (data.type === 'direct-offer') {
+          if (!strictMedia(data, target.caps?.profile)) return rejectProfile(conn, target, data.session);
+          if (!target.mediaSession || target.mediaSession.id !== data.udp || target.mediaSession.tag !== data.session) return;
+          target.mediaSession.offered = true;
+        }
+        send(target, { t: 'signal', from: 'host', data });
       } else if (conn.role === 'viewer' && msg.to === 'host' && room.host && VIEWER_SIGNALS.has(data.type)) {
+        if (data.type === 'direct-answer') {
+          if (!conn.mediaSession?.offered || conn.mediaSession.tag !== data.session) return;
+          if (!strictMedia(data, conn.caps?.profile)) return rejectProfile(room.host, conn, data.session);
+          conn.mediaSession.offered = false;
+        }
         send(room.host, { t: 'signal', from: conn.id, data });
       }
     },
@@ -621,9 +649,13 @@ export function createApp(config = loadConfig()) {
       const room = conn.room;
       if (!room || conn.role !== 'host' || room.host !== conn) return;
       const target = room.viewers.get(msg.to);
-      if (!target || !target.caps?.direct) return;
+      if (!target) return;
+      if (!target.caps?.direct || !codecFor(msg.profile) || msg.profile !== target.caps.profile)
+        return rejectProfile(conn, target, msg.session);
+      if (typeof msg.session !== 'string' || !msg.session || msg.session.length > 64) return;
       relay.removeWhere((s) => s.room === room.code && s.viewer === target.id);
       const { session, secret } = relay.create({ room: room.code, viewer: target.id });
+      target.mediaSession = { id: session, tag: msg.session, offered: false };
       const info = { t: 'direct', session, secret, port: config.directPort };
       send(conn, { ...info, viewer: target.id });
       send(target, info);

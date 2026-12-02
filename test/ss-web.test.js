@@ -104,3 +104,35 @@ test('our crypto in WebAssembly: ChaCha20-Poly1305 (RFC 8439) as OpenSSL – the
     ours.close();
   }
 });
+
+test('WASM SLP1 matches native golden and reference bytes in both directions', async () => {
+  await import('../public/pixel-lossless.js');
+  const ref = globalThis.SSPixelLossless;
+  const golden = Uint8Array.of(83,76,80,49,65,0,0,0,2,0,0,0,2,127,7,7,7,7,0,7,7,7,7,191,128);
+  const flat = new Uint8Array(65 * 2 * 4).fill(7);
+  assert.deepEqual(ss.pixel.encode(flat, 65, 2), golden);
+  assert.deepEqual(ss.pixel.decode(golden).pixels, flat);
+  for (const repeatedRows of [false, true]) {
+    const w = 257, h = 129, pixels = new Uint8Array(w * h * 4);
+    let r = 17;
+    for (let i = 0; i < pixels.length; ++i) {
+      r = (Math.imul(r, 1664525) + 1013904223) >>> 0;
+      pixels[i] = repeatedRows && i >= w * 4 ? pixels[i - w * 4] : r >>> 24;
+    }
+    const encoded = ss.pixel.encode(pixels, w, h);
+    const reference = ref.encode(pixels, w, h);
+    assert.deepEqual(encoded, reference);
+    assert.deepEqual(ref.decode(encoded).pixels, pixels);
+    assert.deepEqual(ss.pixel.decode(reference).pixels, pixels);
+  }
+  const rle = Uint8Array.of(83,76,80,49,4,0,0,0,1,0,0,0,1,4,1,2,3,4);
+  assert.deepEqual(ss.pixel.decode(rle).pixels, ref.decode(rle).pixels);
+  for (let n = 0; n < golden.length; ++n) assert.throws(() => ss.pixel.decode(golden.subarray(0, n)));
+  for (const [offset, byte] of [[7,255], [12,3], [13,128], [13,192], [24,129]]) {
+    const bad = golden.slice();
+    bad[offset] = byte;
+    assert.throws(() => ss.pixel.decode(bad));
+  }
+  assert.throws(() => ss.pixel.encode(flat, 0x80000000, 2));
+  assert.throws(() => ss.pixel.encode(flat.subarray(1), 65, 2));
+});
