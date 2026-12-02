@@ -28,11 +28,15 @@ jobs:
         run: |
           build/sscore_test
           build/pixel_lossless_test
+          build/pixel_tiles_test
           build/crypto_test --expect hardware
           build/crypto_portable_test --expect portable
           build/lossless_test
           build/spatial_test
           build/audio_ring_test
+      # The lossless picture codec's speed on this machine: 4K encode / decode, p50/p95/p99 ms, per content
+      - name: "Lossless picture: 4K speed"
+        run: build/pixel_lossless_bench 3840 2160 15
       # Lossless sound: what our FLAC encoder makes, ffmpeg's FLAC decoder plays back bit for bit
       - name: "Lossless sound: standard FLAC"
         run: |
@@ -305,9 +309,11 @@ jobs:
         run: |
           build/sscore_test.exe
           build/pixel_lossless_test.exe
+          build/pixel_tiles_test.exe
           build/crypto_test.exe --expect hardware
           build/crypto_portable_test.exe --expect portable
           build/audio_ring_test.exe
+          build/pixel_lossless_bench.exe 3840 2160 15
       - name: "Smoke: the app shares the screen, a native viewer receives it; the app watches a native sharer"
         shell: bash
         run: |
@@ -510,9 +516,11 @@ jobs:
         run: |
           build-arm64/sscore_test
           build-arm64/pixel_lossless_test
+          build-arm64/pixel_tiles_test
           build-arm64/crypto_test --expect hardware
           build-arm64/crypto_portable_test --expect portable
           build-arm64/audio_ring_test
+          build-arm64/pixel_lossless_bench 3840 2160 15
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different
       # builds must get the same designated requirement, so that macOS keeps the permissions it gave
       - name: "Own signature: another build, the same identity"
