@@ -56,3 +56,24 @@ jobs:
           cmake --build build-server -j4
       - name: The server tests against the native server
         run: SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js
+      # Real sessions through it: one native ss-cli shares (the picture and lossless sound), another watches –
+      # straight over UDP, through its UDP relay, in its WebSocket (also as a browser would: ChaCha20-Poly1305);
+      # every frame has to arrive exact, every FLAC frame whole
+      - name: Native sessions through the native server
+        run: |
+          cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release > /dev/null
+          cmake --build build-native --target ss-cli -j4 > /dev/null
+          HOST=127.0.0.1 PORT=8277 HOST_PASSWORD=ci DIRECT_PORT=3677 build-server/screeen-server &
+          sleep 1
+          for path in udp relay tcp tcp-chacha; do
+            hostflag=""; flag=""; aead=aegis-128l
+            case "$path" in relay) hostflag="--relay" ;; tcp*) flag="--tcp" ;; esac
+            case "$path" in *chacha) flag="$flag --chacha"; aead=chacha20-poly1305 ;; esac
+            build-native/ss-cli host --server http://127.0.0.1:8277 --password ci --pattern --seconds 12 --tone $hostflag $flag > host.log &
+            host=$!
+            for i in $(seq 1 50); do grep -q '^ROOM' host.log && break; sleep 0.2; done
+            code=$(grep '^ROOM' host.log | awk '{print $2}')
+            build-native/ss-cli view --server http://127.0.0.1:8277 --code "$code" --seconds 5 --verify-pattern --verify-tone $flag | tee view.log | grep RESULT
+            node -e "const r=JSON.parse(require('fs').readFileSync('view.log','utf8').split('\n').find(l=>l.startsWith('RESULT ')).slice(7)); if(!(r.frames>100&&r.firstKey&&r.pixelErrors===0&&r.firstPixelSha256.length===64)) {console.error('$path: too few frames', r); process.exit(1)} if(!(r.lossless>1000)||r.losslessBad) {console.error('$path: the lossless sound did not come whole', r); process.exit(1)} if(r.aead!=='$aead') {console.error('$path: the cipher is not $aead', r); process.exit(1)}"
+            wait $host # (not the server: that one runs on)
+          done

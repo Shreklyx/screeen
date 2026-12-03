@@ -382,9 +382,11 @@ scripts run against the real server and from CI logs.
   - Run 82 had the same runner image as runs 79 and 80 (ubuntu26 20261122.9).
   - The commit changed only `/direct`'s message-size limit, and no mechanism linking the two was found.
   - It could not be reproduced here: this container's kernel has no netem.
-  - Run 83's value: see below.
+  - Run 83, with the same server code, measured 1170.3 ms. Run 82's 1586 ms was therefore that run's own variance, not
+    the change: six runs gave 1170–1586 ms. The limit stays at 1500 ms; if it trips again, it needs a look.
 - **Run 83 (`8391b5f`):**
-  - Windows: green.
+  - Windows and core: green. The core's network table matched run 80: 22.5 ms direct, 42.6 ms relay and 44.3 ms
+    WebSocket through 20 ms legs, and 50 ms over the lossy WebSocket with BBR.
   - Mac: failed the new alpha check. Frames that came straight from ScreenCaptureKit had alpha other than 255: 24 of
     144 over UDP and 43 of 139 over the WebSocket. The Mac app hands ScreenCaptureKit's `32BGRA` buffer, with its
     stride, to `pixel::encode` and touches no pixel. These bytes therefore travel exactly as captured, and every
@@ -396,6 +398,22 @@ scripts run against the real server and from CI logs.
     The Mac CI now reports these frames instead of failing, together with where the pixels are, so their source can be
     seen. Where they come from is not known yet.
 
+### server-cpp carries real sessions
+
+Here, two native `ss-cli` apps shared and watched through the built server-cpp, with its own relay. Each session sent
+the noise pattern for 5 s, and every frame arrived pixel-exact (0 pixel errors, AEGIS-128L):
+
+| Path | Frames | Median latency |
+|---|---|---|
+| Direct UDP | 298 | 0.2 ms |
+| Relay, server's UDP port | 296 | 0.3 ms |
+| WebSocket | 288 (1 skipped) | 0.5 ms |
+
+CI's `cpp-server` job now also runs such sessions, besides the 22 tests (`.github/workflows/web.yml`, "Native sessions
+through the native server"). There are four paths: direct UDP, the server's relay, its WebSocket, and its WebSocket with
+ChaCha20-Poly1305 as a browser uses it. Each sends the pattern and a tone. It requires more than 100 exact frames, more
+than 1000 whole FLAC frames and the expected cipher. All four passed here, run as CI runs them.
+
 ### Open
 
 - **Strict audio, for the user to decide.**
@@ -404,6 +422,6 @@ scripts run against the real server and from CI logs.
   - The H.264-era code let the OS convert instead (48 kHz, `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`, downmix).
   - The choice: either keep strict silence with the explicit message, or allow OS or browser conversion with an equally
     explicit "converted" note. Either way, AGENTS.md's rule holds: transport fidelity is not OS-mixer fidelity.
-- **The slow-line WebSocket latency.** Watch the next runs. If 1.5 s keeps being exceeded, the drop rule (about 1 s for
-  the oldest unacknowledged frame) needs a look on a real slow link.
+- **The slow-line WebSocket latency** varies from run to run (1170–1586 ms over six runs) around the drop rule: about
+  1 s for the oldest unacknowledged frame. It has not been measured on a real slow link.
 - **The Mac's non-opaque pixels:** see the next run's `firstNotOpaque`.
