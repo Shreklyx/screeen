@@ -17,7 +17,7 @@ const CONTENT_HINT = { motion: 'motion', detail: 'detail', balanced: '' };
 const DEFAULT_SETTINGS = { res: 'auto', fps: 'auto', kbps: 'auto', mode: 'motion', audio: true, audioSource: 'display' };
 const SETTINGS_VERSION = 3; // older saved settings are dropped so everyone starts from the best defaults
 const NUMERIC_SETTINGS = new Set(['fps', 'kbps']);
-// "auto": a GPU encoder up to 4K 60 – the processor what it manages without falling behind
+// "auto": the source's own size at 60 FPS (SLP1 on the processor; the line sets the frame rate it reaches)
 const HW_TARGET = { res: 'native', fps: 60 };
 const SW_TARGET = { res: 'native', fps: 60 };
 const MEDIA_PROFILE = 'slp1-flac-f32-v1';
