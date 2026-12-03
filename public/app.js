@@ -2144,9 +2144,23 @@ function drawDirectFrame(d, frame) {
     return;
   }
   const el = canvas();
-  // Keep the backing raster at the negotiated size. CSS fits it to the viewer's window.
-  const w = d.srcW = frame.displayWidth;
-  const h = d.srcH = frame.displayHeight;
+  // Drawn at most at the screen's own pixels: at the picture's own size whenever the window has room
+  // for it (pixel for pixel), else what the screen can show anyway – a 4K picture on a phone's screen
+  // takes a quarter of the memory and the work (a 4K canvas made iPhones' Safari give up). Looked at
+  // again each second (a resize) and when the picture's size changes; the frame itself stays exact.
+  const now = performance.now();
+  if (frame.displayWidth !== d.srcW || frame.displayHeight !== d.srcH || !(now - (d.fitAt || 0) < 1000)) {
+    d.srcW = frame.displayWidth;
+    d.srcH = frame.displayHeight;
+    d.fitAt = now;
+    const dpr = window.devicePixelRatio || 1;
+    const box = el.clientWidth > 0 ? el : el.parentElement; // (the first frame: the canvas is still hidden – the player's size)
+    const fit = box.clientWidth > 0 && box.clientHeight > 0 ? Math.min(1, (box.clientWidth * dpr) / d.srcW, (box.clientHeight * dpr) / d.srcH) : 1;
+    d.drawW = Math.max(2, Math.round(d.srcW * fit));
+    d.drawH = Math.max(2, Math.round(d.srcH * fit));
+  }
+  const w = d.drawW;
+  const h = d.drawH;
   const capture = d.pending.get(frame.timestamp);
   d.pending.delete(frame.timestamp);
   try {
