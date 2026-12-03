@@ -6,7 +6,7 @@ Continue the existing V0.3 Screeen working tree, not a fresh application or upst
 ## Read before editing
 - `CODEX_HANDOFF.md`: authoritative detailed baseline, P0–P3 roadmap and SSH/C++ requirements.
 - `LOSSLESS_ENGINE.md`, `README.md`: implementation and operation notes; verify any stale claims against source.
-- `verification-v03/`: previous Linux test/benchmark evidence, not proof of macOS, browser or production success.
+- Test and benchmark results recorded in `CODEX_HANDOFF.md` (its dated milestone sections and "Measured in CI"): Linux and CI-runner evidence, not proof of M4, physical-device, browser or production success.
 - `CODEX_START.md`: first execution task and ordered deliverables.
 
 ## Non-negotiable quality and safety rules

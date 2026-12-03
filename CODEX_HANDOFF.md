@@ -220,3 +220,190 @@ Same-process encrypted UDP loopback measured 100 serialized 8192-byte independen
 | Noise | 101.67/164.60/200.54 | 8.69/41.49/43.61 | 18.96/61.18/62.11 |
 
 - This environment lacks Xcode, the macOS SDK, an M4 GPU and real capture/output devices. Objective-C++ compilation, ScreenCaptureKit permission/reconfiguration, GPU lifetime and actual display latency still require the arm64 build, smoke-host/viewer and device tests on the Mac. The Metal layer currently presents 8-bit SDR. It does not negotiate SLP2 HDR. No claim about M4 speedup, sustained 4K FPS, end-to-end delay or zero-copy is supported by this Linux benchmark.
+
+## 2026-12-03 — Integrated into Shreklyx/screeen; Linux, Windows and macOS built and tested in CI
+
+The user chose lossless only ("no H.264"). This V0.3 tree replaced the H.264 version on branch
+`claude/elegant-gauss-mi4rl5`. Every change and every number below comes from commits and CI logs on that branch.
+
+### Commits
+
+- `1fb05f0`: the V0.3 tree on top of `20763cb` (the AEGIS-128L release). It takes every changed and new file except
+  `node_modules/`, `__pycache__/` and `verification-v03/`. No sender encodes H.264 any more.
+- `7f5050f`: adds `#include <cstdint>` in `native/core/json.cpp`, `native/windows/capture.cpp` and
+  `native/windows/update.cpp`, because GCC 15 on Ubuntu 26.04 (`ubuntu-latest`) no longer includes it transitively. The
+  web test job moved to `ubuntu-24.04`, because the pinned Playwright has no Chromium for 26.04.
+- `73cb144`: `ss-cli host --pattern --bars` draws six colour bars for the Windows window test, which looks for bars.
+  The noise pattern had shown "bars 0/6".
+- `f2e8f92`: CI runs `apt-get update` before installing ffmpeg, because stale package lists returned 404.
+- `777c3dc`: `server-cpp` compiles again. `path` was declared inside the request loop but used after it by the
+  upgrade's origin check.
+  - `test/server-relay.test.js` now buffers WebSocket messages. A message that arrived before `next()` was called got
+    lost, so the test failed intermittently against the native server.
+  - New CI job `cpp-server` builds `server-cpp` and runs `test/server.test.js` and `test/server-relay.test.js` against
+    it through `SCREEEN_SERVER_BINARY`: 20/20 pass.
+- `d920335`: CI runs `pixel_tiles_test` and `pixel_lossless_bench 3840 2160 15` on Linux, Windows and macOS.
+- `e6db0f5`: user-visible text matches the lossless version.
+  - The website's download box no longer promises GPU H.264 encoding.
+  - The release notes now describe SLP1, lossless sound, CPU encoding, Metal on the Mac and the three ciphers. They say
+    that 2.0.75 and older cannot exchange pictures with this version.
+  - The Windows UI screenshot fixture names the SLP1 encoder.
+
+### Builds and CI
+
+- The previous agent never compiled the Windows sources (MSVC x64, `/MT`) or the macOS sources (Xcode, arm64,
+  deployment target 12.3). Both compiled on their first CI run. Their only failures were the test fixtures and the CI
+  environment issues listed above.
+- Every job of "Native apps" run 79 (`f2e8f92`) and run 80 (`d920335`) passed. The jobs are:
+  - core: the Linux tests and the end-to-end runs with netem;
+  - windows: build, smoke tests, UI screens and the picture shown while watching;
+  - mac: build, signature, Keychain, smoke tests and UI;
+  - publish.
+- Those two runs published desktop releases 2.0.79 and 2.0.80 to `desktop-latest`, and installed apps update
+  themselves.
+  - 2.0.75 (`20763cb`) was the last H.264 release.
+  - Runs 76–78 failed in CI and published nothing.
+- Every "Server and website" run since `777c3dc` passed. Each runs the Node tests, the Playwright browser session and
+  `cpp-server`.
+
+### Measured in CI
+
+These are GitHub-hosted, shared runners. The macOS runner is GitHub's Apple-silicon runner, not an M4. The codec runs
+alone here, without capture, display or network.
+
+SLP1 at 4K, 15 frames plus a warm-up, p50/p95/p99 in ms. "Surface" is the direct decode into a padded surface:
+
+| 4K fixture | Bytes per frame | Linux x86_64 encode / surface | Windows x64 encode / surface | macOS arm64 encode / surface |
+|---|---|---|---|---|
+| Flat | 129,853 | 1.22/1.96/1.96 · 1.40/2.48/2.48 | 1.23/1.26/1.26 · 0.91/1.02/1.02 | 1.38/2.25/2.25 · 1.92/2.88/2.88 |
+| Desktop | 148,513 | 1.27/1.33/1.33 · 1.41/1.43/1.43 | 1.27/1.63/1.63 · 1.02/1.05/1.05 | 1.41/3.82/3.82 · 1.78/2.80/2.80 |
+| Synthetic motion | 19,078,708 | 5.40/13.64/13.64 · 1.86/2.71/2.71 | 8.01/13.95/13.95 · 1.42/1.56/1.56 | 6.35/8.72/8.72 · 2.05/3.59/3.59 |
+| Noise | 33,177,613 | 10.44/12.73/12.73 · 2.16/3.03/3.03 | 22.12/22.92/22.92 · 1.45/1.60/1.60 | 12.43/28.17/28.17 · 2.62/4.79/4.79 |
+
+Transport and network paths, from the core job on Linux with two `ss-cli` apps over loopback:
+
+- `sscore_test`, in-process loopback with 8192-byte independent frames, p50/p95/p99:
+  - 0.049/0.057/0.125 ms without FEC;
+  - 0.095/0.103/0.148 ms with FEC.
+- Frames shaped with netem, using the small synthetic pattern (not full-screen frames). Every SLP1 frame is
+  independent: "keyframes" equals frames. Median frame latency in ms:
+
+| Path | Netem delay | Median latency (ms) | Frames | Skipped |
+|---|---|---|---|---|
+| Direct UDP | none | 0.2 | 716 | 0 |
+| WebSocket | none | 0.3 | 711 | 0 |
+| Direct UDP | 20 ms one leg | 22.6 | 695 | 0 |
+| UDP relay | 2 × 20 ms | 42.8 | 692 | 0 |
+| WebSocket (TCP) | 2 × 20 ms | 44.5 | 654 | 24 |
+| Direct UDP, 1% loss | 20 ms | 22.6 | 570 | 121 |
+| UDP relay, 1% loss | 2 × 20 ms | 42.8 | 647 | 27 |
+| WebSocket, 1% loss (CUBIC) | 2 × 20 ms | 594.9 | 207 | 418 |
+| WebSocket, 1% loss (BBR) | 2 × 20 ms | 53.1 | 633 | 25 |
+| WebSocket at 8 Mbit/s | 2 × 20 ms | 1307 | 201 | 300 |
+
+### Not done, and why
+
+- **Device latency.** No one has measured capture-to-display or capture-to-sound latency on an M4 or any physical
+  display. This environment has no Mac and no display, and the CI runners have only virtual displays.
+- **HDR and 8K.** SLP2 HDR and high bit depth exist only in the codec, its tests and `ss-cli --8k-pq`. The apps send
+  8-bit sRGB BGRA, and 8K does not fit the 64 MiB SLP1 frame limit.
+- **Real links.** Throughput on real links is computed, not measured. At the 80 Mbit/s internet budget, a 1080p frame
+  that does not compress (film, games) leaves about every 0.8 s and a 4K one about every 3.3 s. A desktop or text
+  compresses to about 150 KB per 4K frame.
+- **Deployment.** SSH staging was not done: this environment has no access to the server. The user deploys with
+  `sudo bash deploy/install.sh`; until then browsers keep the old (H.264) page, which cannot exchange pictures with
+  2.0.79+.
+- **server-cpp.** It is built and tested but not deployed. The Node server stays in production.
+
+## 2026-12-03 (later) — Review of the integration, fixes, and what CI found
+
+A review workflow read the integrated tree from three sides, and an adversarial verifier then checked the findings. The
+three sides were:
+
+- the SLP1, SLP2 and FLAC decoders on hostile input;
+- the transport's bounds;
+- the server and the media negotiation.
+
+Each finding fixed below was first reproduced, here (Linux x86_64, Node 22) or in CI. The figures come from scratch
+scripts run against the real server and from CI logs.
+
+### Fixed
+
+- **`6356602` — `/direct` took a frame-sized message from anyone.** Before, the server accepted a 64 MiB message before
+  the session proof. Now a connection may send at most 64 KiB until its HMAC proof, then 64 MiB + 128.
+  - ws 8.22 keeps this limit in the connection's receiver, `ws._receiver._maxPayload`. If that field is missing, the
+    connection is closed with 1011. The test checks both limits.
+  - Measured with strangers sending 32 MiB first messages:
+    - 8 strangers: server RSS 62 → 253 MiB before, closed with 1008 only after the whole message. After: 62 → 100 MiB,
+      closed with 1009 at the frame header.
+    - 16 strangers: 301 MiB before, 122 MiB after.
+  - Tested on Node and server-cpp.
+- **`7cd7205` — ping flood on `/ws` and `/direct`.** The Node server answered every WebSocket ping and held the answers
+  while the client read nothing. No password, room or session was needed.
+  - Now a connection may send 20 pings per 10 s; past that it is closed. The Mac app's `NSURLSessionWebSocketTask`
+    sends one ping when it opens, because it learns from the pong that the socket is open. `autoPong: false` would
+    therefore break it.
+  - Measured with one connection pinging for 4 s: RSS 62 → 993 MiB before, 62 → 64 MiB after, and the connection is
+    closed at once. 16 such connections at once peak at 69 MiB.
+  - server-cpp was not affected: it stayed at 6 MiB, because Beast answers one ping at a time and reads nothing
+    meanwhile, so the client backs up instead.
+  - The new shared test accepts either outcome, closed or no longer read. The old Node server fails it.
+- **`c5a707b` — a black, then frozen, square around a Windows sharer's pointer in browsers.**
+  - The pointer pass wrote the pointer's alpha, which is 0 around the arrow, and browser viewers blended it. The pass
+    now keeps the picture's alpha.
+  - The browser's picture worker now draws opaque (`ss_pixel_opaque`, WASM SIMD, after the exact decode). The codec's
+    own decode is unchanged.
+  - Unit test on 1×1 up to 257×129: alpha 255 everywhere, colours exact.
+  - `ss-web.wasm` was rebuilt: 89,934 bytes, byte-identical on rebuild.
+  - CI's `ss-cli view` counts `notOpaque` frames. In run 83 it was 0 in both Windows results, over UDP and over the
+    WebSocket.
+- **`92ee8fa` — the page's canvas was again as large as the picture,** with CSS shrinking it. iPhone Safari gives up on
+  a 4K canvas. The canvas is again at most the screen's pixels where it is shown, and the frames are untouched.
+- **`8391b5f` — two Windows fixes.**
+  - Use after free: leaving a room freed the engine while the player's thread could still be decoding and then call
+    it. `VideoPlayer::detach()` now stops the thread first, as the Mac player does.
+  - Sharing used to refuse every output with more than 8 bits per colour. Now only an HDR output is refused, with a
+    Hungarian explanation and the Settings path. A 10-bit SDR link shares the 8-bit desktop and says so in the info
+    line.
+- **`69956f7` — CI alpha checks.**
+  - Windows: the pointer now moves during the smoke share, so it is drawn into the checked frames.
+  - Mac: alpha is reported, not failed (see below).
+  - `ss-cli view` reports the first non-opaque frame (`firstNotOpaque`). It was checked here with a pattern carrying 9
+    known transparent pixels; the count, box and alpha range came out as made.
+- **`f46433c` — the website's resolution list.** "Automatikus – a gép alapján" now says "natív méret": automatic always
+  means the source's own size at 60 FPS.
+
+### What CI found
+
+- **Run 81 (`e6db0f5`):** green after one re-run of the Mac job, whose first attempt got no runner. It published 2.0.81.
+- **Run 82 (`6356602`):** core failed "Latency: every path".
+  - The "WebSocket, 8 Mbit/s" median was 1586 ms against the 1500 ms limit. The same row in runs 77, 79, 80 and 81:
+    1306.7, 1310.9, 1307 and 1300.2 ms.
+  - Run 82 had the same runner image as runs 79 and 80 (ubuntu26 20261122.9).
+  - The commit changed only `/direct`'s message-size limit, and no mechanism linking the two was found.
+  - It could not be reproduced here: this container's kernel has no netem.
+  - Run 83's value: see below.
+- **Run 83 (`8391b5f`):**
+  - Windows: green.
+  - Mac: failed the new alpha check. Frames that came straight from ScreenCaptureKit had alpha other than 255: 24 of
+    144 over UDP and 43 of 139 over the WebSocket. The Mac app hands ScreenCaptureKit's `32BGRA` buffer, with its
+    stride, to `pixel::encode` and touches no pixel. These bytes therefore travel exactly as captured, and every
+    viewer draws opaque:
+    - the Windows window swap chain ignores alpha;
+    - the Mac Metal layer is opaque;
+    - the browser runs `ss_pixel_opaque`.
+
+    The Mac CI now reports these frames instead of failing, together with where the pixels are, so their source can be
+    seen. Where they come from is not known yet.
+
+### Open
+
+- **Strict audio, for the user to decide.**
+  - Today a viewer whose output runs at another sample rate, or has fewer channels than the source, plays silence and
+    says why. A Mac sharer whose output is at 44.1 kHz shares no sound at all.
+  - The H.264-era code let the OS convert instead (48 kHz, `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`, downmix).
+  - The choice: either keep strict silence with the explicit message, or allow OS or browser conversion with an equally
+    explicit "converted" note. Either way, AGENTS.md's rule holds: transport fidelity is not OS-mixer fidelity.
+- **The slow-line WebSocket latency.** Watch the next runs. If 1.5 s keeps being exceeded, the drop rule (about 1 s for
+  the oldest unacknowledged frame) needs a look on a real slow link.
+- **The Mac's non-opaque pixels:** see the next run's `firstNotOpaque`.
