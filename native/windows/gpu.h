@@ -78,8 +78,10 @@ class QuadPainter {
     rt.SrcBlend = D3D11_BLEND_SRC_ALPHA;
     rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
     rt.BlendOp = D3D11_BLEND_OP_ADD;
-    rt.SrcBlendAlpha = D3D11_BLEND_ONE;
-    rt.DestBlendAlpha = D3D11_BLEND_ZERO;
+    // the picture's own alpha stays: a pointer drawn over the screen must not make the pixels around
+    // it transparent (its texels are alpha 0 outside the arrow) – a browser viewer would blend them
+    rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+    rt.DestBlendAlpha = D3D11_BLEND_ONE;
     rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     D3D11_RASTERIZER_DESC rd = {};

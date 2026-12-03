@@ -9,7 +9,7 @@ self.onmessage = async ({ data: { action, input, w, h } }) => {
       const result = pixel.encode(input, w, h);
       self.postMessage({ result }, [result.buffer]);
     } else if (action === 'decode') {
-      const result = pixel.decode(input);
+      const result = pixel.decode(input, true); // (to be drawn: opaque, see ss-web.js)
       self.postMessage({ result }, [result.pixels.buffer]);
     } else throw Error('Unknown picture worker operation');
   } catch (error) {

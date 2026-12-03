@@ -3,6 +3,7 @@
 
 #include <cstring>
 #include <cstdlib>
+#include <wasm_simd128.h>
 
 // The reactor has no file descriptors. Map libc++ allocation failure to a WASM trap,
 // which the isolated picture worker reports to the client.
@@ -31,4 +32,14 @@ EXPORT(ss_pixel_decode) int ss_pixel_decode(const uint8_t* src, size_t length,
     uint32_t width = 0, height = 0;
     if (!ss::pixel::dimensions(src, length, width, height)) return 0;
     return ss::pixel::decodeInto(src, length, dst, capacity, size_t(width) * 4);
+}
+
+// For drawing: every pixel opaque (alpha 255). A screen has no transparency, but a sharer's pixels can
+// carry alpha (an older Windows app drew its pointer that way), and a browser blends a frame's alpha
+// with what its canvas showed before. The codec stays exact: only the picture a viewer draws changes.
+EXPORT(ss_pixel_opaque) void ss_pixel_opaque(uint8_t* pixels, size_t length) {
+    const v128_t alpha = wasm_i32x4_splat(int32_t(0xFF000000u));
+    size_t i = 0;
+    for (; i + 16 <= length; i += 16) wasm_v128_store(pixels + i, wasm_v128_or(wasm_v128_load(pixels + i), alpha));
+    for (i += 3; i < length; i += 4) pixels[i] = 255;
 }

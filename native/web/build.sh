@@ -18,7 +18,7 @@ compile() {
 }
 
 compile "$here/ss_web.cpp" ss_web
-compile "$here/pixel_web.cpp" pixel_web
+compile "$here/pixel_web.cpp" pixel_web -msimd128
 compile "$root/native/common/pixel_lossless.cpp" pixel_lossless -msimd128
 compile "$root/native/common/lossless.cpp" lossless
 compile "$root/native/common/spatial.cpp" spatial

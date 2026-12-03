@@ -76,7 +76,9 @@
         if (!length) throw Error('SLP1 encode failed');
         return bytes().slice(out, out + length);
       },
-      decode(input) {
+      /** opaque: every pixel's alpha 255 – for drawing (a browser blends alpha with what its canvas held);
+       *  without it the pixels are exactly the frame's. */
+      decode(input, opaque = false) {
         if (!(input instanceof Uint8Array) || input.length < 13 || !isPixelFrame(input)) throw Error('SLP1 header');
         const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
         const w = view.getUint32(4, true), h = view.getUint32(8, true);
@@ -88,6 +90,7 @@
           throw Error('SLP1 packet length');
         const out = buffers(input, size);
         if (!x.ss_pixel_decode(area, input.length, out, size)) throw Error('SLP1 invalid frame');
+        if (opaque) x.ss_pixel_opaque(out, size);
         return { w, h, pixels: bytes().slice(out, out + size) };
       },
     };

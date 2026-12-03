@@ -277,6 +277,7 @@ static int view(int argc, char** argv) {
   }
   uint64_t tilesReceived = 0;
   uint64_t pixelErrors = 0;
+  uint64_t notOpaque = 0; // frames with a pixel whose alpha is not 255 (a browser would blend it)
   Bytes expected;
   unsigned expectedWidth = 0, expectedHeight = 0;
   std::string firstHash;
@@ -339,6 +340,8 @@ static int view(int argc, char** argv) {
     }
     pixel::Frame decoded;
     if (!pixel::decode(d, n, decoded)) { ++pixelErrors; return; }
+    for (size_t i = 3; i < decoded.pixels.size(); i += 4)
+      if (decoded.pixels[i] != 255) { ++notOpaque; break; }
     if (verifyPattern) {
       if (expectedWidth != decoded.width || expectedHeight != decoded.height) {
         expectedWidth = decoded.width;
@@ -377,7 +380,7 @@ static int view(int argc, char** argv) {
   Json r = Json::object();
   r.set("frames", double(frames)).set("keyframes", double(keys)).set("bytes", double(bytes)).set("audio", double(audio)).set("firstKey", firstKey);
   if (tiledReceiver) r.set("tilesReceived", double(tilesReceived)).set("incompleteFrames", double(tiledReceiver->incompleteFrames()));
-  r.set("pixelErrors", double(pixelErrors)).set("firstPixelSha256", firstHash);
+  r.set("pixelErrors", double(pixelErrors)).set("notOpaque", double(notOpaque)).set("firstPixelSha256", firstHash);
   r.set("lossless", double(lossless)).set("losslessBad", double(losslessBad));
   r.set("latMedian", lat.empty() ? Json() : Json(std::round(lat[lat.size() / 2] * 10) / 10));
   r.set("latP90", lat.empty() ? Json() : Json(std::round(lat[lat.size() * 9 / 10] * 10) / 10));

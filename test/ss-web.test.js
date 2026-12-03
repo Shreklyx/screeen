@@ -136,3 +136,19 @@ test('WASM SLP1 matches native golden and reference bytes in both directions', a
   assert.throws(() => ss.pixel.encode(flat, 0x80000000, 2));
   assert.throws(() => ss.pixel.encode(flat.subarray(1), 65, 2));
 });
+
+test('SLP1 decoded to be drawn: alpha 255 everywhere, the colours exactly the frame’s', () => {
+  // a pointer drawn over the screen made the alpha around it 0 (older Windows apps); a browser would blend it
+  for (const [w, h] of [[1, 1], [3, 1], [5, 3], [257, 129]]) {
+    const pixels = new Uint8Array(w * h * 4);
+    let r = 99;
+    for (let i = 0; i < pixels.length; ++i) {
+      r = (Math.imul(r, 1664525) + 1013904223) >>> 0;
+      pixels[i] = r >>> 24;
+    }
+    const frame = ss.pixel.encode(pixels, w, h);
+    assert.deepEqual(ss.pixel.decode(frame).pixels, pixels); // the codec itself: exact
+    const drawn = ss.pixel.decode(frame, true).pixels;
+    for (let i = 0; i < pixels.length; ++i) assert.equal(drawn[i], i % 4 === 3 ? 255 : pixels[i], w + 'x' + h + ' byte ' + i);
+  }
+});
