@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
+import net from 'node:net';
 import WebSocket from 'ws';
 import ref from './direct-reference.cjs';
 import { signalingBackend } from './signaling-backend.js';
@@ -158,6 +159,60 @@ test('the /direct WebSocket takes whole frames only after the session proof', {t
     assert.ok(Buffer.compare(bytes, frame) === 0, 'the frame arrived changed');
   } finally {
     for (const ws of clients) ws.terminate();
+    await app.close();
+  }
+});
+
+// Every ping is answered (the Mac app's WebSocket learns from the answer that it is open). A client that
+// keeps pinging and never reads the answers must not make the server hold them: it is closed (Node), or
+// no longer read (server-cpp: Beast answers one ping at a time, so its reading waits on the client).
+test('a client that pings without reading cannot make the server hold the answers', {timeout: 60000}, async () => {
+  const app = await signalingBackend({directPort: 0, host: '127.0.0.1', hostPassword: 'local'});
+  const [address, port] = [app.address.slice(0, app.address.lastIndexOf(':')), Number(app.address.slice(app.address.lastIndexOf(':') + 1))];
+  const ping = Buffer.alloc(2 + 4 + 125);
+  ping[0] = 0x89; // FIN, ping
+  ping[1] = 0x80 | 125; // masked (as from a client), 125 bytes: the most a ping may carry
+  crypto.randomFillSync(ping, 2);
+  const burst = Buffer.concat(Array.from({length: 512}, () => ping)); // 64 KiB: 512 pings
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms).unref());
+  try {
+    for (const route of ['/ws', '/direct']) {
+      // a ping: answered
+      const ws = new WebSocket('ws://' + app.address + route);
+      ws.on('error', () => {});
+      await once(ws, 'open', {signal: AbortSignal.timeout(3000)});
+      const pong = once(ws, 'pong', {signal: AbortSignal.timeout(3000)});
+      ws.ping(Buffer.from('open?'));
+      assert.equal((await pong)[0].toString(), 'open?', route + ': the ping was not answered');
+      ws.terminate();
+
+      // pings without end, the answers never read
+      const socket = net.connect(port, address);
+      socket.on('error', () => {});
+      await once(socket, 'connect', {signal: AbortSignal.timeout(3000)});
+      socket.write('GET ' + route + ' HTTP/1.1\r\nHost: ' + app.address + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        'Sec-WebSocket-Key: ' + crypto.randomBytes(16).toString('base64') + '\r\nSec-WebSocket-Version: 13\r\n\r\n');
+      const [answer] = await once(socket, 'data', {signal: AbortSignal.timeout(3000)});
+      assert.match(answer.toString(), /^HTTP\/1\.1 101/, route + ': no WebSocket');
+      socket.pause(); // never read again
+      let closed = false, stopped = false, sent = 0;
+      socket.on('close', () => { closed = true; });
+      while (!closed && sent < 64 << 20) {
+        if (!socket.write(burst)) {
+          // our own sending backs up: the server reads no more – it has to stay so
+          const drained = await Promise.race([once(socket, 'drain').then(() => true, () => true), sleep(1500).then(() => false)]);
+          if (!drained && !closed) {
+            stopped = true;
+            break;
+          }
+        }
+        sent += burst.length;
+        await new Promise(setImmediate);
+      }
+      socket.destroy();
+      assert.ok(closed || stopped, route + ': the server read ' + (sent >> 20) + ' MiB of pings (' + sent / ping.length + ') while its answers went unread, and neither closed nor paused');
+    }
+  } finally {
     await app.close();
   }
 });

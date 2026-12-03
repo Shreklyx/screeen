@@ -67,6 +67,8 @@ const LIMITS = {
   maxPayload: 64 * 1024,
   maxSignal: 32 * 1024, // one signal (keys, addresses, statistics)
   maxBuffered: 1 << 20, // skip sending to a socket that does not keep up
+  pings: 20, // WebSocket pings a connection may send … (each is answered: limitPings)
+  pingWindowMs: 10 * 1000, // … per 10 seconds
   turnTtlSec: 24 * 3600,
   // the room's chat
   chatText: 500, // characters in a message
@@ -75,6 +77,23 @@ const LIMITS = {
   chatBurst: 5, // messages one person may send at once …
   chatPerSec: 1, // … and then this many a second
 };
+
+// Every WebSocket ping is answered (ws does it; the Mac app's WebSocket learns from that answer that it
+// is open). One that keeps pinging without ever reading the answers would have the server hold them
+// without end – a stranger, before any proof or password: a gigabyte within seconds. A few pings are
+// plenty; a connection that sends more is closed.
+function limitPings(ws) {
+  let since = 0;
+  let count = 0;
+  ws.on('ping', () => {
+    const now = Date.now();
+    if (now - since > LIMITS.pingWindowMs) {
+      since = now;
+      count = 0;
+    }
+    if (++count > LIMITS.pings) ws.terminate();
+  });
+}
 
 export function loadConfig(env = process.env) {
   return {
@@ -416,7 +435,7 @@ export function createApp(config = loadConfig()) {
       // handled below
     }
     if (pathname === '/ws') wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
-    else if (pathname === '/direct') directWss.handleUpgrade(req, socket, head, (ws) => relay.acceptTcp(ws));
+    else if (pathname === '/direct') directWss.handleUpgrade(req, socket, head, (ws) => { limitPings(ws); relay.acceptTcp(ws); });
     else socket.destroy();
   });
 
@@ -664,6 +683,7 @@ export function createApp(config = loadConfig()) {
   };
 
   wss.on('connection', (ws, req) => {
+    limitPings(ws);
     const conn = {
       id: `v${nextId++}`,
       ws,
