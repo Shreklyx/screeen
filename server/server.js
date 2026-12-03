@@ -11,7 +11,7 @@ import path from 'node:path';
 import crypto from 'node:crypto'; // (the system's random numbers – the rest is ours: own-crypto.js)
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { createRelay } from './direct-relay.js';
+import { createRelay, TCP_PROOF_MAX } from './direct-relay.js';
 import * as own from './own-crypto.js';
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -405,8 +405,9 @@ export function createApp(config = loadConfig()) {
   });
 
   // direct mode over the HTTPS port: browsers, and apps without UDP (see direct-relay.js);
-  // a frame goes as one message there (a 4K keyframe can be a few MB)
-  const directWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 + 128 });
+  // a frame goes as one message there (a 4K SLP1 frame can be 33 MB) – but only once the
+  // connection has proved its session: until then a message may be the proof only (acceptTcp)
+  const directWss = new WebSocketServer({ noServer: true, maxPayload: TCP_PROOF_MAX });
   server.on('upgrade', (req, socket, head) => {
     let pathname = '';
     try {

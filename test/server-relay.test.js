@@ -111,3 +111,53 @@ test('signaled UDP and WebSocket relays forward authenticated protocol packets e
     await app.close();
   }
 });
+
+test('the /direct WebSocket takes whole frames only after the session proof', {timeout: 30000}, async () => {
+  const clients = [];
+  const app = await signalingBackend({directPort: 0, host: '127.0.0.1', hostPassword: 'local'});
+  async function connect(route) {
+    const ws = new WebSocket('ws://' + app.address + route);
+    clients.push(ws);
+    ws.on('error', () => {}); // (a refused stranger may see its socket reset while still sending)
+    if (route === '/ws') inbox(ws);
+    await once(ws, 'open', {signal: AbortSignal.timeout(3000)});
+    return ws;
+  }
+  try {
+    // a stranger: a first message bigger than any proof is refused before the server holds it
+    for (const size of [(64 << 10) + 1, 8 << 20]) {
+      const stranger = await connect('/direct');
+      const closed = once(stranger, 'close', {signal: AbortSignal.timeout(5000)});
+      stranger.send(crypto.randomBytes(size));
+      // 1009: too big; 1006: the server closed the connection while the rest was still coming (server-cpp)
+      // – not 1008 (auth), which comes only once the whole message has been taken
+      const [why] = await closed;
+      assert.ok(why === 1009 || why === 1006, size + ' bytes before the proof: closed with ' + why);
+    }
+    // the two ends of a session: after the proof a message may be a whole 4K frame (here 34 MB)
+    const h = await connect('/ws'), v = await connect('/ws');
+    const {code} = await request(h, {t: 'host', password: 'local'}, 'hosted');
+    const {id} = await request(v, {t: 'join', code, caps: {direct: true, profile}}, 'joined');
+    const {session, secret} = await request(h, {t: 'direct', to: id, profile, session: 'fixture-2'}, 'direct');
+    const key = Buffer.from(secret, 'base64');
+    const ends = [];
+    for (const role of [1, 2]) {
+      const ws = await connect('/direct');
+      const nonce = crypto.randomBytes(12).toString('base64');
+      const mac = crypto.createHmac('sha256', key).update('tcp:' + session + ':' + role + ':' + nonce).digest().subarray(0, 16).toString('base64');
+      const ready = once(ws, 'message', {signal: AbortSignal.timeout(2000)});
+      ws.send(JSON.stringify({role, session, nonce, mac}));
+      assert.equal((await ready)[0].toString(), 'ok');
+      ends.push(ws);
+    }
+    const frame = crypto.randomBytes(3840 * 2160 * 4 + 13 + 64);
+    const arrived = once(ends[1], 'message', {signal: AbortSignal.timeout(10000)});
+    ends[0].send(frame);
+    const [bytes, binary] = await arrived;
+    assert.equal(binary, true);
+    assert.ok(Buffer.compare(bytes, frame) === 0, 'the frame arrived changed');
+  } finally {
+    for (const ws of clients) ws.terminate();
+    await app.close();
+  }
+});

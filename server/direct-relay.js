@@ -26,6 +26,23 @@ const hmac16 = (secret, data) => own.hmacSha256(secret, data).subarray(0, 16);
 // The WebSocket path: the longest a packet may wait in the server's queue towards a peer.
 export const TCP_MAX_WAIT_MS = 150;
 
+// The WebSocket path's message limits. The first message proves the session (a short JSON text);
+// until then a message may be no bigger than that, so nobody on the internet can make the server
+// hold a frame-sized message (64 MiB) per connection. After it, a message may be a whole frame:
+// an SLP1 frame (64 MiB + its 13-byte header) sealed as one packet. (server-cpp: the same two.)
+export const TCP_PROOF_MAX = 64 * 1024;
+export const TCP_FRAME_MAX = 64 * 1024 * 1024 + 128;
+
+/** Lets a proven connection send whole frames. ws (8.x) keeps the limit in the connection's
+ *  receiver and has no public way to change it for one connection: false if that is not there
+ *  (then the connection is closed; test/server-relay.test.js checks both limits). */
+function allowFrames(ws) {
+  const receiver = ws._receiver;
+  if (!receiver || typeof receiver._maxPayload !== 'number') return false;
+  receiver._maxPayload = TCP_FRAME_MAX;
+  return true;
+}
+
 /** Sends a packet and notes when it was queued (what queuedFor reads). */
 function sendTimed(ws, packet) {
   const q = (ws.ssQueue ||= { sent: 0, marks: [] });
@@ -86,6 +103,10 @@ export function createRelay({ port = 0, host } = {}) {
         ? Buffer.from(m.mac, 'base64') : null;
       if (!mac || mac.length !== 16 || !own.equal(hmac16(s.secret, Buffer.from(`tcp:${Number(m.session)}:${role}:${m.nonce}`)), mac)) {
         ws.close(1008, 'auth');
+        return;
+      }
+      if (!allowFrames(ws)) {
+        ws.close(1011, 'limit');
         return;
       }
       s.tcp ||= {};
