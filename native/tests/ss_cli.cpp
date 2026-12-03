@@ -278,6 +278,7 @@ static int view(int argc, char** argv) {
   uint64_t tilesReceived = 0;
   uint64_t pixelErrors = 0;
   uint64_t notOpaque = 0; // frames with a pixel whose alpha is not 255 (a browser would blend it)
+  Json firstNotOpaque;    // the first of them: how many such pixels, where, which alpha (where they come from)
   Bytes expected;
   unsigned expectedWidth = 0, expectedHeight = 0;
   std::string firstHash;
@@ -340,8 +341,29 @@ static int view(int argc, char** argv) {
     }
     pixel::Frame decoded;
     if (!pixel::decode(d, n, decoded)) { ++pixelErrors; return; }
-    for (size_t i = 3; i < decoded.pixels.size(); i += 4)
-      if (decoded.pixels[i] != 255) { ++notOpaque; break; }
+    {
+      const auto& px = decoded.pixels;
+      size_t count = 0;
+      unsigned lo = 255, hi = 0, x0 = decoded.width, y0 = decoded.height, x1 = 0, y1 = 0;
+      bool withinAlpha = true; // every colour value at most the alpha (as premultiplied pixels are)
+      for (size_t i = 3, at = 0; i < px.size(); i += 4, ++at) {
+        const unsigned a = px[i];
+        if (a == 255) continue;
+        ++count;
+        lo = std::min(lo, a);
+        hi = std::max(hi, a);
+        const unsigned x = unsigned(at % decoded.width), y = unsigned(at / decoded.width);
+        x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+        if (px[i - 1] > a || px[i - 2] > a || px[i - 3] > a) withinAlpha = false;
+      }
+      if (count && !notOpaque++) {
+        Json box = Json::array();
+        for (unsigned v : {x0, y0, x1, y1}) box.push(double(v));
+        firstNotOpaque = Json::object();
+        firstNotOpaque.set("pixels", double(count)).set("of", double(px.size() / 4)).set("box", box)
+            .set("alphaMin", double(lo)).set("alphaMax", double(hi)).set("colorsWithinAlpha", withinAlpha);
+      }
+    }
     if (verifyPattern) {
       if (expectedWidth != decoded.width || expectedHeight != decoded.height) {
         expectedWidth = decoded.width;
@@ -381,6 +403,7 @@ static int view(int argc, char** argv) {
   r.set("frames", double(frames)).set("keyframes", double(keys)).set("bytes", double(bytes)).set("audio", double(audio)).set("firstKey", firstKey);
   if (tiledReceiver) r.set("tilesReceived", double(tilesReceived)).set("incompleteFrames", double(tiledReceiver->incompleteFrames()));
   r.set("pixelErrors", double(pixelErrors)).set("notOpaque", double(notOpaque)).set("firstPixelSha256", firstHash);
+  if (notOpaque) r.set("firstNotOpaque", firstNotOpaque);
   r.set("lossless", double(lossless)).set("losslessBad", double(losslessBad));
   r.set("latMedian", lat.empty() ? Json() : Json(std::round(lat[lat.size() / 2] * 10) / 10));
   r.set("latP90", lat.empty() ? Json() : Json(std::round(lat[lat.size() * 9 / 10] * 10) / 10));
