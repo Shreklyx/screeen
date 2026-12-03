@@ -128,6 +128,7 @@ struct ScreenCapture::Impl {
   QuadPainter painter;
   Pointer pointer;
   UINT srcW = 0, srcH = 0, outW = 0, outH = 0;
+  UINT bitsPerColor = 8; // the output's wire format (DXGI_OUTPUT_DESC1)
   bool haveImage = false;
 };
 
@@ -158,14 +159,16 @@ std::string ScreenCapture::open(const RECT& monitor, int maxW, int maxH) {
     }
   }
   if (!s.output) return "display-not-found";
-  // Desktop Duplication's BGRA8 surface can be an OS tone-mapped copy.
-  // Refuse an advanced-color output before asking DXGI for that copy.
+  // Desktop Duplication's BGRA8 surface is an OS tone-mapped copy when the output shows HDR: refused
+  // before asking DXGI for that copy. A deeper wire format alone (a 10-bit link to an SDR screen) is
+  // not refused – the 8-bit desktop is what is shared, and the host says so (bitsPerColor).
+  s.bitsPerColor = 8;
   ComPtr<IDXGIOutput6> colorOutput;
   if (SUCCEEDED(s.output.As(&colorOutput))) {
     DXGI_OUTPUT_DESC1 color{};
     if (FAILED(colorOutput->GetDesc1(&color))) return "display-color-unavailable";
-    if (color.BitsPerColor > 8 || color.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
-      return "hdr-or-high-depth-display-requires-slp2";
+    if (color.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) return "hdr-display";
+    s.bitsPerColor = color.BitsPerColor;
   }
   const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
   if (FAILED(D3D11CreateDevice(s.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, 3,
@@ -267,6 +270,7 @@ int ScreenCapture::width() const { return int(impl_->outW); }
 int ScreenCapture::height() const { return int(impl_->outH); }
 int ScreenCapture::sourceWidth() const { return int(impl_->srcW); }
 int ScreenCapture::sourceHeight() const { return int(impl_->srcH); }
+int ScreenCapture::bitsPerColor() const { return int(impl_->bitsPerColor); }
 bool ScreenCapture::nvidia() const { return impl_->adapterDesc.VendorId == 0x10DE; }
 LUID ScreenCapture::adapterLuid() const { return impl_->adapterDesc.AdapterLuid; }
 std::string ScreenCapture::adapterName() const { return narrow(impl_->adapterDesc.Description); }

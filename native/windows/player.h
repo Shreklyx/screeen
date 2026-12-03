@@ -1,6 +1,6 @@
-// The viewer's picture on Windows: Media Foundation's H.264 decoder in low-latency mode (on the GPU
-// through DXVA when it can), and a Direct3D 11 flip-model swap chain that shows every decoded frame
-// the moment it is ready – no frame queue, tearing allowed, at most one frame of latency.
+// The viewer's picture on Windows: each SLP1 frame decoded on the processor (pixel_lossless) into a
+// texture, and a Direct3D 11 flip-model swap chain that shows every decoded frame the moment it is
+// ready – no frame queue, tearing allowed, at most one frame of latency.
 #pragma once
 
 #include <windows.h>
@@ -31,8 +31,11 @@ class VideoPlayer {
   /** The decoder cannot go on without a keyframe. */
   std::function<void()> needKeyframe;
 
-  /** An encoded frame (H.264 Annex B) – any thread. */
+  /** An independent SLP1 frame – any thread (dropped once detached). */
   void push(const uint8_t* data, size_t n, bool key, double captureMs);
+  /** The decoding thread stops: no more calls to clockOffset / needKeyframe after this returns
+   *  (call it before the engine goes; the picture stays until the player is destroyed). */
+  void detach();
   /** The window changed size. */
   void resized();
   /** Forgets the stream (a new connection starts with a keyframe). */

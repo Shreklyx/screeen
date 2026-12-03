@@ -605,9 +605,14 @@ VideoPlayer::VideoPlayer(HWND window) : impl_(new Impl) {
 }
 
 VideoPlayer::~VideoPlayer() {
+  detach();
+}
+
+void VideoPlayer::detach() {
   {
     std::lock_guard<std::mutex> l(impl_->mu);
     impl_->quit = true;
+    impl_->queue.clear();
   }
   impl_->cv.notify_all();
   if (impl_->thread.joinable()) impl_->thread.join();
@@ -617,6 +622,7 @@ void VideoPlayer::push(const uint8_t* data, size_t n, bool key, double captureMs
   if (!data || n < 13 || n > (64u << 20) + 13 || std::memcmp(data, "SLP1", 4) != 0) return;
   {
     std::lock_guard<std::mutex> l(impl_->mu);
+    if (impl_->quit) return;
     impl_->queue.clear();
     impl_->queue.push_back(Frame{std::vector<uint8_t>(data, data + n), key, captureMs});
   }

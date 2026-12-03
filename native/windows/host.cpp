@@ -55,7 +55,11 @@ struct HostPipeline::Impl {
       failures = 0;
       engine.setEncoder("SLP1 RGB lossless", false);
       engine.setEncoderStats(0, cap.width(), cap.height(), opts.fps);
-      setInfo([&](Info& i) { i.encoder = "SLP1 RGB lossless"; i.hardware = false; i.width = cap.width(); i.height = cap.height(); i.error.clear(); });
+      const int bits = cap.bitsPerColor();
+      setInfo([&](Info& i) {
+        i.encoder = "SLP1 RGB lossless"; i.hardware = false; i.width = cap.width(); i.height = cap.height(); i.error.clear();
+        i.note = bits > 8 ? std::to_string(bits) + " bites kijelző – a megosztott kép 8 bites" : std::string();
+      });
       double interval = 1000.0 / std::max(1, opts.fps), nextAt = 0, last = -1e9, capture = 0, statsAt = nowMs(), total = 0;
       int count = 0; bool have = false, pending = false;
       while (!quit) {

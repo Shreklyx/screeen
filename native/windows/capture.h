@@ -40,6 +40,8 @@ class ScreenCapture {
   int height() const;
   int sourceWidth() const;
   int sourceHeight() const;
+  /** Bits per colour of the output's wire format (8 on most screens); the shared image has 8. */
+  int bitsPerColor() const;
   bool nvidia() const;
   LUID adapterLuid() const;
   std::string adapterName() const;

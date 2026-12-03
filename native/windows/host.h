@@ -26,6 +26,7 @@ class HostPipeline {
     int width = 0, height = 0;
     double fps = 0, encodeMs = 0;
     std::string error;       // why the picture cannot go (empty: all right)
+    std::string note;        // what to know about the picture ("10 bites kijelző – a megosztott kép 8 bites")
     std::string audioLayout; // "7.1", "5.1", "sztereó"; empty without sound
     std::string audioError;  // why there is no sound (no output device, …)
   };

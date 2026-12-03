@@ -1664,10 +1664,22 @@ EngineCallbacks callbacks(int session) {
   return cb;
 }
 
+/** Why the picture did not start, in words where the person can do something about it (else the code). */
+std::string hostErrorText(const std::string& code) {
+  if (code == "hdr-display")
+    return "a kijelzőn be van kapcsolva a HDR. A megosztás egyelőre csak SDR képet visz veszteségmentesen: kapcsold ki "
+           "a HDR-t (Gépház → Rendszer → Kijelző → HDR használata), és indítsd újra a megosztást.";
+  if (code == "lossless-frame-too-large")
+    return "a képernyő túl nagy a veszteségmentes képhez (legfeljebb kb. 16 millió pixel): válassz kisebbet a minőségnél "
+           "(pl. 4K).";
+  return code;
+}
+
 void endSession() {
   g.session++;
   hidePop();
   if (g.host) g.host->stop(); // no more frames to the engine
+  if (g.player) g.player->detach(); // its decoding thread calls the engine no more
   g.engine.reset();           // says goodbye to the server; no more callbacks after this
   g.host.reset();
   g.player.reset();
@@ -1976,7 +1988,7 @@ void tick() {
     HostPipeline::Info i = g.host->info();
     std::string s;
     if (!i.error.empty()) {
-      s = "A kép nem indult el: " + i.error;
+      s = "A kép nem indult el: " + hostErrorText(i.error);
     } else if (i.width) {
       char b[160];
       std::snprintf(b, sizeof b, "Kép: %d×%d · %s%s", i.width, i.height, i.encoder.c_str(), i.hardware ? " (videókártya)" : "");
@@ -1985,6 +1997,7 @@ void tick() {
         std::snprintf(b, sizeof b, " · %.0f FPS · %.1f ms/kép", i.fps, i.encodeMs);
         s += b;
       }
+      if (!i.note.empty()) s += " · " + i.note;
     } else {
       s = "A kép indul…";
     }
