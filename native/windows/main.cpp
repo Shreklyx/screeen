@@ -2799,7 +2799,7 @@ int uiShots(const std::wstring& dir) {
   g.roomLink = "https://mozizas.hu/#x7k2pd";
   g.statusText = L"Kapcsolódva. A nézők a linkkel vagy a kóddal csatlakozhatnak.";
   g.statusKind = "ok";
-  g.info = L"Kép: 2560×1440 · NVENC (videókártya) · 60 FPS · 2,1 ms/kép · hang: sztereó";
+  g.info = L"Kép: 2560×1440 · SLP1 RGB lossless · 60 FPS · 2,1 ms/kép · hang: sztereó";
   g.viewers = Json::parse(R"([{"id":"a","n":1,"name":"Anna","state":"connected","path":"lan","fps":60,"kbps":18400,"rtt":3,"lat":21},{"id":"b","n":2,"state":"connecting"}])");
   double at = double(std::time(nullptr)) * 1000;
   auto said = [&](const char* from, const char* name, const char* text, bool mine, double ago) {

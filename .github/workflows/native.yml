@@ -815,10 +815,13 @@ jobs:
           Windows (64 bites): **ScreenShare-Setup.exe** · Mac (csak Apple Silicon – M1 és újabb, macOS 12.3+): **ScreenShare-mac.dmg** · iPhone / iPad: a böngészőből (mozizas.hu)
 
           Natív alkalmazás – Electron és Chromium nélkül (Windowson ~1 MB, Macen ~2 MB):
-          - Windows: DXGI képernyőkép, NVENC / Intel / AMD hardveres kódolás (vagy a Windows szoftveres kódolója), a gép teljes hangja (5.1 / 7.1 is), Direct3D 11 megjelenítés.
-          - Mac: ScreenCaptureKit + VideoToolbox, a gép hangja macOS 13-tól (semmit nem kell mellé telepíteni).
-          - Saját, titkosított átvitel (UDP, ha kell a szerveren át), puffer nélkül – a lehető legkisebb késés.
-          - Saját titkosítás (X25519, AES-128-GCM – szabványos algoritmusok, saját kód, a processzor AES-utasításaival).
+          - Veszteségmentes kép (SLP1): minden pixel bitre pontosan érkezik meg, H.264 nélkül. Ennek ára a sávszélesség: asztal, szöveg folyamatosan megy, mozgó képnél (film, játék) a képkockaszám a hálózattól függ.
+          - Veszteségmentes hang: FLAC, vagy ahol az nem elég, a minták bitre pontosan (32 bites lebegőpontos). A gép teljes hangja, Windowson 5.1 / 7.1 is, Macen macOS 13-tól (semmit nem kell mellé telepíteni).
+          - Windows: DXGI képernyőkép, a képet a processzor kódolja, Direct3D 11 megjelenítés.
+          - Mac: ScreenCaptureKit, a képet a processzor kódolja, Metal megjelenítés.
+          - Saját, titkosított átvitel (UDP, ha kell a szerveren át), puffer nélkül.
+          - Saját titkosítás (X25519; két alkalmazás között AEGIS-128L, böngészővel ChaCha20-Poly1305 vagy AES-128-GCM – szabványos algoritmusok, saját kód).
+          - A 2.0.75-ös és korábbi (H.264-es) alkalmazásokkal nem cserél képet, a csevegés működik: mindenki frissítsen.
           - Magát frissíti. A korábbi (Electron) alkalmazás is erre frissül: Windowson magától, Macen letölti ezt a lemezképet (húzd az Alkalmazások mappába).
 
           Az alkalmazás nincs Microsofttal / Apple-lel aláírva:

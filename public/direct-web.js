@@ -77,8 +77,8 @@
   }
 
   let support = null;
-  /** What this browser can do: { ok } – a WebSocket, WebAssembly (our cryptography) and an H.264 decoder,
-   *  at least; audio: 'wasm' (the lossless sound: our FLAC decoder and an AudioWorklet) | null. */
+  /** What this browser can do: { ok } – a WebSocket, VideoFrame and WebAssembly (our cryptography and the
+   *  SLP1 picture codec), at least; audio: 'wasm' (the lossless sound: our FLAC decoder and an AudioWorklet) | null. */
   function supported() {
     support ||= (async () => {
       const no = { ok: false };

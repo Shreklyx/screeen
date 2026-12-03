@@ -260,7 +260,8 @@ let DIRECT = null; // direct-web.js, once this browser is known to manage it
 let canDirect = { ok: false }; // what it can do (direct-web.js supported())
 let directReady = Promise.resolve();
 
-/** Sharing: the screen, an H.264 encoder and the transport. null when it works, else why not. */
+/** Sharing: the screen, VideoFrame and our WebAssembly (the SLP1 picture encoder, the cryptography) and the
+ *  transport. null when it works, else why not. */
 async function shareProblem() {
   if (!navigator.mediaDevices?.getDisplayMedia) return 'display';
   if (typeof VideoFrame !== 'function') return 'encoder';
@@ -1073,16 +1074,14 @@ function onHostDirectEvent(name, id, info) {
 }
 
 const directViewers = () => [...host.viewers.values()].filter((v) => v.direct?.state === 'connected');
-// The bitrate the picture needs – fixed, never lowered: the same quality all the time, whatever a line does.
-// 0.16 bit a pixel a frame (1080p60 20 Mbit/s, 1080p120 40, 1440p60 35, 4K60 80, 4K120 120) – across the
-// internet up to 80 (120 at 120 FPS), on the local network up to 200; or what was set. A viewer whose line
-// cannot carry it misses frames (only that one); nobody's picture gets worse.
+// The send budget: what was set, else 80 Mbit/s. Pictures are lossless (SLP1), so it never lowers their
+// quality: it only bounds what may wait in a viewer's socket – big frames (film, games) then go less often,
+// fewer frames a second. A viewer whose line cannot carry it misses frames (only that one).
 function directTargetKbps() {
   return settings.kbps !== 'auto' ? settings.kbps : 80000;
 }
 
-/** The bitrate is the target – fixed: it follows the picture's size and which lines carry it, never a
- *  viewer's trouble. */
+/** The budget is fixed: what was set, never lowered for a viewer's trouble. */
 function adaptDirectBitrate() {
   if (!direct.kbps || !directViewers().length) return;
   direct.kbps = directTargetKbps();
