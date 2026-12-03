@@ -397,6 +397,22 @@ scripts run against the real server and from CI logs.
 
     The Mac CI now reports these frames instead of failing, together with where the pixels are, so their source can be
     seen. Where they come from is not known yet.
+- **Run 84 (`7f6a617`):**
+  - Core: green. The slow-line row was 1325 ms.
+  - Windows: green, with `notOpaque` 0 over UDP and over the WebSocket, and the pointer moved by a script during the
+    share. The artifact's first received frame (`from-app.slp1`, decoded with `public/pixel-lossless.js`) shows the
+    runner's desktop with every alpha 255, but no pointer. The runner apparently shows none, probably because a VM
+    without a mouse hides it. So this check covers the desktop copy, not the pointer pass; the pointer pass's fix
+    rests on the code and the review.
+- **"Server and website" run 44 (`6051e3d`):** green, including the new server-cpp sessions. Each path carried every
+  frame exactly and every FLAC frame whole:
+
+  | Path | Frames | FLAC frames | Median latency |
+  |---|---|---|---|
+  | UDP | 299 | 2000 | 0.1 ms |
+  | Relay | 299 | 1999 | 0.1 ms |
+  | WebSocket | 283 (7 skipped) | 1959 | 0.2 ms |
+  | WebSocket, ChaCha20-Poly1305 | 290 (1 skipped) | 1958 | 0.2 ms |
 
 ### server-cpp carries real sessions
 
