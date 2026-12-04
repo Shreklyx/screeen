@@ -618,6 +618,10 @@ struct DirectEndpoint::Peer {
     bool independent = false;
     double ts, capture, first;
     std::map<uint16_t, Parity> fec; // by the group's first index
+    // UDP: the number of its first packet (its packets are numbered one after the other) – what is still
+    // missing of it, by number: asked for again, or forgotten when the frame is given up
+    uint32_t seq0 = 0;
+    bool numbered = false;
   };
 
   std::string id;
@@ -650,6 +654,11 @@ struct DirectEndpoint::Peer {
   std::deque<OutgoingFrame> history;
   size_t historyBytes = 0;
   std::deque<Bytes> repairs;
+  // the last packet of the frame sent last (UDP): sent once more when nothing follows it for a while – the
+  // viewer sees a lost packet only from the gap before the next one, and the next frame may be a second away
+  uint32_t tailSeq = 0;
+  double tailAt = 0;
+  bool tailDue = false;
   uint64_t droppedVideo = 0, droppedAudio = 0;
   std::deque<std::pair<uint8_t, std::shared_ptr<const Bytes>>> out; // (type, payload)
   double fecUntil = 0, fecLoss = 0; // parity for this viewer: while it loses packets (and a while after)
@@ -675,12 +684,14 @@ struct DirectEndpoint::Peer {
   std::map<uint32_t, Missing> missing;
   std::set<uint32_t> rebuilt; // rebuilt from parity before their gap was seen: not to be asked for
   std::map<uint32_t, Frame> frames;
+  std::deque<uint32_t> refused; // frames turned away when their first packet came: the rest of them too
   bool fitsFrame(size_t bytes) const {
     // Includes whole WebSocket frames and the worst-case payload of UDP frames.
     // FEC has disjoint groups, so cannot retain more than one extra MTU per part.
+    // Room for two of the biggest frames: the next one comes while the last one waits for a lost packet.
     if (frames.size() >= 64) return false;
     for (const auto& entry : frames) bytes += entry.second.reserved;
-    return bytes <= (96u << 20);
+    return bytes <= 2 * (kMaxFrame + kMaxData);
   }
   std::optional<uint32_t> next;
   uint32_t minNext = 0;
@@ -700,6 +711,59 @@ struct DirectEndpoint::Peer {
   uint8_t sendDir(DirectEndpoint::Role r) const { return r == DirectEndpoint::Role::Host ? 1 : 2; }
   uint8_t recvDir(DirectEndpoint::Role r) const { return r == DirectEndpoint::Role::Host ? 2 : 1; }
 };
+
+namespace {
+
+using FrameIt = std::map<uint32_t, DirectEndpoint::Peer::Frame>::iterator;
+
+/** Packets seq0 .. seq0+count-1 (a frame's): the ones still missing are not asked for again. */
+void forgetSeqs(DirectEndpoint::Peer& p, uint32_t seq0, uint32_t count) {
+  if (p.missing.empty() || !count) return;
+  const uint32_t end = seq0 + count;
+  if (end > seq0) {
+    p.missing.erase(p.missing.lower_bound(seq0), p.missing.lower_bound(end));
+  } else { // (the numbers wrap around)
+    p.missing.erase(p.missing.lower_bound(seq0), p.missing.end());
+    p.missing.erase(p.missing.begin(), p.missing.lower_bound(end));
+  }
+}
+
+/** A frame given up (skipped, replaced by a newer picture, or too old): what is still missing of it is not
+ *  asked for again. */
+FrameIt dropFrame(DirectEndpoint::Peer& p, FrameIt it) {
+  const DirectEndpoint::Peer::Frame& f = it->second;
+  if (f.numbered && f.got < f.count) forgetSeqs(p, f.seq0, f.count);
+  return p.frames.erase(it);
+}
+
+bool wasRefused(const DirectEndpoint::Peer& p, uint32_t frameId) {
+  return std::find(p.refused.begin(), p.refused.end(), frameId) != p.refused.end();
+}
+
+/** The frame cannot be taken (no room): nor the rest of its packets – a frame missing its first ones would
+ *  hold its room and never be whole (those packets came, they are not asked for again). */
+void refuse(DirectEndpoint::Peer& p, uint32_t frameId) {
+  if (wasRefused(p, frameId)) return;
+  p.refused.push_back(frameId);
+  if (p.refused.size() > 16) p.refused.pop_front();
+}
+
+/** An independent frame newer than the incomplete ones waiting takes their place when there is no room for
+ *  it: a newer whole picture is worth more than an older one still missing packets. */
+void makeRoom(DirectEndpoint::Peer& p, uint32_t frameId, size_t reserved) {
+  while (!p.fitsFrame(reserved) || p.frames.size() >= 4) {
+    FrameIt oldest = p.frames.end();
+    for (FrameIt it = p.frames.begin(); it != p.frames.end(); ++it) {
+      const auto& f = it->second;
+      if (!f.independent || f.got == f.count || int32_t(frameId - f.id) <= 0) continue;
+      if (oldest == p.frames.end() || int32_t(f.id - oldest->first) < 0) oldest = it;
+    }
+    if (oldest == p.frames.end()) return;
+    dropFrame(p, oldest);
+  }
+}
+
+}  // namespace
 
 /* ------------------------------------------------ the endpoint */
 
@@ -1143,7 +1207,8 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
       if (role_ == Role::Host) onNack(p, body.data(), body.size());
       break;
     case PLI:
-      if (role_ == Role::Host && ev_.keyframe) ev_.keyframe(p.id);
+      // (an independent frame still on its way to this viewer is the whole picture it asks for)
+      if (role_ == Role::Host && ev_.keyframe && !p.active && !p.latest) ev_.keyframe(p.id);
       break;
     case ACK:
       if (role_ == Role::Host) onAck(p, body.data(), body.size(), t);
@@ -1237,13 +1302,18 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
   if (p.next && int32_t(frameId - *p.next) < 0) return; // already delivered or skipped
   if (flags & INDEPENDENT) {
     for (auto old = p.frames.begin(); old != p.frames.end();) {
-      if (old->second.independent && int32_t(frameId - old->first) > 2) old = p.frames.erase(old); else ++old;
+      if (old->second.independent && int32_t(frameId - old->first) > 2) old = dropFrame(p, old); else ++old;
     }
   }
   auto it = p.frames.find(frameId);
   if (it == p.frames.end()) {
     size_t reserved = flags & WHOLE ? len : size_t(count) * kMaxData;
-    if (!p.fitsFrame(reserved) || ((flags & INDEPENDENT) && p.frames.size() >= 4)) return;
+    if (!wasRefused(p, frameId) && (flags & INDEPENDENT)) makeRoom(p, frameId, reserved);
+    if (wasRefused(p, frameId) || !p.fitsFrame(reserved) || ((flags & INDEPENDENT) && p.frames.size() >= 4)) {
+      refuse(p, frameId);
+      if (!(flags & WHOLE)) forgetSeqs(p, seq - index, count); // (its gaps are not asked for)
+      return;
+    }
     Peer::Frame f;
     f.reserved = reserved;
     f.id = frameId;
@@ -1255,6 +1325,8 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
     f.ts = ts;
     f.capture = capture;
     f.first = t;
+    f.seq0 = seq - index;
+    f.numbered = !(flags & WHOLE);
     it = p.frames.emplace(frameId, std::move(f)).first;
   }
   Peer::Frame& f = it->second;
@@ -1284,7 +1356,12 @@ void DirectEndpoint::onFec(Peer& p, const uint8_t* body, size_t n, double t) {
   auto it = p.frames.find(frameId);
   if (it == p.frames.end()) {
     size_t reserved = size_t(count) * kMaxData;
-    if (!p.fitsFrame(reserved) || ((body[9] & INDEPENDENT) && p.frames.size() >= 4)) return;
+    if (!wasRefused(p, frameId) && (body[9] & INDEPENDENT)) makeRoom(p, frameId, reserved);
+    if (wasRefused(p, frameId) || !p.fitsFrame(reserved) || ((body[9] & INDEPENDENT) && p.frames.size() >= 4)) {
+      refuse(p, frameId);
+      forgetSeqs(p, getU32(body + 10) - first, count);
+      return;
+    }
     Peer::Frame f;
     f.reserved = reserved;
     f.id = frameId;
@@ -1296,6 +1373,8 @@ void DirectEndpoint::onFec(Peer& p, const uint8_t* body, size_t n, double t) {
     f.capture = getF64(body + 16);
     f.ts = getF64(body + 24);
     f.first = t;
+    f.seq0 = getU32(body + 10) - first; // (the group's first packet's number, less its place in the frame)
+    f.numbered = true;
     it = p.frames.emplace(frameId, std::move(f)).first;
   }
   if (it->second.count != count || it->second.independent != bool(body[9] & INDEPENDENT)) return;
@@ -1401,7 +1480,7 @@ void DirectEndpoint::deliver(Peer& p, double t) {
       if (p.next) p.stats.skips += id - *p.next;
       p.next = id;
       for (auto it = p.frames.begin(); it != p.frames.end();) {
-        if (int32_t(it->first - id) < 0) it = p.frames.erase(it); else ++it;
+        if (int32_t(it->first - id) < 0) it = dropFrame(p, it); else ++it;
       }
     }
     if (!p.next) {
@@ -1411,10 +1490,21 @@ void DirectEndpoint::deliver(Peer& p, double t) {
         if (f.key && f.got == f.count && int32_t(f.id - p.minNext) >= 0 && (!key || int32_t(f.id - key->id) < 0)) key = &f;
       }
       if (!key) {
-        requestKeyframe(p, t);
+        // not while a keyframe is still coming in (a big one takes a while): the one asked for already – a
+        // new request would only make the sharer send another big one behind it. Its packets stopping
+        // (one lost that does not come again) is what asks again.
+        bool coming = false;
+        for (auto& kv : p.frames) {
+          const Peer::Frame& f = kv.second;
+          if (f.key && f.got < f.count && int32_t(f.id - p.minNext) >= 0 && t - f.first < std::max(250.0, giveUpMs(p))) {
+            coming = true;
+            break;
+          }
+        }
+        if (!coming) requestKeyframe(p, t);
         // without a keyframe, the frames after it are of no use
         for (auto it = p.frames.begin(); it != p.frames.end();) {
-          if (!it->second.key && t - it->second.first > 1000) it = p.frames.erase(it);
+          if (!it->second.key && t - it->second.first > 1000) it = dropFrame(p, it);
           else ++it;
         }
         return;
@@ -1422,7 +1512,7 @@ void DirectEndpoint::deliver(Peer& p, double t) {
       uint32_t keyId = key->id;
       p.next = keyId;
       for (auto it = p.frames.begin(); it != p.frames.end();) {
-        if (int32_t(it->first - keyId) < 0) it = p.frames.erase(it);
+        if (int32_t(it->first - keyId) < 0) it = dropFrame(p, it);
         else ++it;
       }
     }
@@ -1639,6 +1729,9 @@ size_t DirectEndpoint::sendIndependentPacket(Peer& p) {
     payload = frame.fragment(p.index++);
     send(p, MEDIA, payload.data(), payload.size());
     p.parityDue = p.group && (p.index - p.parityFirst == p.group || p.index == frame.count);
+    p.tailDue = p.index == frame.count;
+    p.tailSeq = frame.seq + uint32_t(p.index - 1);
+    p.tailAt = nowMs();
   }
   if (p.index == frame.count && !p.parityDue) {
     while (!p.history.empty() && (p.history.size() >= 128 || p.historyBytes + frame.data->size() > kMaxFrame)) {
@@ -1783,6 +1876,12 @@ void DirectEndpoint::drain() {
         bytes = packet.second->size();
         p.outBytes -= bytes;
         send(p, packet.first, packet.second->data(), bytes);
+        if (packet.first == MEDIA && bytes >= kMediaHeader) {
+          const uint8_t* h = packet.second->data();
+          p.tailDue = getU16(h + 12) + 1 == getU16(h + 14); // (its frame's last packet)
+          p.tailSeq = getU32(h + 4);
+          p.tailAt = t;
+        }
       }
       p.tokens -= double(bytes + kHeader + kTag + 28);
       p.sentBytes += bytes;
@@ -1846,11 +1945,23 @@ void DirectEndpoint::tick() {
       setState(p, "lost");
       continue;
     }
+    if (role_ == Role::Host && p.tailDue && p.path && p.path->kind != "tcp" && !p.active && !p.latest && p.out.empty() &&
+        p.repairs.empty()) {
+      double rtt = !std::isnan(p.clock.rtt) ? p.clock.rtt : p.path->rtt;
+      if (t - p.tailAt > std::max(25.0, rtt * 1.5)) {
+        // nothing followed the frame's last packet: once more (lost, it completes the frame; the gap before
+        // it shows the viewer what else is missing; arrived, it is ignored) – as a retransmission
+        p.tailDue = false;
+        uint8_t b[4];
+        putU32(b, p.tailSeq);
+        onNack(p, b, 4);
+      }
+    }
     if (role_ == Role::Viewer) {
       // Abandoned partial frames must release their reservation even before the
       // first complete keyframe arrives. Keep long, actively receiving frames.
       for (auto it = p.frames.begin(); it != p.frames.end();) {
-        if (t - it->second.first > 5000 && it->second.got != it->second.count) it = p.frames.erase(it);
+        if (t - it->second.first > 5000 && it->second.got != it->second.count) it = dropFrame(p, it);
         else ++it;
       }
       if (t - p.lastPing >= 500) {

@@ -1,12 +1,15 @@
 // Core tests: JSON, packets, room keys, and two endpoints exchanging frames over loopback (with lost
 // packets asked for again). The cryptography's own tests: crypto_test.cpp.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "clock.h"
 #include "crypto.h"
@@ -199,6 +202,24 @@ static void endpointTest(bool lossy, bool chacha = false, bool independent = fal
   CHECK(ready && hostState.rfind("connected", 0) == 0 && viewState == "connected", ("endpoints connect (" + hostState + ")").c_str());
   const std::string want = chacha || !crypto::hasAesInstructions() ? kChaCha20Poly1305 : kAegis128L;
   CHECK(hostAead == want && viewAead == want, ("both use " + want).c_str());
+  // A frame's last packet lost and nothing after it (a still screen): no later packet shows the viewer the
+  // gap – the sharer sends that packet again on its own, and the frame arrives whole.
+  auto tailLost = [&](const char* what, std::function<void()> send, uint32_t id) {
+    std::atomic<bool> set{false};
+    loop.post([&] {
+      view->dropIncoming = [](uint8_t type, const uint8_t* b, size_t n) {
+        return type == 3 && n >= kMediaHeader && b[0] == 0 && !(b[1] & 2) && getU16(b + 12) + 1 == getU16(b + 14);
+      };
+      set = true;
+    });
+    while (!set) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const double t0 = nowMs();
+    loop.post(send);
+    std::unique_lock<std::mutex> l(mu);
+    bool ok = cv.wait_for(l, std::chrono::seconds(3), [&] { return !got.empty() && got.back().first == id; });
+    CHECK(ok && exact, (std::string(what) + ": the last frame's last packet lost – the sharer sends it again unasked, the frame arrives whole (" +
+                        std::to_string(int(nowMs() - t0)) + " ms)").c_str());
+  };
   if (independent) {
     auto sendFrame = [&](int id, size_t bytes) {
       auto frame = std::make_shared<Bytes>(bytes);
@@ -230,14 +251,17 @@ static void endpointTest(bool lossy, bool chacha = false, bool independent = fal
       std::unique_lock<std::mutex> l(mu);
       if (!cv.wait_for(l, std::chrono::seconds(2), [&] { return !got.empty() && got.back().first == uint32_t(id); })) break;
     }
-    std::lock_guard<std::mutex> l(mu);
-    CHECK(exact && latencies.size() == 100, "independent frame bytes match before and after repair and pacing");
-    if (latencies.size() == 100) {
-      std::sort(latencies.begin(), latencies.end());
-      std::printf("loopback 8192-byte independent transport, FEC=%d, n=100: p50 %.3f p95 %.3f p99 %.3f ms\n",
-                  lossy, latencies[49], latencies[94], latencies[98]);
+    {
+      std::lock_guard<std::mutex> l(mu);
+      CHECK(exact && latencies.size() == 100, "independent frame bytes match before and after repair and pacing");
+      if (latencies.size() == 100) {
+        std::sort(latencies.begin(), latencies.end());
+        std::printf("loopback 8192-byte independent transport, FEC=%d, n=100: p50 %.3f p95 %.3f p99 %.3f ms\n",
+                    lossy, latencies[49], latencies[94], latencies[98]);
+      }
+      if (!lossy) CHECK(retransmitted > 0, "missing fragment arrives after successors by encrypted NACK");
     }
-    if (!lossy) CHECK(retransmitted > 0, "missing fragment arrives after successors by encrypted NACK");
+    if (!lossy) tailLost("independent frames", [&] { sendFrame(110, 5 * kMaxData - 3); }, 110);
   } else {
     // 30 frames of ~5 packets each
     loop.post([&] {
@@ -262,6 +286,17 @@ static void endpointTest(bool lossy, bool chacha = false, bool independent = fal
     for (size_t i = 0; inOrder && i < got.size(); i++) inOrder = got[i].first == i && got[i].second == 5 * kMaxData + 17 + i;
     if (!lossy) {
       CHECK(inOrder, "30 frames arrive whole and in order");
+      tailLost("frames in order", [&] {
+        Bytes frame(5 * kMaxData + 47);
+        for (size_t i = 0; i < frame.size(); i++) frame[i] = uint8_t(i * 7 + 30);
+        frame[0] = 30;
+        frame[1] = 0;
+        MediaMeta m;
+        m.stream = 0;
+        m.ts = 30;
+        m.capture = nowMs();
+        host->sendMedia(m, frame.data(), frame.size());
+      }, 30);
     } else {
       std::atomic<uint64_t> rebuilt{0};
       std::atomic<bool> asked{false};
