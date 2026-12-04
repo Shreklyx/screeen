@@ -1800,7 +1800,9 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
   Bytes packet = seal(*p.sendKey, p.sendDir(role_), MEDIA, p.session, ++p.counter, b.data(), b.size());
   p.tcp->sendBinary(packet.data(), packet.size());
   if (video) {
-    p.inFlight.push_back({frameId, t, meta.key});
+    // (an independent frame is a whole picture but nothing waits for it: dropped, the next one does as well –
+    // the longer wait is for a keyframe the frames after it need)
+    p.inFlight.push_back({frameId, t, meta.key && !meta.independent});
     if (p.inFlight.size() > 600) p.inFlight.pop_front(); // (a viewer that confirms nothing any more)
   }
 }
