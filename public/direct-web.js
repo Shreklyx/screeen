@@ -295,7 +295,9 @@
       if (packet.length < HEADER + 16 || packet[0] !== PEER || !peer.recvKey) return null;
       const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
       if (view.getUint32(2) !== peer.session) return null;
-      const limit = packet[1] === T.MEDIA ? MAX_FRAME + MEDIA_HEADER + HEADER + 16 : 1200;
+      // only a viewer takes packets bigger than 1200 bytes (the sharer's picture); a sharer drops a big one
+      // before decrypting it
+      const limit = packet[1] === T.MEDIA && this.role === 'viewer' ? MAX_FRAME + MEDIA_HEADER + HEADER + 16 : 1200;
       if (packet.byteLength > limit) return null;
       const iv = new Uint8Array(12);
       iv[0] = peer.recvDir;

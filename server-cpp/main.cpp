@@ -246,13 +246,15 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
         if (message) server.rooms.message(*this,*message,data->size());
         continue;
       }
-      if (!message || !server.relay.login(*this,*message)) {
+      int role=message?server.relay.login(*this,*message):0;
+      if (!role) {
         co_await socket.async_close(ws::close_reason{ws::close_code::policy_error,"auth"},use_awaitable);
         co_return;
       }
       authorized=true;
       deadline.cancel();
-      socket.read_message_max((64u<<20)+128u);
+      // only the sharer sends whole frames; a viewer's packets stay small (server/direct-relay.js: the same)
+      if (role==1) socket.read_message_max((64u<<20)+128u);
       send(std::make_shared<std::string>("ok"),false);
     }
   }

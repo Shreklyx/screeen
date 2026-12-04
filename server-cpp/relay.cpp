@@ -42,15 +42,15 @@ void Relay::sweep(Time now) {
     if (now-current->second.created >= 24h) erase(current->first);
   }
 }
-bool Relay::login(Wire& w,const Object& m) {
+int Relay::login(Wire& w,const Object& m) {
   auto value = field(m,"session").if_int64();
   auto role = field(m,"role").if_int64();
-  if (!value || *value<=0 || *value>UINT32_MAX || !role || (*role!=1 && *role!=2)) return false;
+  if (!value || *value<=0 || *value>UINT32_MAX || !role || (*role!=1 && *role!=2)) return 0;
   auto it = sessions.find(uint32_t(*value));
-  if (it == sessions.end() || !field(m,"nonce").is_string()) return false;
+  if (it == sessions.end() || !field(m,"nonce").is_string()) return 0;
   auto& session = it->second;
   auto signedText = "tcp:"+std::to_string(*value)+":"+std::to_string(*role)+":"+str(m,"nonce");
-  if (!equal(b64(mac(session.secret,signedText).substr(0,16)), str(m,"mac"))) return false;
+  if (!equal(b64(mac(session.secret,signedText).substr(0,16)), str(m,"mac"))) return 0;
   size_t side = size_t(*role-1);
   if (auto old = session.tcp[side]) {
     sockets.erase(old);
@@ -58,7 +58,7 @@ bool Relay::login(Wire& w,const Object& m) {
   }
   session.tcp[side] = &w;
   sockets.emplace(&w,std::make_pair(it->first,int(side)));
-  return true;
+  return int(*role);
 }
 void Relay::detach(Wire& w) {
   auto it = sockets.find(&w);

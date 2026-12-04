@@ -157,6 +157,16 @@ test('the /direct WebSocket takes whole frames only after the session proof', {t
     const [bytes, binary] = await arrived;
     assert.equal(binary, true);
     assert.ok(Buffer.compare(bytes, frame) === 0, 'the frame arrived changed');
+    // only the sharer (role 1) sends frames: the viewer's packets are small, and its connection keeps the
+    // small limit – a proven viewer cannot make the server (or the sharer) take a frame-sized message
+    const small = crypto.randomBytes(64 << 10);
+    const back = once(ends[0], 'message', {signal: AbortSignal.timeout(5000)});
+    ends[1].send(small);
+    assert.ok(Buffer.compare((await back)[0], small) === 0, 'a 64 KiB packet from the viewer passes');
+    const viewerClosed = once(ends[1], 'close', {signal: AbortSignal.timeout(5000)});
+    ends[1].send(crypto.randomBytes((64 << 10) + 1));
+    const [why] = await viewerClosed;
+    assert.ok(why === 1009 || why === 1006, 'a viewer\'s 64 KiB + 1 message: closed with ' + why);
   } finally {
     for (const ws of clients) ws.terminate();
     await app.close();

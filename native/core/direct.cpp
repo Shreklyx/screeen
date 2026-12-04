@@ -1113,7 +1113,10 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
     return;
   }
   if (msg[0] != PEER || n < kHeader + kTag) return;
-  if (n > kMtu && (!from.tcp || msg[1] != MEDIA || n > kMaxFrame + kMediaHeader + kTag + kHeader)) return;
+  // Only a viewer takes a packet bigger than the MTU: the sharer's picture over the WebSocket. Anything
+  // else that big is dropped before it is decrypted (a viewer sending 64 MiB messages would otherwise
+  // make the sharer authenticate each one on this thread before throwing it away).
+  if (n > kMtu && (role_ != Role::Viewer || !from.tcp || msg[1] != MEDIA || n > kMaxFrame + kMediaHeader + kTag + kHeader)) return;
   Peer* pp = bySession(getU32(msg + 2));
   if (!pp || !pp->recvKey) return;
   Peer& p = *pp;

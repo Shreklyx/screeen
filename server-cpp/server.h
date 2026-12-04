@@ -82,7 +82,8 @@ struct Relay {
   Object create(const std::string& room, const std::string& viewer, int port);
   void remove(const std::string& room, const std::string& viewer = {});
   void sweep(Time now);
-  bool login(Wire&, const Object&);
+  // The connection's role once it proved its session (1 sharer, 2 viewer), 0 when it did not.
+  int login(Wire&, const Object&);
   void packet(Wire&, Packet);
   void detach(Wire&);
   // Returns an ack or the original ciphertext together with the verified destination.

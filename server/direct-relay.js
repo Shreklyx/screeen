@@ -28,8 +28,9 @@ export const TCP_MAX_WAIT_MS = 150;
 
 // The WebSocket path's message limits. The first message proves the session (a short JSON text);
 // until then a message may be no bigger than that, so nobody on the internet can make the server
-// hold a frame-sized message (64 MiB) per connection. After it, a message may be a whole frame:
-// an SLP1 frame (64 MiB + its 13-byte header) sealed as one packet. (server-cpp: the same two.)
+// hold a frame-sized message (64 MiB) per connection. After it, the sharer's messages may be a whole
+// frame: an SLP1 frame (64 MiB + its 13-byte header) sealed as one packet. A viewer sends only small
+// packets (confirmations, reports, pings), so its connection keeps the small limit. (server-cpp: the same.)
 export const TCP_PROOF_MAX = 64 * 1024;
 export const TCP_FRAME_MAX = 64 * 1024 * 1024 + 128;
 
@@ -105,7 +106,7 @@ export function createRelay({ port = 0, host } = {}) {
         ws.close(1008, 'auth');
         return;
       }
-      if (!allowFrames(ws)) {
+      if (role === 1 && !allowFrames(ws)) { // (only the sharer sends frames)
         ws.close(1011, 'limit');
         return;
       }
