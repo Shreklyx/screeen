@@ -333,6 +333,32 @@ test('direct mode: the host gets a UDP session for an app viewer; it ends when t
     v.send({ t: 'signal', to: 'host', data: { type: 'direct-fail' } });
     assert.equal((await h.next(is('signal'))).data.type, 'direct-fail');
 
+    // H.265: a viewer lists every profile it plays (unknown ones dropped, at most four); the sharer picks one
+    // for the session, and the offer and the answer have to say that one
+    const hevc = { profile: 'hevc-flac-f32-v1', codec: 'HEVC', session: 'picture2' };
+    const v2 = await client();
+    v2.send({ t: 'join', code, caps: { direct: true, profile, profiles: ['hevc-flac-f32-v1', 'h264-x', profile, 'hevc-flac-f32-v1', 7] } });
+    const { id: id2 } = await v2.next(is('joined'));
+    assert.deepEqual((await h.next(is('viewer'))).caps, { direct: true, profile, profiles: ['hevc-flac-f32-v1', profile] });
+    h.send({ t: 'direct', to: id2, profile: hevc.profile, session: hevc.session });
+    const hevcSession = await h.next(is('direct'));
+    await v2.next(is('direct'));
+    const hevcOffer = { type: 'direct-offer', pub: 'x', udp: hevcSession.session, ...hevc };
+    h.send({ t: 'signal', to: id2, data: { ...hevcOffer, profile, codec: 'SLP1' } }); // not the session's profile
+    assert.equal((await v2.next(is('signal'))).data.type, 'unsupported');
+    assert.equal((await h.next(is('signal'))).data.why, 'profile');
+    h.send({ t: 'signal', to: id2, data: hevcOffer });
+    assert.equal((await v2.next(is('signal'))).data.type, 'direct-offer');
+    v2.send({ t: 'signal', to: 'host', data: { type: 'direct-answer', pub: 'y', ...hevc } });
+    assert.equal((await h.next(is('signal'))).data.type, 'direct-answer');
+    // a viewer that plays only the lossless profile (an older one) gets no H.265 session
+    h.send({ t: 'direct', to: id, profile: hevc.profile, session: 'picture3' });
+    assert.equal((await v.next(is('signal'))).data.why, 'profile');
+    assert.equal((await h.next(is('signal'))).data.why, 'profile');
+    await v.nothing(is('direct'));
+    v2.close();
+    await h.next(is('viewer-left'));
+
     v.close();
     await h.next(is('viewer-left'));
     assert.equal(await app2.sessions(), 0);

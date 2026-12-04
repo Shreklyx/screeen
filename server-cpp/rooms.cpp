@@ -3,12 +3,18 @@
 #include <ctime>
 
 namespace sc {
-static const std::string profile = "slp1-flac-f32-v1";
-static bool validProfile(const std::string& value) {
+// The media profiles (the picture's codec and the sound's format; server/server.js: the same). A viewer lists
+// the ones it can play (an older one gives only one), the sharer picks one for each viewer's session.
+static const std::string hevcProfile = "hevc-flac-f32-v1", slp1Profile = "slp1-flac-f32-v1";
+static std::string codecFor(const std::string& value) {
   constexpr std::string_view prefix="slp2-flac-f32-v1-";
-  return value==profile || (value.starts_with(prefix) && value.size()==prefix.size()+76 &&
-    value.find_first_not_of("0123456789abcdef",prefix.size())==value.npos);
+  if (value==hevcProfile) return "HEVC";
+  if (value==slp1Profile) return "SLP1";
+  if (value.starts_with(prefix) && value.size()==prefix.size()+76 &&
+      value.find_first_not_of("0123456789abcdef",prefix.size())==value.npos) return "SLP2";
+  return {};
 }
+static bool validProfile(const std::string& value) { return !codecFor(value).empty(); }
 static void error(Client& c,std::string_view code) { c.wire.message({{"t","error"},{"code",code}}); }
 bool Bucket::take(int burst,int perSecond) {
   auto now = Clock::now();
@@ -185,6 +191,15 @@ void Rooms::join(Client& c,const Object& m) {
     Object safe;
     for (auto key:{"surround","direct"}) if (yes(caps,key)) safe[key]=true;
     if (validProfile(str(caps,"profile"))) safe["profile"]=str(caps,"profile");
+    if (field(caps,"profiles").is_array()) {
+      boost::json::array list;
+      for (auto& p:field(caps,"profiles").as_array()) {
+        if (list.size()==4) break;
+        if (!p.is_string() || !validProfile(std::string(p.as_string()))) continue;
+        if (std::find(list.begin(),list.end(),p)==list.end()) list.push_back(p);
+      }
+      if (!list.empty()) safe["profiles"]=list;
+    }
     c.caps=safe;
   }
   c.room=code;
@@ -196,8 +211,14 @@ void Rooms::join(Client& c,const Object& m) {
   if (r.host) r.host->wire.message({{"t","viewer"},{"id",c.id},{"caps",c.caps},{"name",c.name}});
   count(r);
 }
-static bool capable(Client& viewer) {
-  return viewer.caps.is_object() && yes(viewer.caps.as_object(),"direct") && validProfile(str(viewer.caps.as_object(),"profile"));
+// Whether a viewer can take a direct session in this profile: one it listed, or its only one.
+static bool plays(Client& viewer,const std::string& profile) {
+  if (!viewer.caps.is_object() || !yes(viewer.caps.as_object(),"direct") || !validProfile(profile)) return false;
+  auto& caps=viewer.caps.as_object();
+  if (str(caps,"profile")==profile) return true;
+  if (!field(caps,"profiles").is_array()) return false;
+  for (auto& p:field(caps,"profiles").as_array()) if (p.is_string() && p.as_string()==profile) return true;
+  return false;
 }
 static void unsupported(Client& viewer,Client& host,const Object& m) {
   viewer.wire.message({{"t","signal"},{"from","host"},{"data",Object{{"type","unsupported"},{"why","profile"}}}});
@@ -220,12 +241,12 @@ void Rooms::signal(Client& c,Room& r,const Object& m) {
   if (type=="direct-offer" || type=="direct-answer") {
     auto& viewer=c.host?*target:c;
     if (!c.host && (!viewer.offered || viewer.mediaTag!=str(d,"session"))) return;
-    auto advertised=str(d,"profile");
-    auto codec=advertised==profile?"SLP1":"SLP2";
-    if (!capable(viewer) || advertised!=str(viewer.caps.as_object(),"profile") || str(d,"codec")!=codec)
-      return unsupported(viewer,*r.host,d);
-    if (!viewer.mediaId || viewer.mediaTag!=str(d,"session") || advertised!=viewer.mediaProfile) return;
+    // (the profile the sharer chose for this session – see "direct")
+    if (!viewer.mediaId || viewer.mediaTag!=str(d,"session")) return;
     if (c.host && field(d,"udp")!=viewer.mediaId) return;
+    auto advertised=str(d,"profile");
+    if (advertised!=viewer.mediaProfile || !plays(viewer,advertised) || str(d,"codec")!=codecFor(advertised))
+      return unsupported(viewer,*r.host,d);
     viewer.offered=c.host;
   }
   target->wire.message({{"t","signal"},{"from",c.host?"host":c.id},{"data",d}});
@@ -265,7 +286,7 @@ void Rooms::message(Wire& w,const Object& m,size_t bytes) {
     auto dest=r.viewers.find(str(m,"to"));
     if (dest==r.viewers.end()) return;
     auto& v=*dest->second;
-    if (!capable(v) || str(m,"profile")!=str(v.caps.as_object(),"profile")) return unsupported(v,c,m);
+    if (!plays(v,str(m,"profile"))) return unsupported(v,c,m);
     auto tag=str(m,"session");
     if (tag.empty() || tag.size()>64) return;
     auto info=relay.create(r.code,v.id,cfg.directPort);

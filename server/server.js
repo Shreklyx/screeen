@@ -40,14 +40,23 @@ const STATIC_FILES = {
 
 const CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const CODE_RE = /^[a-z0-9]{4,12}$/;
-// what the two ends may tell each other (no WebRTC offers / answers / ICE candidates any more)
-const MEDIA_PROFILE = 'slp1-flac-f32-v1';
+// what the two ends may tell each other (no WebRTC offers / answers / ICE candidates any more): the media
+// profiles – the picture's codec and the sound's format. A viewer lists the ones it can play (an older one
+// gives only one), the sharer picks one for each viewer's session, and the offer and the answer must say it.
+const HEVC_PROFILE = 'hevc-flac-f32-v1'; // H.265 (the default)
+const SLP1_PROFILE = 'slp1-flac-f32-v1'; // lossless (the sharer's choice)
+const MAX_PROFILES = 4;
 function codecFor(profile) {
-  if (profile === MEDIA_PROFILE) return 'SLP1';
+  if (profile === HEVC_PROFILE) return 'HEVC';
+  if (profile === SLP1_PROFILE) return 'SLP1';
   return typeof profile === 'string' && /^slp2-flac-f32-v1-[0-9a-f]{76}$/.test(profile) ? 'SLP2' : null;
 }
 function strictMedia(data, profile) {
-  return typeof data.codec === 'string' && data.profile === profile && data.codec === codecFor(profile);
+  return typeof profile === 'string' && typeof data.codec === 'string' && data.profile === profile && data.codec === codecFor(profile);
+}
+/** Whether a viewer can play this profile: one it listed, or its only one (an older viewer lists none). */
+function plays(caps, profile) {
+  return Boolean(codecFor(profile)) && (caps?.profile === profile || (Array.isArray(caps?.profiles) && caps.profiles.includes(profile)));
 }
 const HOST_SIGNALS = new Set(['stats', 'direct-offer', 'unsupported']);
 const VIEWER_SIGNALS = new Set(['recall', 'stats', 'direct-answer', 'direct-fail']);
@@ -239,6 +248,10 @@ function sanitizeCaps(caps) {
   if (!caps || typeof caps !== 'object') return null;
   const out = {};
   if (codecFor(caps.profile)) out.profile = caps.profile;
+  if (Array.isArray(caps.profiles)) {
+    const list = [...new Set(caps.profiles.filter((p) => codecFor(p)))].slice(0, MAX_PROFILES);
+    if (list.length) out.profiles = list;
+  }
   if (caps.surround === true) out.surround = true; // 5.1/7.1 speakers
   if (caps.direct === true) out.direct = true; // speaks our protocol: an app, or a browser with WebCodecs
   return out;
@@ -602,15 +615,16 @@ export function createApp(config = loadConfig()) {
         const target = room.viewers.get(msg.to);
         if (!target || !HOST_SIGNALS.has(data.type)) return;
         if (data.type === 'direct-offer') {
-          if (!strictMedia(data, target.caps?.profile)) return rejectProfile(conn, target, data.session);
           if (!target.mediaSession || target.mediaSession.id !== data.udp || target.mediaSession.tag !== data.session) return;
+          // (the profile the sharer chose for this session – see direct)
+          if (!strictMedia(data, target.mediaSession.profile)) return rejectProfile(conn, target, data.session);
           target.mediaSession.offered = true;
         }
         send(target, { t: 'signal', from: 'host', data });
       } else if (conn.role === 'viewer' && msg.to === 'host' && room.host && VIEWER_SIGNALS.has(data.type)) {
         if (data.type === 'direct-answer') {
           if (!conn.mediaSession?.offered || conn.mediaSession.tag !== data.session) return;
-          if (!strictMedia(data, conn.caps?.profile)) return rejectProfile(room.host, conn, data.session);
+          if (!strictMedia(data, conn.mediaSession.profile)) return rejectProfile(room.host, conn, data.session);
           conn.mediaSession.offered = false;
         }
         send(room.host, { t: 'signal', from: conn.id, data });
@@ -670,12 +684,11 @@ export function createApp(config = loadConfig()) {
       if (!room || conn.role !== 'host' || room.host !== conn) return;
       const target = room.viewers.get(msg.to);
       if (!target) return;
-      if (!target.caps?.direct || !codecFor(msg.profile) || msg.profile !== target.caps.profile)
-        return rejectProfile(conn, target, msg.session);
+      if (!target.caps?.direct || !plays(target.caps, msg.profile)) return rejectProfile(conn, target, msg.session);
       if (typeof msg.session !== 'string' || !msg.session || msg.session.length > 64) return;
       relay.removeWhere((s) => s.room === room.code && s.viewer === target.id);
       const { session, secret } = relay.create({ room: room.code, viewer: target.id });
-      target.mediaSession = { id: session, tag: msg.session, offered: false };
+      target.mediaSession = { id: session, tag: msg.session, offered: false, profile: msg.profile };
       const info = { t: 'direct', session, secret, port: config.directPort };
       send(conn, { ...info, viewer: target.id });
       send(target, info);
