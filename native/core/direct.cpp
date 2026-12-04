@@ -17,15 +17,28 @@ const uint8_t PEER = 0x53; // 'S': packets between the two ends (the relay forwa
 const uint8_t REG = 0x52;  // 'R': registration at the server
 const uint8_t REG_ACK = 0x41;
 // (FEC: parity for a group of a frame's packets – a type of its own, which older viewers ignore)
-enum T : uint8_t { PROBE = 1, PROBE_ACK = 2, MEDIA = 3, NACK = 4, PLI = 5, PING = 6, PONG = 7, REPORT = 8, BYE = 9, FEC = 10, ACK = 11 };
+// PART: the WebSocket path – part 1, 2, … of a frame sent in parts (part 0 is a MEDIA packet)
+enum T : uint8_t { PROBE = 1, PROBE_ACK = 2, MEDIA = 3, NACK = 4, PLI = 5, PING = 6, PONG = 7, REPORT = 8, BYE = 9, FEC = 10, ACK = 11, PART = 12 };
 const uint8_t INDEPENDENT = 8;
 const uint8_t WHOLE = 4; // media flag: the whole frame in this one packet (the WebSocket path)
-// the WebSocket path: how long frames may queue on their way to a viewer that confirms them (a keyframe
-// longer: it is big, and what comes after it needs it) – beyond that they are dropped, not delayed. Only
-// a line clearly slower than the picture: every drop costs that viewer a keyframe.
-const double kTcpQueueMs = 250, kKeyQueueMs = 1000;
+const uint8_t PARTS = 16; // media flag (with WHOLE): one part of a frame sent in parts, in order, one after the other
+// The WebSocket path: a frame bigger than this goes in parts, each its own message – the sound, the
+// confirmations and the pings get through between them (they wait for one part, not a whole frame), and the
+// viewer hears from the sharer all the while a big frame is on its way.
+constexpr size_t kPart = 64 * 1024;
+// the parts given to the socket at a time: while less than this waits in it (it doubles when the socket took
+// everything at once – a fast line – and halves when it could not)
+constexpr size_t kPartsLowMin = 128 * 1024, kPartsLowMax = 16u << 20;
+// the WebSocket path: how long a frame may wait beyond the path's own time on its way to the viewer (it confirms
+// each one) before the next ones are not sent – no queue builds up, a slow line drops frames instead (and the
+// encoder is asked for a keyframe and for less). A keyframe may take longer: it is big, and what comes after
+// it needs it. kTcpQueueMax: what may wait in the socket in any case (memory).
+const double kTcpQueueMs = 50, kKeyQueueMs = 300;
+const double kInFlightGone = 1000; // (a frame not confirmed for this long beyond the path's time: not coming)
+constexpr size_t kTcpQueueMax = 16u << 20;
 constexpr size_t kMaxFrame = (64u << 20) + 13;
 constexpr size_t kMaxParts = (kMaxFrame + kMaxData - 1) / kMaxData;
+constexpr size_t kMaxWholeParts = (kMaxFrame + kPart - 1) / kPart; // (the WebSocket path: 1025)
 constexpr size_t kDrainPackets = 64;
 constexpr size_t kRepairQueue = 280;
 
@@ -667,12 +680,22 @@ struct DirectEndpoint::Peer {
   uint64_t sentBytes = 0;
   bool dropping = false;
   uint32_t wholeSeq = 0;
+  uint64_t tcpDrops = 0; // times frames started to be dropped (the WebSocket path)
+  // the WebSocket path, sending: the parts of the frame on its way that are not in the socket yet (given to it
+  // while little waits there – see pumpParts)
+  std::deque<Bytes> partsOut;
+  size_t partsOutBytes = 0, partsLow = kPartsLowMin;
+  bool partsGiven = false;
+  // the WebSocket path, receiving: the frame coming in parts, and its next part
+  std::optional<uint32_t> partsFrame;
+  uint16_t partsNext = 0;
   // the WebSocket path to a viewer that confirms its frames (ACK): the frames still on their way – a
   // queue anywhere between (the server, its proxy, the sockets) shows as frames confirmed late
   struct Sent {
     uint32_t id;
     double at;
     bool key;
+    size_t bytes;
   };
   std::deque<Sent> inFlight;
   bool acks = false;
@@ -715,6 +738,16 @@ struct DirectEndpoint::Peer {
 namespace {
 
 using FrameIt = std::map<uint32_t, DirectEndpoint::Peer::Frame>::iterator;
+
+/** A lossless sound packet (see AudioRing::push: [rate word] header, the frame, the frame before it again): its
+ *  length without the frame before it. */
+size_t withoutPrevious(int sub, const uint8_t* d, size_t n) {
+  if (!(sub & 8)) return n;
+  const size_t prefix = sub & 4 ? 4 : 0;
+  if (n < prefix + 2) return n;
+  const size_t current = size_t(d[prefix] | d[prefix + 1] << 8) & 0x3fff;
+  return current && prefix + 2 + current <= n ? prefix + 2 + current : n;
+}
 
 /** Packets seq0 .. seq0+count-1 (a frame's): the ones still missing are not asked for again. */
 void forgetSeqs(DirectEndpoint::Peer& p, uint32_t seq0, uint32_t count) {
@@ -1024,10 +1057,16 @@ void DirectEndpoint::openTcp(Peer& p) {
       q.tcp.reset();
       q.tcpReady = false;
       q.inFlight.clear(); // (what went in it is never confirmed)
+      q.partsOut.clear();
+      q.partsOutBytes = 0;
+      q.partsFrame.reset();
     });
   };
   p.tcpReady = false;
   p.inFlight.clear();
+  p.partsOut.clear();
+  p.partsOutBytes = 0;
+  p.partsFrame.reset();
   p.tcp = wsFactory_(tcpUrl_, ev);
 }
 
@@ -1062,7 +1101,8 @@ void DirectEndpoint::setState(Peer& p, const std::string& state, const Json& dia
 void DirectEndpoint::transmit(const Bytes& packet, const std::string& address, uint16_t port) {
   if (address.compare(0, 4, "tcp:") == 0) {
     Peer* p = bySession(uint32_t(std::stoul(address.substr(4))));
-    if (p && p->tcp && p->tcpReady && p->tcp->bufferedAmount() < (4u << 20)) p->tcp->sendBinary(packet.data(), packet.size());
+    // (control messages: always – what waits in the socket is kept small by the frames' parts, see pumpParts)
+    if (p && p->tcp && p->tcpReady && p->tcp->bufferedAmount() < 2 * kTcpQueueMax) p->tcp->sendBinary(packet.data(), packet.size());
     return;
   }
   if (!socket_.valid()) return;
@@ -1180,7 +1220,7 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
   // Only a viewer takes a packet bigger than the MTU: the sharer's picture over the WebSocket. Anything
   // else that big is dropped before it is decrypted (a viewer sending 64 MiB messages would otherwise
   // make the sharer authenticate each one on this thread before throwing it away).
-  if (n > kMtu && (role_ != Role::Viewer || !from.tcp || msg[1] != MEDIA || n > kMaxFrame + kMediaHeader + kTag + kHeader)) return;
+  if (n > kMtu && (role_ != Role::Viewer || !from.tcp || (msg[1] != MEDIA && msg[1] != PART) || n > kPart + kMediaHeader + kTag + kHeader)) return;
   Peer* pp = bySession(getU32(msg + 2));
   if (!pp || !pp->recvKey) return;
   Peer& p = *pp;
@@ -1198,7 +1238,13 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
       onProbeAck(p, body.data(), body.size(), from);
       break;
     case MEDIA:
-      if (role_ == Role::Viewer) onMedia(p, body.data(), body.size(), t);
+      // (a frame in parts: its first one – the others are PART packets)
+      if (role_ == Role::Viewer && !(body.size() >= kMediaHeader && (body[1] & PARTS) && getU16(body.data() + 12) != 0))
+        onMedia(p, body.data(), body.size(), t);
+      break;
+    case PART:
+      if (role_ == Role::Viewer && from.tcp && body.size() >= kMediaHeader && (body[1] & PARTS) && getU16(body.data() + 12) > 0)
+        onMedia(p, body.data(), body.size(), t);
       break;
     case FEC:
       if (role_ == Role::Viewer) onFec(p, body.data(), body.size(), t);
@@ -1275,8 +1321,10 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
   double ts = getF64(body + 24);
   const uint8_t* data = body + kMediaHeader;
   size_t len = n - kMediaHeader;
-  if (stream > 1 || !count || index >= count || count > kMaxParts ||
-      ((flags & WHOLE) ? count != 1 || len > kMaxFrame : len > kMaxData)) return;
+  const bool whole = flags & WHOLE, parts = whole && (flags & PARTS);
+  if (stream > 1 || !count || index >= count ||
+      (parts ? stream != 0 || count < 2 || count > kMaxWholeParts || !len || len > kPart
+             : whole ? count != 1 || len > kMaxFrame : count > kMaxParts || len > kMaxData)) return;
   p.stats.packets++;
   if (stream == 1) {
     // audio: one packet per sound frame, played as it comes (late audio is useless)
@@ -1291,10 +1339,35 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
     }
     return;
   }
-  if (!(flags & WHOLE)) {
+  if (whole) {
+    // the WebSocket path, a frame in parts: they come in order, one frame's after the other. A part that is
+    // not the next one of the frame coming in – or another frame starting before it ended – means the server
+    // dropped some (its queue was full): that frame is gone (the picture goes on from a keyframe). It is
+    // confirmed all the same: the sharer counts what is still on its way.
+    bool next = parts && p.partsFrame && *p.partsFrame == frameId && index == p.partsNext;
+    if (p.partsFrame && !next) {
+      auto old = p.frames.find(*p.partsFrame);
+      if (old != p.frames.end() && old->second.got < old->second.count) dropFrame(p, old);
+      if (!noAcks) {
+        uint8_t ack[4];
+        putU32(ack, *p.partsFrame);
+        send(p, ACK, ack, 4);
+      }
+      p.partsFrame.reset();
+    }
+    if (parts && index == 0 && !next) {
+      p.partsFrame = frameId;
+      p.partsNext = 0;
+      next = true;
+    }
+    if (parts && !next) return; // (the rest of a frame already gone)
+    if (parts && ++p.partsNext == count) p.partsFrame.reset();
+  }
+  if (!whole) {
     trackSequence(p, seq, t);
-  } else if (!noAcks) {
-    // the WebSocket path: the sharer learns how far the frames have come (see onAck)
+  } else if (!noAcks && (!parts || index + 1 == count)) {
+    // the WebSocket path: the sharer learns how far the frames have come (see onAck) – a frame in parts once
+    // all of it is here
     uint8_t ack[4];
     putU32(ack, frameId);
     send(p, ACK, ack, 4);
@@ -1307,11 +1380,11 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
   }
   auto it = p.frames.find(frameId);
   if (it == p.frames.end()) {
-    size_t reserved = flags & WHOLE ? len : size_t(count) * kMaxData;
+    size_t reserved = parts ? size_t(count) * kPart : whole ? len : size_t(count) * kMaxData;
     if (!wasRefused(p, frameId) && (flags & INDEPENDENT)) makeRoom(p, frameId, reserved);
     if (wasRefused(p, frameId) || !p.fitsFrame(reserved) || ((flags & INDEPENDENT) && p.frames.size() >= 4)) {
       refuse(p, frameId);
-      if (!(flags & WHOLE)) forgetSeqs(p, seq - index, count); // (its gaps are not asked for)
+      if (!whole) forgetSeqs(p, seq - index, count); // (its gaps are not asked for)
       return;
     }
     Peer::Frame f;
@@ -1326,7 +1399,7 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
     f.capture = capture;
     f.first = t;
     f.seq0 = seq - index;
-    f.numbered = !(flags & WHOLE);
+    f.numbered = !whole;
     it = p.frames.emplace(frameId, std::move(f)).first;
   }
   Peer::Frame& f = it->second;
@@ -1745,28 +1818,45 @@ size_t DirectEndpoint::sendIndependentPacket(Peer& p) {
   return payload.size();
 }
 
-/** The WebSocket path: the frame as one packet, at once – or dropped when the socket is full. */
+/** The WebSocket path: the frame at once – as one message, or in parts of 64 KiB when it is bigger (the server
+ *  passes each on as it comes, never holding a whole frame, and the sound goes between them) – or dropped
+ *  when frames already wait on the way: then the picture goes on from the next keyframe. */
 void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId, const uint8_t* data, size_t n) {
   bool video = meta.stream == 0;
   if (!p.tcp || !p.tcpReady) return;
-
-  // what may wait in the socket: ~150 ms of video; more is only delay
-  double limit = std::max(256.0 * 1024, bitrate_ / 8 * 0.15);
-  double queued = double(p.tcp->bufferedAmount());
   double t = nowMs();
-  if (video) {
+  // what waits here: in the socket and the parts not given to it yet
+  double queued = double(p.tcp->bufferedAmount() + p.partsOutBytes);
+  if (!video) {
+    // the sound goes at once, past the parts waiting (only a socket that takes nothing any more drops it)
+    if (p.tcp->bufferedAmount() > kTcpQueueMax) {
+      ++p.droppedAudio;
+      return;
+    }
+    // nothing is lost on this path: the copy of the sound before it that a lossless packet carries (for UDP's
+    // losses) is left off – it would be half of what the sound takes here
+    n = withoutPrevious(meta.sub, data, n);
+  } else {
     // a viewer that confirms its frames: how long the oldest one still on its way has waited beyond the
-    // path's own time – what queues between here and the viewer, where this socket does not see it.
-    // (Frames sent long ago that were never confirmed – a socket that closed meanwhile – are forgotten.)
-    while (!p.inFlight.empty() && t - p.inFlight.front().at > 5000) p.inFlight.pop_front();
+    // path's own time – what queues between here and the viewer (the server, the sockets), where this
+    // socket does not see it. A frame not confirmed for a second is not coming (the server dropped it):
+    // forgotten, or the sharer would wait for it – sending nothing, so nothing would ever be confirmed.
+    double base = std::min(p.ackMin[0], p.ackMin[1]);
+    base = base < 1e8 ? base : 0;
+    while (!p.inFlight.empty() && t - p.inFlight.front().at - base > kInFlightGone) p.inFlight.pop_front();
     bool late = false;
     if (p.acks && !p.inFlight.empty()) {
-      double base = std::min(p.ackMin[0], p.ackMin[1]);
       const Peer::Sent& oldest = p.inFlight.front();
-      late = t - oldest.at - (base < 1e8 ? base : 0) > (oldest.key ? kKeyQueueMs : kTcpQueueMs);
+      late = t - oldest.at - base > (oldest.key ? kKeyQueueMs : kTcpQueueMs);
     }
-    bool full = queued > limit || late || (meta.independent && queued > 0);
-    if (meta.independent && full) { ++p.droppedVideo; return; }
+    // before the first confirmation (or from a viewer that sends none): what the socket holds, ~150 ms of
+    // video at most
+    double limit = std::max(256.0 * 1024, bitrate_ / 8 * 0.15);
+    bool full = late || queued > kTcpQueueMax || (!p.acks && queued > limit) || (meta.independent && queued > 0);
+    if (meta.independent && full) {
+      ++p.droppedVideo;
+      return;
+    }
     if (full || (p.dropping && !meta.key)) {
       // dropped: the viewer's picture goes on only from a keyframe – asked for as the dropping starts, and
       // again once there is room (the one asked for may have come while there was none, and the viewer,
@@ -1775,35 +1865,88 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
         p.keyAsked = t;
         ev_.keyframe(p.id);
       }
+      if (full && !p.dropping) ++p.tcpDrops; // (the encoder's bitrate follows: see tcpCapacity)
       ++p.droppedVideo;
       p.dropping = true;
       return;
     }
     p.dropping = false;
-  } else if (queued > limit * 4) {
-    ++p.droppedAudio;
-    return;
   }
-  Bytes b(kMediaHeader + n);
-  b[0] = video ? 0 : 1;
-  b[1] = uint8_t((meta.key ? 1 : 0) | WHOLE | (meta.independent ? INDEPENDENT : 0));
-  b[2] = uint8_t(meta.sub);
-  b[3] = 0;
-  putU32(&b[4], ++p.wholeSeq);
-  putU32(&b[8], frameId);
-  putU16(&b[12], 0);
-  putU16(&b[14], 1);
-  putF64(&b[16], meta.capture);
-  putF64(&b[24], meta.ts);
-  if (n) std::memcpy(&b[kMediaHeader], data, n);
+  const size_t count = n > kPart ? (n + kPart - 1) / kPart : 1;
+  // the video goes in order: behind the parts still waiting (the sound does not wait for them)
+  const bool queue = video && (count > 1 || !p.partsOut.empty());
   p.lastSent = t;
-  Bytes packet = seal(*p.sendKey, p.sendDir(role_), MEDIA, p.session, ++p.counter, b.data(), b.size());
-  p.tcp->sendBinary(packet.data(), packet.size());
+  for (size_t i = 0; i < count; i++) {
+    size_t from = i * kPart, len = std::min(n, from + kPart) - from;
+    Bytes b(kMediaHeader + len);
+    b[0] = video ? 0 : 1;
+    b[1] = uint8_t((meta.key ? 1 : 0) | WHOLE | (count > 1 ? PARTS : 0) | (meta.independent ? INDEPENDENT : 0));
+    b[2] = uint8_t(meta.sub);
+    b[3] = 0;
+    putU32(&b[4], ++p.wholeSeq);
+    putU32(&b[8], frameId);
+    putU16(&b[12], uint16_t(i));
+    putU16(&b[14], uint16_t(count));
+    putF64(&b[16], meta.capture);
+    putF64(&b[24], meta.ts);
+    if (len) std::memcpy(&b[kMediaHeader], data + from, len);
+    Bytes packet = seal(*p.sendKey, p.sendDir(role_), i ? PART : MEDIA, p.session, ++p.counter, b.data(), b.size());
+    if (!queue) {
+      p.tcp->sendBinary(packet.data(), packet.size());
+      continue;
+    }
+    p.partsOutBytes += packet.size();
+    p.partsOut.push_back(std::move(packet));
+  }
   if (video) {
     // (an independent frame is a whole picture but nothing waits for it: dropped, the next one does as well –
     // the longer wait is for a keyframe the frames after it need)
-    p.inFlight.push_back({frameId, t, meta.key && !meta.independent});
+    p.inFlight.push_back({frameId, t, meta.key && !meta.independent, n});
     if (p.inFlight.size() > 600) p.inFlight.pop_front(); // (a viewer that confirms nothing any more)
+  }
+  if (queue) pumpParts();
+}
+
+/** The WebSocket path: the parts waiting go into each viewer's socket while little waits there – so what goes
+ *  meanwhile (the sound, control messages) is sent after a little of a frame, not after all of it. What the
+ *  socket gets at a time follows the path: more when it ran dry between two turns, less when more than half
+ *  of it was still there. (Nothing waits longer for this: the frame's bytes would wait in the socket
+ *  otherwise.) */
+void DirectEndpoint::pumpParts() {
+  bool more = false;
+  for (auto& kv : peers_) {
+    Peer& p = *kv.second;
+    if (p.partsOut.empty()) continue;
+    if (!p.tcp || !p.tcpReady) {
+      p.partsOut.clear();
+      p.partsOutBytes = 0;
+      continue;
+    }
+    size_t buffered = p.tcp->bufferedAmount();
+    if (p.partsGiven) {
+      if (buffered == 0) p.partsLow = std::min(kPartsLowMax, p.partsLow * 2);
+      else if (buffered > p.partsLow / 2) p.partsLow = std::max(kPartsLowMin, p.partsLow / 2);
+      p.partsGiven = false;
+    }
+    while (!p.partsOut.empty() && buffered < p.partsLow) {
+      Bytes& b = p.partsOut.front();
+      p.tcp->sendBinary(b.data(), b.size());
+      buffered += b.size();
+      p.partsOutBytes -= b.size();
+      p.partsOut.pop_front();
+      p.partsGiven = true;
+    }
+    more |= !p.partsOut.empty();
+  }
+  // the rest at the next turn (a millisecond: the timers' resolution)
+  if (more && !pumping_) {
+    pumping_ = true;
+    std::weak_ptr<bool> alive = alive_;
+    loop_.setTimer(1, [this, alive] {
+      if (alive.expired() || !*alive.lock()) return;
+      pumping_ = false;
+      pumpParts();
+    });
   }
 }
 

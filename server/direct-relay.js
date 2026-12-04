@@ -23,26 +23,24 @@ const END_TTL_MS = 90 * 1000; // a registration (or relayed packet) keeps an end
 
 const hmac16 = (secret, data) => own.hmacSha256(secret, data).subarray(0, 16);
 
-// The WebSocket path: the longest a packet may wait in the server's queue towards a peer.
-export const TCP_MAX_WAIT_MS = 150;
-
-// The WebSocket path's message limits. The first message proves the session (a short JSON text);
-// until then a message may be no bigger than that, so nobody on the internet can make the server
-// hold a frame-sized message (64 MiB) per connection. After it, the sharer's messages may be a whole
-// frame: an SLP1 frame (64 MiB + its 13-byte header) sealed as one packet. A viewer sends only small
-// packets (confirmations, reports, pings), so its connection keeps the small limit. (server-cpp: the same.)
-export const TCP_PROOF_MAX = 64 * 1024;
-export const TCP_FRAME_MAX = 64 * 1024 * 1024 + 128;
-
-/** Lets a proven connection send whole frames. ws (8.x) keeps the limit in the connection's
- *  receiver and has no public way to change it for one connection: false if that is not there
- *  (then the connection is closed; test/server-relay.test.js checks both limits). */
-function allowFrames(ws) {
-  const receiver = ws._receiver;
-  if (!receiver || typeof receiver._maxPayload !== 'number') return false;
-  receiver._maxPayload = TCP_FRAME_MAX;
-  return true;
-}
+// The WebSocket path. Every message is small: a frame bigger than 64 KiB comes in parts (64 KiB of it each,
+// sealed on its own) and each part is passed on as it arrives – the server never holds a whole frame, so it
+// adds no wait of its own. The first message (the session proof, a short JSON text) has the same limit.
+// (server-cpp: the same.)
+export const TCP_MESSAGE_MAX = 64 * 1024 + 256;
+// A frame is passed on, or dropped, as a whole: its first message decides, the parts after it follow. It is
+// dropped when what is already queued towards the other end has waited longer than this, or is this big – a
+// viewer whose line is slower than the picture. (The sharer itself stops at 50 ms of queue, 300 ms behind a
+// keyframe – this is the backstop; any lower and the frames right after a big keyframe would be lost.)
+export const TCP_MAX_WAIT_MS = 300;
+const TCP_QUEUE_MAX = 8 << 20;
+// The most that may wait towards one end (memory): beyond it nothing more is queued.
+const TCP_HARD_MAX = 32 << 20;
+// Sound, confirmations and control messages are small: always passed on (they are not what queues).
+const TCP_SMALL = 1500;
+// A frame's first part (a whole part: 64 KiB + its header) – what the parts after it follow.
+const TCP_FIRST_PART = 64 * 1024;
+const PART = 12; // a frame's later parts (the sealed packet's type: in its header, not encrypted)
 
 /** Sends a packet and notes when it was queued (what queuedFor reads). */
 function sendTimed(ws, packet) {
@@ -60,6 +58,21 @@ export function queuedFor(ws, now) {
   const left = q.sent - ws.bufferedAmount; // what has gone out of the queue
   while (q.marks.length && q.marks[0].end <= left) q.marks.shift();
   return q.marks.length ? now - q.marks[0].at : 0;
+}
+
+/** Whether a packet from `from` goes on to `to` (see the limits above). Late frames are worth nothing: a frame
+ *  that would wait behind too much is dropped whole (the viewer asks for a keyframe, the sharer sends less). */
+export function passes(from, to, packet, now = Date.now()) {
+  const queued = to.bufferedAmount;
+  if (packet.length >= 2 && packet[0] === PEER && packet[1] === PART) {
+    // a later part: as its frame went (and a frame cut short is not finished)
+    if (from.ssFramePassing && queued > TCP_HARD_MAX) from.ssFramePassing = false;
+    return from.ssFramePassing === true;
+  }
+  if (packet.length <= TCP_SMALL) return queued <= TCP_HARD_MAX;
+  const pass = queued <= TCP_QUEUE_MAX && queuedFor(to, now) <= TCP_MAX_WAIT_MS;
+  if (packet.length >= TCP_FIRST_PART) from.ssFramePassing = pass;
+  return pass;
 }
 
 export function createRelay({ port = 0, host } = {}) {
@@ -106,20 +119,13 @@ export function createRelay({ port = 0, host } = {}) {
         ws.close(1008, 'auth');
         return;
       }
-      if (role === 1 && !allowFrames(ws)) { // (only the sharer sends frames)
-        ws.close(1011, 'limit');
-        return;
-      }
       s.tcp ||= {};
       if (s.tcp[role] && s.tcp[role] !== ws) s.tcp[role].close();
       s.tcp[role] = ws;
       ws.on('message', (packet, binary) => {
         const other = s.tcp?.[role === 1 ? 2 : 1];
         if (!binary || !other || other.readyState !== other.OPEN) return;
-        // late frames are worth nothing: what would wait behind more than TCP_MAX_WAIT_MS of
-        // others (a viewer whose line is slower than the picture) is dropped, so the delay stays
-        // small; the viewer asks for a keyframe and the sharer sends less
-        if (other.bufferedAmount > 2 << 20 || queuedFor(other, Date.now()) > TCP_MAX_WAIT_MS) return;
+        if (!passes(ws, other, packet)) return;
         s.relayed += packet.length;
         sendTimed(other, packet);
       });

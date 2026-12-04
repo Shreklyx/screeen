@@ -184,6 +184,7 @@ class DirectEndpoint {
   void scheduleNack(Peer& p);
   void sendNacks(Peer& p, double t);
   void sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId, const uint8_t* data, size_t n);
+  void pumpParts();
   void enqueue(Peer& p, std::shared_ptr<const Bytes> payload, bool urgent, uint8_t type);
   size_t sendIndependentPacket(Peer& p);
   void drain();
@@ -213,6 +214,7 @@ class DirectEndpoint {
   double paceRate_ = (200e6 / 8) / 1000; // bytes per ms until the page tells the bitrate
   double bitrate_ = 0;
   bool draining_ = false;
+  bool pumping_ = false; // (the WebSocket path: parts wait for their turn – see pumpParts)
   int tickTimer_ = 0;
   bool closed_ = false;
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true); // for callbacks from other threads

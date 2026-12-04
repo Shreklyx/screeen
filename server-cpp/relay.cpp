@@ -57,6 +57,7 @@ int Relay::login(Wire& w,const Object& m) {
     old->end();
   }
   session.tcp[side] = &w;
+  session.framePassing[side] = false;
   sockets.emplace(&w,std::make_pair(it->first,int(side)));
   return int(*role);
 }
@@ -67,13 +68,33 @@ void Relay::detach(Wire& w) {
   sessions.at(id).tcp[side] = nullptr;
   sockets.erase(it);
 }
+// The WebSocket path (server/direct-relay.js: the same). Every message is small – a frame bigger than 64 KiB
+// comes in parts, each passed on as it arrives. A frame is passed on, or dropped, as a whole: its first message
+// decides, its later parts (type 12) follow. It is dropped when what is queued towards the other end has waited
+// over 300 ms or is over 8 MB (the sharer itself stops at 50 ms – this is the backstop); sound and control
+// messages (small) always pass; nothing more is queued beyond 32 MB.
 void Relay::packet(Wire& w, Packet data) {
   auto it = sockets.find(&w);
   if (it==sockets.end()) return;
   auto [id,side] = it->second;
-  auto* peer = sessions.at(id).tcp[1-side];
+  auto& session = sessions.at(id);
+  auto* peer = session.tcp[1-side];
   size_t size = data->size();
-  if (peer && peer->send(std::move(data),true)) forwarded += size;
+  bool pass = false;
+  if (peer) {
+    size_t queued = peer->buffered();
+    bool& framePassing = session.framePassing[side];
+    if (size>=2 && (*data)[0]=='S' && (*data)[1]==12) {
+      if (queued>(32u<<20)) framePassing = false;
+      pass = framePassing;
+    } else if (size<=1500) {
+      pass = queued<=(32u<<20);
+    } else {
+      pass = queued<=(8u<<20) && peer->waited()<=std::chrono::milliseconds(300);
+      if (size>=(64u<<10)) framePassing = pass;
+    }
+  }
+  if (pass && peer->send(std::move(data),true)) forwarded += size;
   else ++dropped;
 }
 bool Relay::datagram(std::string_view& payload,Address from,Address& to,std::string& ack) {

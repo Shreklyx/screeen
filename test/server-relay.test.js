@@ -113,7 +113,7 @@ test('signaled UDP and WebSocket relays forward authenticated protocol packets e
   }
 });
 
-test('the /direct WebSocket takes whole frames only after the session proof', {timeout: 30000}, async () => {
+test('the /direct WebSocket takes small messages only: a big frame comes in parts, passed on in order', {timeout: 30000}, async () => {
   const clients = [];
   const app = await signalingBackend({directPort: 0, host: '127.0.0.1', hostPassword: 'local'});
   async function connect(route) {
@@ -124,9 +124,10 @@ test('the /direct WebSocket takes whole frames only after the session proof', {t
     await once(ws, 'open', {signal: AbortSignal.timeout(3000)});
     return ws;
   }
+  const MAX = (64 << 10) + 256; // a part: 64 KiB of a frame, its media header, the sealed packet's header and tag
   try {
     // a stranger: a first message bigger than any proof is refused before the server holds it
-    for (const size of [(64 << 10) + 1, 8 << 20]) {
+    for (const size of [MAX + 1, 8 << 20]) {
       const stranger = await connect('/direct');
       const closed = once(stranger, 'close', {signal: AbortSignal.timeout(5000)});
       stranger.send(crypto.randomBytes(size));
@@ -135,7 +136,7 @@ test('the /direct WebSocket takes whole frames only after the session proof', {t
       const [why] = await closed;
       assert.ok(why === 1009 || why === 1006, size + ' bytes before the proof: closed with ' + why);
     }
-    // the two ends of a session: after the proof a message may be a whole 4K frame (here 34 MB)
+    // the two ends of a session
     const h = await connect('/ws'), v = await connect('/ws');
     const {code} = await request(h, {t: 'host', password: 'local'}, 'hosted');
     const {id} = await request(v, {t: 'join', code, caps: {direct: true, profile}}, 'joined');
@@ -151,22 +152,32 @@ test('the /direct WebSocket takes whole frames only after the session proof', {t
       assert.equal((await ready)[0].toString(), 'ok');
       ends.push(ws);
     }
-    const frame = crypto.randomBytes(3840 * 2160 * 4 + 13 + 64);
-    const arrived = once(ends[1], 'message', {signal: AbortSignal.timeout(10000)});
-    ends[0].send(frame);
-    const [bytes, binary] = await arrived;
-    assert.equal(binary, true);
-    assert.ok(Buffer.compare(bytes, frame) === 0, 'the frame arrived changed');
-    // only the sharer (role 1) sends frames: the viewer's packets are small, and its connection keeps the
-    // small limit – a proven viewer cannot make the server (or the sharer) take a frame-sized message
-    const small = crypto.randomBytes(64 << 10);
+    // a frame in parts (sealed packets: 'S', the type – MEDIA (3) first, PART (12) after it): each arrives as
+    // it was sent, in order, the sound between them too
+    const sealed = (type, size) => {
+      const b = crypto.randomBytes(size);
+      b[0] = 0x53;
+      b[1] = type;
+      return b;
+    };
+    const sent = [sealed(3, (64 << 10) + 62), sealed(12, (64 << 10) + 62), sealed(3, 700), sealed(12, (64 << 10) + 62), sealed(12, 5000)];
+    const got = [];
+    const all = new Promise(resolve => ends[1].on('message', bytes => { got.push(bytes); if (got.length === sent.length) resolve(); }));
+    for (const b of sent) ends[0].send(b);
+    await Promise.race([all, new Promise((_, reject) => setTimeout(() => reject(new Error(got.length + ' of ' + sent.length + ' arrived')), 5000))]);
+    assert.ok(sent.every((b, i) => Buffer.compare(got[i], b) === 0), 'the parts arrived changed or out of order');
+    // a part with no frame start before it (on a new connection, say) is not passed on: the viewer would drop it
+    // – here: the largest message passes both ways, one byte more closes the connection (either end)
+    const largest = sealed(3, MAX);
     const back = once(ends[0], 'message', {signal: AbortSignal.timeout(5000)});
-    ends[1].send(small);
-    assert.ok(Buffer.compare((await back)[0], small) === 0, 'a 64 KiB packet from the viewer passes');
-    const viewerClosed = once(ends[1], 'close', {signal: AbortSignal.timeout(5000)});
-    ends[1].send(crypto.randomBytes((64 << 10) + 1));
-    const [why] = await viewerClosed;
-    assert.ok(why === 1009 || why === 1006, 'a viewer\'s 64 KiB + 1 message: closed with ' + why);
+    ends[1].send(largest);
+    assert.ok(Buffer.compare((await back)[0], largest) === 0, 'a part-sized packet from the viewer passes');
+    for (const end of ends) {
+      const closed = once(end, 'close', {signal: AbortSignal.timeout(5000)});
+      end.send(crypto.randomBytes(MAX + 1));
+      const [why] = await closed;
+      assert.ok(why === 1009 || why === 1006, 'a message of ' + (MAX + 1) + ' bytes: closed with ' + why);
+    }
   } finally {
     for (const ws of clients) ws.terminate();
     await app.close();

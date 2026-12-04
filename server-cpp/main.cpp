@@ -118,10 +118,10 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
     boost::system::error_code ec;
     beast::get_lowest_layer(socket).socket().close(ec);
   }
+  // text (signaling): a small queue; binary (the direct path's packets): what Relay::packet let through, up to
+  // its limit – it decides what is late (see buffered, waited)
   bool send(Packet data,bool binary) override {
-    size_t max=binary?(2<<20):(1<<20);
-    if (ended || queue.size()>=256 || pending>=max ||
-        (binary && !queue.empty() && Clock::now()-queue.front().time>150ms)) return false;
+    if (ended || (binary ? pending>(32u<<20) || queue.size()>=8192 : pending>=(1u<<20) || queue.size()>=256)) return false;
     bool start=queue.empty();
     pending+=data->size();
     queue.push_back({std::move(data),binary,Clock::now()});
@@ -131,6 +131,8 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
     }
     return true;
   }
+  size_t buffered() const override { return pending; }
+  Clock::duration waited() const override { return queue.empty() ? Clock::duration{} : Clock::now()-queue.front().time; }
   Task writeLoop() {
     while (!ended && !queue.empty()) {
       auto& front=queue.front();
@@ -222,7 +224,7 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
     timeout.idle_timeout=60s;
     timeout.keep_alive_pings=true;
     socket.set_option(timeout);
-    socket.read_message_max(64<<10);
+    socket.read_message_max((64<<10)+256); // (the direct path's parts: 64 KiB + their header; server/direct-relay.js)
     co_await socket.async_accept(req,use_awaitable);
     bool authorized=false;
     net::steady_timer deadline(server.io);
@@ -253,8 +255,6 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
       }
       authorized=true;
       deadline.cancel();
-      // only the sharer sends whole frames; a viewer's packets stay small (server/direct-relay.js: the same)
-      if (role==1) socket.read_message_max((64u<<20)+128u);
       send(std::make_shared<std::string>("ok"),false);
     }
   }

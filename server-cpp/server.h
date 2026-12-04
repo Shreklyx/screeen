@@ -58,6 +58,9 @@ struct Wire {
   std::string ip;
   virtual bool send(Packet, bool binary) = 0;
   virtual void end() = 0;
+  // what waits to be written (bytes), and how long the oldest of it has waited
+  virtual size_t buffered() const { return 0; }
+  virtual Clock::duration waited() const { return {}; }
   virtual ~Wire() = default;
   void message(const Object& obj) {
     send(std::make_shared<std::string>(json::serialize(obj)), false);
@@ -73,6 +76,7 @@ struct Session {
   std::string room, viewer, secret;
   Time created = Clock::now();
   Wire* tcp[2]{};
+  bool framePassing[2]{}; // (the WebSocket path: whether the frame coming from that side is passed on)
   Address udp[2]{};
   Time seen[2]{};
 };

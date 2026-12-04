@@ -312,7 +312,7 @@ test('TCP fallback: through the server\'s WebSocket when no UDP gets through', a
   }
 });
 
-test('WebSocket path: the server does not queue more than ~150 ms towards a viewer that is too slow', async () => {
+test('WebSocket path: the server does not queue more than TCP_MAX_WAIT_MS towards a viewer that is too slow', async () => {
   const { WebSocket: WsClient } = await import('ws');
   const { TCP_MAX_WAIT_MS } = await import('../server/direct-relay.js');
   const { createApp } = await import('../server/server.js');
@@ -342,7 +342,7 @@ test('WebSocket path: the server does not queue more than ~150 ms towards a view
       await sleep(i % 20 === 19 ? 5 : 0);
     }
     assert.ok(towardsViewer.bufferedAmount > 0, 'the queue did not fill');
-    // 30 ms apart for 1.5 s: without a limit in time 2 MB would wait (~0.8 s at 20 Mbit/s)
+    // 30 ms apart for 1.5 s: without a limit in time all of it would wait (each a frame's first part)
     let most = 0;
     for (let i = 0; i < 50; i++) {
       host.send(packet);
@@ -357,6 +357,38 @@ test('WebSocket path: the server does not queue more than ~150 ms towards a view
     viewer.terminate();
     await app.close();
   }
+});
+
+test('WebSocket path: a frame is passed on or dropped whole – its parts follow its first part', async () => {
+  const { passes, TCP_MAX_WAIT_MS } = await import('../server/direct-relay.js');
+  const now = 1e6;
+  const sealed = (type, size) => {
+    const b = Buffer.alloc(size);
+    b[0] = 0x53;
+    b[1] = type;
+    return b;
+  };
+  const first = sealed(3, (64 << 10) + 62), part = sealed(12, (64 << 10) + 62), sound = sealed(3, 900), whole = sealed(3, 20000);
+  const idle = { bufferedAmount: 0 };
+  // what waits there has waited just over the limit
+  const late = { bufferedAmount: 100000, ssQueue: { sent: 100000, marks: [{ end: 100000, at: now - TCP_MAX_WAIT_MS - 1 }] } };
+  const from = {};
+  // nothing waits: all of it goes
+  assert.ok(passes(from, idle, first, now) && passes(from, idle, part, now) && passes(from, idle, part, now));
+  // a frame starting behind too long a queue is dropped, its parts too – also once the queue is gone
+  assert.ok(!passes(from, late, first, now));
+  assert.ok(!passes(from, late, part, now) && !passes(from, idle, part, now));
+  // the sound and other small packets go anyway; a whole frame (one message) is judged alone and does not
+  // change what happens to the parts of the frame on its way
+  assert.ok(passes(from, late, sound, now));
+  assert.ok(!passes(from, late, whole, now) && passes(from, idle, whole, now));
+  assert.ok(!passes(from, idle, part, now));
+  // a frame that started while there was room: its parts go on when the queue grows (cut short it is worth nothing)
+  assert.ok(passes(from, idle, first, now) && passes(from, late, part, now));
+  // … but not past the memory limit: then the rest of that frame is dropped
+  assert.ok(!passes(from, { bufferedAmount: 33 << 20 }, part, now) && !passes(from, idle, part, now));
+  // a part with no frame start before it (a new connection): dropped
+  assert.ok(!passes({}, idle, part, now));
 });
 
 /* ---- the browser's transport (public/direct-web.js) against the app's ---- */
