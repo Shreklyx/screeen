@@ -1,7 +1,7 @@
 # Screeen — persistent Codex instructions
 
 ## Mission
-Continue the existing V0.3 Screeen working tree, not a fresh application or upstream checkout. Deliver maximum source-faithful image and audio quality, strictly lossless media transport, and the lowest measured capture-to-display/audio-output latency. Prioritize Apple Silicon M4, then Windows and browsers. The website must use the shared C++ engine compiled to WebAssembly; the separate SSH-accessible Linux server should migrate to a native C++ backend after compatibility is demonstrated. Preserve the existing UI, room/chat/authentication and encrypted transport behavior.
+Continue the existing V0.3 Screeen working tree, not a fresh application or upstream checkout. Deliver maximum source-faithful image and audio quality and the lowest measured capture-to-display/audio-output latency. The user's decision (2026-12-04): the default picture is H.265 (HEVC, hardware encoded on Mac and Windows, continuous 60 FPS over ordinary internet lines); the strictly lossless picture (SLP1/SLP2) stays as a mode the sharer switches to (for fast networks). The sound stays lossless (FLAC) in both. Prioritize Apple Silicon M4, then Windows and browsers. The website must use the shared C++ engine compiled to WebAssembly; the separate SSH-accessible Linux server should migrate to a native C++ backend after compatibility is demonstrated. Preserve the existing UI, room/chat/authentication and encrypted transport behavior.
 
 ## Read before editing
 - `CODEX_HANDOFF.md`: authoritative detailed baseline, P0–P3 roadmap and SSH/C++ requirements.
@@ -10,7 +10,7 @@ Continue the existing V0.3 Screeen working tree, not a fresh application or upst
 - `CODEX_START.md`: first execution task and ordered deliverables.
 
 ## Non-negotiable quality and safety rules
-- No lossy fallback, silent resolution/bit-depth reduction, chroma subsampling or sample alteration in strict mode. Negotiate capabilities and reject unsupported formats. Explicitly report dropped frames, missing samples and any source/display limitations. Do not equate transport fidelity with physical display or OS mixer fidelity.
+- No lossy fallback, silent resolution/bit-depth reduction, chroma subsampling or sample alteration in strict (lossless) mode. Never switch formats silently: the sharer chooses H.265 or lossless; a viewer that cannot play the chosen one is told why (no picture), never sent the other one instead. Negotiate capabilities (the viewer lists the profiles it plays) and reject unsupported formats. Explicitly report dropped frames, missing samples and any source/display limitations. Do not equate transport fidelity with physical display or OS mixer fidelity.
 - C++ is the shared performance-critical codec/audio/protocol implementation. Browser JS remains only where needed for browser APIs, UI and a verified lossless reference/fallback. Build actual WASM, test interoperability, and keep a reproducible build.
 - Keep existing encryption behavior and validated test vectors; do not design replacement cryptography. Treat untrusted frames as hostile; enforce bounded memory, queues, dimensions and packet sizes. Relay ciphertext without transcoding.
 - Use real implementation, compile, test, profile and fix regressions. Never fabricate results or claim zero milliseconds, guaranteed recovery, HDR, 8K or zero-copy without evidence. Optimize using measured p50/p95/p99, throughput, frame drops and fidelity hashes.

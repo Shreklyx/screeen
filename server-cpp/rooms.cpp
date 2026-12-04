@@ -165,7 +165,8 @@ void Rooms::host(Client& c,const Object& m) {
   for (auto& [id,v]:room.viewers) viewers.emplace_back(Object{{"id",id},{"name",v->name},{"caps",v->caps}});
   c.wire.message({{"t","hosted"},{"code",code},{"token",b64(mac(signing,"room|"+code),true)},
     {"permanent",room.permanent},{"access",!room.access.is_null()},{"iceServers",iceServers(cfg)},
-    {"live",room.live},{"viewers",viewers},{"direct",true},{"name",c.name},{"chat",room.chat}});
+    {"live",room.live},{"viewers",viewers},{"direct",true},{"codecs",Array{"HEVC","SLP1","SLP2"}},
+    {"name",c.name},{"chat",room.chat}});
   broadcast(room,{{"t","host-back"},{"live",room.live}},false);
   count(room);
 }

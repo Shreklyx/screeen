@@ -282,7 +282,9 @@ test('direct mode: the host gets a UDP session for an app viewer; it ends when t
   try {
     const h = await client();
     h.send({ t: 'host', password: 'titok123' });
-    const { code } = await h.next(is('hosted'));
+    const { code, codecs } = await h.next(is('hosted'));
+    // the sharer learns which pictures this server negotiates (an older one: none listed – H.265 needs an update)
+    assert.deepEqual(codecs, ['HEVC', 'SLP1', 'SLP2']);
     const browser = await client();
     browser.send({ t: 'join', code, caps: { direct: 'yes' } });
     const b = await browser.next(is('joined'));

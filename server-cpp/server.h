@@ -105,7 +105,7 @@ struct Client {
   json::value caps = nullptr;
   Bucket control{100}, chat{5};
   uint32_t mediaId = 0;
-  std::string mediaTag, mediaProfile;
+  std::string mediaTag{}, mediaProfile{};
   bool offered=false;
 };
 struct Room {

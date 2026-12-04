@@ -15,7 +15,19 @@ namespace ss {
 
 namespace {
 
-constexpr char kMediaProfile[] = "slp1-flac-f32-v1";
+// The media profiles: the picture's format and the sound's (server/server.js: the same). A viewer lists the
+// ones it plays; the sharer chooses one for each session – the one its picture is in, never another.
+constexpr char kLosslessProfile[] = "slp1-flac-f32-v1"; // lossless (SLP1; SLP2: tiles::profile)
+constexpr char kHevcProfile[] = "hevc-flac-f32-v1";     // H.265 (the default)
+
+/** One H.265 access unit as the encoders give it and the decoders take it: Annex B – a start code, then a
+ *  NAL unit header (forbidden bit 0, a temporal id). Not a proof that it decodes: what is not this format at
+ *  all (an SLP1 frame, a length-prefixed one) is refused – the decoder says the rest. */
+bool annexBHevc(const uint8_t* d, size_t n) {
+  if (!d || n > (32u << 20)) return false;
+  size_t start = n >= 4 && !d[0] && !d[1] && !d[2] && d[3] == 1 ? 4 : n >= 3 && !d[0] && !d[1] && d[2] == 1 ? 3 : 0;
+  return start && n >= start + 3 && !(d[start] & 0x80) && (d[start + 1] & 7);
+}
 
 bool strictAudio(int sub) {
   const int channels = sub >> 4;
@@ -27,7 +39,8 @@ const std::map<std::string, std::string> kWhy = {
     {"viewer-browser", "a néző böngészője nem tud közvetlen módban fogadni (régebbi böngésző vagy iPhone)"},
     {"server", "a szerver frissítése szükséges"},
     {"encoder", "nincs használható veszteségmentes RGB képrögzítés"},
-    {"profile", "a két végpont nem támogat közös veszteségmentes médiaformátumot"},
+    {"profile", "a két végpont nem támogat közös médiaformátumot"},
+    {"hevc", "a néző nem tud H.265-öt lejátszani (Firefox, régebbi böngésző vagy hiányzó H.265-dekóder) – veszteségmentes módban nézheti"},
     {"udp", "a két gép nem érte el egymást"},
     {"udp-blocked", "sem UDP-n, sem a szerveren át nem jött létre kapcsolat – tűzfal?"},
     {"timeout", "a közvetlen kapcsolat nem jött létre időben"},
@@ -118,6 +131,24 @@ std::string whyText(const std::string& why) {
   return it == kWhy.end() ? why : it->second;
 }
 
+/** What the viewer itself is shown (the sharer's list says it as above). */
+std::string viewerWhyText(const std::string& why) {
+  if (why == "hevc")
+    return "A megosztó H.265-ben küldi a képet, de ez a gép nem tudja lejátszani (nincs H.265-dekóder – Windowson a "
+           "Microsoft Store „HEVC-videobővítmények” csomagja adja). Kérd meg a megosztót, hogy váltson veszteségmentes módra.";
+  if (why == "profile") return "A megosztó képformátumát ez az alkalmazás nem tudja lejátszani – frissítsd az alkalmazást.";
+  return whyText(why);
+}
+
+/** Whether a viewer (what the server passed on of its caps) plays this profile: one it listed, or its only one. */
+bool viewerPlays(const Json& caps, const std::string& profile) {
+  if (profile.empty() || !caps["direct"].b(false)) return false;
+  if (caps["profile"].isString() && caps["profile"].str() == profile) return true;
+  for (const Json& p : caps["profiles"].items())
+    if (p.isString() && p.str() == profile) return true;
+  return false;
+}
+
 std::string randomHex(size_t n) {
   Bytes b(n);
   randomBytes(b.data(), n);
@@ -153,12 +184,27 @@ std::optional<TurnInfo> turnInfo(const Json& iceServers) {
 
 struct Engine::Impl {
   EngineConfig cfg;
-  const std::string mediaProfile = cfg.tileFormat ? tiles::profile(*cfg.tileFormat) : kMediaProfile;
-  const char* videoCodec() const { return cfg.tileFormat ? "SLP2" : "SLP1"; }
-  bool strictMedia(const Json& data) const {
-    return !mediaProfile.empty() && data["codec"].str() == videoCodec() && data["profile"].str() == mediaProfile;
+  // the lossless format: SLP1, or the tiled SLP2 this app's capture / surface is made for
+  const std::string losslessProfile = cfg.tileFormat ? tiles::profile(*cfg.tileFormat) : kLosslessProfile;
+  const char* losslessCodec() const { return cfg.tileFormat ? "SLP2" : "SLP1"; }
+  /** A profile's codec name ("": not one of this app's). */
+  std::string codecOf(const std::string& profile) const {
+    if (profile == kHevcProfile) return "HEVC";
+    if (!losslessProfile.empty() && profile == losslessProfile) return losslessCodec();
+    return "";
   }
-  bool validVideo(const uint8_t* data, size_t len) const {
+  /** Viewer: whether this app plays the profile. */
+  bool playable(const std::string& profile) const {
+    return profile == kHevcProfile ? cfg.hevcDecode : !profile.empty() && profile == losslessProfile;
+  }
+  /** The offer / answer names exactly the session's profile and its codec. */
+  bool strictMedia(const Json& data, const std::string& profile) const {
+    const std::string codec = codecOf(profile);
+    return !codec.empty() && data["codec"].str() == codec && data["profile"].str() == profile;
+  }
+  bool validVideo(const std::string& profile, const uint8_t* data, size_t len) const {
+    if (profile == kHevcProfile) return annexBHevc(data, len);
+    if (profile.empty() || profile != losslessProfile) return false;
     if (cfg.tileFormat) return tiles::matches(*cfg.tileFormat, data, len);
     return data && len >= 13 && len <= (64u << 20) + 13 && std::memcmp(data, "SLP1", 4) == 0;
   }
@@ -193,10 +239,14 @@ struct Engine::Impl {
     Json remote;          // what the viewer measured
     std::string name;     // its chat name
     bool verified = false; // it proved it holds the room's key (came with the link)
+    std::string profile;   // the session's picture format (the one the sharer's picture was in when it started)
   };
   std::string password, code, token;
   Json iceServers;
   bool serverDirect = false, live = true, hostPending = false;
+  bool serverHevc = false; // the server negotiates H.265 (an older one: only the lossless format)
+  bool lossless = cfg.losslessVideo; // the sharer's picture format (setLossless)
+  std::string hostProfile() const { return lossless ? losslessProfile : std::string(kHevcProfile); }
   int hostTimer = 0;
   std::map<std::string, Viewer> viewers;
   int seq = 0;
@@ -232,6 +282,7 @@ struct Engine::Impl {
     uint64_t frames = 0;
     bool picture = false;
     bool negotiated = false;
+    std::string profile; // the session's picture format (from the sharer's offer)
   };
   std::unique_ptr<View> view;
   Json pendingOffer;
@@ -505,6 +556,8 @@ struct Engine::Impl {
     token = res["token"].str();
     iceServers = res["iceServers"];
     serverDirect = res["direct"].b(false);
+    serverHevc = false;
+    for (const Json& c : res["codecs"].items()) serverHevc |= c.isString() && c.str() == "HEVC";
     Json e = Json::object();
     std::string key = roomkey::base32(roomKey);
     e.set("type", "hosted").set("code", code).set("link", site + "#" + code + "." + key).set("changed", changed).set("token", token + "." + key);
@@ -542,10 +595,14 @@ struct Engine::Impl {
       it = viewers.emplace(id, v).first;
     }
     Viewer& v = it->second;
-    if (!serverDirect || !v.caps["direct"].b(false) || v.caps["profile"].str() != mediaProfile) {
-      // only WebRTC there – this app has none
+    // the session in the picture's format – or, when the viewer (or the server) cannot take it, the reason:
+    // never the other format instead
+    const std::string want = hostProfile();
+    const bool serverKnows = serverDirect && (lossless || serverHevc);
+    if (!serverKnows || !v.caps["direct"].b(false) || !viewerPlays(v.caps, want)) {
+      // (no direct mode there: only WebRTC – this app has none)
       v.unsupported = true;
-      v.why = !serverDirect ? "server" : !v.caps["direct"].b(false) ? "viewer-browser" : "profile";
+      v.why = !serverKnows ? "server" : !v.caps["direct"].b(false) ? "viewer-browser" : lossless ? "profile" : "hevc";
       Json data = Json::object();
       data.set("type", "unsupported").set("why", v.why);
       send(Json::object().set("t", "signal").set("to", id).set("data", data));
@@ -576,7 +633,8 @@ struct Engine::Impl {
     v.rtt = NAN;
     v.minRtt = INFINITY;
     v.report = Json();
-    send(Json::object().set("t", "direct").set("profile", mediaProfile).set("session", v.session).set("to", v.id));
+    v.profile = hostProfile();
+    send(Json::object().set("t", "direct").set("profile", v.profile).set("session", v.session).set("to", v.id));
     std::string id = v.id;
     // no direct picture in time: try again
     v.directTimer = loop.setTimer(12000, [this, id] {
@@ -596,7 +654,7 @@ struct Engine::Impl {
   void directFailed(Viewer& v, const std::string& why) {
     stopDirectViewer(v);
     v.why = why;
-    if (why == "profile") {
+    if (why == "profile" || why == "hevc") {
       loop.cancel(v.retryTimer);
       v.unsupported = true;
       emitViewers();
@@ -629,7 +687,8 @@ struct Engine::Impl {
       if (!ok) return directFailed(vi->second, "unavailable");
       vi->second.state = "connecting";
       Json data = offer.toJson();
-      data.set("type", "direct-offer").set("session", session).set("udp", double(udp)).set("codec", videoCodec()).set("profile", mediaProfile);
+      const std::string& profile = vi->second.profile;
+      data.set("type", "direct-offer").set("session", session).set("udp", double(udp)).set("codec", codecOf(profile)).set("profile", profile);
       data.set("proof", roomkey::proof(roomKey, "host", session, offer.pub)); // (it holds the room's key)
       send(Json::object().set("t", "signal").set("to", id).set("data", data));
       emitViewers();
@@ -647,7 +706,7 @@ struct Engine::Impl {
     }
     if (data["session"].str() != v.session) return;
     if (type == "direct-answer" && v.direct && v.state == "connecting") {
-      if (!strictMedia(data)) return directFailed(v, "profile");
+      if (!strictMedia(data, v.profile)) return directFailed(v, "profile");
       // a viewer with the link proves it holds the room's key – then the key is in the keys too; a wrong
       // proof is someone in between. (Without one: a viewer that typed only the code – unchecked.)
       Bytes psk;
@@ -706,10 +765,22 @@ struct Engine::Impl {
     adaptBitrate();
   }
 
+  /** The encoder's bitrate (kbit/s). H.265: what the picture needs for sharp text and clean motion –
+   *  0.10 bit a pixel a frame (1080p60 ≈ 12.4 Mbit/s, 4K60 ≈ 50), at least 5 Mbit/s, at most 80 over the
+   *  internet (120 above 90 FPS) and 200 on the local network. Lossless: the frames are as big as they are –
+   *  this paces them (80 Mbit/s with a viewer on the internet, else 400). */
   double target() const {
     if (targetKbps > 0) return targetKbps;
-    for (auto& kv : viewers) if (kv.second.direct && kv.second.state == "connected" && kv.second.path != "lan") return 80000;
-    return 400000;
+    bool internet = false, lan = false;
+    for (auto& kv : viewers) {
+      if (!kv.second.direct || kv.second.state != "connected") continue;
+      (kv.second.path != "lan" ? internet : lan) = true;
+    }
+    if (lossless) return internet ? 80000 : 400000;
+    int fps = encFps > 0 ? encFps : 60;
+    double need = encW > 0 && encH > 0 ? double(encW) * encH * fps * 0.10 / 1000 : 20000;
+    const double internetCap = fps > 90 ? 120000 : 80000;
+    return std::clamp(need, 5000.0, lan && !internet ? 200000.0 : internetCap);
   }
 
   /** The bitrate is the target – fixed: it follows the picture's size and which lines carry it, never a
@@ -740,6 +811,32 @@ struct Engine::Impl {
     });
   }
 
+  /** Sharer: the picture's format switched – every viewer again, in the new one (or told why not). */
+  void switchFormat(bool on) {
+    if (lossless == on) return;
+    lossless = on;
+    if (mode != "host") return;
+    std::vector<std::string> ids;
+    for (auto& kv : viewers) {
+      Viewer& v = kv.second;
+      loop.cancel(v.retryTimer);
+      stopDirectViewer(v);
+      v.unsupported = false;
+      v.why.clear();
+      v.retries = 0;
+      ids.push_back(kv.first);
+    }
+    for (auto& id : ids) {
+      auto it = viewers.find(id);
+      if (it != viewers.end()) ensureViewer(id, it->second.caps);
+    }
+    if (kbps > 0) {
+      kbps = target();
+      applyBitrate(true);
+    }
+    emitViewers();
+  }
+
   void updateStreaming() {
     bool any = false;
     for (auto& kv : viewers) if (kv.second.direct && kv.second.state == "connected") any = true;
@@ -757,7 +854,7 @@ struct Engine::Impl {
         Viewer& v = kv.second;
         if (!v.direct || v.state != "connected") continue;
         Json data = Json::object();
-        data.set("type", "stats").set("session", v.session).set("hw", cfg.hardware).set("encoder", Json(cfg.encoderName)).set("codec", videoCodec());
+        data.set("type", "stats").set("session", v.session).set("hw", cfg.hardware).set("encoder", Json(cfg.encoderName)).set("codec", codecOf(v.profile));
         data.set("encodeMs", std::isnan(encodeMs) ? Json() : Json(encodeMs));
         send(Json::object().set("t", "signal").set("to", v.id).set("data", data));
       }
@@ -784,7 +881,7 @@ struct Engine::Impl {
       list.push(o);
     }
     Json e = Json::object();
-    e.set("type", "viewers").set("list", list).set("width", encW).set("height", encH);
+    e.set("type", "viewers").set("list", list).set("width", encW).set("height", encH).set("lossless", lossless);
     if (count >= 0) e.set("count", count);
     emit(e);
   }
@@ -834,8 +931,13 @@ struct Engine::Impl {
   void sendJoin() {
     loop.cancel(retryJoin);
     joinPending = true;
+    // what this app plays: H.265 when it decodes it, and the lossless format (an older sharer reads only
+    // "profile": the lossless one)
+    Json profiles = Json::array();
+    if (cfg.hevcDecode) profiles.push(Json(kHevcProfile));
+    profiles.push(Json(losslessProfile));
     Json caps = Json::object();
-    caps.set("direct", true).set("profile", mediaProfile);
+    caps.set("direct", true).set("profile", losslessProfile).set("profiles", profiles);
     Json m = Json::object();
     m.set("t", "join").set("code", viewCode).set("caps", caps);
     if (!access.empty()) m.set("access", access);
@@ -934,7 +1036,7 @@ struct Engine::Impl {
       onDirectOffer(data);
     } else if (type == "unsupported") {
       closeView();
-      viewState(whyText(data["why"].str("profile")));
+      viewState(viewerWhyText(data["why"].str("profile")));
     } else if (type == "offer") {
       // the sharer chose WebRTC (it shares from a browser that cannot do direct mode)
       closeView();
@@ -945,11 +1047,13 @@ struct Engine::Impl {
   }
 
   void onDirectOffer(const Json& data) {
-    if (!strictMedia(data)) {
+    const std::string profile = data["profile"].str();
+    if (!playable(profile) || !strictMedia(data, profile)) {
       viewSession = data["session"].str();
       closeView();
-      sendToHost(Json::object().set("type", "direct-fail").set("why", "profile"));
-      viewState(whyText("profile"));
+      const char* why = profile == kHevcProfile ? "hevc" : "profile";
+      sendToHost(Json::object().set("type", "direct-fail").set("why", why));
+      viewState(viewerWhyText(why));
       return;
     }
     uint32_t udp = uint32_t(data["udp"].num());
@@ -991,10 +1095,11 @@ struct Engine::Impl {
       psk = roomKey;
     }
     view->negotiated = true;
+    view->profile = profile;
     view->state = "connecting";
     ep->connectPeer("host", Offer::fromJson(data), psk);
     Json answer = view->mine.toJson();
-    answer.set("type", "direct-answer").set("codec", videoCodec()).set("profile", mediaProfile);
+    answer.set("type", "direct-answer").set("codec", codecOf(profile)).set("profile", profile);
     if (!psk.empty()) answer.set("proof", roomkey::proof(roomKey, "viewer", viewSession, view->mine.pub));
     sendToHost(answer);
     if (!view->picture) viewState("Közvetlen kapcsolat…");
@@ -1029,7 +1134,7 @@ struct Engine::Impl {
 
   void onViewMedia(const MediaMeta& m, const uint8_t* d, size_t n) {
     if (!view || !view->negotiated) return;
-    bool valid = m.stream == 0 ? validVideo(d, n)
+    bool valid = m.stream == 0 ? validVideo(view->profile, d, n)
                                : m.stream == 1 && strictAudio(m.sub);
     if (!valid) {
       // Removing a peer inside its receive callback would invalidate the active dispatch.
@@ -1039,7 +1144,7 @@ struct Engine::Impl {
         if (!view || view->negotiated || viewSession != session) return;
         closeView();
         sendToHost(Json::object().set("type", "direct-fail").set("why", "profile"));
-        viewState(whyText("profile"));
+        viewState(viewerWhyText("profile"));
       });
       return;
     }
@@ -1050,7 +1155,10 @@ struct Engine::Impl {
         viewState("", true);
       }
     }
-    if (cb.media) cb.media(m, d, n);
+    if (!cb.media) return;
+    MediaMeta meta = m;
+    meta.hevc = m.stream == 0 && view->profile == kHevcProfile;
+    cb.media(meta, d, n);
   }
 
   void closeView() {
@@ -1088,6 +1196,7 @@ struct Engine::Impl {
     e.set("rtt", std::isnan(view->rtt) ? Json() : Json(view->rtt)).set("path", view->path).set("lat", std::isnan(lat) ? Json() : Json(lat));
     if (!view->aead.empty()) e.set("aead", view->aead);
     e.set("encoder", hostStats["encoder"]).set("hw", hostStats["hw"]).set("encodeMs", hostStats["encodeMs"]);
+    e.set("codec", codecOf(view->profile)); // HEVC / SLP1 / SLP2
     emit(e);
   }
 };
@@ -1164,13 +1273,35 @@ void Engine::setTargetKbps(double kbps) {
   });
 }
 
+void Engine::setLossless(bool lossless) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, lossless] { impl->switchFormat(lossless); });
+}
+
+void Engine::sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs) {
+  if (!annexBHevc(data, n)) return;
+  auto copy = std::make_shared<Bytes>(data, data + n);
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, copy, key, captureMs, tsUs] {
+    // (in the lossless format now: an H.265 frame from before the switch is not sent)
+    if (!impl->ep || impl->mode != "host" || impl->lossless) return;
+    MediaMeta m;
+    m.stream = 0;
+    m.key = key;
+    m.ts = tsUs;
+    m.capture = captureMs;
+    impl->ep->sendMedia(m, copy->data(), copy->size());
+  });
+}
+
 void Engine::sendLosslessVideo(std::vector<uint8_t> data, double captureMs, double tsUs) {
   Impl* impl = impl_.get();
-  if (!impl->validVideo(data.data(), data.size())) return;
+  if (!impl->validVideo(impl->losslessProfile, data.data(), data.size())) return;
   if (impl->losslessPending.exchange(true)) { ++impl->captureSkips; return; }
   auto copy = std::make_shared<Bytes>(std::move(data));
   impl->loop.post([impl, copy, captureMs, tsUs] {
-    if (impl->ep && impl->mode == "host") {
+    // (in H.265 now: a lossless frame from before the switch is not sent)
+    if (impl->ep && impl->mode == "host" && impl->lossless) {
       MediaMeta m; m.stream = 0; m.key = true; m.independent = true; m.ts = tsUs; m.capture = captureMs;
       impl->ep->sendIndependent(m, copy);
     }

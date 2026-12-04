@@ -70,6 +70,42 @@ jobs:
             node -e "const r=JSON.parse(require('fs').readFileSync('view.log','utf8').split('\n').find(l=>l.startsWith('RESULT ')).slice(7)); if(!(r.frames>100&&r.firstKey&&r.pixelErrors===0&&r.firstPixelSha256.length===64)) {console.error('too few frames', r); process.exit(1)} if(!(r.lossless>1000)||r.losslessBad) {console.error('the lossless sound did not come whole', r); process.exit(1)} if(r.aead!=='$aead') {console.error('the cipher is not $aead', r); process.exit(1)}"
             wait $host # (not the server: that one runs on)
           done
+      # H.265, the default picture: a recorded stream (native/tests/data/test.h265, made with libx265) from a native
+      # sharer to a native viewer through the server, over UDP and over the WebSocket – every access unit arrives
+      # byte for byte and ffmpeg decodes what arrived. A viewer that does not play H.265 is told why (no picture –
+      # never another format instead); the sharer switches to lossless mid-share and the viewer gets both, checked.
+      - name: "H.265: native sharer → native viewer; a viewer without H.265; the switch to lossless"
+        run: |
+          PORT=8091 HOST_PASSWORD=ci DIRECT_PORT=3481 node server/server.js &
+          sleep 2
+          check() { node -e "const r=JSON.parse(require('fs').readFileSync('$1','utf8').split('\n').find(l=>l.startsWith('RESULT ')).slice(7)); const ok=($2); console.log(ok?'ok':'FAILED', JSON.stringify(r)); process.exit(ok?0:1)"; }
+          room() { for i in $(seq 1 50); do grep -q '^ROOM' "$1" && break; sleep 0.2; done; grep '^ROOM' "$1" | awk '{print $2}'; }
+          for path in udp tcp; do
+            flag=""; [ "$path" = tcp ] && flag="--tcp"
+            build/ss-cli host --server http://127.0.0.1:8091 --password ci --hevc native/tests/data/test.h265 --seconds 12 --tone $flag > hevc-host.log &
+            host=$!
+            code=$(room hevc-host.log)
+            build/ss-cli view --server http://127.0.0.1:8091 --code "$code" --seconds 5 --verify-hevc native/tests/data/test.h265 --verify-tone --out received-$path.h265 $flag > hevc-view.log
+            check hevc-view.log "r.hevcFrames>200 && r.hevcFirstKey && r.hevcBad===0 && r.frames===0 && r.lossless>1000 && !r.losslessBad"
+            ffmpeg -v error -xerror -i received-$path.h265 -f null -
+            echo "$path: ffmpeg decodes the $(ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 received-$path.h265) access units that arrived"
+            wait $host
+          done
+          # a viewer that does not play H.265: refused with the reason, no picture
+          build/ss-cli host --server http://127.0.0.1:8091 --password ci --hevc native/tests/data/test.h265 --seconds 8 > refuse-host.log &
+          host=$!
+          code=$(room refuse-host.log)
+          build/ss-cli view --server http://127.0.0.1:8091 --code "$code" --seconds 3 > refuse-view.log
+          check refuse-view.log "r.frames===0 && r.hevcFrames===0"
+          grep -q 'H.265-ben küldi a képet' refuse-view.log || { echo "the viewer was not told why"; exit 1; }
+          wait $host
+          # the sharer switches to lossless mid-share: the viewer is connected again and gets both, each checked
+          build/ss-cli host --server http://127.0.0.1:8091 --password ci --hevc native/tests/data/test.h265 --pattern --switch-at 5 --seconds 14 > switch-host.log &
+          host=$!
+          code=$(room switch-host.log)
+          build/ss-cli view --server http://127.0.0.1:8091 --code "$code" --seconds 12 --verify-hevc native/tests/data/test.h265 --verify-pattern > switch-view.log
+          check switch-view.log "r.hevcFrames>100 && r.hevcBad===0 && r.frames>100 && r.pixelErrors===0"
+          wait $host
       # End to end: a viewer with the link takes only a sharer that proves the room's key – one whose key does
       # not match (someone in between, who does not have it) gets no picture; with only the code it works.
       - name: "End to end: the room's key is checked"

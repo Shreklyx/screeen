@@ -1,8 +1,16 @@
-// ss-cli – the session engine without a window: shares a deterministic SLP1 pixel fixture, or watches a room
-// and reports what arrived. For tests against the server, the Electron app and the browsers.
+// ss-cli – the session engine without a window: shares a recorded H.265 stream (the default format) or a
+// deterministic SLP1 pixel fixture (lossless), or watches a room and reports what arrived. For tests against
+// the server, the apps and the browsers.
 //
+//   ss-cli host --server http://127.0.0.1:8090 --password titok123 --hevc file.h265 [--fps 60] [--seconds 30]
 //   ss-cli host --server http://127.0.0.1:8090 --password titok123 --pattern [--fps 60] [--seconds 30]
-//   ss-cli view --server http://127.0.0.1:8090 --code abc123 [--seconds 10] [--out first.slp1]
+//   ss-cli view --server http://127.0.0.1:8090 --code abc123 [--seconds 10] [--out received]
+//   host: [--hevc FILE --pattern --switch-at S (H.265 first; after S seconds the sharer switches to lossless)]
+//         H.265: as an encoder, it follows the bitrate the engine asks for (frames padded with zeros after
+//         their data up to --kbps); a keyframe asked for: the stream again from its first (IRAP) access unit
+//   view: [--hevc (plays H.265 – it does not decode it)] [--verify-hevc FILE (also: every access unit one of
+//         the file's, byte for byte)] [--out FILE (H.265: every access unit, a stream ffmpeg decodes; SLP1: the
+//         first frame)]
 //   the room's chat, both: [--name NAME] [--chat TEXT (once in the room)] [--chat-reply TEXT ({name}: who wrote)]
 //   host: [--resume CODE:TOKEN (take that room back)] [--keep (leave the room open at the end, as an app quitting)]
 //         [--kbps N (sets the raw fixture size for transport benchmarks)] [--relay] [--tcp] [--permanent] [--access PASSWORD (to enter)]
@@ -118,6 +126,28 @@ static float toneSample(long long sample, int channel) {
   return v == 0 ? 0.0f : v;
 }
 
+/** Access units of an H.265 Annex B stream, split at the access unit delimiters (NAL type 35). */
+static std::vector<Bytes> splitAccessUnits(const Bytes& data) {
+  std::vector<size_t> starts;
+  for (size_t i = 0; i + 4 < data.size(); i++) {
+    if (data[i] || data[i + 1]) continue;
+    const size_t sc = data[i + 2] == 1 ? 3 : !data[i + 2] && data[i + 3] == 1 ? 4 : 0;
+    if (!sc || i + sc >= data.size() || ((data[i + sc] >> 1) & 0x3F) != 35) continue;
+    starts.push_back(i);
+    i += sc;
+  }
+  std::vector<Bytes> out;
+  for (size_t k = 0; k < starts.size(); k++)
+    out.emplace_back(data.begin() + long(starts[k]), data.begin() + long(k + 1 < starts.size() ? starts[k + 1] : data.size()));
+  return out;
+}
+
+static std::vector<Bytes> readAccessUnits(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  Bytes data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  return splitAccessUnits(data);
+}
+
 static std::mutex printMu;
 static void line(const std::string& s) {
   std::lock_guard<std::mutex> l(printMu);
@@ -151,8 +181,23 @@ struct Chat {
 };
 
 static int host(int argc, char** argv) {
-  if (!flag(argc, argv, "--pattern")) {
-    line("host requires --pattern (SLP1)");
+  const std::string hevcFile = arg(argc, argv, "--hevc");
+  const bool losslessSource = flag(argc, argv, "--pattern") || flag(argc, argv, "--8k-pq");
+  if (hevcFile.empty() && !losslessSource) {
+    line("host requires --hevc FILE (H.265) or --pattern (lossless SLP1)");
+    return 2;
+  }
+  std::vector<Bytes> units;
+  if (!hevcFile.empty()) {
+    units = readAccessUnits(hevcFile);
+    if (units.empty()) {
+      line("no access units in --hevc");
+      return 2;
+    }
+  }
+  const double switchAt = std::stod(arg(argc, argv, "--switch-at", "0"));
+  if (switchAt > 0 && (hevcFile.empty() || !losslessSource)) {
+    line("--switch-at needs both --hevc FILE and --pattern");
     return 2;
   }
   const int fps = std::stoi(arg(argc, argv, "--fps", "60"));
@@ -171,12 +216,17 @@ static int host(int argc, char** argv) {
     raster = colourBars ? bars(width, height) : pattern(width, height);
     frame = pixel::encode(raster.data(), width, height, size_t(width) * 4);
   }
-  std::atomic<bool> streaming{false};
+  std::atomic<bool> streaming{false}, key{true};
   std::atomic<int> keyframes{0};
+  std::atomic<double> asked{kbpsMax}; // (H.265: the bitrate the engine asks for, kbit/s)
+  double natural = 0;                 // (H.265: the file's own bytes a frame)
+  for (const Bytes& u : units) natural += double(u.size()) / double(units.size());
+  bool lossless = hevcFile.empty();
   EngineConfig cfg;
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
   if (tiled) cfg.tileFormat = pq8k();
-  cfg.encoderName = tiled ? "SLP2 RGB10A2" : "SLP1 BGRA8";
+  cfg.losslessVideo = lossless;
+  cfg.encoderName = !lossless ? "ss-cli H.265" : tiled ? "SLP2 RGB10A2" : "SLP1 BGRA8";
   cfg.forceTcp = flag(argc, argv, "--tcp");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
   cfg.forceRelay = flag(argc, argv, "--relay");
@@ -195,9 +245,10 @@ static int host(int argc, char** argv) {
     streaming = on;
     line(std::string("STREAMING ") + (on ? "on" : "off"));
   };
-  cb.keyframe = [&] { keyframes++; };
-  cb.bitrate = [](double bps) {
+  cb.keyframe = [&] { key = true; keyframes++; };
+  cb.bitrate = [&asked](double bps) {
     line("BITRATE " + std::to_string(int(bps)));
+    asked = bps / 1000;
   };
   Engine engine(cfg, cb);
   chat.engine = &engine;
@@ -230,15 +281,41 @@ static int host(int argc, char** argv) {
     });
   }
   double start = nowMs(), next = start;
-  size_t n = 0;
+  size_t n = 0, u = 0, hevcSent = 0;
   double lastViewers = 0;
   while (nowMs() - start < seconds * 1000) {
+    // the sharer switches the picture's format (its viewers are connected again in the new one)
+    if (!lossless && switchAt > 0 && nowMs() - start >= switchAt * 1000) {
+      lossless = true;
+      engine.setLossless(true);
+      line("FORMAT lossless");
+    }
     // A tile is separately paced and recoverable. Keep the same frame identity
     // when sweeping the same still, so a later copy can fill a missing tile.
-    next = std::max(next, nowMs()) + (tiled ? 2.5 : 1000.0 / fps);
+    next = std::max(next, nowMs()) + (tiled && lossless ? 2.5 : 1000.0 / fps);
     double wait = next - nowMs();
     if (wait > 0) std::this_thread::sleep_for(std::chrono::microseconds(long(wait * 1000)));
     if (!streaming) continue;
+    if (!lossless) {
+      if (key.exchange(false)) u = 0; // (the stream again from its first access unit: VPS/SPS/PPS + IDR)
+      const Bytes& au = units[u % units.size()];
+      const bool isKey = u % units.size() == 0;
+      const double want = kbpsMax > 0 ? std::min(kbpsMax, asked.load()) * 1000 / 8 / fps : 0;
+      if (want > natural) {
+        Bytes padded(au);
+        padded.resize(au.size() + size_t(want - natural), 0); // (trailing_zero_8bits: the stream stays valid)
+        engine.sendVideo(padded.data(), padded.size(), isKey, nowMs(), double(u) * 1e6 / fps);
+      } else {
+        engine.sendVideo(au.data(), au.size(), isKey, nowMs(), double(u) * 1e6 / fps);
+      }
+      u++;
+      hevcSent++;
+      if (nowMs() - lastViewers > 2000) {
+        lastViewers = nowMs();
+        engine.setEncoderStats(1.0, 1280, 720, fps);
+      }
+      continue;
+    }
     if (tiled) {
       const auto index = uint32_t(n % tiles::count(*cfg.tileFormat));
       Bytes packet;
@@ -253,7 +330,7 @@ static int host(int argc, char** argv) {
   }
   toneOn = false;
   if (tone.joinable()) tone.join();
-  line("SENT " + std::to_string(n) + " keyframe-requests " + std::to_string(keyframes.load()));
+  line("SENT " + std::to_string(n) + " hevc " + std::to_string(hevcSent) + " keyframe-requests " + std::to_string(keyframes.load()));
   if (flag(argc, argv, "--keep")) engine.keepRoom();
   chat.engine = nullptr;
   return 0;
@@ -268,6 +345,14 @@ static int view(int argc, char** argv) {
   const bool verifyBars = flag(argc, argv, "--bars");
   const bool verifyTone = flag(argc, argv, "--verify-tone");
   const bool tiled = flag(argc, argv, "--8k-pq");
+  const std::string verifyHevcFile = arg(argc, argv, "--verify-hevc");
+  const std::vector<Bytes> hevcUnits = verifyHevcFile.empty() ? std::vector<Bytes>() : readAccessUnits(verifyHevcFile);
+  if (!verifyHevcFile.empty() && hevcUnits.empty()) {
+    line("no access units in --verify-hevc");
+    return 2;
+  }
+  uint64_t hevcFrames = 0, hevcKeys = 0, hevcBad = 0;
+  bool hevcFirstKey = false;
   Bytes surface;
   std::unique_ptr<tiles::Receiver> tiledReceiver;
   if (tiled) {
@@ -292,6 +377,7 @@ static int view(int argc, char** argv) {
   Engine* enginePtr = nullptr;
   EngineConfig cfg;
   if (tiled) cfg.tileFormat = pq8k();
+  cfg.hevcDecode = flag(argc, argv, "--hevc") || !hevcUnits.empty();
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
   cfg.forceTcp = flag(argc, argv, "--tcp");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
@@ -323,6 +409,29 @@ static int view(int argc, char** argv) {
         if (ok) ++lossless;
         else ++losslessBad;
       }
+      return;
+    }
+    if (m.hevc) {
+      // H.265: one of the file's access units, byte for byte (after it: only the zeros it was padded with)
+      if (!hevcUnits.empty()) {
+        bool found = false;
+        for (const Bytes& au : hevcUnits) {
+          if (n < au.size() || std::memcmp(d, au.data(), au.size()) != 0) continue;
+          found = std::all_of(d + au.size(), d + n, [](uint8_t b) { return b == 0; });
+          if (found) break;
+        }
+        if (!found) { ++hevcBad; return; }
+      }
+      if (!hevcFrames) hevcFirstKey = m.key;
+      ++hevcFrames;
+      hevcKeys += m.key;
+      bytes += n;
+      if (file) file.write(reinterpret_cast<const char*>(d), std::streamsize(n));
+      double at = nowMs();
+      if (lastFrameAt) maxGap = std::max(maxGap, at - lastFrameAt);
+      lastFrameAt = at;
+      double off = enginePtr ? enginePtr->clockOffset() : NAN;
+      if (!std::isnan(off)) lat.push_back(nowMs() + off - m.capture);
       return;
     }
     if (tiledReceiver) {
@@ -405,6 +514,7 @@ static int view(int argc, char** argv) {
   r.set("pixelErrors", double(pixelErrors)).set("notOpaque", double(notOpaque)).set("firstPixelSha256", firstHash);
   if (notOpaque) r.set("firstNotOpaque", firstNotOpaque);
   r.set("lossless", double(lossless)).set("losslessBad", double(losslessBad));
+  r.set("hevcFrames", double(hevcFrames)).set("hevcKeyframes", double(hevcKeys)).set("hevcFirstKey", hevcFirstKey).set("hevcBad", double(hevcBad));
   r.set("latMedian", lat.empty() ? Json() : Json(std::round(lat[lat.size() / 2] * 10) / 10));
   r.set("latP90", lat.empty() ? Json() : Json(std::round(lat[lat.size() * 9 / 10] * 10) / 10));
   r.set("latP95", lat.empty() ? Json() : Json(lat[lat.size() * 95 / 100]));
@@ -414,7 +524,10 @@ static int view(int argc, char** argv) {
   line("RESULT " + r.dump());
   enginePtr = nullptr;
   chat.engine = nullptr;
-  return pixelErrors || (verifyTone && (!lossless || losslessBad)) || ((tiled || verifyPattern) && !frames) ? 1 : 0;
+  return pixelErrors || hevcBad || (verifyTone && (!lossless || losslessBad)) || ((tiled || verifyPattern) && !frames) ||
+                 (!hevcUnits.empty() && !hevcFrames)
+             ? 1
+             : 0;
 }
 
 int main(int argc, char** argv) {

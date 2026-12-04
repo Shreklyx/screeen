@@ -25,10 +25,17 @@ namespace ss {
 struct EngineConfig {
   std::string server = "https://mozizas.hu"; // http(s)://host[:port]
   WebSocketFactory webSocket;                // wss:// (and ws://) connections
-  std::string encoderName = "SLP1";     // shown to the viewers ("NVENC", "VideoToolbox", …)
+  std::string encoderName = "H.265";   // shown to the viewers ("NVENC", "VideoToolbox", "SLP1", …)
   bool hardware = false;
-  bool losslessVideo = true; // retained for source compatibility; only lossless video is accepted
-  // Opt in only with a matching tiled capture or receive surface.
+  // Sharer: the picture's format. false: H.265 (the default – the GPU's encoder, small enough for any line);
+  // true: lossless (SLP1, or SLP2 with tileFormat – every pixel exact, for a fast network). The sharer
+  // chooses; setLossless switches it while sharing. A viewer that cannot play it is told so – never
+  // given the other format instead.
+  bool losslessVideo = false;
+  // Viewer: this app decodes H.265 (it tells the sharer; without it the sharer's H.265 is refused with the
+  // reason, and only the lossless format can be watched).
+  bool hevcDecode = false;
+  // The lossless format: opt in only with a matching tiled capture or receive surface.
   std::optional<tiles::Format> tileFormat;
   // tests / troubleshooting (noAcks: a viewer that does not confirm its frames, as an older one)
   bool forceRelay = false, forceTurn = false, forceTcp = false, noAcks = false;
@@ -59,7 +66,9 @@ struct EngineCallbacks {
   std::function<void()> keyframe;           // the encoder's next frame must be a keyframe
   std::function<void(double bps)> bitrate;  // new encoder bitrate
   // viewer
-  std::function<void(const MediaMeta& meta, const uint8_t* data, size_t n)> media; // SLP1 / lossless audio
+  // video: meta.hevc – one H.265 access unit (Annex B, meta.key: with its VPS/SPS/PPS); else the lossless
+  // format (SLP1 / SLP2). Audio: lossless FLAC.
+  std::function<void(const MediaMeta& meta, const uint8_t* data, size_t n)> media;
 };
 
 class Engine {
@@ -85,7 +94,12 @@ class Engine {
   void setRoomOptions(bool permanent, const std::string& access);
   /** Sharer: the encoder's target, to start with and as an upper limit (kbit/s; 0 = automatic). */
   void setTargetKbps(double kbps);
-  /** Sharer: independent SLP1 frame or one tile of the negotiated SLP2 format. */
+  /** Sharer: the picture's format – lossless (true) or H.265 (false). The viewers are connected again in
+   *  it (the one that cannot play it is shown why); the frames of the other format are not sent. */
+  void setLossless(bool lossless);
+  /** Sharer, H.265: one access unit (Annex B; key: an IRAP picture with its VPS/SPS/PPS) – any thread. */
+  void sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs);
+  /** Sharer, lossless: independent SLP1 frame or one tile of the negotiated SLP2 format. */
   void sendLosslessVideo(std::vector<uint8_t> data, double captureMs, double tsUs);
   /** Sharer: one sound packet (FLAC) of channel pair `pair` (of `channels`) – any thread. */
   void sendAudio(int pair, int channels, const uint8_t* data, size_t n, double tsUs);

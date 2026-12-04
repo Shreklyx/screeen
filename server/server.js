@@ -523,6 +523,7 @@ export function createApp(config = loadConfig()) {
       live: room.live,
       viewers: [...room.viewers.values()].map((v) => ({ id: v.id, caps: v.caps, name: v.name })),
       direct: true, // this server sets up the direct mode
+      codecs: ['HEVC', 'SLP1', 'SLP2'], // the pictures it negotiates (a viewer lists the ones it plays: caps.profiles)
       name: conn.name,
       chat: room.chat,
     });
