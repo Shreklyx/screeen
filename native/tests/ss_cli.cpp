@@ -6,6 +6,7 @@
 //   ss-cli host --server http://127.0.0.1:8090 --password titok123 --pattern [--fps 60] [--seconds 30]
 //   ss-cli view --server http://127.0.0.1:8090 --code abc123 [--seconds 10] [--out received]
 //   host: [--hevc FILE --pattern --switch-at S (H.265 first; after S seconds the sharer switches to lossless)]
+//         [--log-viewers (prints the viewers' list as it changes: each one's line – capKbps, paceMbps, queueMs)]
 //         H.265: as an encoder, it follows the bitrate the engine asks for (frames padded with zeros after
 //         their data up to --kbps); a keyframe asked for: the stream again from its first (IRAP) access unit
 //   view: [--hevc (plays H.265 – it does not decode it)] [--verify-hevc FILE (also: every access unit one of
@@ -203,7 +204,7 @@ static int host(int argc, char** argv) {
   const int fps = std::stoi(arg(argc, argv, "--fps", "60"));
   const double seconds = std::stod(arg(argc, argv, "--seconds", "30"));
   const double kbpsMax = std::stod(arg(argc, argv, "--kbps", "0"));
-  if (fps < 1 || fps > 240 || !std::isfinite(kbpsMax) || kbpsMax < 0 || kbpsMax > 100000) return 2;
+  if (fps < 1 || fps > 240 || !std::isfinite(kbpsMax) || kbpsMax < 0 || kbpsMax > 5000000) return 2; // (up to 5 Gbit/s)
   const bool tiled = flag(argc, argv, "--8k-pq");
   const bool colourBars = !tiled && flag(argc, argv, "--bars");
   const unsigned width = tiled ? pq8k().width : colourBars ? 1280 : 64;
@@ -231,15 +232,16 @@ static int host(int argc, char** argv) {
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
   cfg.forceRelay = flag(argc, argv, "--relay");
   Chat chat(argc, argv);
+  const bool logViewers = flag(argc, argv, "--log-viewers"); // (the viewers' list as it changes: their lines)
   EngineCallbacks cb;
-  cb.event = [&chat](const Json& e) {
+  cb.event = [&chat, logViewers](const Json& e) {
     if (e["type"].str() == "hosted") {
       line("CODE " + e["code"].str());
       line("TOKEN " + e["token"].str());
       const std::string& link = e["link"].str();
       line("ROOM " + link.substr(link.find('#') + 1)); // (code.key: what a viewer with the link joins)
     }
-    if (!chat.on(e) && e["type"].str() != "viewers") line("EVENT " + e.dump());
+    if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + e.dump());
   };
   cb.streaming = [&](bool on) {
     streaming = on;
@@ -372,6 +374,7 @@ static int view(int argc, char** argv) {
   bool firstKey = false, sawFrame = false;
   double lastFrameAt = 0, maxGap = 0; // (a picture that stood still: the longest time without a frame)
   std::vector<double> lat;
+  std::vector<std::pair<double, double>> latAt; // (when, latency): the second half of the run, settled
   std::ofstream file;
   if (!out.empty()) file.open(out, std::ios::binary);
   Engine* enginePtr = nullptr;
@@ -431,7 +434,10 @@ static int view(int argc, char** argv) {
       if (lastFrameAt) maxGap = std::max(maxGap, at - lastFrameAt);
       lastFrameAt = at;
       double off = enginePtr ? enginePtr->clockOffset() : NAN;
-      if (!std::isnan(off)) lat.push_back(nowMs() + off - m.capture);
+      if (!std::isnan(off)) {
+        lat.push_back(nowMs() + off - m.capture);
+        latAt.emplace_back(at, lat.back());
+      }
       return;
     }
     if (tiledReceiver) {
@@ -496,7 +502,10 @@ static int view(int argc, char** argv) {
     if (lastFrameAt) maxGap = std::max(maxGap, at - lastFrameAt);
     lastFrameAt = at;
     double off = enginePtr ? enginePtr->clockOffset() : NAN;
-    if (!std::isnan(off)) lat.push_back(nowMs() + off - m.capture);
+    if (!std::isnan(off)) {
+      lat.push_back(nowMs() + off - m.capture);
+      latAt.emplace_back(at, lat.back());
+    }
   };
   Engine engine(cfg, cb);
   enginePtr = &engine;
@@ -519,6 +528,12 @@ static int view(int argc, char** argv) {
   r.set("latP90", lat.empty() ? Json() : Json(std::round(lat[lat.size() * 9 / 10] * 10) / 10));
   r.set("latP95", lat.empty() ? Json() : Json(lat[lat.size() * 95 / 100]));
   r.set("latP99", lat.empty() ? Json() : Json(lat[lat.size() * 99 / 100]));
+  std::vector<double> late; // the second half of the run: after the line's speed was found
+  for (auto& [when, ms] : latAt)
+    if (when >= start + seconds * 500) late.push_back(ms);
+  std::sort(late.begin(), late.end());
+  if (!late.empty())
+    r.set("lateMedian", std::round(late[late.size() / 2] * 10) / 10).set("lateP99", std::round(late[late.size() * 99 / 100] * 10) / 10);
   r.set("maxGap", std::round(maxGap)).set("lastGap", lastFrameAt ? Json(std::round(nowMs() - lastFrameAt)) : Json()).set("skips", skips);
   r.set("aead", aead);
   line("RESULT " + r.dump());

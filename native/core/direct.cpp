@@ -36,6 +36,11 @@ constexpr size_t kPartsLowMin = 128 * 1024, kPartsLowMax = 16u << 20;
 const double kTcpQueueMs = 50, kKeyQueueMs = 300;
 const double kInFlightGone = 1000; // (a frame not confirmed for this long beyond the path's time: not coming)
 constexpr size_t kTcpQueueMax = 16u << 20;
+// UDP: how fast a frame's packets leave for a viewer (bit/s) – its line's speed: from kPaceStart (the internet;
+// kPaceLan on the local network) up while the line takes them as fast as they go (to kPaceMax / kPaceLanMax), down
+// to just above what the line carries when a frame's packets arrive spread out by it, or are lost. Faster than
+// the line only fills a queue on the way; slower makes every frame wait.
+const double kPaceStart = 100e6, kPaceMax = 1e9, kPaceLan = 1e9, kPaceLanMax = 5e9;
 constexpr size_t kMaxFrame = (64u << 20) + 13;
 constexpr size_t kMaxParts = (kMaxFrame + kMaxData - 1) / kMaxData;
 constexpr size_t kMaxWholeParts = (kMaxFrame + kPart - 1) / kPart; // (the WebSocket path: 1025)
@@ -630,6 +635,11 @@ struct DirectEndpoint::Peer {
     bool key;
     bool independent = false;
     double ts, capture, first;
+    // when its first packet came, and how big that was; clean: nothing of it came again or was rebuilt (then its
+    // packets' arrival shows how fast the line is)
+    double start = 0;
+    size_t firstBytes = 0;
+    bool clean = true;
     std::map<uint16_t, Parity> fec; // by the group's first index
     // UDP: the number of its first packet (its packets are numbered one after the other) – what is still
     // missing of it, by number: asked for again, or forgotten when the frame is given up
@@ -696,9 +706,14 @@ struct DirectEndpoint::Peer {
     double at;
     bool key;
     size_t bytes;
+    uint64_t delivered; // the bytes confirmed when it was sent, and since when they were (see onAck)
+    double deliveredAt;
   };
   std::deque<Sent> inFlight;
   bool acks = false;
+  uint64_t acked = 0; // the picture's bytes confirmed, the last at ackedAt
+  double ackedAt = 0;
+  std::vector<double> deliveryKbps; // what the confirmations showed the line to carry since the last report
   double keyAsked = -1e9; // when a keyframe was last asked for this viewer (while frames are dropped)
   double ackMin[2] = {1e9, 1e9}; // the least time a frame took to be confirmed, in two 5 s windows: the path itself
   double ackWindowAt = 0;
@@ -730,6 +745,19 @@ struct DirectEndpoint::Peer {
     std::deque<std::pair<double, double>> samples; // rtt, offset
   } clock;
   double lastPing = 0, lastReport = 0;
+  // viewer: what the line does, for the report – how fast a frame's packets arrived (kbit/s), how long frames
+  // waited in a queue on the way (ms: the time a frame's first packet took, less the least it took lately)
+  std::vector<double> burstKbps, queueMs;
+  double owdMin[2] = {1e9, 1e9}, owdWindowAt = 0;
+  bool burstReported = false;
+  // host: this viewer's line, from its reports – how fast its packets go (UDP, bit/s; set for the path's kind),
+  // and the most the encoder may send it (kbit/s; 0: no limit below the target)
+  double pace = 0, capKbps = 0, capHold = 0, adaptAt = 0, lineKbps = 0;
+  std::string paceKind, capKind;
+  uint64_t tcpDropsAt = 0;
+  // host: what went to this viewer (sealed, on the way: headers, parity, what was sent again too), the sound's
+  // part of it, and the picture's own bytes – what a byte of the picture costs on the way (see adapt)
+  uint64_t wireSent = 0, wireSentAt = 0, audioWire = 0, audioWireAt = 0, videoGiven = 0, videoGivenAt = 0;
 
   uint8_t sendDir(DirectEndpoint::Role r) const { return r == DirectEndpoint::Role::Host ? 1 : 2; }
   uint8_t recvDir(DirectEndpoint::Role r) const { return r == DirectEndpoint::Role::Host ? 2 : 1; }
@@ -1125,6 +1153,8 @@ void DirectEndpoint::sendTo(Peer& p, const std::string& address, uint16_t port, 
 void DirectEndpoint::send(Peer& p, uint8_t type, const uint8_t* payload, size_t n) {
   if (!p.path) return;
   p.lastSent = nowMs();
+  p.wireSent += n + kHeader + kTag;
+  if (type == MEDIA && n && payload[0] == 1) p.audioWire += n + kHeader + kTag;
   sendTo(p, p.path->address, p.path->port, type, payload, n);
 }
 
@@ -1274,13 +1304,16 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
       Json r = Json::parse(std::string(body.begin(), body.end()));
       if (!r.isObject()) break;
       if (role_ == Role::Host) {
-        // parity follows the viewer's losses (before any recovery): on while it loses, ten seconds after
-        // (lossRaw: a viewer that knows parity – an older one only has "loss", and ignores parity)
+        // parity follows the viewer's losses (before any recovery): on while it loses, ten seconds after – not
+        // for the losses of a queue that overflowed (the line was too slow: parity would make it slower still)
         double loss = r["lossRaw"].num(0);
-        if (loss >= 0.1) {
+        if (loss >= 0.1 && r["qd"].num(0) <= 40 && r["qdMax"].num(0) <= 100) {
           p.fecUntil = t + 10000;
           p.fecLoss = loss;
         }
+        adapt(p, r, t);
+        r.set("capKbps", p.capKbps);
+        if (p.pace > 0) r.set("paceMbps", std::round(p.pace / 1e5) / 10);
       }
       r.set("droppedVideo", double(p.droppedVideo)).set("droppedAudio", double(p.droppedAudio));
       if (ev_.report) ev_.report(p.id, r);
@@ -1398,9 +1431,26 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
     f.ts = ts;
     f.capture = capture;
     f.first = t;
+    f.start = t;
+    f.firstBytes = len;
     f.seq0 = seq - index;
     f.numbered = !whole;
     it = p.frames.emplace(frameId, std::move(f)).first;
+    // how long it waited on the way beyond the least a frame took lately (the clocks' offset known): a queue
+    if (!(flags & 2) && !std::isnan(p.clock.offset)) {
+      double owd = t + p.clock.offset - capture;
+      if (t - p.owdWindowAt > 5000) {
+        p.owdMin[1] = p.owdMin[0];
+        p.owdMin[0] = 1e9;
+        p.owdWindowAt = t;
+      }
+      p.owdMin[0] = std::min(p.owdMin[0], owd);
+      double queued = owd - std::min(p.owdMin[0], p.owdMin[1]);
+      if (p.queueMs.size() < 1000) p.queueMs.push_back(queued);
+      // a queue growing: the sharer hears of it at once (not at the next report, up to a second later) – what
+      // it sees here is already old: the frames sent since wait behind it
+      if (queued > 60 && t - p.lastReport > 100) report(p, t);
+    }
   }
   Peer::Frame& f = it->second;
   if (count != f.count || f.have[index] || f.independent != bool(flags & INDEPENDENT) || len > kMaxFrame - f.bytes) return;
@@ -1409,7 +1459,19 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
   f.got++;
   f.first = t;
   f.bytes += len;
+  if (flags & 2) f.clean = false;
   bool done = f.got == f.count;
+  // a frame of many packets that came at once, each once: how fast its packets arrived is how fast the line is
+  // (or the sharer sent them – it knows which). UDP: 8 packets at least; the WebSocket path: 3 parts.
+  if (done && f.clean && f.count >= (whole ? 3 : 8) && t - f.start >= 0.5 && p.burstKbps.size() < 1000) {
+    p.burstKbps.push_back(double(f.bytes - f.firstBytes) * 8 / (t - f.start));
+    // the first one: the sharer hears of it at once – its encoder starts at the target, which may be more than
+    // the line takes (a second of frames queuing and lost before the first report otherwise)
+    if (!p.burstReported) {
+      p.burstReported = true;
+      report(p, t);
+    }
+  }
   // the rest of its group here and the parity too: the one still missing is rebuilt now
   auto group = f.fec.upper_bound(index);
   if (!done && group != f.fec.begin()) {
@@ -1448,6 +1510,8 @@ void DirectEndpoint::onFec(Peer& p, const uint8_t* body, size_t n, double t) {
     f.first = t;
     f.seq0 = getU32(body + 10) - first; // (the group's first packet's number, less its place in the frame)
     f.numbered = true;
+    f.start = t;
+    f.clean = false; // (its first packets lost: how fast they came is not known)
     it = p.frames.emplace(frameId, std::move(f)).first;
   }
   if (it->second.count != count || it->second.independent != bool(body[9] & INDEPENDENT)) return;
@@ -1687,10 +1751,90 @@ void DirectEndpoint::sendNacks(Peer& p, double t) {
 /* ---- sending (host) */
 
 void DirectEndpoint::setBitrate(double bps) {
-  // a frame leaves at 3× the video bitrate: fast, but not one big burst into the network
-  double pace = std::max(3 * bps, 40e6);
-  paceRate_ = pace / 8 / 1000;
+  // (each viewer's packets go as fast as its line takes them – see adapt – but at least at twice this)
   bitrate_ = bps;
+}
+
+/** Host: what a viewer's report says about its line (see onMedia, report): how fast its packets go (UDP) and the
+ *  most the encoder may send it – what the line carries with room to spare, less the sound, for what a byte of
+ *  the picture costs on the way (its packets' headers, the parity, what is sent again). */
+void DirectEndpoint::adapt(Peer& p, const Json& r, double t) {
+  if (!p.path) return;
+  const bool tcp = p.path->kind == "tcp", lan = p.path->kind == "lan";
+  if (p.capKind != p.path->kind) {
+    // another kind of path (UDP lost, the WebSocket path now, or back): its line is not known yet
+    p.capKind = p.path->kind;
+    p.capKbps = p.lineKbps = p.capHold = 0;
+  }
+  const double got = r["kbps"].num(0);    // what reached it (kbit/s, sealed: the sound and the parity included)
+  const double loss = r["lossRaw"].num(0); // % of its packets lost on the way (before they came again)
+  const double queued = r["qd"].num(0);    // ms its frames waited in a queue on the way (the middle value)
+  // kbit/s a frame's packets arrived at (0: not measured) – the picture's bytes in them: sealed, a UDP packet is
+  // this much bigger (on the WebSocket path the 64 KiB parts' few bytes more do not count)
+  const double burst = r["burst"].num(0) * (tcp ? 1.0 : double(kMtu) / double(kMaxData));
+  const double span = std::max(200.0, t - p.adaptAt);
+  const double wire = double(p.wireSent - p.wireSentAt), audio = double(p.audioWire - p.audioWireAt);
+  const double given = double(p.videoGiven - p.videoGivenAt);
+  const double sound = p.adaptAt > 0 ? audio * 8 / span : 0;
+  // (no picture since the last report: a packet's headers only)
+  const double cost = p.adaptAt > 0 && given > 0 ? std::clamp((wire - audio) / given, 1.0, 3.0) : tcp ? 1.0 : double(kMtu) / double(kMaxData);
+  p.wireSentAt = p.wireSent;
+  p.audioWireAt = p.audioWire;
+  p.videoGivenAt = p.videoGiven;
+  p.adaptAt = t;
+  const bool dropped = p.tcpDrops != p.tcpDropsAt; // (the WebSocket path: frames dropped since the last report)
+  p.tcpDropsAt = p.tcpDrops;
+  const bool congested = queued > 40 || (tcp ? dropped : loss > 3);
+  double paceKbps = 0;
+  if (!tcp) {
+    if (p.paceKind != p.path->kind) {
+      p.paceKind = p.path->kind;
+      p.pace = lan ? kPaceLan : kPaceStart;
+    }
+    paceKbps = std::max(p.pace, 2 * bitrate_) / 1000;
+    if (loss > 3) p.pace *= 0.7;
+    else if (burst > 0 && burst < 0.85 * paceKbps) p.pace = burst * 1000 * 1.25; // the line spread them out
+    else if (burst > 0) p.pace *= 2;                                            // it took them as they went
+    p.pace = std::clamp(p.pace, 10e6, lan ? kPaceLanMax : kPaceMax);
+  }
+  // what the line carries: UDP – its speed as the frames' packets showed it (only when it, not the pacing, spread
+  // them), or what got through while frames queued or were lost
+  double carries = 0;
+  if (!tcp) {
+    if (burst > 0 && burst < 0.85 * paceKbps) carries = burst;
+    if (congested && got > 0) carries = carries > 0 ? std::min(carries, got) : got;
+  } else if (congested) {
+    // the WebSocket path, while frames queue (else the sharer may be what limited them, not the line): what the
+    // frames' confirmations showed it to carry (the sound too) or a big frame's parts – not what got through,
+    // that is less when frames were dropped here. Neither: less by a third.
+    // (the middle value: confirmations that come together would make one look faster than the line)
+    double delivery = 0;
+    if (!p.deliveryKbps.empty()) {
+      std::nth_element(p.deliveryKbps.begin(), p.deliveryKbps.begin() + long(p.deliveryKbps.size() / 2), p.deliveryKbps.end());
+      delivery = p.deliveryKbps[p.deliveryKbps.size() / 2] + sound;
+    }
+    carries = std::max(burst, delivery);
+    if (carries <= 0) {
+      if (p.capKbps > 0) p.capKbps = std::max(1000.0, p.capKbps * 0.67);
+      else if (got > 0) carries = got;
+    }
+  }
+  p.deliveryKbps.clear();
+  if (congested) p.capHold = t + 2000;
+  if (carries > 0) {
+    // (while frames queue: less still, so that the queue empties in a few hundred ms, not seconds – at 85% of
+    // the line it would empty at 15% of its speed)
+    const double drain = congested ? std::min(0.6, queued / 500) : 0;
+    p.capKbps = std::max(1000.0, ((0.85 - drain) * carries - sound) / cost);
+    if (congested) p.lineKbps = carries;
+  } else if (p.capKbps > 0 && !congested) {
+    // the queue gone: back to what the line carried when it last queued, at once (less only while it emptied);
+    // then a little more each second (the target is the ceiling) – near that speed, less (each time the line
+    // queues again, a frame or more waits)
+    const double steady = (0.85 * p.lineKbps - sound) / cost;
+    if (p.capKbps < steady) p.capKbps = steady;
+    else if (t > p.capHold) p.capKbps *= p.lineKbps > 0 && p.capKbps * cost < 1.1 * p.lineKbps ? 1.02 : 1.08;
+  }
 }
 
 void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_t n) {
@@ -1710,7 +1854,10 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
     if (p.state != "connected" || !p.path) continue;
     if (p.path->kind == "tcp") sendWhole(p, meta, frameId, data, n);
     else if (!video && count > 1) p.droppedAudio++; // UDP audio has one packet per block
-    else ready.push_back(&p);
+    else {
+      if (video) p.videoGiven += n;
+      ready.push_back(&p);
+    }
   }
   if (ready.empty() && video) {
     videoSeq_ += uint32_t(count); // the numbering stays the same for UDP viewers
@@ -1865,7 +2012,7 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
         p.keyAsked = t;
         ev_.keyframe(p.id);
       }
-      if (full && !p.dropping) ++p.tcpDrops; // (the encoder's bitrate follows: see tcpCapacity)
+      if (full && !p.dropping) ++p.tcpDrops; // (the encoder's bitrate follows: see adapt)
       ++p.droppedVideo;
       p.dropping = true;
       return;
@@ -1891,6 +2038,8 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
     putF64(&b[24], meta.ts);
     if (len) std::memcpy(&b[kMediaHeader], data + from, len);
     Bytes packet = seal(*p.sendKey, p.sendDir(role_), i ? PART : MEDIA, p.session, ++p.counter, b.data(), b.size());
+    p.wireSent += packet.size();
+    if (!video) p.audioWire += packet.size();
     if (!queue) {
       p.tcp->sendBinary(packet.data(), packet.size());
       continue;
@@ -1899,9 +2048,11 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
     p.partsOut.push_back(std::move(packet));
   }
   if (video) {
+    p.videoGiven += n;
     // (an independent frame is a whole picture but nothing waits for it: dropped, the next one does as well –
     // the longer wait is for a keyframe the frames after it need)
-    p.inFlight.push_back({frameId, t, meta.key && !meta.independent, n});
+    // (nothing on its way: the line was idle until now – what is confirmed is counted from here)
+    p.inFlight.push_back({frameId, t, meta.key && !meta.independent, n, p.acked, p.inFlight.empty() || p.ackedAt <= 0 ? t : p.ackedAt});
     if (p.inFlight.size() > 600) p.inFlight.pop_front(); // (a viewer that confirms nothing any more)
   }
   if (queue) pumpParts();
@@ -1956,13 +2107,20 @@ void DirectEndpoint::onAck(Peer& p, const uint8_t* body, size_t n, double t) {
   uint32_t id = getU32(body);
   p.acks = true;
   while (!p.inFlight.empty() && int32_t(p.inFlight.front().id - id) <= 0) {
-    if (p.inFlight.front().id == id) {
+    const Peer::Sent& s = p.inFlight.front();
+    if (s.id == id) {
       if (t - p.ackWindowAt > 5000) {
         p.ackMin[1] = p.ackMin[0];
         p.ackMin[0] = 1e9;
         p.ackWindowAt = t;
       }
-      p.ackMin[0] = std::min(p.ackMin[0], t - p.inFlight.front().at);
+      p.ackMin[0] = std::min(p.ackMin[0], t - s.at);
+      // how fast the line carried it: the bytes confirmed between the confirmation before it was sent and its
+      // own – while frames queue, the line's speed (sent to an idle line: not counted, its trip would be in it)
+      p.acked += s.bytes;
+      if (s.deliveredAt < s.at && t - s.deliveredAt >= 5 && p.deliveryKbps.size() < 1000)
+        p.deliveryKbps.push_back(double(p.acked - s.delivered) * 8 / (t - s.deliveredAt));
+      p.ackedAt = t;
     }
     p.inFlight.pop_front();
   }
@@ -2002,8 +2160,12 @@ void DirectEndpoint::drain() {
     }
     // Credits cap bursts. A per-peer work quota yields the event loop to control and audio.
     bool lan = p.path && p.path->kind == "lan";
-    double rate = lan ? std::max(paceRate_ * 4, 125000.0) : paceRate_;
-    p.tokens = std::min(lan ? 256.0 * 1024 : 64.0 * 1024, p.tokens + (t - p.lastFill) * rate);
+    if (p.paceKind != p.path->kind) {
+      p.paceKind = p.path->kind;
+      p.pace = lan ? kPaceLan : kPaceStart;
+    }
+    double rate = std::max(p.pace, 2 * bitrate_) / 8 / 1000; // (bytes a millisecond)
+    p.tokens = std::min(std::max(lan ? 256.0 * 1024 : 64.0 * 1024, rate * 1.5), p.tokens + (t - p.lastFill) * rate);
     p.lastFill = t;
     auto pending = [&] { return p.active || p.latest || !p.repairs.empty() || !p.out.empty(); };
     for (size_t i = 0; i < kDrainPackets && pending() && p.tokens > 0; ++i) {
@@ -2140,6 +2302,18 @@ void DirectEndpoint::report(Peer& p, double t) {
   out.set("skips", double(s.skips - prev.skips));
   out.set("rtt", !std::isnan(p.clock.rtt) ? Json(std::round(p.clock.rtt * 10) / 10) : Json());
   out.set("path", p.path ? Json(p.path->kind) : Json());
+  // the line (see onMedia): the frames' arrival speed and the time they waited in a queue – the middle values
+  auto median = [](std::vector<double>& v) {
+    std::nth_element(v.begin(), v.begin() + long(v.size() / 2), v.end());
+    return v[v.size() / 2];
+  };
+  if (!p.burstKbps.empty()) out.set("burst", std::round(median(p.burstKbps)));
+  if (!p.queueMs.empty()) {
+    out.set("qdMax", std::round(*std::max_element(p.queueMs.begin(), p.queueMs.end()) * 10) / 10);
+    out.set("qd", std::round(median(p.queueMs) * 10) / 10);
+  }
+  p.burstKbps.clear();
+  p.queueMs.clear();
   p.prevStats = s;
   p.prevStats.at = t;
   p.havePrev = true;

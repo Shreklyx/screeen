@@ -40,7 +40,7 @@ const std::map<std::string, std::string> kWhy = {
     {"server", "a szerver frissítése szükséges"},
     {"encoder", "nincs használható veszteségmentes RGB képrögzítés"},
     {"profile", "a két végpont nem támogat közös médiaformátumot"},
-    {"hevc", "a néző nem tud H.265-öt lejátszani (Firefox, régebbi böngésző vagy hiányzó H.265-dekóder) – veszteségmentes módban nézheti"},
+    {"hevc", "a néző nem tud H.265-öt lejátszani (Firefox, régebbi böngésző vagy hiányzó H.265-dekóder)"},
     {"udp", "a két gép nem érte el egymást"},
     {"udp-blocked", "sem UDP-n, sem a szerveren át nem jött létre kapcsolat – tűzfal?"},
     {"timeout", "a közvetlen kapcsolat nem jött létre időben"},
@@ -135,7 +135,7 @@ std::string whyText(const std::string& why) {
 std::string viewerWhyText(const std::string& why) {
   if (why == "hevc")
     return "A megosztó H.265-ben küldi a képet, de ez a gép nem tudja lejátszani (nincs H.265-dekóder – Windowson a "
-           "Microsoft Store „HEVC-videobővítmények” csomagja adja). Kérd meg a megosztót, hogy váltson veszteségmentes módra.";
+           "Microsoft Store „HEVC-videobővítmények” csomagja adja). Telepítsd, majd csatlakozz újra.";
   if (why == "profile") return "A megosztó képformátumát ez az alkalmazás nem tudja lejátszani – frissítsd az alkalmazást.";
   return whyText(why);
 }
@@ -232,6 +232,7 @@ struct Engine::Impl {
     std::string path;
     std::string aead; // the connection's cipher (kAes128Gcm / kChaCha20Poly1305)
     double rtt = NAN, minRtt = INFINITY;
+    double capKbps = 0; // the most its line carries for the picture (kbit/s; 0: no limit – see DirectEndpoint::adapt)
     Json report;
     int directTimer = 0, retryTimer = 0, retries = 0;
     std::string why;      // why it is being connected again / not served
@@ -632,6 +633,7 @@ struct Engine::Impl {
     v.path.clear();
     v.rtt = NAN;
     v.minRtt = INFINITY;
+    v.capKbps = 0;
     v.report = Json();
     v.profile = hostProfile();
     send(Json::object().set("t", "direct").set("profile", v.profile).set("session", v.session).set("to", v.id));
@@ -735,7 +737,7 @@ struct Engine::Impl {
     v.rtt = info["rtt"].num(NAN);
     if (state == "connected") {
       loop.cancel(v.directTimer);
-      kbps = target(); // (a line from the internet: the internet's bitrate – fixed from then on)
+      kbps = wanted(); // (a line from the internet: the internet's bitrate)
       applyBitrate(true);
       updateStreaming();
       encoderKeyframe();
@@ -757,6 +759,7 @@ struct Engine::Impl {
     if (it == viewers.end() || !it->second.direct) return;
     Viewer& v = it->second;
     v.report = r;
+    v.capKbps = r["capKbps"].num(0);
     if (r["rtt"].isNumber()) v.minRtt = std::min(v.minRtt, r["rtt"].num());
     if (r["fps"].num() > 0) {
       v.retries = 0;
@@ -783,11 +786,22 @@ struct Engine::Impl {
     return std::clamp(need, 5000.0, lan && !internet ? 200000.0 : internetCap);
   }
 
-  /** The bitrate is the target – fixed: it follows the picture's size and which lines carry it, never a
-   *  viewer's trouble. */
+  /** The bitrate: the target – but H.265 no more than the slowest viewer's line carries (its reports say what
+   *  that is), so every viewer gets every frame at once: no queue on the way, no frame dropped for want of
+   *  room. (The lossless format cannot be made smaller: a slow line misses frames.) */
+  double wanted() const {
+    double k = target();
+    if (!lossless) {
+      for (auto& kv : viewers) {
+        const Viewer& v = kv.second;
+        if (v.direct && v.state == "connected" && v.capKbps > 0) k = std::min(k, v.capKbps);
+      }
+    }
+    return k;
+  }
   void adaptBitrate() {
     if (kbps <= 0) return;
-    kbps = target();
+    kbps = wanted();
     applyBitrate(false);
   }
 
@@ -831,7 +845,7 @@ struct Engine::Impl {
       if (it != viewers.end()) ensureViewer(id, it->second.caps);
     }
     if (kbps > 0) {
-      kbps = target();
+      kbps = wanted();
       applyBitrate(true);
     }
     emitViewers();
@@ -873,7 +887,14 @@ struct Engine::Impl {
       if (!v.aead.empty()) o.set("aead", v.aead);
       if (v.state == "connected") o.set("verified", v.verified); // (came with the link: the room's key checked)
       const Json& r = v.report;
-      if (r.isObject() && v.state == "connected") o.set("fps", r["fps"]).set("kbps", r["kbps"]).set("loss", r["loss"]);
+      if (r.isObject() && v.state == "connected") {
+        o.set("fps", r["fps"]).set("kbps", r["kbps"]).set("loss", r["loss"]);
+        // its line (DirectEndpoint::adapt): the most the picture may take for it, how fast its packets go, the
+        // time its frames waited in a queue
+        if (v.capKbps > 0) o.set("capKbps", std::round(v.capKbps));
+        if (r["paceMbps"].isNumber()) o.set("paceMbps", r["paceMbps"]);
+        if (r["qd"].isNumber()) o.set("queueMs", r["qd"]);
+      }
       o.set("droppedVideo", r["droppedVideo"].num() + double(captureSkips.load())).set("droppedAudio", r["droppedAudio"].num() + double(audioQueueSkips.load()));
       if (!std::isnan(v.rtt)) o.set("rtt", r["rtt"].isNumber() ? r["rtt"] : Json(v.rtt));
       if (v.remote["lat"].isNumber()) o.set("lat", v.remote["lat"]);
@@ -1267,7 +1288,7 @@ void Engine::setTargetKbps(double kbps) {
   impl->loop.post([impl, kbps] {
     impl->targetKbps = kbps;
     if (impl->kbps) {
-      impl->kbps = impl->target();
+      impl->kbps = impl->wanted();
       impl->applyBitrate(true);
     }
   });
@@ -1340,7 +1361,7 @@ void Engine::setEncoderStats(double encodeMs, int width, int height, int fps) {
     if (fps > 0) impl->encFps = fps;
     // the picture's size known (or changed): its bitrate at once
     if (changed && impl->kbps > 0) {
-      impl->kbps = impl->target();
+      impl->kbps = impl->wanted();
       impl->applyBitrate(false);
     }
   });

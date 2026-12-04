@@ -191,6 +191,7 @@ class DirectEndpoint {
   void onNack(Peer& p, const uint8_t* body, size_t n);
   void onAck(Peer& p, const uint8_t* body, size_t n, double t);
   void report(Peer& p, double t);
+  void adapt(Peer& p, const Json& r, double t);
   Peer* bySession(uint32_t s);
 
   Loop& loop_;
@@ -211,7 +212,6 @@ class DirectEndpoint {
   uint32_t audioSeq_ = 0;
   std::vector<std::shared_ptr<const Bytes>> ring_;
   std::vector<uint32_t> ringSeq_;
-  double paceRate_ = (200e6 / 8) / 1000; // bytes per ms until the page tells the bitrate
   double bitrate_ = 0;
   bool draining_ = false;
   bool pumping_ = false; // (the WebSocket path: parts wait for their turn – see pumpParts)
