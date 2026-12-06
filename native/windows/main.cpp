@@ -1902,7 +1902,8 @@ void onEngineEvent(const Json& e) {
     std::wstring text = c == "auth" ? L"Hibás megosztási jelszó." : c == "rate" ? L"Túl sok próbálkozás, várj egy kicsit." : c == "full" ? L"A szerver megtelt, próbáld később."
                                                                                                                                         : L"Nem érem el a szervert (" + toW(c) + L").";
     if (g.restoring && c == "auth") text = L"A korábbi szoba közben bezárult – indítsd újra a megosztást.";
-    forgetSaved();
+    if (c == "storage") text = L"A szerver nem tudta menteni a szoba beállításait. A korábbi beállítások maradtak érvényben. Ellenőrizd a szerver adattárát.";
+    else forgetSaved();
     endSession();
     setTitle(L"");
     show(Screen::Home);

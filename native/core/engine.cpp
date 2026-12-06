@@ -534,6 +534,8 @@ struct Engine::Impl {
   void onHostMessage(const std::string& t, const Json& msg) {
     if (t == "hosted") applyHosted(msg);
     else if (t == "error" && hostPending) hostFailed(msg["code"].str("error"));
+    else if (t == "error" && msg["code"].str() == "storage")
+      status("A szerver nem tudta menteni a szoba beállításait. A korábbi beállítások maradtak érvényben. Ellenőrizd a szerver adattárát.", "warn");
     else if (t == "viewer") ensureViewer(msg["id"].str(), msg["caps"], msg["name"].str());
     else if (t == "viewer-name") renameViewer(msg["id"].str(), msg["name"].str());
     else if (t == "viewer-left") dropViewer(msg["id"].str());

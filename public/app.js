@@ -47,6 +47,7 @@ const SITE_URL = `${location.origin}${location.pathname}`;
 
 const ERROR_TEXT = {
   auth: 'Hibás jelszó.',
+  storage: 'A szerver nem tudta menteni a szoba beállításait. A korábbi beállítások maradtak érvényben. Ellenőrizd a szerver adattárát.',
   rate: 'Túl sok próbálkozás. Várj egy kicsit, és próbáld újra.',
   full: 'A szerver vagy a szoba megtelt. Próbáld újra később.',
   notfound: 'Ez a szoba nem létezik, vagy már bezárult.',
@@ -462,6 +463,7 @@ function keepRoom() {
 function applyHosted(res) {
   host.code = res.code;
   host.token = res.token;
+  host.closeAck = res.closeAck === true;
   host.iceServers = res.iceServers || [];
   host.serverDirect = res.direct === true && Array.isArray(res.codecs) && res.codecs.includes('HEVC');
   keepRoom();
@@ -483,6 +485,8 @@ async function startHosting(e) {
   ensureAudioCtx(); // must happen inside the click gesture
   const capture = captureScreen(); // the screen picker needs the gesture: start it right away
   const room = openRoom(password);
+  // The server can reject the request while the screen picker is still open.
+  room.catch(() => {}); // handled below once the picker settles
 
   let tracks;
   try {
@@ -686,12 +690,28 @@ async function switchSource() {
   }
 }
 
-function closeRoom() {
-  if (host.viewers.size && !confirm('Biztosan bezárod a szobát? Minden néző kilép.')) return;
-  host.signal?.send({ t: 'close' });
+async function closeRoom() {
+  if (host.viewers.size && !confirm(host.permanent
+    ? 'Leállítod a megosztást? Az állandó szoba megmarad.'
+    : 'Biztosan bezárod a szobát? Minden néző kilép.')) return;
+  const button = $('#btnClose');
+  button.disabled = true;
+  pauseSharing();
+  if (host.closeAck && host.code) {
+    try {
+      await host.signal.request({ t: 'close', ack: true }, ['close-ok']);
+    } catch (err) {
+      button.disabled = false;
+      const why = err.code === 'storage' ? 'A szerver nem tudta menteni a változást.' : errorText(err);
+      setSignalStatus('A megosztás leállt, de a szoba bezárását a szerver nem igazolta. ' + why + ' Próbáld újra.', 'warn');
+      return;
+    }
+  } else {
+    host.signal?.send({ t: 'close' });
+  }
+  host.active = false;
   window.removeEventListener('beforeunload', confirmLeave);
   store.remove('ss-host-room');
-  stopTracks();
   for (const id of [...host.viewers.keys()]) dropViewer(id);
   setTimeout(() => { location.href = location.pathname; }, 200);
 }

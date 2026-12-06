@@ -154,21 +154,22 @@ test('the /direct WebSocket takes small messages only: a big frame comes in part
     }
     // a frame in parts (sealed packets: 'S', the type – MEDIA (3) first, PART (12) after it): each arrives as
     // it was sent, in order, the sound between them too
-    const sealed = (type, size) => {
-      const b = crypto.randomBytes(size);
-      b[0] = 0x53;
-      b[1] = type;
-      return b;
-    };
+    const mediaKey = crypto.randomBytes(16);
+    let counter = 0n;
+    const sealed = (type, size, id = session, dir = 1) =>
+      wire.seal(mediaKey, dir, type, id, ++counter, crypto.randomBytes(size - 30));
     const sent = [sealed(3, (64 << 10) + 62), sealed(12, (64 << 10) + 62), sealed(3, 700), sealed(12, (64 << 10) + 62), sealed(12, 5000)];
     const got = [];
     const all = new Promise(resolve => ends[1].on('message', bytes => { got.push(bytes); if (got.length === sent.length) resolve(); }));
+    // A validly framed packet for another session must be discarded. If forwarded,
+    // it will precede the expected packets on the same ordered WebSocket.
+    ends[0].send(sealed(3, 700, (session + 1) >>> 0));
     for (const b of sent) ends[0].send(b);
     await Promise.race([all, new Promise((_, reject) => setTimeout(() => reject(new Error(got.length + ' of ' + sent.length + ' arrived')), 5000))]);
     assert.ok(sent.every((b, i) => Buffer.compare(got[i], b) === 0), 'the parts arrived changed or out of order');
     // a part with no frame start before it (on a new connection, say) is not passed on: the viewer would drop it
     // – here: the largest message passes both ways, one byte more closes the connection (either end)
-    const largest = sealed(3, MAX);
+    const largest = sealed(3, MAX, session, 2);
     const back = once(ends[0], 'message', {signal: AbortSignal.timeout(5000)});
     ends[1].send(largest);
     assert.ok(Buffer.compare((await back)[0], largest) === 0, 'a part-sized packet from the viewer passes');

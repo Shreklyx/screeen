@@ -1,6 +1,7 @@
 #include "server.h"
 #include <algorithm>
 #include <ctime>
+#include <cstdio>
 
 namespace sc {
 // The media profiles (the picture's codec and the sound's format; server/server.js: the same). A viewer lists
@@ -46,25 +47,57 @@ Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signK
   if (cfg.dataDir.empty() || !std::filesystem::exists(file)) return;
   auto db=parse(readFile(file,1<<20));
   if (!db || !field(*db,"rooms").is_array()) throw std::runtime_error("invalid room store");
-  for (auto& entry : field(*db,"rooms").as_array()) {
-    if (!entry.is_object()) throw std::runtime_error("invalid room entry");
-    auto& e=entry.as_object();
-    auto code=str(e,"code");
-    auto& access=field(e,"access");
-    if (!validCode(code) || rooms.size()>=100 || rooms.contains(code) ||
-        !(access.is_null() || (access.is_object() && validAccess(access.as_object()))))
-      throw std::runtime_error("invalid persisted room or access hash");
-    auto& room=rooms[code];
-    room.code=code;
-    room.access=access;
-    room.permanent=true;
-  }
+  const bool legacy=!db->contains("version");
+  if (legacy ? db->contains("temporary") :
+      (field(*db,"version")!=2 || !field(*db,"temporary").is_array()))
+    throw std::runtime_error("invalid room store version or temporary rooms");
+  const auto load=[&](const Array& entries,bool permanent) {
+    for (const auto& entry:entries) {
+      if (!entry.is_object()) throw std::runtime_error("invalid room entry");
+      const auto& e=entry.as_object();
+      auto code=str(e,"code");
+      const auto& access=field(e,"access");
+      auto nonce=str(e,"nonce");
+      if (!validCode(code) || rooms.size()>=100 || rooms.contains(code) || !e.contains("access") ||
+          !(access.is_null() || (access.is_object() && validAccess(access.as_object()))))
+        throw std::runtime_error("invalid persisted room or access hash");
+      if (e.contains("nonce")==legacy || (!field(e,"nonce").is_null() &&
+          (nonce.size()!=32 || nonce.find_first_not_of("0123456789abcdef")!=nonce.npos)))
+        throw std::runtime_error("invalid room nonce");
+      auto& room=rooms[code];
+      room.code=code;
+      room.nonce=nonce;
+      room.access=access;
+      room.permanent=permanent;
+      room.awaitingHost=!permanent;
+      if (!permanent) room.expires=Clock::now()+10min;
+    }
+  };
+  load(field(*db,"rooms").as_array(),true);
+  if (!legacy) load(field(*db,"temporary").as_array(),false);
 }
-void Rooms::save() {
-  if (cfg.dataDir.empty()) return;
-  Array entries;
-  for (auto& [code,r]:rooms) if (r.permanent) entries.emplace_back(Object{{"code",code},{"access",r.access}});
-  atomicWrite(cfg.dataDir/"rooms.json",json::serialize(Object{{"rooms",entries}}));
+std::string Rooms::tokenFor(const Room& room) const {
+  auto input="room|"+room.code;
+  if (!room.nonce.empty()) input+="|"+room.nonce;
+  return b64(mac(signing,input),true);
+}
+bool Rooms::save(const Room* omit) const {
+  if (cfg.dataDir.empty()) return true;
+  try {
+    Array permanent,temporary;
+    for (const auto& [code,r]:rooms) {
+      if (&r==omit) continue;
+      Object entry={{"code",code},{"access",r.access},{"nonce",nullptr}};
+      if (!r.nonce.empty()) entry["nonce"]=r.nonce;
+      (r.permanent ? permanent : temporary).emplace_back(std::move(entry));
+    }
+    atomicWrite(cfg.dataDir/"rooms.json",json::serialize(Object{
+      {"version",2},{"rooms",permanent},{"temporary",temporary}}));
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr,"could not save room store: %s\n",e.what());
+    return false;
+  }
 }
 void Rooms::connect(Wire& w) {
   clients.emplace(&w,Client{w,"v"+std::to_string(++seq),{},{}});
@@ -77,10 +110,6 @@ void Rooms::disconnect(Wire& w) {
 }
 void Rooms::close(Room& r,const char* why) {
   auto code=r.code;
-  if (r.permanent) {
-    r.permanent=false;
-    try { save(); } catch (...) { r.permanent=true; throw; }
-  }
   relay.remove(code);
   if (r.host) { r.host->host=false; r.host->room.clear(); }
   for (auto& [id,v]:r.viewers) {
@@ -111,7 +140,9 @@ void Rooms::leave(Client& c) {
 void Rooms::host(Client& c,const Object& m) {
   auto& resume=object(m,"resume");
   std::string code=lower(str(resume,"code"));
-  bool resumed=validCode(code) && equal(b64(mac(signing,"room|"+code),true),str(resume,"token"));
+  auto existing=rooms.find(code);
+  bool resumed=existing!=rooms.end() && Clock::now()<existing->second.expires &&
+    equal(tokenFor(existing->second),str(resume,"token"));
   if (!resumed) {
     if (!cfg.hostPassword.empty()) {
       auto pw=str(m,"password");
@@ -128,25 +159,31 @@ void Rooms::host(Client& c,const Object& m) {
       for (auto& ch:code) ch=alphabet[static_cast<unsigned char>(ch)%alphabet.size()];
     } while (rooms.contains(code));
   }
-  bool created=!rooms.contains(code);
+  bool created=!resumed;
   if (created && rooms.size()>=100) return error(c,"full");
   auto& room=rooms[code];
   room.code=code;
   auto oldPermanent=room.permanent;
   auto oldAccess=room.access;
   try {
+    if (created) {
+      auto bytes=randomBytes(16);
+      room.nonce=ss::toHex(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size());
+    }
     if (field(m,"permanent").is_bool()) room.permanent=yes(m,"permanent");
+    if (room.permanent && cfg.dataDir.empty()) throw std::runtime_error("DATA_DIR required");
     if (field(m,"access").is_string()) {
       auto pw=limitedPassword(str(m,"access"));
       if (pw.empty()) room.access=nullptr;
       else if (room.access.is_null() || !checkPassword(room.access.as_object(),pw)) room.access=hashPassword(pw);
     }
-    if (oldPermanent!=room.permanent || oldAccess!=room.access) save();
+    if ((created || oldPermanent!=room.permanent || oldAccess!=room.access) && !save())
+      throw std::runtime_error("room write failed");
   } catch (...) {
     room.permanent=oldPermanent;
     room.access=oldAccess;
     if (created) rooms.erase(code);
-    throw;
+    return error(c,"storage");
   }
   if (c.room!=code || !c.host) leave(c);
   c.name=clean(str(m,"name"),24);
@@ -158,12 +195,13 @@ void Rooms::host(Client& c,const Object& m) {
     previous->host=false;
   }
   room.host=&c;
+  room.awaitingHost=false;
   room.expires=Time::max();
   c.room=code;
   c.host=true;
   Array viewers;
   for (auto& [id,v]:room.viewers) viewers.emplace_back(Object{{"id",id},{"name",v->name},{"caps",v->caps}});
-  c.wire.message({{"t","hosted"},{"code",code},{"token",b64(mac(signing,"room|"+code),true)},
+  c.wire.message({{"t","hosted"},{"code",code},{"token",tokenFor(room)},{"closeAck",true},
     {"permanent",room.permanent},{"access",!room.access.is_null()},{"iceServers",iceServers(cfg)},
     {"live",room.live},{"viewers",viewers},{"direct",true},{"codecs",Array{"HEVC","SLP1","SLP2"}},
     {"name",c.name},{"chat",room.chat}});
@@ -174,7 +212,7 @@ void Rooms::join(Client& c,const Object& m) {
   if (joins.limited(c.wire.ip,true)) return error(c,"rate");
   auto code=lower(str(m,"code")).substr(0,6);
   auto it=rooms.find(code);
-  if (it==rooms.end()) return error(c,"notfound");
+  if (it==rooms.end() || it->second.awaitingHost || Clock::now()>=it->second.expires) return error(c,"notfound");
   auto& r=it->second;
   if (!r.access.is_null()) {
     if (auth.limited(c.wire.ip,false)) return error(c,"rate");
@@ -266,7 +304,9 @@ void Rooms::message(Wire& w,const Object& m,size_t bytes) {
     broadcast(r,{{"t","state"},{"live",r.live}},false);
   } else if (t=="close" && c.host) {
     if (r.permanent && !yes(m,"forget")) leave(c);
+    else if (!save(&r)) return error(c,"storage");
     else close(r,"closed");
+    if (yes(m,"ack")) w.message({{"t","close-ok"}});
   } else if (t=="leave" && !c.host) leave(c);
   else if (t=="chat") {
     auto text=clean(str(m,"text"),500);
@@ -305,7 +345,12 @@ void Rooms::sweep(Time now) {
   joins.sweep(now);
   for (auto it=rooms.begin(); it!=rooms.end();) {
     auto current=it++;
-    if (now>=current->second.expires) close(current->second,"timeout");
+    if (now>=current->second.expires) {
+      close(current->second,"timeout");
+      pendingExpirySave=true;
+    }
   }
+  // Expiry cannot wait for a writable disk. Retry the current snapshot on later sweeps.
+  if (pendingExpirySave && save()) pendingExpirySave=false;
 }
 }

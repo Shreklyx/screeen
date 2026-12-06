@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { createRelay, TCP_MESSAGE_MAX } from './direct-relay.js';
 import * as own from './own-crypto.js';
+import { openRoomStore } from './room-store.js';
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const STATIC_FILES = {
@@ -39,7 +40,6 @@ const STATIC_FILES = {
 };
 
 const CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
-const CODE_RE = /^[a-z0-9]{4,12}$/;
 // what the two ends may tell each other (no WebRTC offers / answers / ICE candidates any more): the media
 // profiles – the picture's codec and the sound's format. A viewer lists the ones it can play (an older one
 // gives only one), the sharer picks one for each viewer's session, and the offer and the answer must say it.
@@ -115,7 +115,7 @@ export function loadConfig(env = process.env) {
     trustProxy: /^(1|true|yes)$/i.test(env.TRUST_PROXY || ''),
     // direct mode (app ↔ app): UDP port for address discovery and relaying; 0 = off
     directPort: Number(env.DIRECT_PORT) || 0,
-    // where the permanent rooms are kept (and the key that signs rooms' tokens, if ROOM_SECRET is not set)
+    // where registered rooms are kept (and the key that signs rooms' tokens, if ROOM_SECRET is not set)
     dataDir: env.DATA_DIR || '',
     roomSecret: env.ROOM_SECRET || '',
   };
@@ -124,34 +124,6 @@ export function loadConfig(env = process.env) {
 /* ------------------------------------------------------------ helpers */
 
 const passwordMatches = (given, expected) => own.equal(own.sha256(String(given)), own.sha256(String(expected)));
-
-/* A room's token is signed: HMAC(the server's key, its code). A server that started again has no rooms –
- * the sharer's app comes back with its code and token, and the room is there again with the same code
- * (nothing kept but the key). The key: ROOM_SECRET; else made once and kept in DATA_DIR; else from the TURN
- * secret or the host password (they stay the same across restarts); else new at each start. */
-function roomSigningKey(config) {
-  if (config.roomSecret) return own.hmacSha256(config.roomSecret, 'screenshare rooms');
-  if (config.dataDir) {
-    const file = path.join(config.dataDir, 'room-secret');
-    try {
-      const key = fs.readFileSync(file);
-      if (key.length >= 32) return key;
-    } catch {
-      // made below
-    }
-    try {
-      const key = crypto.randomBytes(32);
-      fs.mkdirSync(config.dataDir, { recursive: true });
-      fs.writeFileSync(file, key, { mode: 0o600 });
-      return key;
-    } catch (err) {
-      console.warn(`[screenshare] ${file} nem írható (${err.message}) – a szobák nem élik túl az újraindulást.`);
-    }
-  }
-  const base = config.turnSecret || config.hostPassword;
-  if (base) return own.hmacSha256(base, 'screenshare rooms');
-  return crypto.randomBytes(32);
-}
 
 // A room's entry password: kept only as a slow salted hash (scrypt).
 function hashAccess(password) {
@@ -168,8 +140,6 @@ function accessMatches(password, access) {
     return false;
   }
 }
-
-const validAccess = (a) => Boolean(a && typeof a.salt === 'string' && typeof a.hash === 'string');
 
 function randomCode(n = 6) {
   const bytes = crypto.randomBytes(n);
@@ -345,11 +315,11 @@ function handleStatic(req, res) {
 export function createApp(config = loadConfig()) {
   const rooms = new Map();
   let closing = false;
-  const signKey = roomSigningKey(config);
-  const tokenFor = (code) => own.hmacSha256(signKey, `room|${code}`).toString('base64url');
-  const newRoom = (code) => ({
-    code,
-    token: tokenFor(code),
+  const store = openRoomStore(config, LIMITS.rooms);
+  let dirty = false;
+  const newRoom = (code, nonce = crypto.randomBytes(16).toString('hex')) => ({
+    code, nonce, token: store.token(code, nonce),
+    pending: false, // a restored temporary room waits for its host before accepting viewers
     host: null,
     viewers: new Map(),
     live: false,
@@ -361,52 +331,47 @@ export function createApp(config = loadConfig()) {
     access: null, // the entry password's hash (see hashAccess): viewers come in only with it
   });
 
-  // the permanent rooms: kept in DATA_DIR/rooms.json (their codes and entry passwords' hashes)
-  const storeFile = config.dataDir ? path.join(config.dataDir, 'rooms.json') : '';
-  const saveRooms = () => {
-    if (!storeFile) return;
-    const list = [...rooms.values()].filter((r) => r.permanent).map((r) => ({ code: r.code, access: r.access }));
+  for (const record of store.records) {
+    const room = { ...newRoom(record.code, record.nonce), ...record, pending: !record.permanent };
+    rooms.set(room.code, room);
+    if (room.pending) waitForHost(room);
+  }
+
+  // Stage a complete snapshot. Publish changes to live sessions only after the
+  // atomic rename succeeds, including when changing or removing a password.
+  function persist(snapshot) {
     try {
-      fs.mkdirSync(config.dataDir, { recursive: true });
-      fs.writeFileSync(`${storeFile}.tmp`, JSON.stringify({ rooms: list }), { mode: 0o600 });
-      fs.renameSync(`${storeFile}.tmp`, storeFile);
+      store.save(snapshot);
+      dirty = false;
+      return true;
     } catch (err) {
-      console.warn(`[screenshare] a szobák mentése nem sikerült: ${err.message}`);
-    }
-  };
-  if (storeFile) {
-    try {
-      for (const r of JSON.parse(fs.readFileSync(storeFile, 'utf8')).rooms || []) {
-        if (!CODE_RE.test(String(r.code)) || rooms.has(r.code)) continue;
-        const room = newRoom(r.code);
-        room.permanent = true;
-        room.access = validAccess(r.access) ? r.access : null;
-        rooms.set(room.code, room);
-      }
-    } catch (err) {
-      if (err.code !== 'ENOENT') console.warn(`[screenshare] ${storeFile}: ${err.message}`);
+      console.warn('[screenshare] A szobák mentése sikertelen.', err.code || err.message);
+      return false;
     }
   }
 
-  /** The sharer's choices for its room: permanent (kept, also after a restart) and an entry password ("": none). */
-  const applyRoomOptions = (room, msg) => {
-    let changed = false;
-    if (typeof msg.permanent === 'boolean' && msg.permanent !== room.permanent) {
-      room.permanent = msg.permanent;
-      changed = true;
-    }
+  function registerHost(conn, room, msg) {
+    const permanent = typeof msg.permanent === 'boolean' ? msg.permanent : room.permanent;
+    let access = room.access;
     if (typeof msg.access === 'string') {
       const pw = msg.access.slice(0, 128);
-      if (!pw && room.access) {
-        room.access = null;
-        changed = true;
-      } else if (pw && !(room.access && accessMatches(pw, room.access))) {
-        room.access = hashAccess(pw);
-        changed = true;
-      }
+      if (!pw) access = null;
+      else if (!access || !accessMatches(pw, access)) access = hashAccess(pw);
     }
-    if (changed) saveRooms();
-  };
+    if (!rooms.has(room.code) || permanent !== room.permanent || access !== room.access) {
+      const next = new Map(rooms);
+      next.set(room.code, { code: room.code, nonce: room.nonce, permanent, access });
+      if (!persist(next.values())) return send(conn, { t: 'error', code: 'storage' });
+      room.permanent = permanent;
+      room.access = access;
+      rooms.set(room.code, room);
+    }
+    if (conn.room && (conn.room !== room || conn.role !== 'host')) leave(conn);
+    conn.name = cleanText(msg.name, LIMITS.chatName) || room.host?.name || 'Megosztó';
+    room.pending = false;
+    attachHost(conn, room);
+  }
+
   // direct mode sessions; the UDP port only when DIRECT_PORT is set (the TCP fallback always works)
   const relay = createRelay({ port: config.directPort, host: config.host });
   const relayReady = config.directPort ? relay.listen().catch((err) => {
@@ -461,10 +426,21 @@ export function createApp(config = loadConfig()) {
     for (const v of room.viewers.values()) send(v, msg);
   };
 
+  function waitForHost(room) {
+    room.awayTimer = setTimeout(() => closeRoom(room, 'timeout'), LIMITS.hostGraceMs);
+    room.awayTimer.unref();
+  }
+
   function closeRoom(room, reason = 'closed') {
+    const next = new Map(rooms);
+    next.delete(room.code);
+    if (!persist(next.values())) {
+      if (reason !== 'timeout') return false;
+      // Expiry must still revoke access in memory. Retry on the next heartbeat.
+      dirty = true;
+    }
     clearTimeout(room.awayTimer);
     rooms.delete(room.code);
-    if (room.permanent) saveRooms();
     relay.removeWhere((s) => s.room === room.code);
     for (const v of room.viewers.values()) {
       v.room = null;
@@ -476,6 +452,7 @@ export function createApp(config = loadConfig()) {
       room.host.room = null;
       room.host.role = null;
     }
+    return true;
   }
 
   function leave(conn) {
@@ -489,7 +466,7 @@ export function createApp(config = loadConfig()) {
     } else if (conn.role === 'host' && room.host === conn) {
       room.host = null;
       for (const v of room.viewers.values()) send(v, { t: 'host-away' });
-      if (!closing && !room.permanent) room.awayTimer = setTimeout(() => closeRoom(room, 'timeout'), LIMITS.hostGraceMs);
+      if (!closing && !room.permanent) waitForHost(room);
     }
     conn.mediaSession = null;
     conn.room = null;
@@ -516,6 +493,7 @@ export function createApp(config = loadConfig()) {
       t: 'hosted',
       code: room.code,
       token: room.token,
+      closeAck: true,
       permanent: room.permanent,
       access: Boolean(room.access),
       iceServers: iceServers(config),
@@ -533,23 +511,9 @@ export function createApp(config = loadConfig()) {
   const handlers = {
     host(conn, msg) {
       const resume = msg.resume;
-      if (resume && typeof resume === 'object') {
-        const code = String(resume.code || '').toLowerCase();
-        let room = rooms.get(code);
-        // its own token – for a room this server does not have (it started again since), the one signed
-        // for that code: the room is there again with its code
-        const token = typeof resume.token === 'string' ? resume.token : '';
-        if (token && passwordMatches(token, room ? room.token : tokenFor(code)) && (room || (CODE_RE.test(code) && rooms.size < LIMITS.rooms))) {
-          if (!room) {
-            room = newRoom(code);
-            rooms.set(code, room);
-          }
-          if (conn.room && conn.room !== room) leave(conn);
-          conn.name = cleanText(msg.name, LIMITS.chatName) || room.host?.name || 'Megosztó';
-          applyRoomOptions(room, msg);
-          attachHost(conn, room);
-          return;
-        }
+      if (typeof resume?.code === 'string' && typeof resume.token === 'string') {
+        const room = rooms.get(resume.code.toLowerCase());
+        if (room && passwordMatches(resume.token, room.token)) return registerHost(conn, room, msg);
       }
       if (config.hostPassword) {
         if (typeof msg.password !== 'string' || !msg.password) return send(conn, { t: 'error', code: 'auth' });
@@ -560,14 +524,9 @@ export function createApp(config = loadConfig()) {
         }
       }
       if (rooms.size >= LIMITS.rooms) return send(conn, { t: 'error', code: 'full' });
-      if (conn.room) leave(conn);
-      conn.name = cleanText(msg.name, LIMITS.chatName) || 'Megosztó';
       let code;
       do code = randomCode(); while (rooms.has(code));
-      const room = newRoom(code);
-      rooms.set(code, room);
-      applyRoomOptions(room, msg);
-      attachHost(conn, room);
+      registerHost(conn, newRoom(code), msg);
     },
 
     join(conn, msg) {
@@ -576,8 +535,8 @@ export function createApp(config = loadConfig()) {
       // (an older app sends a new link's code and key run together: the code is its first 6 letters – the
       // key itself is not looked at, nor kept)
       const code = String(msg.code || '').toLowerCase().slice(0, 6);
-      const room = CODE_RE.test(code) ? rooms.get(code) : null;
-      if (!room) return send(conn, { t: 'error', code: 'notfound' });
+      const room = rooms.get(code);
+      if (!room || room.pending) return send(conn, { t: 'error', code: 'notfound' });
       if (room.access) {
         // its entry password (wrong ones count as the sharers' wrong passwords do)
         if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
@@ -642,8 +601,9 @@ export function createApp(config = loadConfig()) {
       const room = conn.room;
       if (!room || conn.role !== 'host' || room.host !== conn) return;
       // a permanent room stays (its sharer is away, as when it left) – unless it is given up
-      if (room.permanent && msg.forget !== true) return leave(conn);
-      closeRoom(room);
+      if (room.permanent && msg.forget !== true) leave(conn);
+      else if (!closeRoom(room)) return send(conn, { t: 'error', code: 'storage' });
+      if (msg.ack === true) send(conn, { t: 'close-ok' });
     },
 
     leave(conn) {
@@ -752,6 +712,7 @@ export function createApp(config = loadConfig()) {
       ws.isAlive = false;
       ws.ping();
     }
+    if (dirty) persist(rooms.values());
     authLimiter.sweep();
     joinLimiter.sweep();
   }, 30000);

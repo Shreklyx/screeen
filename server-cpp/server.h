@@ -115,6 +115,8 @@ struct Client {
 };
 struct Room {
   std::string code;
+  std::string nonce; // Empty only for migrated rooms that still use their original token.
+  bool awaitingHost = false;
   Client* host = nullptr;
   bool live = false, permanent = false;
   json::value access = nullptr;
@@ -138,12 +140,14 @@ class Rooms {
   std::map<Wire*, Client> clients;
   Window auth{10, 15min, {}}, joins{30, 1min, {}};
   uint64_t seq = 0;
+  bool pendingExpirySave = false;
   void host(Client&, const Object&);
   void join(Client&, const Object&);
   void signal(Client&, Room&, const Object&);
   void leave(Client&);
+  std::string tokenFor(const Room&) const;
   void close(Room&, const char* reason);
-  void save();
+  bool save(const Room* omit = nullptr) const;
 public:
   Rooms(const Config&, Relay&);
   void connect(Wire&);

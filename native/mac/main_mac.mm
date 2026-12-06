@@ -2188,7 +2188,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
     NSString* text = c == "auth" ? @"Hibás megosztási jelszó." : c == "rate" ? @"Túl sok próbálkozás, várj egy kicsit." : c == "full" ? @"A szerver megtelt, próbáld később."
                                                                                                                                       : S("Nem érem el a szervert (" + c + ").");
     if (_restoring && c == "auth") text = @"A korábbi szoba közben bezárult – indítsd újra a megosztást.";
-    [self forgetSaved];
+    if (c == "storage") text = @"A szerver nem tudta menteni a szoba beállításait. A korábbi beállítások maradtak érvényben. Ellenőrizd a szerver adattárát.";
+    else [self forgetSaved];
     [self endSession];
     _window.title = @"Screen Share";
     [self show:_home];

@@ -519,75 +519,209 @@ async function startServer(dataDir) {
   return { app: a, at: a.address };
 }
 
-test('a room keeps its code when the server starts again: the sharer takes it back with its token', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-rooms-'));
-  let s = await startServer(dir);
-  const h = await client({}, s.at);
-  h.send({ t: 'host', password: 'titok123' });
+// Each restart uses the same files but fresh connections. Clean up even on a failed assertion.
+function roomStore(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-rooms-'));
+  const dir = path.join(root, 'data');
+  fs.mkdirSync(dir);
+  const sockets = [];
+  let server;
+  async function stop() {
+    for (const c of sockets.splice(0)) c.close();
+    if (server) await server.app.close();
+    server = null;
+  }
+  t.after(async () => {
+    try { await stop(); } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+  return {
+    dir,
+    file: path.join(dir, 'rooms.json'),
+    async start() { await stop(); server = await startServer(dir); },
+    async connect() {
+      const c = await client({}, server.at);
+      sockets.push(c);
+      return c;
+    },
+  };
+}
+
+async function expectError(c, msg, code) {
+  c.send(msg);
+  assert.deepEqual(await c.next(m => ['error', 'hosted', 'joined'].includes(m.t)), { t: 'error', code });
+}
+
+test('a room keeps its code when the server starts again: the sharer takes it back with its token', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', password: 'titok123', access: 'private' });
   const hosted = await h.next(is('hosted'));
   assert.equal(hosted.permanent, false);
-  h.close();
-  await s.app.close();
+  const { code, token } = hosted;
 
-  s = await startServer(dir); // (a new server: no rooms in it)
-  const v = await client({}, s.at);
-  v.send({ t: 'join', code: hosted.code });
-  assert.deepEqual(await v.next(is('error')), { t: 'error', code: 'notfound' }, 'until its sharer comes back');
-  const h2 = await client({}, s.at);
-  h2.send({ t: 'host', resume: { code: hosted.code, token: 'wrong' } });
-  assert.deepEqual(await h2.next(is('error')), { t: 'error', code: 'auth' }, 'not with another token');
-  h2.send({ t: 'host', resume: { code: hosted.code, token: hosted.token } });
-  const back = await h2.next(is('hosted'));
-  assert.equal(back.code, hosted.code);
-  v.send({ t: 'join', code: hosted.code });
+  await store.start();
+  const v = await store.connect();
+  await expectError(v, { t: 'join', code }, 'notfound'); // hidden until its sharer comes back
+  const h2 = await store.connect();
+  await expectError(h2, { t: 'host', resume: { code, token: 'wrong' } }, 'auth');
+  h2.send({ t: 'host', resume: { code, token } });
+  assert.equal((await h2.next(is('hosted'))).code, code);
+  await expectError(v, { t: 'join', code }, 'access');
+  v.send({ t: 'join', code, access: 'private' });
   await v.next(is('joined'));
-  h2.close();
-  v.close();
-  await s.app.close();
-  fs.rmSync(dir, { recursive: true, force: true });
+  h2.send({ t: 'close' });
+  await v.next(is('closed'));
+  await store.start();
+  await expectError(await store.connect(), { t: 'host', resume: { code, token } }, 'auth');
 });
 
-test('a permanent room with an entry password: kept on disk, there after a restart, its password asked', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-rooms-'));
-  let s = await startServer(dir);
-  const h = await client({}, s.at);
+test('a permanent room keeps its password and survives host departure until explicitly forgotten', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
   h.send({ t: 'host', password: 'titok123', permanent: true, access: 'mozi-este' });
   const hosted = await h.next(is('hosted'));
   assert.equal(hosted.permanent, true);
   assert.equal(hosted.access, true);
-  assert.ok(!fs.readFileSync(path.join(dir, 'rooms.json'), 'utf8').includes('mozi-este'), 'only its hash is kept');
-  const v = await client({}, s.at);
-  v.send({ t: 'join', code: hosted.code });
-  assert.deepEqual(await v.next(is('error')), { t: 'error', code: 'access' });
-  v.send({ t: 'join', code: hosted.code, access: 'rossz' });
-  assert.deepEqual(await v.next(is('error')), { t: 'error', code: 'access' });
-  v.send({ t: 'join', code: hosted.code, access: 'mozi-este' });
+  const { code, token } = hosted;
+  const resume = { code, token };
+  const saved = fs.readFileSync(store.file, 'utf8');
+  assert.ok(!saved.includes('mozi-este'), 'only its hash is kept');
+  assert.ok(!saved.includes(token), 'no bearer token in the room store');
+  const v = await store.connect();
+  await expectError(v, { t: 'join', code }, 'access');
+  await expectError(v, { t: 'join', code, access: 'rossz' }, 'access');
+  v.send({ t: 'join', code, access: 'mozi-este' });
   await v.next(is('joined'));
-  h.send({ t: 'close' }); // (the sharer stops: the room stays, its sharer is away)
+  h.send({ t: 'close' });
   await v.next(is('host-away'));
-  v.close();
-  h.close();
-  await s.app.close();
 
-  s = await startServer(dir); // the server starts again: the room is there before its sharer is
-  const v2 = await client({}, s.at);
-  v2.send({ t: 'join', code: hosted.code, access: 'mozi-este' });
-  const joined = await v2.next(is('joined'));
-  assert.equal(joined.hostPresent, false);
-  const h2 = await client({}, s.at);
-  h2.send({ t: 'host', resume: { code: hosted.code, token: hosted.token }, permanent: true, access: 'mozi-este' });
-  assert.equal((await h2.next(is('hosted'))).code, hosted.code);
+  await store.start();
+  const v2 = await store.connect();
+  v2.send({ t: 'join', code, access: 'mozi-este' });
+  assert.equal((await v2.next(is('joined'))).hostPresent, false);
+  const h2 = await store.connect();
+  h2.send({ t: 'host', resume });
+  assert.equal((await h2.next(is('hosted'))).code, code);
   await v2.next(is('host-back'));
-  h2.send({ t: 'close', forget: true }); // given up: gone, also after a restart
+  const other = await store.connect();
+  other.send({ t: 'host', password: 'titok123', permanent: true });
+  const kept = await other.next(is('hosted'));
+  assert.equal(hosted.closeAck, true);
+  h2.send({ t: 'close', forget: true, ack: true });
+  await h2.next(is('close-ok'));
   await v2.next(is('closed'));
-  v2.close();
-  h2.close();
-  await s.app.close();
-  s = await startServer(dir);
-  const v3 = await client({}, s.at);
-  v3.send({ t: 'join', code: hosted.code, access: 'mozi-este' });
-  assert.deepEqual(await v3.next(is('error')), { t: 'error', code: 'notfound' });
-  v3.close();
-  await s.app.close();
-  fs.rmSync(dir, { recursive: true, force: true });
+  await expectError(v2, { t: 'host', resume }, 'auth');
+
+  await store.start();
+  const v3 = await store.connect();
+  await expectError(v3, { t: 'join', code, access: 'mozi-este' }, 'notfound');
+  await expectError(v3, { t: 'host', resume }, 'auth');
+  v3.send({ t: 'host', resume: { code: kept.code, token: kept.token } });
+  assert.equal((await v3.next(is('hosted'))).code, kept.code, 'other tokens still work');
+});
+
+test('failed writes reject creation, password changes and deletion without changing the live room', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  const v = await store.connect();
+  h.send({ t: 'host', password: 'titok123', permanent: true, access: 'old' });
+  const { code, token } = await h.next(is('hosted'));
+  const resume = { code, token };
+
+  // A regular file blocks all writes, including when the test runs as root.
+  const backup = store.dir + '.saved';
+  fs.renameSync(store.dir, backup);
+  fs.writeFileSync(store.dir, '');
+  try {
+    await expectError(v, { t: 'host', password: 'titok123', permanent: true }, 'storage');
+    await expectError(h, { t: 'host', resume, access: 'new' }, 'storage');
+    await expectError(h, { t: 'close', forget: true, ack: true }, 'storage');
+    await h.nothing(is('close-ok'), 50);
+    await expectError(v, { t: 'join', code, access: 'new' }, 'access');
+    v.send({ t: 'join', code, access: 'old' });
+    assert.equal((await v.next(is('joined'))).hostPresent, true);
+  } finally {
+    fs.unlinkSync(store.dir);
+    fs.renameSync(backup, store.dir);
+  }
+
+  await store.start();
+  const after = await store.connect();
+  await expectError(after, { t: 'join', code, access: 'new' }, 'access');
+  after.send({ t: 'join', code, access: 'old' });
+  await after.next(is('joined'));
+  // Retrying the same change must really write it, not mistake it for a no-op.
+  const owner = await store.connect();
+  owner.send({ t: 'host', resume, access: 'new' });
+  await owner.next(is('hosted'));
+  await store.start();
+  const fresh = await store.connect();
+  await expectError(fresh, { t: 'join', code, access: 'old' }, 'access');
+  fresh.send({ t: 'join', code, access: 'new' });
+  await fresh.next(is('joined'));
+});
+
+test('without a data directory the server refuses to promise a permanent room', async (t) => {
+  const s = await startServer('');
+  t.after(() => s.app.close());
+  const c = await client({}, s.at);
+  try {
+    await expectError(c, { t: 'host', password: 'titok123', permanent: true }, 'storage');
+  } finally { c.close(); }
+});
+
+test('legacy tokens work only for stored legacy rooms, including after a new room is saved', async (t) => {
+  const store = roomStore(t);
+  const key = crypto.randomBytes(32);
+  const sign = text => crypto.createHmac('sha256', key).update(text).digest('base64url');
+  fs.writeFileSync(path.join(store.dir, 'room-secret'), key, { mode: 0o600 });
+  const code = 'abc234';
+  const resume = { code, token: sign('room|' + code) };
+  fs.writeFileSync(store.file, JSON.stringify({ rooms: [{ code, access: null }] }));
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', resume });
+  assert.equal((await h.next(is('hosted'))).code, code);
+  const other = await store.connect();
+  other.send({ t: 'host', password: 'titok123', permanent: true });
+  const fresh = await other.next(is('hosted'));
+  const db = JSON.parse(fs.readFileSync(store.file, 'utf8'));
+  assert.equal(db.version, 2);
+  const { nonce } = db.rooms.find(r => r.code === fresh.code);
+  assert.match(nonce, /^[0-9a-f]{32}$/);
+  assert.equal(fresh.token, sign('room|' + fresh.code + '|' + nonce));
+  await store.start();
+  const c = await store.connect();
+  await expectError(c, { t: 'host', resume: { code: fresh.code, token: sign('room|' + fresh.code) } }, 'auth');
+  c.send({ t: 'host', resume });
+  assert.equal((await c.next(is('hosted'))).code, code);
+  const v = await store.connect();
+  v.send({ t: 'join', code });
+  await v.next(is('joined'));
+  c.send({ t: 'close', forget: true });
+  await v.next(is('closed'));
+  await store.start();
+  await expectError(await store.connect(), { t: 'host', resume }, 'auth');
+});
+
+test('corrupt room records cannot silently remove password protection or downgrade tokens', async (t) => {
+  const store = roomStore(t);
+  const code = 'abc234';
+  fs.writeFileSync(path.join(store.dir, 'room-secret'), crypto.randomBytes(32), { mode: 0o600 });
+  const entry = { code, access: null, nonce: 'a'.repeat(32) };
+  for (const data of [
+    '{',
+    JSON.stringify({ rooms: [{ code }] }),
+    JSON.stringify({ rooms: [{ code, access: { salt: 'bad', hash: 'bad' } }] }),
+    JSON.stringify({ version: 2, rooms: [{ code, access: null }], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [entry], temporary: [entry] }),
+    JSON.stringify({ version: 99, rooms: [], temporary: [] }),
+  ]) {
+    fs.writeFileSync(store.file, data);
+    await assert.rejects(store.start(), 'invalid room store must prevent startup');
+    assert.equal(fs.readFileSync(store.file, 'utf8'), data, 'preserve the damaged file for recovery');
+  }
 });

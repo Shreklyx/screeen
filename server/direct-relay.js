@@ -111,7 +111,8 @@ export function createRelay({ port = 0, host } = {}) {
       } catch {
         m = null;
       }
-      const s = m && sessions.get(Number(m.session));
+      const id = m && Number(m.session);
+      const s = sessions.get(id);
       const role = m && Number(m.role);
       const mac = s && ROLES.includes(role) && typeof m.nonce === 'string' && typeof m.mac === 'string'
         ? Buffer.from(m.mac, 'base64') : null;
@@ -125,6 +126,9 @@ export function createRelay({ port = 0, host } = {}) {
       ws.on('message', (packet, binary) => {
         const other = s.tcp?.[role === 1 ? 2 : 1];
         if (!binary || !other || other.readyState !== other.OPEN) return;
+        // A replaced socket or a packet for a different session must never reach this peer.
+        if (sessions.get(id) !== s || s.tcp[role] !== ws || packet.length < 30 ||
+            packet[0] !== PEER || packet.readUInt32BE(2) !== id) return;
         if (!passes(ws, other, packet)) return;
         s.relayed += packet.length;
         sendTimed(other, packet);

@@ -9,6 +9,7 @@
 #include <charconv>
 #include <cerrno>
 #include <cstdlib>
+#include <cstdio>
 #include <fstream>
 #include <fcntl.h>
 #include <unistd.h>
@@ -145,14 +146,15 @@ void atomicWrite(const fs::path& file, std::string_view data) {
   int fd = mkstemp(tmp.data());
   if (fd < 0) throw std::runtime_error("room store unavailable");
   try { writeAll(fd,data); } catch (...) { ::close(fd); unlink(tmp.c_str()); throw; }
-  if (::close(fd) != 0 || rename(tmp.c_str(), file.c_str()) != 0) {
+  int dir = open(file.parent_path().c_str(), O_DIRECTORY|O_RDONLY);
+  if (::close(fd) != 0 || dir < 0 || rename(tmp.c_str(), file.c_str()) != 0) {
+    if (dir >= 0) ::close(dir);
     unlink(tmp.c_str());
     throw std::runtime_error("could not replace room store");
   }
-  auto dir = open(file.parent_path().c_str(), O_DIRECTORY|O_RDONLY);
-  bool synced = dir >= 0 && fsync(dir) == 0;
-  if (dir >= 0) ::close(dir);
-  if (!synced) throw std::runtime_error("directory sync failed");
+  // Rename committed the snapshot. Rolling back memory now would disagree with the visible file.
+  if (fsync(dir) != 0) std::fprintf(stderr,"room store replaced but directory sync failed\n");
+  ::close(dir);
 }
 std::string signKey(const Config& cfg) {
   if (!cfg.dataDir.empty()) fs::create_directories(cfg.dataDir);
@@ -160,13 +162,16 @@ std::string signKey(const Config& cfg) {
   if (!cfg.dataDir.empty()) {
     auto file = cfg.dataDir/"room-secret";
     if (!fs::exists(file)) {
+      if (fs::exists(cfg.dataDir/"rooms.json"))
+        throw std::runtime_error("room key missing for existing store");
       auto bytes = randomBytes(32);
       int fd = open(file.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
       if (fd >= 0) {
-        try { writeAll(fd,bytes); } catch (...) { ::close(fd); throw; }
+        try { writeAll(fd,bytes); } catch (...) { ::close(fd); unlink(file.c_str()); throw; }
         if (::close(fd) != 0) throw std::runtime_error("room key write failed");
       } else if (errno != EEXIST) throw std::runtime_error("room key unavailable");
     }
+    if (!fs::is_regular_file(fs::symlink_status(file))) throw std::runtime_error("invalid room key file");
     auto key = readFile(file,64<<10);
     if (key.size()<32) throw std::runtime_error("invalid room key");
     return key;
@@ -187,7 +192,11 @@ static std::string derived(const std::string& pw, const ss::Bytes& salt) {
   return ss::base64Encode(out,sizeof out);
 }
 bool validAccess(const Object& a) {
-  return ss::base64Decode(str(a,"salt")).size()==16 && ss::base64Decode(str(a,"hash")).size()==32;
+  const auto canonical=[](const std::string& text,size_t size) {
+    auto bytes=ss::base64Decode(text);
+    return bytes.size()==size && ss::base64Encode(bytes.data(),bytes.size())==text;
+  };
+  return canonical(str(a,"salt"),16) && canonical(str(a,"hash"),32);
 }
 bool checkPassword(const Object& a, const std::string& pw) {
   return !pw.empty() && icu::UnicodeString::fromUTF8(pw).length()<=128 &&

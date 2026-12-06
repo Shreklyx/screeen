@@ -336,6 +336,9 @@ test('WebSocket path: the server does not queue more than TCP_MAX_WAIT_MS toward
     const towardsViewer = [...app.relay.sessions.values()][0].tcp[2];
     viewer._socket.pause(); // a viewer whose line does not keep up
     const packet = Buffer.alloc(64 * 1024, 7);
+    packet[0] = 0x53;
+    packet[1] = 3;
+    packet.writeUInt32BE(session, 2);
     // the system's socket buffers fill first; then packets wait in the server's own queue
     for (let i = 0; i < 1000 && towardsViewer.bufferedAmount === 0; i++) {
       host.send(packet);

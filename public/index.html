@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Screen Share – 4K képernyőmegosztás hanggal</title>
-  <meta name="description" content="Képernyőmegosztás 4K-ban, 60 FPS-sel és rendszerhanggal, minimális késleltetéssel. Regisztráció és telepítés nélkül, közvetlenül a böngészőből.">
+  <meta name="description" content="Titkosított képernyőmegosztás hanggal, akár 4K felbontásban. H.265-kompatibilis böngészőben telepítés nélkül csatlakozhatsz.">
   <meta name="theme-color" content="#1c1c1f">
   <!-- home-screen app: iPhone / iPad (Safari → Megosztás → Főképernyőhöz adás), Android -->
   <link rel="manifest" href="/manifest.webmanifest">
@@ -41,8 +41,8 @@
     <!-- ============ HOME ============ -->
     <section id="view-home" data-view class="home">
       <div class="hero">
-        <h1>Képernyőmegosztás <em>4K&#8209;ban</em>, hanggal, késés nélkül.</h1>
-        <p class="lead">Nincs regisztráció, nincs telepítés. A kép és a hang a saját, puffer nélküli átvitelünkkel megy, végig titkosítva. Nézni bárki tud a linkkel, megosztani a jelszóval lehet.</p>
+        <h1>Képernyőmegosztás hanggal, akár <em>4K&#8209;ban</em>.</h1>
+        <p class="lead">Oszd meg a képernyődet egy linkkel. A kép és a hang titkosítva érkezik. H.265-kompatibilis böngészőben regisztráció és telepítés nélkül csatlakozhatsz.</p>
       </div>
 
       <div class="cards">
@@ -79,16 +79,16 @@
       </div>
 
       <ul class="features">
-        <li><strong>4K · 120 FPS</strong><span>Fix minőség, ami soha nem romlik</span></li>
+        <li><strong>Akár 120 FPS</strong><span>A géptől és a hálózattól függően</span></li>
         <li><strong>Veszteségmentes hang</strong><span>FLAC 24 bit, térhatás fejhallgatóhoz</span></li>
-        <li><strong>Minimális késés</strong><span>Saját átvitel, WebRTC nélkül, puffer nélkül</span></li>
+        <li><strong>Alacsony késleltetés</strong><span>Titkosított átvitel WebRTC nélkül</span></li>
         <li><strong>H.265 HEVC</strong><span>Böngészős videó, FLAC hang</span></li>
       </ul>
 
       <section id="downloads" class="downloads" hidden aria-labelledby="dl-title">
         <div>
           <h2 id="dl-title">Asztali alkalmazás</h2>
-          <p class="hint">Natív alkalmazás, böngésző nélkül (Windowson ~1 MB, Macen ~2 MB). A kép H.265 HEVC tömörítésű (nem bitpontos). A tényleges felbontás, képkockaszám és bitráta a hardvertől és a hálózattól függ. A gép teljes hangját magától, szintén veszteségmentesen megosztja – Windowson 5.1 / 7.1 térhangban is, Macen macOS 13-tól –, semmit nem kell mellé telepíteni. Alkalmazások között a kép közvetlenül, UDP-n megy, böngészős nézőknek a szerveren át – puffer nélkül, saját titkosított átvitellel. Magát frissíti.</p>
+          <p class="hint">Az asztali alkalmazás a képet H.265 formátumban továbbítja. A felbontás, a képkockaszám és a bitráta a géptől és a hálózattól függ. Windowson 5.1 és 7.1 hangot is megoszthatsz. Macen a teljes rendszerhanghoz macOS 13 vagy újabb kell.</p>
         </div>
         <div class="dl-buttons">
           <a id="dlWin" class="btn btn-lg" href="https://github.com/Shreklyx/screeen/releases/download/desktop-latest/ScreenShare-Setup.exe">Windows (64 bites)</a>
@@ -110,10 +110,10 @@
           <li>A felugró ablakban válaszd a <b>Teljes képernyő</b> lehetőséget, és pipáld be a <b>Rendszerhang megosztása</b> négyzetet.</li>
           <li>Csak egy böngészőfül hangja kell (pl. egy film)? Válaszd a <b>Chrome-lap</b> fület, és kapcsold be a <b>lap hangjának megosztását</b>.</li>
           <li><b>Mac:</b> a teljes rendszerhanghoz használd a Mac alkalmazást (fent, macOS 13 vagy újabb) – semmit nem kell mellé telepíteni. Böngészőből egy Chrome-lap hangja megosztható; a Safari nem tud hangot megosztani.</li>
-          <li><b>A legkisebb késés:</b> a kép sehol nem WebRTC-vel, hanem a saját átvitelünkkel megy, puffer nélkül, végig titkosítva – két alkalmazás között közvetlenül (UDP), böngészőben a szerveren át (Chrome, Edge, Firefox, Safari; ami egy böngészőből hiányzik, azt a saját C++ kódunk adja WebAssemblyként). A leggyorsabb: mindkét oldalon az asztali alkalmazás. A néző statisztikájában (S) a mért késés látszik.</li>
-          <li><b>5.1 / 7.1 térhang:</b> ha a gépeden 5.1 vagy 7.1 hangszóró (vagy 7.1-es fejhallgató) van beállítva, a Windows alkalmazás minden csatornát átküld. A térhangos hangszórójú nézők térhangot kapnak, a többiek sztereó keveréket.</li>
+          <li>Két asztali alkalmazás közvetlenül is kapcsolódhat egymáshoz. Böngészőben a szerver továbbítja a titkosított adatokat. A néző az <b>S</b> billentyűvel megnyithatja a statisztikát.</li>
+          <li>Az 5.1 vagy 7.1 hanghoz megfelelő hangkimenet szükséges. Fejhallgatóval kapcsold be a térhatást.</li>
         </ol>
-        <p class="hint">Ha egyetlen ablak megosztásakor nincs hang, oszd meg inkább a teljes képernyőt. A nézők bármilyen böngészőben nézhetik, telefonon is.</p>
+        <p class="hint">Ha egyetlen ablak megosztásakor nincs hang, oszd meg inkább a teljes képernyőt. A nézéshez telefonon is H.265-kompatibilis böngésző kell.</p>
       </section>
     </section>
 
