@@ -1,4 +1,13 @@
+# Latest validation checkpoint
+
+See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new changes, local measurements and remaining blockers. This checkpoint supersedes any older claims of completion.
+
 # Screeen Lossless Engine — Codex handoff (V0.3)
+
+## 2026-12-05 HEVC-only development checkpoint
+
+The current user decision supersedes the older dual-mode roadmap: production desktop/browser clients use HEVC Main video only, lossless FLAC audio, and a configurable network budget up to 3,000,000 kbit/s (3 Gbit/s). SLP code remains for legacy fixtures and is not an active production video fallback. The actual HEVC Main codec target is limited to 800,000 kbit/s at most, and further limited by device capabilities and congestion; this is not a measured 3 Gbit/s throughput or aggregate network rate guarantee. No deployment or platform build is claimed. See `HEVC_UPGRADE.md` for exact work and limitations.
+
 
 **Last updated:** 2026-12-02. **Status:** development source, not a production-ready release.
 **Upstream:** https://github.com/Shreklyx/screeen.git
@@ -441,3 +450,6 @@ than 1000 whole FLAC frames and the expected cipher. All four passed here, run a
 - **The slow-line WebSocket latency** varies from run to run (1170–1586 ms over six runs) around the drop rule: about
   1 s for the oldest unacknowledged frame. It has not been measured on a real slow link.
 - **The Mac's non-opaque pixels:** see the next run's `firstNotOpaque`.
+
+## Latest checkpoint: Metal NV12
+See METAL_UPGRADE.md for exact changes, Linux test results and required Apple Silicon verification. Do not mark the hardware path verified without real tests.

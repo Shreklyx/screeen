@@ -195,7 +195,7 @@ struct Engine::Impl {
   }
   /** Viewer: whether this app plays the profile. */
   bool playable(const std::string& profile) const {
-    return profile == kHevcProfile ? cfg.hevcDecode : !profile.empty() && profile == losslessProfile;
+    return profile == kHevcProfile ? cfg.hevcDecode : !cfg.hevcOnly && !profile.empty() && profile == losslessProfile;
   }
   /** The offer / answer names exactly the session's profile and its codec. */
   bool strictMedia(const Json& data, const std::string& profile) const {
@@ -254,6 +254,8 @@ struct Engine::Impl {
   std::unique_ptr<DirectEndpoint> ep;
   double kbps = 0, targetKbps = 0, sentKbps = 0;
   std::atomic<bool> losslessPending{false};
+  std::atomic<unsigned> hevcPending{0};
+  std::atomic<bool> hevcNeedsKey{false};
   std::atomic<uint64_t> captureSkips{0}, audioQueueSkips{0};
   std::atomic<unsigned> audioPending{0};
   bool roomOptions = false, permanent = false; // (set: sent with "host")
@@ -773,7 +775,7 @@ struct Engine::Impl {
    *  internet (120 above 90 FPS) and 200 on the local network. Lossless: the frames are as big as they are –
    *  this paces them (80 Mbit/s with a viewer on the internet, else 400). */
   double target() const {
-    if (targetKbps > 0) return targetKbps;
+    if (targetKbps > 0) return lossless ? targetKbps : std::min(targetKbps, 800000.0);
     bool internet = false, lan = false;
     for (auto& kv : viewers) {
       if (!kv.second.direct || kv.second.state != "connected") continue;
@@ -827,6 +829,7 @@ struct Engine::Impl {
 
   /** Sharer: the picture's format switched – every viewer again, in the new one (or told why not). */
   void switchFormat(bool on) {
+    if (cfg.hevcOnly && on) return;
     if (lossless == on) return;
     lossless = on;
     if (mode != "host") return;
@@ -956,9 +959,11 @@ struct Engine::Impl {
     // "profile": the lossless one)
     Json profiles = Json::array();
     if (cfg.hevcDecode) profiles.push(Json(kHevcProfile));
-    profiles.push(Json(losslessProfile));
+    if (!cfg.hevcOnly) profiles.push(Json(losslessProfile));
     Json caps = Json::object();
-    caps.set("direct", true).set("profile", losslessProfile).set("profiles", profiles);
+    caps.set("direct", true).set("profiles", profiles);
+    if (cfg.hevcOnly) { if (cfg.hevcDecode) caps.set("profile", kHevcProfile); }
+    else caps.set("profile", losslessProfile);
     Json m = Json::object();
     m.set("t", "join").set("code", viewCode).set("caps", caps);
     if (!access.empty()) m.set("access", access);
@@ -1286,7 +1291,7 @@ void Engine::setAccess(const std::string& access) {
 void Engine::setTargetKbps(double kbps) {
   Impl* impl = impl_.get();
   impl->loop.post([impl, kbps] {
-    impl->targetKbps = kbps;
+    impl->targetKbps = std::isfinite(kbps) ? std::clamp(kbps, 0.0, 3000000.0) : 0.0;
     if (impl->kbps) {
       impl->kbps = impl->wanted();
       impl->applyBitrate(true);
@@ -1301,17 +1306,20 @@ void Engine::setLossless(bool lossless) {
 
 void Engine::sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs) {
   if (!annexBHevc(data, n)) return;
-  auto copy = std::make_shared<Bytes>(data, data + n);
   Impl* impl = impl_.get();
+  if (impl->hevcNeedsKey.load() && !key) { ++impl->captureSkips; return; }
+  if (impl->hevcPending.fetch_add(1) >= 4) {
+    --impl->hevcPending; ++impl->captureSkips; impl->hevcNeedsKey = true;
+    return; // bounded capture-to-network queue; periodic/requested keyframe restarts the stream
+  }
+  if (key) impl->hevcNeedsKey = false;
+  auto copy = std::make_shared<Bytes>(data, data + n);
   impl->loop.post([impl, copy, key, captureMs, tsUs] {
-    // (in the lossless format now: an H.265 frame from before the switch is not sent)
-    if (!impl->ep || impl->mode != "host" || impl->lossless) return;
-    MediaMeta m;
-    m.stream = 0;
-    m.key = key;
-    m.ts = tsUs;
-    m.capture = captureMs;
-    impl->ep->sendMedia(m, copy->data(), copy->size());
+    if (impl->ep && impl->mode == "host" && !impl->lossless) {
+      MediaMeta m; m.stream = 0; m.key = key; m.ts = tsUs; m.capture = captureMs;
+      impl->ep->sendMedia(m, copy->data(), copy->size());
+    }
+    --impl->hevcPending;
   });
 }
 

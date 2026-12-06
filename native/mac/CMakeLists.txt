@@ -17,7 +17,7 @@ target_compile_definitions(ScreenShareMac PRIVATE SS_VERSION="${SS_VERSION}" SS_
 set_source_files_properties(main_mac.mm host_mac.mm player_mac.mm ws_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_compile_options(ScreenShareMac PRIVATE -Wall -Wno-missing-field-initializers)
 target_link_libraries(ScreenShareMac PRIVATE sscore
-  "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
+  "-framework CoreGraphics" "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
   "-framework VideoToolbox" "-framework ScreenCaptureKit" "-framework AudioToolbox" "-framework CoreAudio"
   "-framework QuartzCore" "-framework IOSurface" "-framework Metal" "-framework Security" "-framework CoreMotion")
 

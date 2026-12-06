@@ -3,13 +3,14 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreAudio/CoreAudio.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <mach/mach_time.h>
 
 #include "flac_sender.h"
-#include "pixel_lossless.h"
+#include "hevc_annexb.h"
 
 #include <algorithm>
 #include <atomic>
@@ -128,6 +129,8 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   std::atomic<double> bitrate{20e6};
   double nextSend = 0;
   // on the video queue
+  VTCompressionSessionRef encoder = nullptr;
+  double appliedBitrate = 0;
   CVPixelBufferRef lastImage = nullptr;
   bool pendingImage = false;
   double pendingCapture = 0;
@@ -147,6 +150,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
 
   explicit Impl(Engine& e) : engine(e) {}
   ~Impl() override {
+    closeEncoder();
     if (lastImage) CVPixelBufferRelease(lastImage);
   }
 
@@ -178,6 +182,64 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     setInfo([&](Info& i) { i.error = why; });
   }
 
+  struct FrameContext { double capture, pts; };
+  static void encodedFrame(void* ref, void* source, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
+    auto* self = static_cast<Impl*>(ref);
+    std::unique_ptr<FrameContext> context(static_cast<FrameContext*>(source));
+    if (!context || status != noErr || !sample || (flags & kVTEncodeInfo_FrameDropped)) { self->wantKey = true; return; }
+    auto* attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    bool key = attachments && CFArrayGetCount(attachments) && !CFDictionaryContainsKey((CFDictionaryRef)CFArrayGetValueAtIndex(attachments,0), kCMSampleAttachmentKey_NotSync);
+    auto fmt = CMSampleBufferGetFormatDescription(sample);
+    size_t count = 0, n = 0; int header = 0; const uint8_t* ps = nullptr;
+    if (!fmt || CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt,0,&ps,&n,&count,&header) != noErr || header != 4) { self->wantKey = true; return; }
+    std::vector<uint8_t> out;
+    if (key) {
+      for (size_t i=0; i<count; ++i) {
+        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt,i,&ps,&n,nullptr,nullptr) != noErr || n > hevc::maxAccessUnit-out.size()-4) { self->wantKey = true; return; }
+        hevc::appendAnnexB(out,ps,n);
+      }
+    }
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
+    size_t size = block ? CMBlockBufferGetDataLength(block) : 0;
+    if (!size || size > hevc::maxAccessUnit - out.size()) { self->wantKey = true; return; }
+    std::vector<uint8_t> bytes(size);
+    if (CMBlockBufferCopyDataBytes(block,0,size,bytes.data()) != noErr) { self->wantKey = true; return; }
+    for (size_t i=0; i<size;) {
+      if (size-i<4) { self->wantKey = true; return; }
+      size_t len=(size_t(bytes[i])<<24)|(size_t(bytes[i+1])<<16)|(size_t(bytes[i+2])<<8)|bytes[i+3]; i+=4;
+      if (!len || len>size-i) { self->wantKey = true; return; }
+      hevc::appendAnnexB(out,bytes.data()+i,len); i+=len;
+    }
+    if (self->running && self->streaming) self->engine.sendVideo(out.data(),out.size(),key,context->capture,context->pts);
+  }
+  void closeEncoder() {
+    if (!encoder) return;
+    VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid);
+    VTCompressionSessionInvalidate(encoder); CFRelease(encoder); encoder=nullptr;
+  }
+  bool updateEncoderRate() {
+    double bps=std::clamp(bitrate.load(),1e6,800e6);
+    if (appliedBitrate == bps) return true;
+    NSDictionary* props=@{(__bridge NSString*)kVTCompressionPropertyKey_AverageBitRate:@(int64_t(bps)), (__bridge NSString*)kVTCompressionPropertyKey_DataRateLimits:@[@(int64_t(bps/8)),@1]};
+    if (VTSessionSetProperties(encoder,(__bridge CFDictionaryRef)props)!=noErr) return false;
+    appliedBitrate=bps; return true;
+  }
+  OSType pixelFormat() const { return opts.hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; }
+  const char* encoderName() const { return opts.hdr ? "VideoToolbox HEVC Main10 / PQ (experimental)" : "VideoToolbox HEVC Main / NV12"; }
+  bool openEncoder(int w,int h) {
+    closeEncoder(); appliedBitrate=0;
+    NSDictionary* spec=@{(__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
+    NSDictionary* attrs=@{(__bridge NSString*)kCVPixelBufferPixelFormatTypeKey:@(pixelFormat()), (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey:@YES};
+    if (VTCompressionSessionCreate(nullptr,w,h,kCMVideoCodecType_HEVC,(__bridge CFDictionaryRef)spec,(__bridge CFDictionaryRef)attrs,nullptr,encodedFrame,this,&encoder)!=noErr) return false;
+    NSDictionary* props=@{(__bridge NSString*)kVTCompressionPropertyKey_RealTime:@YES, (__bridge NSString*)kVTCompressionPropertyKey_AllowFrameReordering:@NO, (__bridge NSString*)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString*)(opts.hdr ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel), (__bridge NSString*)kVTCompressionPropertyKey_ExpectedFrameRate:@(opts.fps), (__bridge NSString*)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(opts.fps*2)};
+    if (opts.hdr) {
+      NSDictionary* color=@{(__bridge NSString*)kVTCompressionPropertyKey_ColorPrimaries:(__bridge NSString*)kCVImageBufferColorPrimaries_ITU_R_2020, (__bridge NSString*)kVTCompressionPropertyKey_TransferFunction:(__bridge NSString*)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, (__bridge NSString*)kVTCompressionPropertyKey_YCbCrMatrix:(__bridge NSString*)kCVImageBufferYCbCrMatrix_ITU_R_2020};
+      if (VTSessionSetProperties(encoder,(__bridge CFDictionaryRef)color)!=noErr) { closeEncoder(); return false; }
+    }
+    if (VTSessionSetProperties(encoder,(__bridge CFDictionaryRef)props)!=noErr || !updateEncoderRate() || VTCompressionSessionPrepareToEncodeFrames(encoder)!=noErr) { closeEncoder(); return false; }
+    return true;
+  }
+
   void open(SCShareableContent* content) {
     CGDirectDisplayID wanted = opts.display ? opts.display : CGMainDisplayID();
     SCDisplay* display = nil;
@@ -191,9 +253,17 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       double mw = landscape ? opts.maxWidth : opts.maxHeight, mh = landscape ? opts.maxHeight : opts.maxWidth;
       scale = std::max({1.0, srcW / mw, srcH / mh});
     }
-    int w = std::max(1, int(srcW / scale)), h = std::max(1, int(srcH / scale));
-    if (uint64_t(w) * h * 4 > 64u * 1024 * 1024) return fail("lossless-frame-too-large");
-    setInfo([](Info& i) { i.hardware = false; i.encoder = "SLP1 · BGRA8 sRGB SDR"; });
+    int w = std::max(2, int(srcW / scale) & ~1), h = std::max(2, int(srcH / scale) & ~1);
+    if (uint64_t(w) * h * 4 > 64u * 1024 * 1024) return fail("hevc-frame-too-large");
+    if (opts.hdr) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+      if (@available(macOS 15.0, *)) {} else return fail("HDR requires macOS 15 or newer");
+#else
+      return fail("HDR requires macOS 15 SDK");
+#endif
+    }
+    if (!openEncoder(w,h)) return fail("hevc-hardware-encoder-unavailable");
+    setInfo([&](Info& i) { i.hardware = true; i.encoder = encoderName(); });
     SCStreamConfiguration* cfg = [SCStreamConfiguration new];
     captureWidth = size_t(w);
     captureHeight = size_t(h);
@@ -202,8 +272,12 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     // a bit under the frame time, so that a screen frame that comes a hair early (timing jitter) is
     // not left out – that would be a gap, and the next image a frame late
     cfg.minimumFrameInterval = CMTimeMake(9, opts.fps * 10);
-    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-    cfg.colorSpaceName = kCGColorSpaceSRGB;
+    cfg.pixelFormat = pixelFormat();
+    cfg.colorSpaceName = opts.hdr ? kCGColorSpaceITUR_2100_PQ : kCGColorSpaceITUR_709;
+    cfg.colorMatrix = opts.hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) { if (opts.hdr) cfg.captureDynamicRange = SCCaptureDynamicRangeHDRCanonicalDisplay; }
+#endif
     cfg.showsCursor = YES;
     cfg.queueDepth = 3;
     bool audio = false;
@@ -233,7 +307,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       i.audioNote = opts.audio && !audio ? "A rendszerhang formátuma nem rögzíthető veszteségmentesen." : "";
       i.error.clear(); // (started again after a stop)
     });
-    engine.setEncoder("SLP1 RGB lossless", false);
+    engine.setEncoder(encoderName(), true);
     engine.setEncoderStats(0, w, h, opts.fps);
     auto self = shared_from_this();
     [stream startCaptureWithCompletionHandler:^(NSError* error) {
@@ -265,7 +339,8 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     if (!status || status.integerValue != SCFrameStatusComplete) return; // idle / blank frames carry no image
     CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
     if (!image) return;
-    if (CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA ||
+    if (CVPixelBufferGetPixelFormatType(image) != pixelFormat() ||
+        !CVPixelBufferGetIOSurface(image) ||
         CVPixelBufferGetWidth(image) != captureWidth || CVPixelBufferGetHeight(image) != captureHeight) {
       // The captured format changed. Never reuse an earlier image as a new capture.
       if (lastImage) { CVPixelBufferRelease(lastImage); lastImage = nullptr; }
@@ -285,21 +360,24 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   void encode(CVPixelBufferRef image, double capture) {
     const double started = nowMs();
     if (started < nextSend || started - lastEncode < interval * 0.90) return;
-    if (CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA) return;
-    if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return fail("capture-surface-unavailable");
-    auto data = pixel::encode(static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(image)),
-                              uint32_t(CVPixelBufferGetWidth(image)), uint32_t(CVPixelBufferGetHeight(image)), CVPixelBufferGetBytesPerRow(image));
-    CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-    if (data.empty()) { fail("lossless-encode-failed"); return; }
-    wantKey = false; pendingImage = false;
-    lastEncode = started;
-    const double budget = std::max(1e6, bitrate.load());
-    nextSend = started + std::max(interval, data.size() * 8000.0 / budget);
-    int64_t pts = std::max(lastPts + 1, int64_t(started * 1000));
-    lastPts = pts;
-    const double encodeMs = nowMs() - started;
-    engine.sendLosslessVideo(std::move(data), capture, double(pts));
-    stats(encodeMs);
+    if (CVPixelBufferGetPixelFormatType(image) != pixelFormat()) return;
+    if (opts.hdr) {
+      CFTypeRef tf=CVBufferGetAttachment(image,kCVImageBufferTransferFunctionKey,nullptr);
+      CFTypeRef cp=CVBufferGetAttachment(image,kCVImageBufferColorPrimariesKey,nullptr);
+      CFTypeRef mx=CVBufferGetAttachment(image,kCVImageBufferYCbCrMatrixKey,nullptr);
+      if (!tf || !cp || !mx || !CFEqual(tf,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) || !CFEqual(cp,kCVImageBufferColorPrimaries_ITU_R_2020) || !CFEqual(mx,kCVImageBufferYCbCrMatrix_ITU_R_2020)) { fail("HDR capture color tags missing or incompatible"); return; }
+    }
+    if (!encoder || !updateEncoderRate()) { fail("hevc-rate-unsupported"); return; }
+    const bool key = wantKey.exchange(false) || started-lastKey>=2000;
+    if (key) lastKey=started;
+    pendingImage=false; lastEncode=started; nextSend=started+interval*0.90;
+    int64_t pts=std::max(lastPts+1,int64_t(started*1000)); lastPts=pts;
+    auto* context=new FrameContext{capture,double(pts)};
+    NSDictionary* options=key?@{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES}:nil;
+    OSStatus status=VTCompressionSessionEncodeFrame(encoder,image,CMTimeMake(pts,1000000),CMTimeMake(1,opts.fps),(__bridge CFDictionaryRef)options,context,nullptr);
+    if(status!=noErr){ delete context; wantKey=true; fail("hevc-encode-failed"); return; }
+    VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid);
+    stats(nowMs()-started);
   }
 
   void stats(double ms) {
@@ -395,6 +473,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       if (self->timer) dispatch_source_cancel(self->timer);
       self->timer = nil;
       self->stream = nil;
+      self->closeEncoder();
       self->nextSend = 0;
       if (self->lastImage) { CVPixelBufferRelease(self->lastImage); self->lastImage = nullptr; }
       self->pendingImage = false;
@@ -417,6 +496,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       timer = nil;
       if (stream) [stream stopCaptureWithCompletionHandler:nil];
       stream = nil;
+      closeEncoder();
     });
     dispatch_sync(audioQueue, ^{});
   }

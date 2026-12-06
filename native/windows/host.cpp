@@ -9,7 +9,7 @@
 #include "audio.h"
 #include "capture.h"
 #include "clock.h"
-#include "pixel_lossless.h"
+#include "encoder.h"
 
 namespace ss {
 
@@ -45,21 +45,26 @@ struct HostPipeline::Impl {
       if (uint64_t(cap.width()) * cap.height() > (64u << 20) / 4) {
         setInfo([](Info& i) { i.error = "lossless-frame-too-large"; }); break;
       }
-      D3D11_TEXTURE2D_DESC desc{}; cap.frame()->GetDesc(&desc);
-      desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0; desc.MiscFlags = 0;
-      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      ComPtr<ID3D11Texture2D> staging;
-      if (FAILED(cap.device()->CreateTexture2D(&desc, nullptr, &staging))) {
-        setInfo([](Info& i) { i.error = "lossless-staging-failed"; }); break;
+      auto rate = [&] { return int(std::clamp(bitrate.load(), 1000000.0, 800000000.0)); };
+      std::unique_ptr<VideoEncoder> encoder;
+      int applied = rate();
+      auto tryEncoder = [&](std::unique_ptr<VideoEncoder> candidate) {
+        if (!candidate) return false;
+        if (!candidate->open(cap.device(), cap.context(), cap.frame(), cap.width(), cap.height(), opts.fps, applied).empty()) return false;
+        encoder = std::move(candidate); return true;
+      };
+      if (!(cap.nvidia() && tryEncoder(createNvencEncoder())) && !tryEncoder(createMfEncoder(cap.adapterLuid(), true)) && !tryEncoder(createMfEncoder(cap.adapterLuid(), false))) {
+        setInfo([](Info& i) { i.error = "hevc-encoder-unavailable"; }); break;
       }
       failures = 0;
-      engine.setEncoder("SLP1 RGB lossless", false);
+      engine.setEncoder(encoder->name(), encoder->hardware());
       engine.setEncoderStats(0, cap.width(), cap.height(), opts.fps);
       const int bits = cap.bitsPerColor();
       setInfo([&](Info& i) {
-        i.encoder = "SLP1 RGB lossless"; i.hardware = false; i.width = cap.width(); i.height = cap.height(); i.error.clear();
+        i.encoder = encoder->name(); i.hardware = encoder->hardware(); i.width = cap.width(); i.height = cap.height(); i.error.clear();
         i.note = bits > 8 ? std::to_string(bits) + " bites kijelző – a megosztott kép 8 bites" : std::string();
       });
+      double lastKey = -1e9;
       double interval = 1000.0 / std::max(1, opts.fps), nextAt = 0, last = -1e9, capture = 0, statsAt = nowMs(), total = 0;
       int count = 0; bool have = false, pending = false;
       while (!quit) {
@@ -71,15 +76,14 @@ struct HostPipeline::Impl {
         double start = nowMs();
         if (!streaming || !have || start < nextAt || (!pending && !wantKey && start-last < 1000)) continue;
         cap.render();
-        cap.context()->CopyResource(staging.Get(), cap.frame());
-        D3D11_MAPPED_SUBRESOURCE map{};
-        if (FAILED(cap.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) break;
-        auto bytes = pixel::encode(static_cast<const uint8_t*>(map.pData), cap.width(), cap.height(), map.RowPitch);
-        cap.context()->Unmap(staging.Get(), 0);
-        if (bytes.empty()) { setInfo([](Info& i) { i.error = "lossless-encode-failed"; }); break; }
-        nextAt = start + std::max(interval, bytes.size() * 8000.0 / std::max(1e6, bitrate.load()));
-        engine.sendLosslessVideo(std::move(bytes), pending ? capture : start, start * 1000);
-        pending = false; wantKey = false; last = start;
+        if (rate() != applied) { applied = rate(); encoder->setBitrate(applied); }
+        const bool key = wantKey.exchange(false) || start - lastKey >= 2000;
+        if (key) lastKey = start;
+        if (!encoder->encode(key, pending ? capture : start, [&](const uint8_t* d, size_t n, bool isKey, double capMs) {
+          engine.sendVideo(d, n, isKey, capMs, start * 1000);
+        })) { setInfo([](Info& i) { i.error = "hevc-encode-failed"; }); break; }
+        nextAt = start + interval;
+        pending = false; last = start;
         total += nowMs()-start; ++count;
         if (start-statsAt >= 1000) {
           double ms = total / count, rate = count * 1000.0 / (start-statsAt);
@@ -88,7 +92,7 @@ struct HostPipeline::Impl {
           total=0; count=0; statsAt=start;
         }
       }
-      staging.Reset(); cap.close(); if (!quit) Sleep(50);
+      encoder.reset(); cap.close(); if (!quit) Sleep(50);
     }
     cap.close(); CoUninitialize();
   }

@@ -23,9 +23,11 @@ class MacHost {
     int maxWidth = 0, maxHeight = 0;
     int fps = 60;
     bool audio = true;
+    // Explicit experimental HDR/PQ opt-in; SDR remains the interoperable default.
+    bool hdr = false;
   };
   struct Info {
-    std::string encoder = "SLP1 RGB lossless";
+    std::string encoder = "VideoToolbox HEVC";
     bool hardware = false;
     int width = 0, height = 0;
     double fps = 0, encodeMs = 0;

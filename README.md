@@ -1,4 +1,11 @@
+> **Latest release candidate:** [RELEASE_VALIDATION.md](RELEASE_VALIDATION.md) supersedes older SLP1/HEVC status claims below. HEVC-only production video; FLAC; experimental macOS Main10/PQ; 3 Gbit/s configured network ceiling, not measured throughput.
+
 # Screen Share – 4K képernyőmegosztás hanggal
+
+## 2026-12-05 HEVC-only development checkpoint
+
+The current user decision supersedes the older dual-mode roadmap: production desktop/browser clients use HEVC Main video only, lossless FLAC audio, and a configurable network budget up to 3,000,000 kbit/s (3 Gbit/s). SLP code remains for legacy fixtures and is not an active production video fallback. The actual HEVC Main codec target is limited to 800,000 kbit/s at most, and further limited by device capabilities and congestion; this is not a measured 3 Gbit/s throughput or aggregate network rate guarantee. No deployment or platform build is claimed. See `HEVC_UPGRADE.md` for exact work and limitations.
+
 
 Saját szerveren futó képernyőmegosztó oldal: **veszteségmentes kép** (amit a rögzítés ad, az képpontra pontosan
 érkezik meg – 4K-ig), **veszteségmentes rendszerhang** (sztereó, az asztali alkalmazással **5.1 / 7.1 térhang** is),
@@ -393,3 +400,6 @@ szerver 3479/udp reléjét vagy a WebSocketet használják. A `ss-web.wasm` repr
   hálózaton; a belső/foglalt címek felé tiltott relézéssel).
 
 A veszteségmentes motor műszaki összefoglalója (angolul): [LOSSLESS_ENGINE.md](LOSSLESS_ENGINE.md).
+
+## Metal checkpoint
+See [METAL_UPGRADE.md](METAL_UPGRADE.md) for NV12/Metal implementation and outstanding platform tests, and [GITHUB_UPLOAD.md](GITHUB_UPLOAD.md) for a non-deploying GitHub upload branch.

@@ -6,6 +6,8 @@ services:
       dockerfile: server-cpp/Dockerfile
     environment:
       HOST_PASSWORD: ${SCREEEN_STAGE_PASSWORD:?set a dedicated staging password}
+      ROOM_SECRET: ${SCREEEN_STAGE_ROOM_SECRET:?set an independent staging signing secret}
+      TRUST_PROXY: "0"
       DIRECT_PORT: 13479
     ports:
       - "127.0.0.1:18087:8080"

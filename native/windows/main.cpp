@@ -117,13 +117,13 @@ struct Quality {
 };
 const Quality kQualities[] = {
     {L"Eredeti RGB · 60 FPS", L"Veszteségmentes SDR, eredeti rögzítési méret. A hálózat az FPS-t korlátozhatja.", 0, 0, 60},
-    {L"4K · 60 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 3840, 2160, 60},
-    {L"4K · 120 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 3840, 2160, 120},
-    {L"1440p · 60 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 2560, 1440, 60},
-    {L"1440p · 120 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 2560, 1440, 120},
-    {L"1080p · 60 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1920, 1080, 60},
-    {L"1080p · 120 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1920, 1080, 120},
-    {L"720p · 60 FPS", L"Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1280, 720, 60},
+    {L"4K · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 60},
+    {L"4K · 120 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 120},
+    {L"1440p · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 2560, 1440, 60},
+    {L"1440p · 120 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 2560, 1440, 120},
+    {L"1080p · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1920, 1080, 60},
+    {L"1080p · 120 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1920, 1080, 120},
+    {L"720p · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1280, 720, 60},
     {L"Eredeti", L"A képernyő saját felbontása, 60 FPS.", 0, 0, 60},
 };
 // (the list before 4K and 1440p at 120: its saved place → the same choice in this one)
@@ -1729,7 +1729,9 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   EngineConfig cfg;
   cfg.server = g.server;
   cfg.webSocket = openAppWebSocket;
-  cfg.losslessVideo = true; cfg.hardware = false; cfg.encoderName = "SLP1 RGB lossless";
+  cfg.hevcOnly = true;
+  cfg.hevcDecode = VideoPlayer::hevcSupported();
+  cfg.losslessVideo = false; cfg.hardware = false; cfg.encoderName = "H.265 HEVC";
   EngineCallbacks cb = callbacks(session);
   // the pipeline exists before the engine can call it
   auto host = std::make_shared<HostPipeline*>(nullptr);
@@ -1797,6 +1799,8 @@ void startWatching(const std::string& code) {
   EngineConfig cfg;
   cfg.server = g.server;
   cfg.webSocket = openAppWebSocket;
+  cfg.hevcOnly = true;
+  cfg.hevcDecode = VideoPlayer::hevcSupported();
   g.player.reset(new VideoPlayer(g.video));
   g.audioOut.reset(new AudioPlayer());
   g.audioOut->setVolume(g.muted ? 0.0f : g.volume);
@@ -2979,6 +2983,8 @@ int smoke(int argc, wchar_t** argv) {
   EngineConfig cfg;
   cfg.server = server;
   cfg.webSocket = openAppWebSocket;
+  cfg.hevcOnly = true;
+  cfg.hevcDecode = VideoPlayer::hevcSupported();
   cfg.forceTcp = GetEnvironmentVariableA("SS_FORCE_TCP", nullptr, 0) > 0; // (CI: the WebSocket path, as to a browser)
   EngineCallbacks cb;
   cb.event = [&](const Json& e) {
@@ -2987,7 +2993,7 @@ int smoke(int argc, wchar_t** argv) {
   };
   Json result = Json::object();
   if (mode == "--smoke-host") {
-    cfg.losslessVideo = true; cfg.hardware = false; cfg.encoderName = "SLP1 RGB lossless";
+    cfg.losslessVideo = false; cfg.hardware = false; cfg.encoderName = "H.265 HEVC";
     HostPipeline* hostPtr = nullptr;
     cb.streaming = [&](bool on) { if (hostPtr) hostPtr->setStreaming(on); };
     cb.keyframe = [&] { if (hostPtr) hostPtr->keyframe(); };

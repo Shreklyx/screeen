@@ -1,5 +1,10 @@
 # Screeen Lossless Engine V0.3 — current state
 
+## 2026-12-05 HEVC-only development checkpoint
+
+The current user decision supersedes the older dual-mode roadmap: production desktop/browser clients use HEVC Main video only, lossless FLAC audio, and a configurable network budget up to 3,000,000 kbit/s (3 Gbit/s). SLP code remains for legacy fixtures and is not an active production video fallback. The actual HEVC Main codec target is limited to 800,000 kbit/s at most, and further limited by device capabilities and congestion; this is not a measured 3 Gbit/s throughput or aggregate network rate guarantee. No deployment or platform build is claimed. See `HEVC_UPGRADE.md` for exact work and limitations.
+
+
 What the apps, the website and the server do now. The user-facing description is `README.md` (Hungarian); the
 history, commands and every recorded result are in `CODEX_HANDOFF.md`.
 

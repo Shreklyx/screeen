@@ -82,13 +82,13 @@
         <li><strong>4K · 120 FPS</strong><span>Fix minőség, ami soha nem romlik</span></li>
         <li><strong>Veszteségmentes hang</strong><span>FLAC 24 bit, térhatás fejhallgatóhoz</span></li>
         <li><strong>Minimális késés</strong><span>Saját átvitel, WebRTC nélkül, puffer nélkül</span></li>
-        <li><strong>Veszteségmentes RGB</strong><span>SLP1 · eredeti rögzített pixelek</span></li>
+        <li><strong>H.265 HEVC</strong><span>Böngészős videó, FLAC hang</span></li>
       </ul>
 
       <section id="downloads" class="downloads" hidden aria-labelledby="dl-title">
         <div>
           <h2 id="dl-title">Asztali alkalmazás</h2>
-          <p class="hint">Natív alkalmazás, böngésző nélkül (Windowson ~1 MB, Macen ~2 MB). A kép veszteségmentes: minden pixel bitre pontosan érkezik meg (mozgó képnél, filmnél ezért a képkockaszám a hálózat sebességétől függ). A gép teljes hangját magától, szintén veszteségmentesen megosztja – Windowson 5.1 / 7.1 térhangban is, Macen macOS 13-tól –, semmit nem kell mellé telepíteni. Alkalmazások között a kép közvetlenül, UDP-n megy, böngészős nézőknek a szerveren át – puffer nélkül, saját titkosított átvitellel. Magát frissíti.</p>
+          <p class="hint">Natív alkalmazás, böngésző nélkül (Windowson ~1 MB, Macen ~2 MB). A kép H.265 HEVC tömörítésű (nem bitpontos). A tényleges felbontás, képkockaszám és bitráta a hardvertől és a hálózattól függ. A gép teljes hangját magától, szintén veszteségmentesen megosztja – Windowson 5.1 / 7.1 térhangban is, Macen macOS 13-tól –, semmit nem kell mellé telepíteni. Alkalmazások között a kép közvetlenül, UDP-n megy, böngészős nézőknek a szerveren át – puffer nélkül, saját titkosított átvitellel. Magát frissíti.</p>
         </div>
         <div class="dl-buttons">
           <a id="dlWin" class="btn btn-lg" href="https://github.com/Shreklyx/screeen/releases/download/desktop-latest/ScreenShare-Setup.exe">Windows (64 bites)</a>
@@ -180,7 +180,7 @@
 
         <section class="box">
           <h3>Kódolás</h3>
-          <p id="encoderStatus" class="hint">Az első néző csatlakozásakor indul a veszteségmentes RGB-kódolás.</p>
+          <p id="encoderStatus" class="hint">Az első néző csatlakozásakor indul a H.265-kódolás.</p>
           <p class="hint">Tipp a legkisebb késéshez: oszd meg az asztali alkalmazásból – onnan az alkalmazásos nézőkhöz közvetlenül megy a kép, böngészőből a szerveren át.</p>
         </section>
 
@@ -211,6 +211,9 @@
             <label for="setKbps">Max. bitráta</label>
             <select id="setKbps">
               <option value="auto">Automatikus (legjobb)</option>
+              <option value="3000000">3000 Mbit/s (3 Gbit/s hálózati keret)</option>
+              <option value="1000000">1000 Mbit/s</option>
+              <option value="500000">500 Mbit/s</option>
               <option value="250000">250 Mbit/s (helyi hálózat, gigabites net)</option>
               <option value="200000">200 Mbit/s</option>
               <option value="150000">150 Mbit/s</option>

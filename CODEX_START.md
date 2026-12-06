@@ -1,5 +1,10 @@
 # Codex kickoff — Screeen Lossless Engine V0.3
 
+## 2026-12-05 HEVC-only development checkpoint
+
+The current user decision supersedes the older dual-mode roadmap: production desktop/browser clients use HEVC Main video only, lossless FLAC audio, and a configurable network budget up to 3,000,000 kbit/s (3 Gbit/s). SLP code remains for legacy fixtures and is not an active production video fallback. The actual HEVC Main codec target is limited to 800,000 kbit/s at most, and further limited by device capabilities and congestion; this is not a measured 3 Gbit/s throughput or aggregate network rate guarantee. No deployment or platform build is claimed. See `HEVC_UPGRADE.md` for exact work and limitations.
+
+
 This package is the continuation of the modified V0.3 source. The addition of `AGENTS.md` and this kickoff file is documentation only; no new implementation, test run or deployment is claimed.
 
 ## First task to execute

@@ -76,6 +76,7 @@ struct Session {
   std::string room, viewer, secret;
   Time created = Clock::now();
   Wire* tcp[2]{};
+  std::set<std::string> tcpNonces[2];
   bool framePassing[2]{}; // (the WebSocket path: whether the frame coming from that side is passed on)
   Address udp[2]{};
   Time seen[2]{};
