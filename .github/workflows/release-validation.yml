@@ -1,0 +1,80 @@
+name: Release validation (no deployment)
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [metal-hevc-upgrade]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S native -B build -A x64
+      - run: cmake --build build --config Release --parallel 4
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-test
+          path: build/windows/Release/ScreenShare.exe
+  linux-relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y libboost-dev libicu-dev ffmpeg
+      - run: cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release && cmake --build build-native --parallel 4 && ctest --test-dir build-native --output-on-failure
+      - run: cmake -S server-cpp -B build-server -DCMAKE_BUILD_TYPE=Release && cmake --build build-server --parallel 2
+      - run: python3 test/release/security_smoke.py build-server/screeen-server
+      - run: python3 test/release/fanout.py build-server/screeen-server build-native/ss-cli --viewers 6 --output fanout.json
+      - run: test/release/make_main10.sh "$RUNNER_TEMP/main10.h265"
+      - run: python3 test/release/fanout.py build-server/screeen-server build-native/ss-cli --viewers 2 --fixture "$RUNNER_TEMP/main10.h265" --output main10.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: relay-measurements
+          path: |
+            fanout.json
+            main10.json
+  javascript:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: sudo apt-get update && sudo apt-get install -y libboost-dev libicu-dev
+      - run: cmake -S server-cpp -B build-server -DCMAKE_BUILD_TYPE=Release && cmake --build build-server --parallel 2
+      - run: SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: python3 -m pip install playwright
+      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - run: test/release/make_main10.sh "$RUNNER_TEMP/sdr.h265" sdr && test/release/make_main10.sh "$RUNNER_TEMP/main10.h265"
+      - run: python3 test/release/browser_probe.py --engine ${{ matrix.engine }} --fixture "$RUNNER_TEMP/sdr.h265" > browser-sdr.json
+      - run: python3 test/release/browser_probe.py --engine ${{ matrix.engine }} --fixture "$RUNNER_TEMP/main10.h265" --main10 > browser-main10.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-${{ matrix.engine }}-capabilities
+          path: |
+            browser-sdr.json
+            browser-main10.json

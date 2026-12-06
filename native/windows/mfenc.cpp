@@ -1,4 +1,4 @@
-// Media Foundation H.264 encoder: the GPU's own encoder (Intel Quick Sync, AMD) on the adapter that
+// Media Foundation H.265 encoder: the GPU's own encoder (Intel Quick Sync, AMD) on the adapter that
 // captured the screen, or Windows' software encoder. The BGRA frame is converted to NV12 on the GPU
 // (D3D11 video processor, BT.709); low-latency mode, CBR, no B-frames, keyframes when asked for.
 #include <windows.h>
@@ -80,7 +80,7 @@ class MfEncoder : public VideoEncoder {
       setUInt(codec.Get(), CODECAPI_AVEncCommonMeanBitRate, ULONG(bps));
       setBool(codec.Get(), CODECAPI_AVLowLatencyMode, true); // one frame in, one frame out
       setUInt(codec.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-      setUInt(codec.Get(), CODECAPI_AVEncMPVGOPSize, ULONG(fps * 600)); // keyframes when a viewer needs one
+      setUInt(codec.Get(), CODECAPI_AVEncMPVGOPSize, ULONG(fps * 2)); // keyframes when a viewer needs one
       // speed over the last bit of quality, as real-time streaming does (the encode time is delay):
       // a GPU's encoder at its balanced setting (Intel: target usage 4, AMD: balanced), the
       // processor at a fast one (it is the fallback); 100 was the slowest, best-quality setting
@@ -92,15 +92,15 @@ class MfEncoder : public VideoEncoder {
     ComPtr<IMFMediaType> out;
     MFCreateMediaType(&out);
     out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_HEVC);
     out->SetUINT32(MF_MT_AVG_BITRATE, UINT32(bps));
     MFSetAttributeSize(out.Get(), MF_MT_FRAME_SIZE, UINT32(w), UINT32(h));
     MFSetAttributeRatio(out.Get(), MF_MT_FRAME_RATE, UINT32(fps), 1);
     MFSetAttributeRatio(out.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     out->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    out->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    out->SetUINT32(MF_MT_MPEG2_PROFILE, 1u);
     if (FAILED(mft_->SetOutputType(0, out.Get(), 0))) {
-      out->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+      out->SetUINT32(MF_MT_MPEG2_PROFILE, 1u);
       if (FAILED(mft_->SetOutputType(0, out.Get(), 0))) return "mf-output-type";
     }
     ComPtr<IMFMediaType> in;
@@ -187,7 +187,7 @@ class MfEncoder : public VideoEncoder {
  private:
   std::string createTransform() {
     MFT_REGISTER_TYPE_INFO inType = {MFMediaType_Video, MFVideoFormat_NV12};
-    MFT_REGISTER_TYPE_INFO outType = {MFMediaType_Video, MFVideoFormat_H264};
+    MFT_REGISTER_TYPE_INFO outType = {MFMediaType_Video, MFVideoFormat_HEVC};
     UINT32 flags = hardware_ ? MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER : MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
     IMFActivate** list = nullptr;
     UINT32 count = 0;

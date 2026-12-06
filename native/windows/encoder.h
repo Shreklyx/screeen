@@ -1,4 +1,4 @@
-// H.264 encoders for the sharer: NVENC (NVIDIA, straight from the captured texture) or a Media
+// H.265 encoders for the sharer: NVENC (NVIDIA, straight from the captured texture) or a Media
 // Foundation encoder (Intel Quick Sync / AMD on their own GPU, or Windows' software encoder).
 #pragma once
 
@@ -12,7 +12,7 @@
 
 namespace ss {
 
-/** One encoded frame: H.264 Annex B. */
+/** One encoded frame: H.265 Annex B. */
 using EncodedFrame = std::function<void(const uint8_t* data, size_t n, bool key, double captureMs)>;
 
 class VideoEncoder {

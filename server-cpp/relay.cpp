@@ -52,6 +52,8 @@ int Relay::login(Wire& w,const Object& m) {
   auto signedText = "tcp:"+std::to_string(*value)+":"+std::to_string(*role)+":"+str(m,"nonce");
   if (!equal(b64(mac(session.secret,signedText).substr(0,16)), str(m,"mac"))) return 0;
   size_t side = size_t(*role-1);
+  auto nonce = str(m,"nonce");
+  if (nonce.size()<16 || nonce.size()>128 || session.tcpNonces[side].size()>=256 || !session.tcpNonces[side].insert(nonce).second) return 0;
   if (auto old = session.tcp[side]) {
     sockets.erase(old);
     old->end();
@@ -80,6 +82,7 @@ void Relay::packet(Wire& w, Packet data) {
   auto& session = sessions.at(id);
   auto* peer = session.tcp[1-side];
   size_t size = data->size();
+  if (size<30 || (*data)[0]!='S' || ss::getU32(reinterpret_cast<const uint8_t*>(data->data()+2))!=id) { ++dropped; return; }
   bool pass = false;
   if (peer) {
     size_t queued = peer->buffered();

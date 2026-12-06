@@ -1,0 +1,40 @@
+name: Metal HEVC validation (no deployment)
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['native/**', 'public/**', 'server/**', 'test/**', '.github/workflows/metal-check.yml', 'package*.json']
+  push:
+    branches: [metal-hevc-upgrade]
+permissions:
+  contents: read
+jobs:
+  mac-build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Apple Silicon native app
+        run: |
+          cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3
+          cmake --build build -j4
+          ctest --test-dir build --output-on-failure
+      - name: Package test application (not published)
+        run: |
+          codesign --force --deep --sign - 'build/mac/Screen Share.app'
+          codesign --verify --verbose 'build/mac/Screen Share.app'
+          ditto -c -k --keepParent 'build/mac/Screen Share.app' ScreenShare-Metal-test.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenShare-Metal-test
+          path: ScreenShare-Metal-test.zip
+  web-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test

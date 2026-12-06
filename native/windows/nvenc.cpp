@@ -58,19 +58,19 @@ class Nvenc : public VideoEncoder {
     NV_ENC_PRESET_CONFIG preset = {};
     preset.version = NV_ENC_PRESET_CONFIG_VER;
     preset.presetCfg.version = NV_ENC_CONFIG_VER;
-    if (api_->nvEncGetEncodePresetConfigEx(session_, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset) != NV_ENC_SUCCESS)
+    if (api_->nvEncGetEncodePresetConfigEx(session_, NV_ENC_CODEC_HEVC_GUID, NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset) != NV_ENC_SUCCESS)
       return "nvenc-preset";
     config_ = preset.presetCfg;
     config_.version = NV_ENC_CONFIG_VER;
-    config_.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
-    config_.gopLength = NVENC_INFINITE_GOPLENGTH; // keyframes only when a viewer needs one
+    config_.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+    config_.gopLength = uint32_t(fps * 2); // keyframes only when a viewer needs one
     config_.frameIntervalP = 1;                    // no B-frames
     setRate(uint32_t(bps));
-    NV_ENC_CONFIG_H264& h264 = config_.encodeCodecConfig.h264Config;
-    h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-    h264.repeatSPSPPS = 1;
-    h264.chromaFormatIDC = 1;
-    NV_ENC_CONFIG_H264_VUI_PARAMETERS& vui = h264.h264VUIParameters; // BT.709, as the decoders assume for HD
+    NV_ENC_CONFIG_HEVC& hevc = config_.encodeCodecConfig.hevcConfig;
+    hevc.idrPeriod = uint32_t(fps * 2);
+    hevc.repeatSPSPPS = 1;
+    hevc.chromaFormatIDC = 1;
+    NV_ENC_CONFIG_HEVC_VUI_PARAMETERS& vui = hevc.hevcVUIParameters; // BT.709, as the decoders assume for HD
     vui.videoSignalTypePresentFlag = 1;
     vui.videoFormat = 5;
     vui.colourDescriptionPresentFlag = 1;
@@ -79,7 +79,7 @@ class Nvenc : public VideoEncoder {
     vui.colourMatrix = 1;
     init_ = {};
     init_.version = NV_ENC_INITIALIZE_PARAMS_VER;
-    init_.encodeGUID = NV_ENC_CODEC_H264_GUID;
+    init_.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
     init_.presetGUID = NV_ENC_PRESET_P1_GUID;
     init_.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
     init_.encodeWidth = init_.darWidth = init_.maxEncodeWidth = width_;
@@ -147,7 +147,7 @@ class Nvenc : public VideoEncoder {
     api_->nvEncReconfigureEncoder(session_, &rp);
   }
 
-  std::string name() const override { return "NVENC"; }
+  std::string name() const override { return "NVENC HEVC"; }
   bool hardware() const override { return true; }
 
  private:

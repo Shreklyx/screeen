@@ -373,7 +373,8 @@ static int view(int argc, char** argv) {
   std::string aead;  // the connection's cipher
   bool firstKey = false, sawFrame = false;
   double lastFrameAt = 0, maxGap = 0; // (a picture that stood still: the longest time without a frame)
-  std::vector<double> lat;
+  std::vector<double> lat, audioLat, arrivalSkew;
+  double latestAudioAge = NAN, latestAudioAt = 0;
   std::vector<std::pair<double, double>> latAt; // (when, latency): the second half of the run, settled
   std::ofstream file;
   if (!out.empty()) file.open(out, std::ios::binary);
@@ -399,6 +400,11 @@ static int view(int argc, char** argv) {
     std::lock_guard<std::mutex> l(mu);
     if (m.stream == 1) {
       audio++;
+      double off = enginePtr ? enginePtr->clockOffset() : NAN;
+      if (std::isfinite(off)) {
+        latestAudioAt = nowMs(); latestAudioAge = latestAudioAt + off - m.capture;
+        audioLat.push_back(latestAudioAge);
+      }
       // lossless (FLAC): this frame (after its length) decodes, whole, with its checksums
       if (m.sub & FlacSender::kLosslessPair) {
         size_t len = n >= 2 ? size_t(d[0] | d[1] << 8) : 0;
@@ -437,6 +443,8 @@ static int view(int argc, char** argv) {
       if (!std::isnan(off)) {
         lat.push_back(nowMs() + off - m.capture);
         latAt.emplace_back(at, lat.back());
+        if (std::isfinite(latestAudioAge) && std::abs(at-latestAudioAt)<100)
+          arrivalSkew.push_back(std::abs(lat.back()-latestAudioAge));
       }
       return;
     }
@@ -528,6 +536,11 @@ static int view(int argc, char** argv) {
   r.set("latP90", lat.empty() ? Json() : Json(std::round(lat[lat.size() * 9 / 10] * 10) / 10));
   r.set("latP95", lat.empty() ? Json() : Json(lat[lat.size() * 95 / 100]));
   r.set("latP99", lat.empty() ? Json() : Json(lat[lat.size() * 99 / 100]));
+  std::sort(audioLat.begin(), audioLat.end()); std::sort(arrivalSkew.begin(), arrivalSkew.end());
+  // Network arrival-age difference only: excludes capture buffering, decode, rendering and audio device.
+  r.set("audioArrivalP95", audioLat.empty() ? Json() : Json(audioLat[audioLat.size()*95/100]));
+  r.set("avArrivalAgeDifferenceP95", arrivalSkew.empty() ? Json() : Json(arrivalSkew[arrivalSkew.size()*95/100]));
+  r.set("avArrivalSamples", double(arrivalSkew.size()));
   std::vector<double> late; // the second half of the run: after the line's speed was found
   for (auto& [when, ms] : latAt)
     if (when >= start + seconds * 500) late.push_back(ms);

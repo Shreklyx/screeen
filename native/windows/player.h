@@ -22,6 +22,7 @@ class VideoPlayer {
 
   /** window: a child window the picture fills (letterboxed). */
   explicit VideoPlayer(HWND window);
+  static bool hevcSupported();
   ~VideoPlayer();
   VideoPlayer(const VideoPlayer&) = delete;
   VideoPlayer& operator=(const VideoPlayer&) = delete;

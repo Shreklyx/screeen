@@ -3,6 +3,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreMotion/CoreMotion.h>
 #import <CoreMedia/CoreMedia.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <AppKit/AppKit.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
@@ -16,9 +17,10 @@
 #include <array>
 #include <mutex>
 #include <vector>
+#include <deque>
+#include "hevc_annexb.h"
 
 #include "audio_ring.h"
-#include "pixel_lossless.h"
 #include <cstring>
 #include "clock.h"
 
@@ -27,7 +29,8 @@ namespace ss {
 /* ------------------------------------------------ picture */
 
 namespace {
-// The decoded frame (BGRA) is letterboxed into the drawable. Scaled
+// The decoded NV12 frame is converted on the GPU; BGRA remains the non-Metal fallback.
+// The decoded frame is letterboxed into the drawable. Scaled
 // with care: smaller on the screen, each screen pixel is the average of the picture's pixels under it
 // (one bilinear sample shimmers and makes text ragged); larger, bicubic (Catmull-Rom, sharper than
 // bilinear); at 1:1 each pixel is the picture's own. look.zw is the picture-to-screen pixel ratio.
@@ -66,6 +69,20 @@ NSString* const kShader = @"#include <metal_stdlib>\n"
                            "    c = tex.sample(smp, i.uv).rgb;\n"
                            "  }\n"
                            "  return float4(saturate(c) * look.x, 1);\n"
+                           "}\n"
+                           "fragment float4 fsNV12(V i [[stage_in]], texture2d<float> yTex [[texture(0)]], texture2d<float> uvTex [[texture(1)]], constant float4& matrix [[buffer(0)]], constant float4& look [[buffer(1)]]) {\n"
+                           "  float2 size = float2(float(yTex.get_width()), float(yTex.get_height()));\n"
+                           "  int2 n = int2(clamp(ceil(look.zw - 0.01), float2(1), float2(4)));\n"
+                           "  float2 gap = look.zw / (float2(n) * size), start = i.uv - gap * (float2(n) - 1) * 0.5;\n"
+                           "  float3 yuv = float3(0);\n"
+                           "  for (int b = 0; b < n.y; ++b) for (int a = 0; a < n.x; ++a) {\n"
+                           "    float2 pos = start + gap * float2(float(a),float(b));\n"
+                           "    yuv += float3(yTex.sample(smp,pos).r, uvTex.sample(smp,pos).rg);\n"
+                           "  }\n"
+                           "  yuv /= float(n.x*n.y);\n"
+                           "  float y = look.y > 0.5 ? (yuv.x * 65535.0/64.0 - 64.0)/876.0 : (yuv.x - 16.0/255.0) * (255.0/219.0);\n"
+                           "  float2 uv = look.y > 0.5 ? (yuv.yz * 65535.0/64.0 - 512.0)/896.0 : (yuv.yz - 128.0/255.0) * (255.0/224.0);\n"
+                           "  return float4(saturate(float3(y + matrix.x*uv.y, y + matrix.y*uv.x + matrix.z*uv.y, y + matrix.w*uv.x)), 1);\n"
                            "}\n";
 }  // namespace
 
@@ -73,15 +90,18 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
   CALayer* layer = nil;
   dispatch_queue_t queue = dispatch_queue_create("ss.decode", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
   std::mutex inbox;
-  std::vector<uint8_t> pendingFrame;
-  double pendingCapture = 0;
+  struct Encoded { std::vector<uint8_t> data; double capture; bool key; };
+  std::deque<Encoded> pendingFrames;
+  bool waitForKey = true;
+  VTDecompressionSessionRef decoder = nullptr;
+  CMVideoFormatDescriptionRef hevcFormat = nullptr;
+  bool decodeNeedsKey = true;
   bool scheduled = false, accepting = true;
-  CVPixelBufferPoolRef pool = nullptr;
-  uint32_t poolWidth = 0, poolHeight = 0;
   CVPixelBufferRef shown = nullptr;
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> commands = nil;
-  id<MTLRenderPipelineState> pipeline = nil;
+  id<MTLRenderPipelineState> pipeline = nil, planarPipeline = nil, hdrPipeline = nil;
+  bool hdrOutput = false;
   CAMetalLayer* metal = nil;
   CVMetalTextureCacheRef cache = nullptr;
 
@@ -96,8 +116,8 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
   double statsAt = 0;
 
   ~Impl() {
+    closeDecoder();
     if (shown) CVPixelBufferRelease(shown);
-    if (pool) CFRelease(pool);
     if (cache) CFRelease(cache);
   }
 
@@ -113,12 +133,18 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
     d.fragmentFunction = [lib newFunctionWithName:@"fs"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     pipeline = [device newRenderPipelineStateWithDescriptor:d error:&err];
+    d.fragmentFunction = [lib newFunctionWithName:@"fsNV12"];
+    planarPipeline = [device newRenderPipelineStateWithDescriptor:d error:&err];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    hdrPipeline = [device newRenderPipelineStateWithDescriptor:d error:&err];
     commands = [device newCommandQueue];
-    if (!pipeline || !commands || CVMetalTextureCacheCreate(nullptr, nullptr, device, nullptr, &cache) != kCVReturnSuccess) return false;
+    if (!pipeline || !planarPipeline || !commands || CVMetalTextureCacheCreate(nullptr, nullptr, device, nullptr, &cache) != kCVReturnSuccess) return false;
     metal = [CAMetalLayer layer];
     metal.device = device;
     metal.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    metal.colorspace = NSColorSpace.sRGBColorSpace.CGColorSpace;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
+    metal.colorspace = cs;
+    if (cs) CGColorSpaceRelease(cs);
     metal.framebufferOnly = YES;
     metal.opaque = YES;
     metal.displaySyncEnabled = NO; // present now (it may tear rather than wait)
@@ -139,12 +165,35 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
     CGSize px = CGSizeMake(std::max<CGFloat>(1, std::round(size.width * scale)), std::max<CGFloat>(1, std::round(size.height * scale)));
     if (!CGSizeEqualToSize(metal.drawableSize, px)) metal.drawableSize = px;
     size_t w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image);
-    CVMetalTextureRef ref = nullptr;
-    if (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, image, nullptr, MTLPixelFormatBGRA8Unorm, w, h, 0, &ref) != kCVReturnSuccess || !ref) return false;
+    const OSType format = CVPixelBufferGetPixelFormatType(image);
+    const bool ten = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    const bool planar = ten || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    CFTypeRef tf=CVBufferGetAttachment(image,kCVImageBufferTransferFunctionKey,nullptr);
+    CFTypeRef cp=CVBufferGetAttachment(image,kCVImageBufferColorPrimariesKey,nullptr);
+    CFTypeRef mx=CVBufferGetAttachment(image,kCVImageBufferYCbCrMatrixKey,nullptr);
+    const bool pq = ten && tf && CFEqual(tf,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ);
+    if (ten && (!pq || !cp || !mx || !CFEqual(cp,kCVImageBufferColorPrimaries_ITU_R_2020) || !CFEqual(mx,kCVImageBufferYCbCrMatrix_ITU_R_2020) || !hdrPipeline)) return false;
+    if (pq != hdrOutput) {
+      CGColorSpaceRef cs=CGColorSpaceCreateWithName(pq ? kCGColorSpaceITUR_2100_PQ : kCGColorSpaceITUR_709);
+      if (!cs) return false;
+      metal.colorspace=cs; CGColorSpaceRelease(cs);
+      metal.pixelFormat=pq ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+      metal.wantsExtendedDynamicRangeContent=pq;
+      hdrOutput=pq;
+    }
+    if (!planar && format != kCVPixelFormatType_32BGRA) return false;
+    if (planar && CVPixelBufferGetPlaneCount(image) != 2) return false;
+    if (!CVPixelBufferGetIOSurface(image)) return false;
+    CVMetalTextureRef ref = nullptr, chroma = nullptr;
+    if (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, image, nullptr, planar ? (ten ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm) : MTLPixelFormatBGRA8Unorm, w, h, 0, &ref) != kCVReturnSuccess || !ref) return false;
+    if (planar && (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, image, nullptr, ten ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm, CVPixelBufferGetWidthOfPlane(image,1), CVPixelBufferGetHeightOfPlane(image,1), 1, &chroma) != kCVReturnSuccess || !chroma)) {
+      CFRelease(ref); return false;
+    }
     id<MTLTexture> tex = CVMetalTextureGetTexture(ref);
-    id<CAMetalDrawable> drawable = tex ? [metal nextDrawable] : nil;
+    id<MTLTexture> uvTex = chroma ? CVMetalTextureGetTexture(chroma) : nil;
+    id<CAMetalDrawable> drawable = tex && (!planar || uvTex) ? [metal nextDrawable] : nil;
     if (!drawable) {
-      CFRelease(ref);
+      CFRelease(ref); if (chroma) CFRelease(chroma);
       return false;
     }
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -154,17 +203,28 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLCommandBuffer> cb = [commands commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-    if (!cb || !enc) { CFRelease(ref); return false; }
+    if (!cb || !enc) { CFRelease(ref); if (chroma) CFRelease(chroma); return false; }
     // letterbox on whole pixels (at 1:1 each pixel the picture's own)
     double k = std::min(px.width / double(w), px.height / double(h));
     double dw = std::max(1.0, std::round(w * k)), dh = std::max(1.0, std::round(h * k));
     double x0 = std::floor((px.width - dw) / 2), y0 = std::floor((px.height - dh) / 2);
     float rect[4] = {float(x0 / px.width), float(y0 / px.height), float((x0 + dw) / px.width), float((y0 + dh) / px.height)};
-    float look[4] = {1.0f, 0, float(w / dw), float(h / dh)};
-    [enc setRenderPipelineState:pipeline];
+    float look[4] = {1.0f, ten ? 1.0f : 0.0f, float(w / dw), float(h / dh)};
+    [enc setRenderPipelineState:planar ? (pq ? hdrPipeline : planarPipeline) : pipeline];
     [enc setVertexBytes:rect length:sizeof rect atIndex:0];
     [enc setFragmentTexture:tex atIndex:0];
-    [enc setFragmentBytes:look length:sizeof look atIndex:0];
+    if (planar) {
+      float matrix[4] = {1.5748f, -0.187324f, -0.468124f, 1.8556f};
+      CFTypeRef tag = CVBufferGetAttachment(image, kCVImageBufferYCbCrMatrixKey, nullptr);
+      if (tag && CFEqual(tag,kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
+        matrix[0]=1.402f; matrix[1]=-0.344136f; matrix[2]=-0.714136f; matrix[3]=1.772f;
+      } else if (tag && CFEqual(tag,kCVImageBufferYCbCrMatrix_ITU_R_2020)) {
+        matrix[0]=1.4746f; matrix[1]=-0.164553f; matrix[2]=-0.571353f; matrix[3]=1.8814f;
+      }
+      [enc setFragmentTexture:uvTex atIndex:1];
+      [enc setFragmentBytes:matrix length:sizeof matrix atIndex:0];
+      [enc setFragmentBytes:look length:sizeof look atIndex:1];
+    } else [enc setFragmentBytes:look length:sizeof look atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
     if (capture > 0 && capture != lastTimedCapture) {
@@ -188,57 +248,77 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
       CVPixelBufferRelease(keepImage);
       CFRelease(keep);
+      if (chroma) CFRelease(chroma);
     }];
     [cb commit];
     return true;
   }
 
-  bool preparePool(uint32_t w, uint32_t h) {
-    if (pool && w == poolWidth && h == poolHeight) return true;
-    if (pool) { CFRelease(pool); pool = nullptr; }
-    NSDictionary* attrs = @{
-      (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-      (__bridge NSString*)kCVPixelBufferWidthKey: @(w),
-      (__bridge NSString*)kCVPixelBufferHeightKey: @(h),
-      (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{},
-      (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey: @YES
-    };
-    poolWidth = w;
-    poolHeight = h;
-    return CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attrs, &pool) == kCVReturnSuccess;
+  void closeDecoder() {
+    if (decoder) { VTDecompressionSessionWaitForAsynchronousFrames(decoder); VTDecompressionSessionInvalidate(decoder); CFRelease(decoder); decoder=nullptr; }
+    if (hevcFormat) { CFRelease(hevcFormat); hevcFormat=nullptr; }
+    decodeNeedsKey=true;
   }
-
-  void decode(const std::vector<uint8_t>& data, double capture) {
-    uint32_t w, h;
-    if (!pixel::dimensions(data.data(), data.size(), w, h) || w > 16384 || h > 16384) { ++rejected; return; }
-    if (!preparePool(w, h)) { ++dropped; return; }
-    NSDictionary* limits = @{(__bridge NSString*)kCVPixelBufferPoolAllocationThresholdKey: @3};
-    CVPixelBufferRef image = nullptr;
-    if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nullptr, pool, (__bridge CFDictionaryRef)limits, &image) != kCVReturnSuccess) {
-      ++dropped;
-      return;
-    }
-    if (CVPixelBufferLockBaseAddress(image, 0) == kCVReturnSuccess) {
-      auto* dst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(image));
-      bool valid = pixel::decodeInto(data.data(), data.size(), dst, CVPixelBufferGetDataSize(image), CVPixelBufferGetBytesPerRow(image));
-      CVPixelBufferUnlockBaseAddress(image, 0);
-      if (valid) show(image, capture);
-      else ++rejected;
-    } else ++dropped;
-    CVPixelBufferRelease(image);
+  struct Decoded { CVPixelBufferRef image = nullptr; OSStatus status = noErr; };
+  static void decodedFrame(void*, void* ref, OSStatus status, VTDecodeInfoFlags, CVImageBufferRef image, CMTime, CMTime) {
+    auto* out=static_cast<Decoded*>(ref);
+    if (!out) return;
+    out->status=status;
+    if(status==noErr && image) out->image=CVPixelBufferRetain(image);
   }
-
+  bool configureHevc(const std::vector<hevc::Nal>& nal) {
+    const uint8_t* sets[3]={}; size_t sizes[3]={};
+    for (auto& n:nal) if(n.type>=32&&n.type<=34){sets[n.type-32]=n.data;sizes[n.type-32]=n.size;}
+    if(!sets[0]||!sets[1]||!sets[2]) return false;
+    CMVideoFormatDescriptionRef fmt=nullptr;
+    if(CMVideoFormatDescriptionCreateFromHEVCParameterSets(nullptr,3,sets,sizes,4,nullptr,&fmt)!=noErr) return false;
+    auto dim=CMVideoFormatDescriptionGetDimensions(fmt);
+    if(dim.width<=0||dim.height<=0||uint64_t(dim.width)*dim.height>16777216){CFRelease(fmt);return false;}
+    if(decoder&&hevcFormat&&CMFormatDescriptionEqual(hevcFormat,fmt)){CFRelease(fmt);return true;}
+    const bool main10=hevc::isMain10(nal);
+    if (main10 && (!metal || !hdrPipeline)) { CFRelease(fmt); return false; }
+    closeDecoder();
+    NSDictionary* attrs=@{(__bridge NSString*)kCVPixelBufferPixelFormatTypeKey:@(main10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : (metal ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA)), (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey:@YES};
+    NSDictionary* spec=@{(__bridge NSString*)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:@YES};
+    VTDecompressionOutputCallbackRecord cb={decodedFrame,nullptr};
+    if(VTDecompressionSessionCreate(nullptr,fmt,(__bridge CFDictionaryRef)spec,(__bridge CFDictionaryRef)attrs,&cb,&decoder)!=noErr){CFRelease(fmt);return false;}
+    hevcFormat=fmt;
+    VTSessionSetProperty(decoder,kVTDecompressionPropertyKey_RealTime,kCFBooleanTrue);
+    CFTypeRef hw=nullptr;
+    bool accelerated=VTSessionCopyProperty(decoder,kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,nullptr,&hw)==noErr&&hw&&CFEqual(hw,kCFBooleanTrue);
+    if(hw) CFRelease(hw);
+    {std::lock_guard<std::mutex> l(mu);stats.hardware=accelerated;}
+    return true;
+  }
+  void decode(const std::vector<uint8_t>& data, double capture, bool key) {
+    std::vector<hevc::Nal> nal;
+    if(!hevc::parse(data.data(),data.size(),nal)){++rejected;decodeNeedsKey=true;return;}
+    if(key && (!hevc::isIrap(nal)||!configureHevc(nal))){++rejected;decodeNeedsKey=true;return;}
+    if(!decoder||(decodeNeedsKey&&!key)){++dropped;return;}
+    std::vector<uint8_t> sampleBytes; sampleBytes.reserve(data.size());
+    for(auto& n:nal){if(n.type>=32&&n.type<=34)continue;hevc::appendLength(sampleBytes,n.size);sampleBytes.insert(sampleBytes.end(),n.data,n.data+n.size);}
+    if(sampleBytes.empty()||sampleBytes.size()>hevc::maxAccessUnit){++rejected;return;}
+    CMBlockBufferRef block=nullptr; CMSampleBufferRef sample=nullptr;
+    size_t size=sampleBytes.size();
+    OSStatus status=CMBlockBufferCreateWithMemoryBlock(nullptr,nullptr,size,kCFAllocatorDefault,nullptr,0,size,0,&block);
+    if(status==noErr)status=CMBlockBufferReplaceDataBytes(sampleBytes.data(),block,0,size);
+    if(status==noErr)status=CMSampleBufferCreateReady(nullptr,block,hevcFormat,1,0,nullptr,1,&size,&sample);
+    Decoded out;
+    if(status==noErr)status=VTDecompressionSessionDecodeFrame(decoder,sample,0,&out,nullptr);
+    if(status==noErr)status=VTDecompressionSessionWaitForAsynchronousFrames(decoder);
+    if(sample)CFRelease(sample);if(block)CFRelease(block);
+    if(status!=noErr||out.status!=noErr){++rejected;decodeNeedsKey=true;}else{decodeNeedsKey=false;if(out.image)show(out.image,capture);}
+    if(out.image)CVPixelBufferRelease(out.image);
+  }
   void drain() {
     for (;;) {
-      std::vector<uint8_t> data;
-      double capture;
+      Encoded frame;
       {
         std::lock_guard<std::mutex> lock(inbox);
-        if (pendingFrame.empty()) { scheduled = false; return; }
-        data.swap(pendingFrame);
-        capture = pendingCapture;
+        if(pendingFrames.empty()){scheduled=false;return;}
+        frame=std::move(pendingFrames.front());pendingFrames.pop_front();
       }
-      @autoreleasepool { decode(data, capture); }
+      @autoreleasepool {decode(frame.data,frame.capture,frame.key);}
     }
   }
 
@@ -287,24 +367,20 @@ void MacPlayer::detach() {
   {
     std::lock_guard<std::mutex> lock(impl_->inbox);
     impl_->accepting = false;
-    impl_->pendingFrame.clear();
+    impl_->pendingFrames.clear();
   }
   dispatch_sync(impl_->queue, ^{});
 }
 
-void MacPlayer::push(const uint8_t* data, size_t n, bool, double captureMs) {
-  uint32_t w, h;
-  if (!pixel::dimensions(data, n, w, h) || w > 16384 || h > 16384) { ++impl_->rejected; return; }
+void MacPlayer::push(const uint8_t* data, size_t n, bool key, double captureMs) {
+  if(!data||n<6||n>hevc::maxAccessUnit||!hevc::startCode(data,n,0)){++impl_->rejected;return;}
   std::lock_guard<std::mutex> lock(impl_->inbox);
-  if (!impl_->accepting) return;
-  if (!impl_->pendingFrame.empty()) ++impl_->dropped;
-  impl_->pendingFrame.assign(data, data + n);
-  impl_->pendingCapture = captureMs;
-  if (!impl_->scheduled) {
-    impl_->scheduled = true;
-    auto s = impl_;
-    dispatch_async(s->queue, ^{ s->drain(); });
-  }
+  if(!impl_->accepting)return;
+  if(impl_->pendingFrames.size()>=4){impl_->dropped+=impl_->pendingFrames.size();impl_->pendingFrames.clear();impl_->waitForKey=true;}
+  if(impl_->waitForKey&&!key){++impl_->dropped;if(needKeyframe)needKeyframe();return;}
+  impl_->waitForKey=false;
+  impl_->pendingFrames.push_back({std::vector<uint8_t>(data,data+n),captureMs,key});
+  if(!impl_->scheduled){impl_->scheduled=true;auto s=impl_;dispatch_async(s->queue,^{s->drain();});}
 }
 
 MacPlayer::Stats MacPlayer::stats() const {

@@ -4,7 +4,7 @@
  * Screen Share – the website: share a screen with its sound, or watch one, with the least delay.
  *
  * No WebRTC. The picture and the sound go with our own protocol – the one the Windows and Mac
- * apps speak (native/core): SLP1 RGB and lossless sound (FLAC, the apps' own C++ code as
+ * apps speak (native/core): H.265 HEVC and lossless sound (FLAC, the apps' own C++ code as
  * WebAssembly – ss-web.js), encrypted end to end with our own cryptography (X25519, AES-128-GCM – the
  * apps' C++ code too, as WebAssembly), every frame passed on the moment it is ready, through the server's
  * WebSocket (direct-web.js).
@@ -17,11 +17,23 @@ const CONTENT_HINT = { motion: 'motion', detail: 'detail', balanced: '' };
 const DEFAULT_SETTINGS = { res: 'auto', fps: 'auto', kbps: 'auto', mode: 'motion', audio: true, audioSource: 'display' };
 const SETTINGS_VERSION = 3; // older saved settings are dropped so everyone starts from the best defaults
 const NUMERIC_SETTINGS = new Set(['fps', 'kbps']);
-// "auto": the source's own size at 60 FPS (SLP1 on the processor; the line sets the frame rate it reaches)
+// "auto": the source's own size at 60 FPS (HEVC via WebCodecs; hardware and network determine actual frame rate)
 const HW_TARGET = { res: 'native', fps: 60 };
 const SW_TARGET = { res: 'native', fps: 60 };
-const MEDIA_PROFILE = 'slp1-flac-f32-v1';
-const strictMedia = (data) => data.profile === MEDIA_PROFILE && data.codec === 'SLP1';
+const MEDIA_PROFILE = 'hevc-flac-f32-v1';
+const MAX_KBPS = 3000000; // network budget; HEVC Main high tier has a lower codec ceiling
+const MAX_HEVC_KBPS = 800000;
+const HEVC_CODECS = ['hev1.1.6.H186.B0', 'hev1.1.6.L153.B0', 'hev1.1.6.L120.B0'];
+const HEVC_MAIN10_CODECS = ['hev1.2.4.H186.B0', 'hev1.2.4.L153.B0', 'hev1.2.4.L120.B0'];
+async function hevcDecoderConfig(codecs = HEVC_CODECS) {
+  if (typeof VideoDecoder !== 'function') return null;
+  for (const codec of codecs) {
+    const config = { codec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' };
+    try { if ((await VideoDecoder.isConfigSupported(config)).supported) return config; } catch {}
+  }
+  return null;
+}
+const strictMedia = (data) => data.profile === MEDIA_PROFILE && data.codec === 'HEVC';
 // in an audio packet's sub (pair | channels << 4): the pair's sound is lossless – FLAC, our own encoder
 // (native/common/lossless.cpp, here as WebAssembly): [this frame's length][this frame][the one before]
 const LOSSLESS = 8;
@@ -49,8 +61,8 @@ const PATH_LABEL = { lan: 'helyi hálózat', internet: 'interneten át', relay: 
 const WHY_TEXT = {
   'viewer-browser': 'a néző böngészője túl régi (friss Chrome, Edge, Firefox vagy Safari kell)',
   server: 'a szerver frissítése szükséges',
-  profile: 'a két végpont nem támogat közös veszteségmentes médiaformátumot',
-  encoder: 'nincs használható RGB képrögzítés',
+  profile: 'a két végpont nem támogatja a H.265/FLAC formátumot',
+  encoder: 'nincs használható H.265 kódoló vagy képrögzítés',
   udp: 'a két gép nem érte el egymást',
   'udp-blocked': 'semmilyen úton nem jött létre kapcsolat – tűzfal?',
   timeout: 'a kapcsolat nem jött létre időben',
@@ -260,11 +272,11 @@ let DIRECT = null; // direct-web.js, once this browser is known to manage it
 let canDirect = { ok: false }; // what it can do (direct-web.js supported())
 let directReady = Promise.resolve();
 
-/** Sharing: the screen, VideoFrame and our WebAssembly (the SLP1 picture encoder, the cryptography) and the
+/** Sharing: the screen, VideoFrame and our WebAssembly (the FLAC audio encoder, the cryptography) and the
  *  transport. null when it works, else why not. */
 async function shareProblem() {
   if (!navigator.mediaDevices?.getDisplayMedia) return 'display';
-  if (typeof VideoFrame !== 'function') return 'encoder';
+  if (typeof VideoFrame !== 'function' || typeof VideoEncoder !== 'function') return 'encoder';
   await directReady;
   if (!canDirect.ok) return 'encoder';
   return null;
@@ -451,7 +463,7 @@ function applyHosted(res) {
   host.code = res.code;
   host.token = res.token;
   host.iceServers = res.iceServers || [];
-  host.serverDirect = res.direct === true;
+  host.serverDirect = res.direct === true && Array.isArray(res.codecs) && res.codecs.includes('HEVC');
   keepRoom();
   $('#roomCode').textContent = res.code;
   $('#roomLink').value = `${SITE_URL}#${res.code}.${base32(host.key)}`;
@@ -566,7 +578,7 @@ function ensureViewer(id, caps, name) {
     v = { id, n: ++host.seq, caps: caps || null, name: typeof name === 'string' ? name : '', stats: null, direct: null, remote: null };
     host.viewers.set(id, v);
   }
-  if (!v.caps?.direct || !host.serverDirect || v.caps.profile !== MEDIA_PROFILE) {
+  if (!v.caps?.direct || !host.serverDirect || !(v.caps.profile === MEDIA_PROFILE || v.caps.profiles?.includes(MEDIA_PROFILE))) {
     // an old browser (or an old server): it cannot get the picture – it is told why
     v.unsupported = true;
     v.directWhy = !host.serverDirect ? 'server' : !v.caps?.direct ? 'viewer-browser' : 'profile';
@@ -695,7 +707,7 @@ function renderAutoProfile() {
   const t = autoTarget();
   const res = settings.res === 'auto' ? t.res : settings.res;
   const fps = settings.fps === 'auto' ? t.fps : settings.fps;
-  const why = 'C++ WebAssembly RGB-kódoló';
+  const why = 'H.265 WebCodecs';
   $('#autoProfile').textContent = `Most: ${RES_LABEL[res] || res} · ${fps} FPS · ${fmtKbps(directTargetKbps())} – ${why}.`;
 }
 
@@ -778,7 +790,7 @@ function updateSetting(key, value) {
     host.video.applyConstraints({ frameRate: { ideal: fps, max: fps } }).catch(() => {});
   }
   if (key === 'mode' && host.video) host.video.contentHint = CONTENT_HINT[value];
-  if (key === 'kbps' && direct.kbps) direct.kbps = directTargetKbps(); // (fixed: what was set)
+  if (key === 'kbps' && direct.kbps) { direct.kbps = Math.min(MAX_HEVC_KBPS, directTargetKbps()); DIRECT?.bitrate(direct.kbps * 1000); } // (fixed: what was set)
   if (key === 'audio') updateDirectPipelines();
   updateCaptureInfo();
 }
@@ -798,7 +810,7 @@ function hostStatsTick() {
     v.stats = v.direct ? directStats(v) : null;
     if (v.stats && host.tick % 2 === 0) {
       const { encodeMs, hw } = v.stats;
-      host.signal?.send({ t: 'signal', to: v.id, data: { type: 'stats', session: v.session, encodeMs, hw, encoder: 'SLP1 RGB lossless', codec: 'SLP1' } });
+      host.signal?.send({ t: 'signal', to: v.id, data: { type: 'stats', session: v.session, encodeMs, hw, encoder: 'H.265 HEVC', codec: 'HEVC' } });
     }
   }
   host.tick++;
@@ -811,13 +823,13 @@ function renderEncoderStatus() {
   const el = $('#encoderStatus');
   const pipe = direct.video;
   if (!isLive() || !pipe?.config) {
-    el.textContent = direct.failed ? `A kép nem kódolható: ${direct.failed}` : 'Az első néző csatlakozásakor indul a veszteségmentes RGB-kódolás.';
+    el.textContent = direct.failed ? `A kép nem kódolható: ${direct.failed}` : 'Az első néző csatlakozásakor indul a H.265-kódolás.';
     el.className = direct.failed ? 'hint warn' : 'hint';
     return;
   }
   const ms = pipe.encodeMs != null ? ` · ${nf1.format(pipe.encodeMs)} ms/kép` : '';
   const size = `${pipe.config.width}×${pipe.config.height}`;
-  el.textContent = `SLP1 RGB · veszteségmentes · ${size}${ms}. Kihagyott képkockák (ütemezés): ${pipe.skipped}.`;
+  el.textContent = `H.265 HEVC · ${size} · ${fmtKbps(pipe.config.bitrate / 1000)} célbitráta${ms}. Kihagyott képkockák (ütemezés): ${pipe.skipped}.`;
   el.className = 'hint ok';
 }
 
@@ -851,7 +863,7 @@ function renderViewers() {
       const line1 = document.createElement('div');
       line1.textContent = `${s.w || '?'}×${s.h || '?'} · ${s.fps != null ? Math.round(s.fps) : '–'} FPS · ${fmtKbps(s.kbps)}`;
       const line2 = document.createElement('div');
-      line2.textContent = `SLP1 · ${s.hw === true ? 'videókártya' : s.hw === false ? 'szoftveres' : '…'} · RTT ${fmtMs(s.rtt)}`;
+      line2.textContent = `HEVC · ${s.hw === true ? 'videókártya' : s.hw === false ? 'szoftveres' : '…'} · RTT ${fmtMs(s.rtt)}`;
       stats.append(line1, line2);
       if (s.droppedVideo || s.droppedAudio) {
         const drops = document.createElement('div');
@@ -1038,7 +1050,7 @@ async function onDirectSession(msg) {
   d.state = 'connecting';
   const proof = await e2eProof(host.key, 'host', v.session, res.pub); // (it holds the room's key)
   if (v.direct !== d) return;
-  host.signal.send({ t: 'signal', to: v.id, data: { type: 'direct-offer', session: v.session, udp: msg.session, pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, profile: MEDIA_PROFILE, codec: 'SLP1', proof } });
+  host.signal.send({ t: 'signal', to: v.id, data: { type: 'direct-offer', session: v.session, udp: msg.session, pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, profile: MEDIA_PROFILE, codec: 'HEVC', proof } });
 }
 
 function onHostDirectEvent(name, id, info) {
@@ -1052,7 +1064,7 @@ function onHostDirectEvent(name, id, info) {
     Object.assign(v.direct, { state: info.state, path: info.path, rtt: info.rtt });
     if (info.state === 'connected') {
       clearTimeout(v.directTimer);
-      direct.kbps = directTargetKbps(); // (a line from the internet: the internet's bitrate – fixed from then on)
+      direct.kbps = Math.min(MAX_HEVC_KBPS, directTargetKbps());
       DIRECT.bitrate(direct.kbps * 1000);
       updateDirectPipelines();
       direct.forceKey = true;
@@ -1074,18 +1086,39 @@ function onHostDirectEvent(name, id, info) {
 }
 
 const directViewers = () => [...host.viewers.values()].filter((v) => v.direct?.state === 'connected');
-// The send budget: what was set, else 80 Mbit/s. Pictures are lossless (SLP1), so it never lowers their
-// quality: it only bounds what may wait in a viewer's socket – big frames (film, games) then go less often,
-// fewer frames a second. A viewer whose line cannot carry it misses frames (only that one).
+// HEVC target bounded by the user's network budget; encoder capabilities are checked separately.
 function directTargetKbps() {
-  return settings.kbps !== 'auto' ? settings.kbps : 80000;
+  const cfg = host.video?.getSettings?.() || {};
+  const estimate = (cfg.width || 1920) * (cfg.height || 1080) * captureFps() * 0.12 / 1000;
+  return settings.kbps !== 'auto' && Number.isFinite(Number(settings.kbps)) ? Math.max(1000, Math.min(MAX_KBPS, Number(settings.kbps))) : Math.max(5000, Math.min(MAX_KBPS, Math.round(estimate)));
 }
 
-/** The budget is fixed: what was set, never lowered for a viewer's trouble. */
+/** Use observed per-viewer drops to reduce the common encoder rate. Do not equate received bitrate with link capacity. */
 function adaptDirectBitrate() {
-  if (!direct.kbps || !directViewers().length) return;
-  direct.kbps = directTargetKbps();
-  DIRECT.bitrate(direct.kbps * 1000);
+  const viewers = directViewers();
+  if (!direct.kbps || !viewers.length) return;
+  const t = performance.now();
+  if (t - (direct.lastAdapt || 0) < 3000) return;
+  direct.lastAdapt = t;
+  let congested = false;
+  for (const v of viewers) {
+    const r = v.direct.report;
+    if (!r) continue;
+    const drops = Number(r.droppedVideo) || 0;
+    if (drops > (v.direct.lastDrops || 0) || Number(r.skips) > 0) congested = true;
+    v.direct.lastDrops = drops;
+  }
+  const ceiling = Math.min(MAX_HEVC_KBPS, directTargetKbps());
+  const actual = direct.video?.config?.bitrate / 1000 || direct.kbps;
+  const current = Math.min(actual, direct.kbps, ceiling);
+  const next = Math.max(Math.min(1000, ceiling), Math.round(congested ? current * 0.75 : Math.min(ceiling, current * 1.10)));
+  if (Math.abs(next - current) / current < 0.15 && !congested) {
+    // Increase no faster than once per 9 seconds to avoid repeated encoder rebuilds.
+    if (t - (direct.lastRaise || 0) < 9000) return;
+    direct.lastRaise = t;
+  }
+  direct.kbps = next;
+  DIRECT.bitrate(next * 1000);
 }
 
 /** Starts/stops the encoders to match the tracks and whether any viewer is connected. */
@@ -1207,49 +1240,48 @@ function stopDirectVideo() {
 
 async function encodeDirectFrame(pipe, frame) {
   try {
-    const start=performance.now();
     if (pipe.stopped) return;
-    if (start < (pipe.nextAt || 0)) { pipe.skipped++; return; }
-    const rect = frame.visibleRect;
-    const w = rect?.width, h = rect?.height;
-    if (!w || !h || w * h > 16777216) throw Error('A képméret meghaladja az SLP1 korlátját.');
-    if (frame.displayWidth !== w || frame.displayHeight !== h || frame.rotation || frame.flip)
-      throw Error('A képkocka méretezést vagy forgatást igényel.');
-    const limit = RES_TARGETS[settings.res];
-    if (limit && (Math.max(w,h) > limit[0] || Math.min(w,h) > limit[1]))
-      throw Error('A forrás nagyobb a kiválasztott korlátnál. Válaszd a natív felbontást.');
-    if (!['BGRA', 'RGBA', 'BGRX', 'RGBX'].includes(frame.format))
-      throw Error(`Nem támogatott képpontformátum: ${frame.format || '?'} (8 bites RGB szükséges).`);
-    const cs = frame.colorSpace;
-    if ((cs?.primaries && cs.primaries !== 'bt709') ||
-        (cs?.transfer && cs.transfer !== 'iec61966-2-1') ||
-        (cs?.matrix && cs.matrix !== 'rgb') || cs?.fullRange === false)
-      throw Error('Az SLP1 csak teljes tartományú sRGB színteret visz át.');
-    const pixels = new Uint8Array(w * h * 4);
-    // Keep the frame's own layout and color encoding. Requesting a target format can invoke color conversion.
-    await frame.copyTo(pixels, { rect, layout: [{ offset: 0, stride: w * 4 }] });
-    const rgba = frame.format.startsWith('R');
-    const opaque = frame.format.endsWith('X');
-    if (rgba || opaque) {
-      for (let i = 0; i < pixels.length; i += 4) {
-        if (rgba) {
-          const red = pixels[i];
-          pixels[i] = pixels[i + 2];
-          pixels[i + 2] = red;
+    const start = performance.now(), w = frame.displayWidth, h = frame.displayHeight;
+    if (!w || !h || w * h > 16777216) throw Error('A képméret nem támogatott.');
+    const fps = captureFps(), budget = Math.min(MAX_HEVC_KBPS, direct.kbps || directTargetKbps()) * 1000;
+    const sizeKey = `${w}x${h}/${fps}/${budget}`;
+    if (!pipe.encoder || pipe.sizeKey !== sizeKey) {
+      let config;
+      for (let rate = budget; rate >= Math.min(budget, 5000000) && !config; rate = Math.floor(rate / 2)) {
+        for (const codec of HEVC_CODECS) {
+          const candidate = { codec, width: w, height: h, framerate: fps, bitrate: rate, bitrateMode: 'variable', latencyMode: 'realtime', hardwareAcceleration: 'prefer-hardware', hevc: { format: 'annexb' } };
+          try { if ((await VideoEncoder.isConfigSupported(candidate)).supported) { config = candidate; break; } } catch {}
         }
-        if (opaque) pixels[i + 3] = 255;
       }
+      if (pipe.stopped) return;
+      if (!config) throw Error('A H.265 kódoló nem támogatja ezt a felbontást/bitrátát. Válassz alacsonyabb értéket.');
+      pipe.encoder?.close(); pipe.captured.clear();
+      const encoder = new VideoEncoder({
+        output(chunk) {
+          if (pipe.stopped || pipe.encoder !== encoder) return;
+          const source = pipe.captured.get(chunk.timestamp); pipe.captured.delete(chunk.timestamp);
+          if (!source) return;
+          const bytes = new Uint8Array(chunk.byteLength); chunk.copyTo(bytes);
+          if (!isHevcAnnexB(bytes)) { direct.failed = 'A kódoló nem Annex B H.265 adatot adott.'; stopDirectVideo(); renderEncoderStatus(); return; }
+          pipe.encodeMs = performance.now() - source.start; pipe.lastOutput = performance.now();
+          DIRECT.send({stream: 0, key: chunk.type === 'key', ts: chunk.timestamp, capture: source.capture}, bytes);
+        },
+        error(error) { if (!pipe.stopped && pipe.encoder === encoder) { direct.failed = error.message; stopDirectVideo(); renderEncoderStatus(); } }
+      });
+      pipe.encoder = encoder; encoder.configure(config); pipe.config = config; pipe.sizeKey = sizeKey;
+      direct.forceKey = true; direct.hw = null;
     }
-    if(pipe.stopped)return;
-    pipe.codecWorker ||= ScreenShareWasm.createPixelWorker();
-    const data = await pipe.codecWorker.encode(pixels, w, h);
-    if (pipe.stopped) return;
-    const fps=captureFps(), budget=directTargetKbps()*1000;
-    pipe.nextAt=start+Math.max(1000/fps,data.length*8000/budget);
-    pipe.config={width:w,height:h,framerate:fps,bitrate:budget};
-    pipe.encodeMs=performance.now()-start;pipe.lastOutput=performance.now();direct.hw=false;
-    DIRECT.send({stream:0,key:true,independent:true,ts:frame.timestamp,capture:clockNow()-pipe.encodeMs},data);
+    if (pipe.encoder.encodeQueueSize >= 2 || pipe.captured.size >= 8 || start < (pipe.nextAt || 0)) { pipe.skipped++; return; }
+    const key = direct.forceKey || direct.wantKey || start - (pipe.lastKeyAt || -Infinity) >= 2000;
+    pipe.captured.set(frame.timestamp, { start, capture: clockNow() });
+    pipe.encoder.encode(frame, { keyFrame: key });
+    if (key) { pipe.lastKeyAt = start; direct.forceKey = direct.wantKey = false; }
+    pipe.nextAt = start + 1000 / fps * 0.90;
   } finally { frame.close(); }
+}
+function isHevcAnnexB(data) {
+  const at = data[0] === 0 && data[1] === 0 ? (data[2] === 1 ? 3 : data[2] === 0 && data[3] === 1 ? 4 : 0) : 0;
+  return at > 0 && data.length >= at + 3 && !(data[at] & 128) && Boolean(data[at + 1] & 7);
 }
 
 /* ---- the sharer's sound (lossless: FLAC, 2.5 ms packets) ---- */
@@ -1593,7 +1625,10 @@ async function startViewing(code, key = null, access = '') {
     });
     return;
   }
-  viewer.caps = { direct: true, profile: MEDIA_PROFILE, ...(surroundSpeakers() ? { surround: true } : {}) };
+  viewer.hevcConfig = await hevcDecoderConfig();
+  viewer.hevcMain10Config = await hevcDecoderConfig(HEVC_MAIN10_CODECS);
+  if (!viewer.hevcConfig && !viewer.hevcMain10Config) { setOverlay('Ez az eszköz nem támogatja a H.265 WebCodecs dekódolását. Használj kompatibilis böngészőt.', {spinner: false}); return; }
+  viewer.caps = { direct: true, profile: MEDIA_PROFILE, profiles: [MEDIA_PROFILE], ...(surroundSpeakers() ? { surround: true } : {}) };
   viewer.signal = createSignal({
     onMessage: onViewerMessage,
     onOpen: joinRoom,
@@ -2028,7 +2063,7 @@ async function onDirectOffer(data) {
   d.negotiated = true;
   d.state = 'connecting';
   DIRECT.connect('host', { pub: data.pub, cands: data.cands, tcp: data.tcp === true, aead: data.aead, psk });
-  sendToHost({ type: 'direct-answer', profile: MEDIA_PROFILE, codec: 'SLP1', pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, ...(proof ? { proof } : {}) });
+  sendToHost({ type: 'direct-answer', profile: MEDIA_PROFILE, codec: 'HEVC', pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, ...(proof ? { proof } : {}) });
   if (!hasPicture()) setOverlay('Kapcsolódás a megosztóhoz…');
 }
 
@@ -2070,46 +2105,49 @@ function onViewerDirectEvent(name, id, info) {
   }
 }
 
-async function decodeLatestPicture(d, meta, data) {
-  if (d.decodingPicture) {
-    if (d.nextPicture) d.decodeDrops = (d.decodeDrops || 0) + 1;
-    d.nextPicture = { meta, data };
-    return;
-  }
-  d.decodingPicture = true;
-  try {
-    d.codecWorker ||= ScreenShareWasm.createPixelWorker();
-    const { pixels, w, h } = await d.codecWorker.decode(data);
-    if (viewer.direct !== d) return;
-    const frame = new VideoFrame(pixels, {
-      format: 'BGRA', codedWidth: w, codedHeight: h, timestamp: Math.round(meta.ts),
-      colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
-    });
-    d.pending.set(frame.timestamp, meta.capture);
-    queueDirectFrame(d, frame);
-  } catch (error) {
-    if (viewer.direct === d) rejectViewProfile();
-  } finally {
-    d.decodingPicture = false;
-    const next = d.nextPicture;
-    d.nextPicture = null;
-    if (next && viewer.direct === d) decodeLatestPicture(d, next.meta, next.data);
-  }
-}
-
 function rejectViewProfile() {
-  closeDirectView();
-  sendToHost({ type: 'direct-fail', why: 'profile' });
-  setLive(false);
-  setOverlay(WHY_TEXT.profile, { spinner: false });
+  closeDirectView(); sendToHost({ type: 'direct-fail', why: 'profile' }); setLive(false); setOverlay(WHY_TEXT.profile, { spinner: false });
 }
-
-function decodeDirectVideo(d, meta, data) {
-  if (ScreenShareWasm.isPixelFrame(data)) {
-    decodeLatestPicture(d, meta, data);
-    return;
+// Inspect the SPS profile_idc (after NAL header and first SPS byte). No format fallback.
+function hevcSpsProfile(data) {
+  for (let i=0; i+6<data.length; ++i) {
+    if (data[i] !== 0 || data[i+1] !== 0) continue;
+    const at = data[i+2] === 1 ? i+3 : data[i+2] === 0 && data[i+3] === 1 ? i+4 : -1;
+    if (at >= 0 && at+3<data.length && ((data[at]>>1)&63) === 33) return data[at+3]&31;
   }
-  rejectViewProfile();
+  return null;
+}
+function decodeDirectVideo(d, meta, data) {
+  if ((!viewer.hevcConfig && !viewer.hevcMain10Config) || !isHevcAnnexB(data)) return rejectViewProfile();
+  try {
+    if (meta.key) {
+      const profile = hevcSpsProfile(data);
+      if (profile !== null) {
+        const config = profile === 2 ? viewer.hevcMain10Config : profile === 1 ? viewer.hevcConfig : null;
+        if (!config) return rejectViewProfile();
+        if (d.decoder && d.activeConfig !== config) {
+          d.decoder.close(); d.decoder = null; d.pending.clear(); d.latest?.close(); d.latest = null;
+        }
+        d.activeConfig = config;
+      }
+    }
+    const config = d.activeConfig || viewer.hevcConfig;
+    if (!config) return rejectViewProfile();
+    if (!d.decoder) {
+      const decoder = new VideoDecoder({
+        output(frame) { if (viewer.direct !== d || d.decoder !== decoder) frame.close(); else queueDirectFrame(d, frame); },
+        error(error) { if (viewer.direct === d && d.decoder === decoder) { console.warn('HEVC decoder', error); rejectViewProfile(); } }
+      });
+      d.decoder = decoder; decoder.configure(config); d.needKey = true;
+    }
+    if (d.decoder.decodeQueueSize >= 4 || d.pending.size >= 16) {
+      d.decoder.reset(); d.decoder.configure(config); d.pending.clear(); d.needKey = true;
+      d.decodeDrops = (d.decodeDrops || 0) + 1; DIRECT.keyframe();
+    }
+    if (d.needKey && !meta.key) { DIRECT.keyframe(); return; }
+    const timestamp = Math.round(meta.ts); d.pending.set(timestamp, meta.capture);
+    d.decoder.decode(new EncodedVideoChunk({ type: meta.key ? 'key' : 'delta', timestamp, data })); d.needKey = false;
+  } catch (error) { console.warn('HEVC decode', error); rejectViewProfile(); }
 }
 
 // Only the newest decoded frame is drawn: when drawing falls behind (a busy computer), older
@@ -2374,7 +2412,7 @@ function directStatsTick() {
     ['Felbontás', res],
     ['FPS', d.drawn ? String(Math.round(fps)) : '–'],
     ['Bitráta', fmtKbps(r?.kbps ?? null)],
-    ['Kodek', 'SLP1'],
+    ['Kodek', 'HEVC'],
     ['Küldő kódolója', senderEncoderText(viewer.hostStats), viewer.hostStats?.hw === false],
     ['Késés (mért)', lat != null ? `${Math.round(lat)} ms` : '–', lat > 100],
     ['RTT', fmtMs(d.rtt)],

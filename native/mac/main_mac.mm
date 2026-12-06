@@ -9,6 +9,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
+#import <VideoToolbox/VideoToolbox.h>
 
 #include <algorithm>
 #include <climits>
@@ -67,13 +68,13 @@ struct Quality {
 };
 static const Quality kQualities[] = {
     {"Eredeti RGB · 60 FPS", "Veszteségmentes SDR, eredeti rögzítési méret. A hálózat az FPS-t korlátozhatja.", 0, 0, 60},
-    {"4K · 60 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 3840, 2160, 60},
-    {"4K · 120 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 3840, 2160, 120},
-    {"1440p · 60 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 2560, 1440, 60},
-    {"1440p · 120 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 2560, 1440, 120},
-    {"1080p · 60 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1920, 1080, 60},
-    {"1080p · 120 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1920, 1080, 120},
-    {"720p · 60 FPS", "Választott rögzítési méret, RGB veszteségmentes. Az FPS hálózatfüggő.", 1280, 720, 60},
+    {"4K · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 60},
+    {"4K · 120 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 120},
+    {"1440p · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 2560, 1440, 60},
+    {"1440p · 120 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 2560, 1440, 120},
+    {"1080p · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1920, 1080, 60},
+    {"1080p · 120 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1920, 1080, 120},
+    {"720p · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1280, 720, 60},
     {"Eredeti", "A képernyő saját felbontása, 60 FPS.", 0, 0, 60},
 };
 // (the list before 4K and 1440p at 120: its saved place → the same choice in this one)
@@ -1847,9 +1848,11 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   EngineConfig cfg;
   cfg.server = _server.empty() ? kServer : _server;
   cfg.webSocket = openMacWebSocket;
-  cfg.encoderName = "SLP1 RGB lossless";
+  cfg.hevcOnly = true;
+  cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+  cfg.encoderName = "VideoToolbox HEVC Main / NV12";
   cfg.hardware = false;
-  cfg.losslessVideo = true;
+  cfg.losslessVideo = false;
   EngineCallbacks cb = [self callbacks:session];
   auto host = std::make_shared<MacHost*>(nullptr);
   cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
@@ -1865,6 +1868,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   o.maxHeight = q.h;
   o.fps = q.fps;
   o.audio = _audio.state == NSControlStateValueOn;
+  o.hdr = [NSProcessInfo.processInfo.environment[@"SCREEEN_HDR_PQ"] isEqualToString:@"1"];
   _hostPipe->start(o);
   _live = true;
   _roomLink.clear();
@@ -1925,6 +1929,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
   EngineConfig cfg;
   cfg.server = _server.empty() ? kServer : _server;
   cfg.webSocket = openMacWebSocket;
+  cfg.hevcOnly = true;
+  cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
   _player.reset(new MacPlayer(_video.layer));
   _audioOut.reset(new MacAudioOut());
   _audioOut->setVolume(_muted ? 0.0f : float(_volume.doubleValue / 100));
@@ -2761,6 +2767,8 @@ static int smoke(NSArray<NSString*>* args) {
   EngineConfig cfg;
   cfg.server = server;
   cfg.webSocket = openMacWebSocket;
+  cfg.hevcOnly = true;
+  cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
   cfg.forceTcp = getenv("SS_FORCE_TCP") != nullptr; // (CI: the WebSocket path, as to a browser)
   EngineCallbacks cb;
   cb.event = [&](const Json& e) {
@@ -2773,7 +2781,7 @@ static int smoke(NSArray<NSString*>* args) {
     while ([until timeIntervalSinceNow] > 0) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
   };
   if (mode == "--smoke-host") {
-    cfg.losslessVideo = true; cfg.hardware = false; cfg.encoderName = "SLP1 RGB lossless";
+    cfg.losslessVideo = false; cfg.hardware = false; cfg.encoderName = "VideoToolbox HEVC Main / NV12";
     MacHost* hostPtr = nullptr;
     cb.streaming = [&](bool on) { if (hostPtr) hostPtr->setStreaming(on); };
     cb.keyframe = [&] { if (hostPtr) hostPtr->keyframe(); };

@@ -237,7 +237,15 @@ struct VideoPlayer::Impl {
     manager.Reset();
     hardware = false;
     fedWithoutPicture = 0;
-    if (FAILED(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&decoder)))) return false;
+    MFT_REGISTER_TYPE_INFO input = {MFMediaType_Video, MFVideoFormat_HEVC};
+    IMFActivate** list = nullptr; UINT32 count = 0;
+    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, &input, nullptr, &list, &count))) return false;
+    for (UINT32 i = 0; i < count; ++i) {
+      if (!decoder) list[i]->ActivateObject(IID_PPV_ARGS(&decoder));
+      list[i]->Release();
+    }
+    CoTaskMemFree(list);
+    if (!decoder) return false;
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(decoder->GetAttributes(&attrs))) {
       attrs->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE); // a frame out for every frame in, no reordering wait
@@ -261,10 +269,9 @@ struct VideoPlayer::Impl {
     ComPtr<IMFMediaType> in;
     MFCreateMediaType(&in);
     in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_HEVC);
     in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    if (FAILED(decoder->SetInputType(0, in.Get(), 0))) return false;
-    if (!pickOutput()) return false;
+    if (FAILED(decoder->SetInputType(0, in.Get(), 0)) || !pickOutput()) { decoder.Reset(); manager.Reset(); return false; }
     decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     needKey = true;
@@ -598,6 +605,15 @@ struct VideoPlayer::Impl {
   }
 };
 
+bool VideoPlayer::hevcSupported() {
+  MFT_REGISTER_TYPE_INFO input = {MFMediaType_Video, MFVideoFormat_HEVC};
+  IMFActivate** list = nullptr; UINT32 count = 0;
+  if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, &input, nullptr, &list, &count))) return false;
+  for (UINT32 i=0; i<count; ++i) list[i]->Release();
+  CoTaskMemFree(list);
+  return count > 0;
+}
+
 VideoPlayer::VideoPlayer(HWND window) : impl_(new Impl) {
   impl_->window = window;
   impl_->owner = this;
@@ -619,13 +635,15 @@ void VideoPlayer::detach() {
 }
 
 void VideoPlayer::push(const uint8_t* data, size_t n, bool key, double captureMs) {
-  if (!data || n < 13 || n > (64u << 20) + 13 || std::memcmp(data, "SLP1", 4) != 0) return;
+  if (!data || n < 6 || n > (32u << 20) || data[0] || data[1] || (data[2] != 1 && (data[2] || data[3] != 1))) return;
+  bool request = false;
   {
     std::lock_guard<std::mutex> l(impl_->mu);
     if (impl_->quit) return;
-    impl_->queue.clear();
-    impl_->queue.push_back(Frame{std::vector<uint8_t>(data, data + n), key, captureMs});
+    if (impl_->queue.size() >= 4) { impl_->queue.clear(); impl_->resetPending = true; request = true; }
+    if (!request) impl_->queue.push_back(Frame{std::vector<uint8_t>(data, data + n), key, captureMs});
   }
+  if (request && needKeyframe) needKeyframe();
   impl_->cv.notify_all();
 }
 

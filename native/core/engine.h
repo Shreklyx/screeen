@@ -35,6 +35,7 @@ struct EngineConfig {
   // Viewer: this app decodes H.265 (it tells the sharer; without it the sharer's H.265 is refused with the
   // reason, and only the lossless format can be watched).
   bool hevcDecode = false;
+  bool hevcOnly = false; // production HEVC-only clients; legacy fixtures retain their SLP profiles
   // The lossless format: opt in only with a matching tiled capture or receive surface.
   std::optional<tiles::Format> tileFormat;
   // tests / troubleshooting (noAcks: a viewer that does not confirm its frames, as an older one)

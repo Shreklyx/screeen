@@ -8,7 +8,7 @@
 // are encrypted end to end like the app's (X25519 + HKDF → ChaCha20-Poly1305, or AES-128-GCM with an older
 // app – our own code: the apps' C++ as WebAssembly, ss-web.js): the server pairs the two ends by session
 // and HMAC, but cannot read the picture.
-// Over the WebSocket a frame goes as one packet (TCP loses nothing, so no NACK); a frame that
+// Over the WebSocket large video frames use ordered 64 KiB parts; a frame that
 // cannot be sent in time is dropped instead of waiting in a queue, and the viewer asks for a
 // keyframe. The viewer confirms each frame (ACK): a queue anywhere on the way – the server, its
 // proxy, the sockets – shows at the sharer, which drops frames before the delay grows. The viewer
@@ -19,17 +19,17 @@
 
 (() => {
   const PEER = 0x53;
-  const T = { PROBE: 1, PROBE_ACK: 2, MEDIA: 3, NACK: 4, PLI: 5, PING: 6, PONG: 7, REPORT: 8, BYE: 9, ACK: 11 };
+  const T = { PROBE: 1, PROBE_ACK: 2, MEDIA: 3, NACK: 4, PLI: 5, PING: 6, PONG: 7, REPORT: 8, BYE: 9, ACK: 11, PART: 12 };
   const ROLE = { host: 1, viewer: 2 };
   const HEADER = 14;
   const MEDIA_HEADER = 32;
-  const MAX_FRAME = 64 * 1024 * 1024 + 13;
+  const PART_BYTES = 65536, PARTS = 16, MAX_HEVC_FRAME = 32 * 1024 * 1024;
   const WHOLE = 4; // media flag: the whole frame in this one packet
   // how long frames may queue on their way to a viewer that confirms them (a keyframe longer: it is big,
   // and what comes after it needs it) – beyond that they are dropped, not delayed. Only a line clearly
   // slower than the picture: every drop costs that viewer a keyframe.
-  const QUEUE_MS = 250;
-  const KEY_QUEUE_MS = 1000;
+  const QUEUE_MS = 50;
+  const KEY_QUEUE_MS = 300;
   const INFO = new TextEncoder().encode('screenshare-direct-v1');
   const INFO2 = new TextEncoder().encode('screenshare-direct-v2'); // (the room's own key mixed in)
   // The cipher. A browser has no AES instructions for WebAssembly, and ChaCha20-Poly1305 (RFC 8439) is
@@ -127,6 +127,7 @@
       this.ackWindowAt = 0;
       // receiving video
       this.next = null;
+      this.parts = null;
       this.lastPli = 0;
       this.stats = { packets: 0, bytes: 0, frames: 0, skips: 0 };
       this.prevStats = null;
@@ -297,7 +298,7 @@
       if (view.getUint32(2) !== peer.session) return null;
       // only a viewer takes packets bigger than 1200 bytes (the sharer's picture); a sharer drops a big one
       // before decrypting it
-      const limit = packet[1] === T.MEDIA && this.role === 'viewer' ? MAX_FRAME + MEDIA_HEADER + HEADER + 16 : 1200;
+      const limit = (packet[1] === T.MEDIA || packet[1] === T.PART) && this.role === 'viewer' ? PART_BYTES + MEDIA_HEADER + HEADER + 16 : 1200;
       if (packet.byteLength > limit) return null;
       const iv = new Uint8Array(12);
       iv[0] = peer.recvDir;
@@ -329,7 +330,8 @@
           break;
         }
         case T.MEDIA:
-          if (this.role === 'viewer') this.onMedia(peer, body, bv, t);
+        case T.PART:
+          if (this.role === 'viewer' && body.length >= MEDIA_HEADER && (packet[1] === T.PART ? (body[1] & PARTS) && bv.getUint16(12) > 0 : bv.getUint16(12) === 0)) this.onMedia(peer, body, bv, t);
           break;
         case T.PLI:
           if (this.role === 'host') this.emit('keyframe', peer.id);
@@ -384,14 +386,23 @@
       const count = bv.getUint16(14);
       const capture = bv.getFloat64(16);
       const ts = bv.getFloat64(24);
-      const data = body.subarray(MEDIA_HEADER);
-      // TCP peers send one complete frame per ordered message. Fragment vectors
-      // belong to native UDP reassembly and are never allocated on this path.
-      if (!(body[1] & WHOLE) || index !== 0 || count !== 1 || stream > 1 || data.length > MAX_FRAME) return;
+      let data = body.subarray(MEDIA_HEADER);
+      const flags = body[1], split = Boolean(flags & PARTS);
+      if (!(flags & WHOLE) || stream > 1 || !count || index >= count || data.length > PART_BYTES ||
+          (split ? stream !== 0 || count < 2 || count > Math.ceil(MAX_HEVC_FRAME / PART_BYTES) || !data.length || (index < count - 1 && data.length !== PART_BYTES) : index !== 0 || count !== 1)) return;
       peer.stats.packets++;
-      if (stream === 1) {
-        if (count === 1) this.emit('media', { stream: 1, sub: body[2], ts, capture, key: true }, data);
-        return;
+      if (stream === 1) { this.emit('media', { stream: 1, sub: body[2], ts, capture, key: true }, data); return; }
+      if (peer.parts && (!split || peer.parts.id !== frameId || peer.parts.next !== index)) {
+        const ack = new Uint8Array(4); new DataView(ack.buffer).setUint32(0, peer.parts.id); peer.send(T.ACK, ack);
+        peer.parts = null; this.requestKeyframe(peer, t);
+      }
+      if (split) {
+        if (index === 0) peer.parts = { id: frameId, next: 0, count, flags, capture, ts, bytes: new Uint8Array(count * PART_BYTES), size: 0 };
+        const f = peer.parts;
+        if (!f || f.id !== frameId || f.next !== index || f.count !== count || f.flags !== flags || f.capture !== capture || f.ts !== ts) { peer.parts = null; this.requestKeyframe(peer, t); return; }
+        f.bytes.set(data, f.size); f.size += data.length; f.next++;
+        if (f.next !== count) return;
+        data = f.bytes.subarray(0, f.size); peer.parts = null;
       }
       // the sharer learns how far the frames have come (see onAck)
       const ack = new Uint8Array(4);
@@ -436,16 +447,25 @@
     sendMedia(meta, data) {
       if (this.role !== 'host') return;
       const video = meta.stream === 0;
+      // TCP is ordered/reliable: omit the previous FLAC frame copied into UDP repair packets.
+      if (!video && (Number(meta.sub) & 8)) {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        const prefix = Number(meta.sub) & 4 ? 4 : 0;
+        if (bytes.length >= prefix + 2) {
+          const len = (bytes[prefix] | (bytes[prefix+1] << 8)) & 0x3fff;
+          if (len && prefix + 2 + len <= bytes.length) data = bytes.subarray(0, prefix + 2 + len);
+        }
+      }
       const frameId = video ? this.videoFrame : this.audioSeq;
       if (video) this.videoFrame = (this.videoFrame + 1) >>> 0;
       else this.audioSeq = (this.audioSeq + 1) >>> 0;
       // what may wait in the socket: ~150 ms of video; more is only delay
-      const limit = Math.max(256 * 1024, (this.bps / 8) * 0.15);
+      const limit = Math.min(16 * 1024 * 1024, Math.max(256 * 1024, (this.bps / 8) * 0.05));
       const t = now();
       for (const peer of this.peers.values()) {
         if (peer.state !== 'connected' || !peer.ws) continue;
         const queued = peer.ws.bufferedAmount;
-        if (data.byteLength > MAX_FRAME) {
+        if (data.byteLength > MAX_HEVC_FRAME || (!video && data.byteLength > PART_BYTES)) {
           if (video) peer.droppedVideo++;
           else peer.droppedAudio++;
           continue;
@@ -461,7 +481,7 @@
             const oldest = peer.inFlight[0];
             late = t - oldest.at - (Number.isFinite(base) ? base : 0) > (oldest.key ? KEY_QUEUE_MS : QUEUE_MS);
           }
-          const full = queued > limit || late || (meta.independent && queued > 0);
+          const full = queued > limit || queued + data.byteLength > 32 * 1024 * 1024 || late || (meta.independent && queued > 0);
           if (meta.independent && full) { peer.droppedVideo++; continue; }
           if (full || (peer.dropping && !meta.key)) {
             // dropped: the viewer's picture goes on only from a keyframe – asked for as the dropping starts,
@@ -480,20 +500,18 @@
           peer.droppedAudio++;
           continue;
         }
-        const p = new Uint8Array(MEDIA_HEADER + data.byteLength);
-        const v = new DataView(p.buffer);
-        p[0] = video ? 0 : 1;
-        p[1] = (meta.key ? 1 : 0) | WHOLE | (meta.independent ? 8 : 0);
-        p[2] = Number(meta.sub) & 0xff;
-        v.setUint32(4, peer.seq);
-        peer.seq = (peer.seq + 1) >>> 0;
-        v.setUint32(8, frameId);
-        v.setUint16(12, 0);
-        v.setUint16(14, 1);
-        v.setFloat64(16, Number(meta.capture) || 0);
-        v.setFloat64(24, Number(meta.ts) || 0);
-        p.set(data instanceof Uint8Array ? data : new Uint8Array(data), MEDIA_HEADER);
-        peer.send(T.MEDIA, p);
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        const count = Math.max(1, Math.ceil(bytes.length / PART_BYTES));
+        for (let i = 0; i < count; i++) {
+          const part = bytes.subarray(i * PART_BYTES, (i + 1) * PART_BYTES);
+          const p = new Uint8Array(MEDIA_HEADER + part.length), v = new DataView(p.buffer);
+          p[0] = video ? 0 : 1;
+          p[1] = (meta.key ? 1 : 0) | WHOLE | (count > 1 ? PARTS : 0) | (meta.independent ? 8 : 0);
+          p[2] = Number(meta.sub) & 0xff; v.setUint32(4, peer.seq); peer.seq = (peer.seq + 1) >>> 0;
+          v.setUint32(8, frameId); v.setUint16(12, i); v.setUint16(14, count);
+          v.setFloat64(16, Number(meta.capture) || 0); v.setFloat64(24, Number(meta.ts) || 0);
+          p.set(part, MEDIA_HEADER); peer.send(i ? T.PART : T.MEDIA, p);
+        }
         if (video) {
           peer.inFlight.push({ id: frameId, at: t, key: Boolean(meta.key) });
           if (peer.inFlight.length > 600) peer.inFlight.shift(); // (a viewer that confirms nothing any more)
@@ -572,7 +590,7 @@
       remove: (id) => ep?.removePeer(String(id)),
       send: (meta, data) => ep?.sendMedia(meta, data),
       keyframe: () => ep?.requestKeyframe(ep.peers.get('host')),
-      bitrate: (bps) => { if (ep) ep.bps = Number(bps) || 0; },
+      bitrate: (bps) => { if (ep) ep.bps = Number.isFinite(Number(bps)) ? Math.max(0, Math.min(3e9, Number(bps))) : 0; },
       stop: () => {
         ep?.close();
         ep = null;

@@ -1,0 +1,207 @@
+{
+  "viewers": [
+    {
+      "aead": "aegis-128l",
+      "audio": 2359,
+      "bytes": 762771,
+      "firstKey": false,
+      "firstPixelSha256": "",
+      "frames": 0,
+      "hevcBad": 0,
+      "hevcFirstKey": true,
+      "hevcFrames": 351,
+      "hevcKeyframes": 4,
+      "keyframes": 0,
+      "lastGap": 8,
+      "latMedian": 0.2,
+      "latP90": 0.4,
+      "latP95": 0.654541015625,
+      "latP99": 2.493408203125,
+      "lateMedian": 0.2,
+      "lateP99": 3,
+      "lossless": 2359,
+      "losslessBad": 0,
+      "maxGap": 26,
+      "notOpaque": 0,
+      "pixelErrors": 0,
+      "skips": 0,
+      "exitCode": 0,
+      "ffmpegDecode": true
+    },
+    {
+      "aead": "aegis-128l",
+      "audio": 2359,
+      "bytes": 762771,
+      "firstKey": false,
+      "firstPixelSha256": "",
+      "frames": 0,
+      "hevcBad": 0,
+      "hevcFirstKey": true,
+      "hevcFrames": 351,
+      "hevcKeyframes": 4,
+      "keyframes": 0,
+      "lastGap": 7,
+      "latMedian": 0.2,
+      "latP90": 0.4,
+      "latP95": 0.760498046875,
+      "latP99": 2.4990234375,
+      "lateMedian": 0.2,
+      "lateP99": 2.7,
+      "lossless": 2359,
+      "losslessBad": 0,
+      "maxGap": 26,
+      "notOpaque": 0,
+      "pixelErrors": 0,
+      "skips": 0,
+      "exitCode": 0,
+      "ffmpegDecode": true
+    },
+    {
+      "aead": "aegis-128l",
+      "audio": 2358,
+      "bytes": 762771,
+      "firstKey": false,
+      "firstPixelSha256": "",
+      "frames": 0,
+      "hevcBad": 0,
+      "hevcFirstKey": true,
+      "hevcFrames": 351,
+      "hevcKeyframes": 4,
+      "keyframes": 0,
+      "lastGap": 1,
+      "latMedian": 0.2,
+      "latP90": 0.4,
+      "latP95": 0.76025390625,
+      "latP99": 2.636474609375,
+      "lateMedian": 0.2,
+      "lateP99": 3,
+      "lossless": 2358,
+      "losslessBad": 0,
+      "maxGap": 26,
+      "notOpaque": 0,
+      "pixelErrors": 0,
+      "skips": 0,
+      "exitCode": 0,
+      "ffmpegDecode": true
+    },
+    {
+      "aead": "aegis-128l",
+      "audio": 2359,
+      "bytes": 762771,
+      "firstKey": false,
+      "firstPixelSha256": "",
+      "frames": 0,
+      "hevcBad": 0,
+      "hevcFirstKey": true,
+      "hevcFrames": 351,
+      "hevcKeyframes": 4,
+      "keyframes": 0,
+      "lastGap": 14,
+      "latMedian": 0.3,
+      "latP90": 0.5,
+      "latP95": 0.676025390625,
+      "latP99": 2.51025390625,
+      "lateMedian": 0.2,
+      "lateP99": 2.9,
+      "lossless": 2359,
+      "losslessBad": 0,
+      "maxGap": 33,
+      "notOpaque": 0,
+      "pixelErrors": 0,
+      "skips": 0,
+      "exitCode": 0,
+      "ffmpegDecode": true
+    }
+  ],
+  "samples": [
+    {
+      "elapsed_s": 0.018,
+      "metrics": "screeen_relay_sessions 1\nscreeen_relay_forwarded_bytes_total 0\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 5\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4416,
+      "cpu_seconds": 0.0
+    },
+    {
+      "elapsed_s": 0.519,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 489072\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4672,
+      "cpu_seconds": 0.02
+    },
+    {
+      "elapsed_s": 1.022,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 983860\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4672,
+      "cpu_seconds": 0.04
+    },
+    {
+      "elapsed_s": 1.523,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 1517257\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4672,
+      "cpu_seconds": 0.08
+    },
+    {
+      "elapsed_s": 2.024,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 2064693\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4672,
+      "cpu_seconds": 0.1
+    },
+    {
+      "elapsed_s": 2.526,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 2652638\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4672,
+      "cpu_seconds": 0.13
+    },
+    {
+      "elapsed_s": 3.027,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 3146056\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4672,
+      "cpu_seconds": 0.14
+    },
+    {
+      "elapsed_s": 3.528,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 3670481\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4672,
+      "cpu_seconds": 0.16
+    },
+    {
+      "elapsed_s": 4.029,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 4216309\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4672,
+      "cpu_seconds": 0.18
+    },
+    {
+      "elapsed_s": 4.534,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 4807477\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4688,
+      "cpu_seconds": 0.21
+    },
+    {
+      "elapsed_s": 5.034,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 5300237\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4688,
+      "cpu_seconds": 0.22
+    },
+    {
+      "elapsed_s": 5.535,
+      "metrics": "screeen_relay_sessions 4\nscreeen_relay_forwarded_bytes_total 5834415\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 14\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4688,
+      "cpu_seconds": 0.25
+    },
+    {
+      "elapsed_s": 6.037,
+      "metrics": "screeen_relay_sessions 0\nscreeen_relay_forwarded_bytes_total 6367742\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 2\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4944,
+      "cpu_seconds": 0.28
+    },
+    {
+      "elapsed_s": 6.539,
+      "metrics": "screeen_relay_sessions 0\nscreeen_relay_forwarded_bytes_total 6367742\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 2\nscreeen_buffered_bytes 0\n",
+      "rss_kib": 4944,
+      "cpu_seconds": 0.28
+    }
+  ],
+  "metricsBefore": "screeen_relay_sessions 0\nscreeen_relay_forwarded_bytes_total 0\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 1\nscreeen_buffered_bytes 0\n",
+  "metricsAfter": "screeen_relay_sessions 0\nscreeen_relay_forwarded_bytes_total 6367742\nscreeen_relay_dropped_packets_total 0\nscreeen_connections 2\nscreeen_buffered_bytes 0\n",
+  "fixture": "native/tests/data/test.h265",
+  "duration_seconds": 6,
+  "passed": true
+}

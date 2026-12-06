@@ -122,6 +122,8 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
   // its limit – it decides what is late (see buffered, waited)
   bool send(Packet data,bool binary) override {
     if (ended || (binary ? pending>(32u<<20) || queue.size()>=8192 : pending>=(1u<<20) || queue.size()>=256)) return false;
+    const size_t limit=binary ? (32u<<20) : (1u<<20);
+    if (data->size()>limit || pending>limit-data->size()) return false;
     bool start=queue.empty();
     pending+=data->size();
     queue.push_back({std::move(data),binary,Clock::now()});
@@ -158,17 +160,20 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
     if (path=="/apple-touch-icon-precomposed.png") path="/apple-touch-icon.png";
     auto file=server.files.find(path);
     if (forbidden) reply.result(http::status::forbidden);
-    else if (path=="/healthz" || path=="/readyz") reply.body()="ok";
+    else if (req.method()!=http::verb::get && req.method()!=http::verb::head) {
+      reply.result(http::status::method_not_allowed);
+      reply.set(http::field::allow,"GET, HEAD");
+      reply.body()="Method not allowed";
+    } else if (path=="/healthz" || path=="/readyz") reply.body()="ok";
     else if (path=="/metrics") {
       reply.body()="screeen_relay_sessions "+std::to_string(server.relay.sessions.size())+
         "\nscreeen_relay_forwarded_bytes_total "+std::to_string(server.relay.forwarded)+
-        "\nscreeen_relay_dropped_packets_total "+std::to_string(server.relay.dropped)+"\n";
+        "\nscreeen_relay_dropped_packets_total "+std::to_string(server.relay.dropped)+
+        "\nscreeen_connections "+std::to_string(server.clients.size())+
+        "\nscreeen_buffered_bytes "+std::to_string(server.budget.used)+"\n";
     } else if (file==server.files.end()) {
       reply.result(http::status::not_found);
       reply.body()="Nincs ilyen oldal";
-    } else if (req.method()!=http::verb::get && req.method()!=http::verb::head) {
-      reply.result(http::status::method_not_allowed);
-      reply.body()="Method not allowed";
     } else {
       auto& f=file->second;
       reply.set(http::field::content_type,f.type);
@@ -178,8 +183,10 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
       else if (req.method()==http::verb::head) reply.content_length(f.body.size());
       else reply.body()=f.body;
     }
-    if (reply.result()!=http::status::not_modified && req.method()!=http::verb::head) reply.prepare_payload();
-    if (req.method()==http::verb::head) reply.body().clear();
+    if (req.method()==http::verb::head) {
+      if (!reply.body().empty()) reply.content_length(reply.body().size());
+      reply.body().clear();
+    } else if (reply.result()!=http::status::not_modified) reply.prepare_payload();
     co_await http::async_write(socket.next_layer(),reply,use_awaitable);
   }
   Task run() {
@@ -243,6 +250,8 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
         if (!socket.got_text()) server.relay.packet(*this,std::move(data));
         continue;
       }
+      // Signaling/authentication never needs the media path's extra framing allowance.
+      if (data->size()>(64u<<10) || (!direct && !socket.got_text())) co_return;
       auto message=socket.got_text()?parse(*data):std::nullopt;
       if (!direct) {
         if (message) server.rooms.message(*this,*message,data->size());

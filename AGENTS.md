@@ -1,5 +1,10 @@
 # Screeen — persistent Codex instructions
 
+## 2026-12-05 HEVC-only development checkpoint
+
+The current user decision supersedes the older dual-mode roadmap: production desktop/browser clients use HEVC Main video only, lossless FLAC audio, and a configurable network budget up to 3,000,000 kbit/s (3 Gbit/s). SLP code remains for legacy fixtures and is not an active production video fallback. The actual HEVC Main codec target is limited to 800,000 kbit/s at most, and further limited by device capabilities and congestion; this is not a measured 3 Gbit/s throughput or aggregate network rate guarantee. No deployment or platform build is claimed. See `HEVC_UPGRADE.md` for exact work and limitations.
+
+
 ## Mission
 Continue the existing V0.3 Screeen working tree, not a fresh application or upstream checkout. Deliver maximum source-faithful image and audio quality and the lowest measured capture-to-display/audio-output latency. The user's decision (2026-12-04): the default picture is H.265 (HEVC, hardware encoded on Mac and Windows, continuous 60 FPS over ordinary internet lines); the strictly lossless picture (SLP1/SLP2) stays as a mode the sharer switches to (for fast networks). The sound stays lossless (FLAC) in both. Prioritize Apple Silicon M4, then Windows and browsers. The website must use the shared C++ engine compiled to WebAssembly; the separate SSH-accessible Linux server should migrate to a native C++ backend after compatibility is demonstrated. Preserve the existing UI, room/chat/authentication and encrypted transport behavior.
 
