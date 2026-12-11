@@ -1006,8 +1006,11 @@ async function initHostUi() {
 }
 
 /** Whether this browser can share (in the format chosen), and if not, why – under the share button. */
+let shareProblemAsked = 0;
 async function showShareProblem() {
+  const asked = ++shareProblemAsked;
   const problem = await shareProblem();
+  if (asked !== shareProblemAsked) return; // (the format changed meanwhile: the newer answer counts)
   $('#btnShare').disabled = Boolean(problem);
   const note = $('#shareUnsupported');
   note.hidden = !problem;

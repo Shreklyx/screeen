@@ -74,6 +74,8 @@ def main():
                 host.add_init_script(TRACK)
                 host.goto(url)
                 host.locator("#hostPassword").fill(password)
+                # the lossless picture (pixel exact): the sharer's choice ("Kép: veszteségmentes RGB")
+                host.locator("#shareFormat").select_option("lossless")
                 host.locator("#btnShare").click()
                 expect(host.locator("#roomLink")).to_have_value(re.compile(r"http://127\.0\.0\.1:.+#"), timeout=10000)
                 viewer.goto(host.locator("#roomLink").input_value())
