@@ -1,5 +1,7 @@
 # Screeen – HEVC-only upgrade checkpoint (2026-12-05)
 
+> Superseded on 2026-12-11: the lossless picture (SLP1) is again an active, sharer-selected mode next to the H.265 default. See `AGENTS.md` and `CODEX_HANDOFF.md`. The HEVC work below still applies to the H.265 mode.
+
 ## User goal
 HEVC/H.265 only for active video; FLAC audio retained. 3,000 Mbit/s maximum selectable network budget. Optimize architecture, fidelity, compression, audio, browser transport and latency. Do not claim a 10/10 release until measured and verified.
 

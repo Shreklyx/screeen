@@ -162,7 +162,7 @@ select { cursor: pointer; }
 .join { display: flex; flex-direction: column; align-items: stretch; gap: 10px; margin-top: auto; }
 .join .btn { align-self: flex-start; }
 .share-form { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; margin-top: auto; }
-.share-form input[type="password"] { width: 100%; font-size: 16px; }
+.share-form input[type="password"], .share-form .share-format { width: 100%; font-size: 16px; }
 .share-form .hint { margin: 0; }
 input[type="password"] {
   font: inherit;

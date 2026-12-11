@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Screen Share – 4K képernyőmegosztás hanggal</title>
-  <meta name="description" content="Titkosított képernyőmegosztás hanggal, akár 4K felbontásban. H.265-kompatibilis böngészőben telepítés nélkül csatlakozhatsz.">
+  <meta name="description" content="Titkosított képernyőmegosztás hanggal, akár 4K felbontásban, H.265 vagy veszteségmentes képpel. Böngészőből telepítés nélkül csatlakozhatsz.">
   <meta name="theme-color" content="#1c1c1f">
   <!-- home-screen app: iPhone / iPad (Safari → Megosztás → Főképernyőhöz adás), Android -->
   <link rel="manifest" href="/manifest.webmanifest">
@@ -42,7 +42,7 @@
     <section id="view-home" data-view class="home">
       <div class="hero">
         <h1>Képernyőmegosztás hanggal, akár <em>4K&#8209;ban</em>.</h1>
-        <p class="lead">Oszd meg a képernyődet egy linkkel. A kép és a hang titkosítva érkezik. H.265-kompatibilis böngészőben regisztráció és telepítés nélkül csatlakozhatsz.</p>
+        <p class="lead">Oszd meg a képernyődet egy linkkel. A kép és a hang titkosítva érkezik. A kép H.265 vagy veszteségmentes, ezt a megosztó választja. Regisztráció és telepítés nélkül csatlakozhatsz.</p>
       </div>
 
       <div class="cards">
@@ -57,6 +57,10 @@
             <label class="check"><input id="rememberPassword" type="checkbox" checked> Jelszó megjegyzése ezen a gépen</label>
             <label class="check"><input id="permanentRoom" type="checkbox"> Állandó szoba – mindig ugyanaz a kód, a szerver újraindulása után is</label>
             <input id="roomAccess" type="password" autocomplete="new-password" placeholder="Belépési jelszó a nézőknek (nem kötelező)" aria-label="Belépési jelszó a nézőknek">
+            <select id="shareFormat" class="share-format" aria-label="Képformátum">
+              <option value="hevc">Kép: H.265 (ajánlott, bármilyen hálózaton)</option>
+              <option value="lossless">Kép: veszteségmentes RGB (gyors hálózathoz)</option>
+            </select>
             <button id="btnShare" class="btn btn-primary btn-lg" type="submit">Képernyő megosztása</button>
             <p id="shareError" class="hint error" role="alert" hidden></p>
           </form>
@@ -82,13 +86,13 @@
         <li><strong>Akár 120 FPS</strong><span>A géptől és a hálózattól függően</span></li>
         <li><strong>Veszteségmentes hang</strong><span>FLAC 24 bit, térhatás fejhallgatóhoz</span></li>
         <li><strong>Alacsony késleltetés</strong><span>Titkosított átvitel WebRTC nélkül</span></li>
-        <li><strong>H.265 HEVC</strong><span>Böngészős videó, FLAC hang</span></li>
+        <li><strong>H.265 vagy veszteségmentes kép</strong><span>H.265 bármilyen hálózatra, pontos RGB gyors hálózatra</span></li>
       </ul>
 
       <section id="downloads" class="downloads" hidden aria-labelledby="dl-title">
         <div>
           <h2 id="dl-title">Asztali alkalmazás</h2>
-          <p class="hint">Az asztali alkalmazás a képet H.265 formátumban továbbítja. A felbontás, a képkockaszám és a bitráta a géptől és a hálózattól függ. Windowson 5.1 és 7.1 hangot is megoszthatsz. Macen a teljes rendszerhanghoz macOS 13 vagy újabb kell.</p>
+          <p class="hint">Az asztali alkalmazás a képet H.265 formátumban továbbítja, vagy ha a minőségnél az „Eredeti RGB · veszteségmentes” lehetőséget választod, képpontra pontosan. A felbontás, a képkockaszám és a bitráta a géptől és a hálózattól függ. Windowson 5.1 és 7.1 hangot is megoszthatsz. Macen a teljes rendszerhanghoz macOS 13 vagy újabb kell.</p>
         </div>
         <div class="dl-buttons">
           <a id="dlWin" class="btn btn-lg" href="https://github.com/Shreklyx/screeen/releases/download/desktop-latest/ScreenShare-Setup.exe">Windows (64 bites)</a>
@@ -113,7 +117,7 @@
           <li>Két asztali alkalmazás közvetlenül is kapcsolódhat egymáshoz. Böngészőben a szerver továbbítja a titkosított adatokat. A néző az <b>S</b> billentyűvel megnyithatja a statisztikát.</li>
           <li>Az 5.1 vagy 7.1 hanghoz megfelelő hangkimenet szükséges. Fejhallgatóval kapcsold be a térhatást.</li>
         </ol>
-        <p class="hint">Ha egyetlen ablak megosztásakor nincs hang, oszd meg inkább a teljes képernyőt. A nézéshez telefonon is H.265-kompatibilis böngésző kell.</p>
+        <p class="hint">Ha egyetlen ablak megosztásakor nincs hang, oszd meg inkább a teljes képernyőt. H.265 képhez a nézőnek H.265-öt lejátszó böngésző kell, a veszteségmentes képhez nem.</p>
       </section>
     </section>
 
@@ -180,7 +184,14 @@
 
         <section class="box">
           <h3>Kódolás</h3>
-          <p id="encoderStatus" class="hint">Az első néző csatlakozásakor indul a H.265-kódolás.</p>
+          <div class="field">
+            <label for="setFormat">Képformátum</label>
+            <select id="setFormat">
+              <option value="hevc">H.265 HEVC (ajánlott)</option>
+              <option value="lossless">Veszteségmentes RGB (SLP1, gyors hálózathoz)</option>
+            </select>
+          </div>
+          <p id="encoderStatus" class="hint">Az első néző csatlakozásakor indul a kódolás.</p>
           <p class="hint">Tipp a legkisebb késéshez: oszd meg az asztali alkalmazásból – onnan az alkalmazásos nézőkhöz közvetlenül megy a kép, böngészőből a szerveren át.</p>
         </section>
 

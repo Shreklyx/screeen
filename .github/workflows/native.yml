@@ -315,6 +315,37 @@ jobs:
             }
             if (bad) { console.error("the picture did not come back after the line did"); process.exit(1); }
           '
+      # The same with the H.265 picture (the default): after the 2 s stop the viewer asks for a keyframe and the
+      # picture goes on from it – every access unit that arrives is one of the file's, byte for byte.
+      - name: "A stalled line: the H.265 picture comes back"
+        run: |
+          PORT=8088 HOST_PASSWORD=ci DIRECT_PORT=3488 node server/server.js &
+          sleep 2
+          sudo ip link set lo mtu 1500
+          stall() { # name, viewer flags
+            sudo tc qdisc replace dev lo root netem delay 20ms
+            build/ss-cli host --server http://127.0.0.1:8088 --password ci --hevc native/tests/data/test.h265 --seconds 22 --kbps 12000 > hstall-host.log &
+            host=$!
+            for i in $(seq 1 80); do grep -q '^CODE' hstall-host.log 2>/dev/null && break; sleep 0.25; done
+            code=$(grep '^CODE' hstall-host.log | awk '{print $2}')
+            ( sleep 6; sudo tc qdisc change dev lo root netem delay 20ms loss 100%; sleep 2; sudo tc qdisc change dev lo root netem delay 20ms ) &
+            build/ss-cli view --server http://127.0.0.1:8088 --code "$code" --seconds 16 --verify-hevc native/tests/data/test.h265 $2 > hstall-view.log
+            wait $host
+            sudo tc qdisc del dev lo root
+            echo "$1|$(grep '^RESULT' hstall-view.log | cut -c8-)" >> hstalls.txt
+          }
+          stall "WebSocket (TCP)" "--tcp"
+          stall "direct (UDP)" ""
+          sudo ip link set lo mtu 65536
+          node -e '
+            let bad = false;
+            for (const [name, json] of require("fs").readFileSync("hstalls.txt", "utf8").trim().split("\n").map((l) => l.split("|"))) {
+              const r = JSON.parse(json || "{}");
+              console.log(name.padEnd(18), "H.265 frames", r.hevcFrames, "damaged", r.hevcBad, "· longest without a frame", r.maxGap, "ms · since the last one", r.lastGap, "ms");
+              if (!(r.lastGap < 1000) || !(r.maxGap < 6000) || !(r.hevcFrames > 450) || r.hevcBad !== 0) bad = true;
+            }
+            if (bad) { console.error("the H.265 picture did not come back after the line did"); process.exit(1); }
+          '
 
   # The native Windows app: MSVC build, then the real pipeline on this machine – the app shares
   # the screen (capture, encoding, sound) to a native viewer, and watches (decodes) a native sharer –

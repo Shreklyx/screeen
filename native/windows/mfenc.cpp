@@ -19,6 +19,7 @@
 
 #include "clock.h"
 #include "encoder.h"
+#include "hevc_annexb.h"
 
 namespace ss {
 
@@ -168,11 +169,11 @@ class MfEncoder : public VideoEncoder {
         }
         Sleep(0);
       }
-      return true;
+      return !broken_;
     }
     if (FAILED(mft_->ProcessInput(0, sample.Get(), 0))) return false;
     drain(out);
-    return true;
+    return !broken_;
   }
 
   void setBitrate(int bps) override {
@@ -395,7 +396,27 @@ class MfEncoder : public VideoEncoder {
           LONGLONG t = 0;
           sample->GetSampleTime(&t);
           auto it = times_.find(t);
-          out(p, len, clean != 0, it != times_.end() ? it->second : nowMs());
+          const double capture = it != times_.end() ? it->second : nowMs();
+          // Not every vendor's encoder marks its keyframes, or repeats VPS/SPS/PPS before them (some give
+          // them only in the output type): the frame's own NAL units decide, and a keyframe without them
+          // gets them in front – a viewer joining there could not start its decoder otherwise.
+          std::vector<hevc::Nal> nal;
+          if (!hevc::parse(p, len, nal)) {
+            buf->Unlock();
+            broken_ = true; // not Annex B H.265: this encoder cannot be used (reported by encode())
+            return;
+          }
+          const bool key = clean != 0 || hevc::isIrap(nal);
+          if (key && !hevc::hasParameterSets(nal)) {
+            if (paramSets_.empty()) loadParameterSets();
+            if (paramSets_.empty()) { buf->Unlock(); broken_ = true; return; }
+            frame_bytes_.assign(paramSets_.begin(), paramSets_.end());
+            frame_bytes_.insert(frame_bytes_.end(), p, p + len);
+            out(frame_bytes_.data(), frame_bytes_.size(), true, capture);
+          } else {
+            if (key) paramSets_.clear(); // (in-band: the next one brings its own)
+            out(p, len, key, capture);
+          }
           buf->Unlock();
         }
       }
@@ -403,8 +424,24 @@ class MfEncoder : public VideoEncoder {
     }
   }
 
+  /** VPS/SPS/PPS from the output type (MF_MT_MPEG_SEQUENCE_HEADER), as Annex B. */
+  void loadParameterSets() {
+    paramSets_.clear();
+    ComPtr<IMFMediaType> t;
+    if (FAILED(mft_->GetOutputCurrentType(0, &t))) return;
+    UINT32 size = 0;
+    if (FAILED(t->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &size)) || size < 6 || size > 65536) return;
+    std::vector<uint8_t> blob(size);
+    if (FAILED(t->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, blob.data(), size, nullptr))) return;
+    std::vector<hevc::Nal> nal;
+    if (hevc::parse(blob.data(), blob.size(), nal) && hevc::hasParameterSets(nal))
+      for (auto& n : nal) if (n.type >= 32 && n.type <= 34) hevc::appendAnnexB(paramSets_, n.data, n.size);
+  }
+
   LUID adapter_;
   bool hardware_;
+  bool broken_ = false;
+  std::vector<uint8_t> paramSets_, frame_bytes_;
   std::string name_;
   ID3D11Device* dev_ = nullptr;
   ID3D11DeviceContext* ctx_ = nullptr;

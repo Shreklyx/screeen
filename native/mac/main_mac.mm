@@ -65,9 +65,10 @@ struct Quality {
   const char* name;
   const char* hint;
   int w, h, fps;
+  bool lossless = false; // the lossless picture (SLP1) instead of H.265
 };
 static const Quality kQualities[] = {
-    {"Eredeti RGB · 60 FPS", "Veszteségmentes SDR, eredeti rögzítési méret. A hálózat az FPS-t korlátozhatja.", 0, 0, 60},
+    {"Eredeti RGB · 60 FPS · veszteségmentes", "Veszteségmentes SDR (SLP1), eredeti rögzítési méret, minden képpont pontos. Gyors hálózat kell hozzá, a hálózat az FPS-t korlátozhatja. A nézőnek is az asztali alkalmazás vagy egy WebAssemblyt futtató böngésző kell.", 0, 0, 60, true},
     {"4K · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 60},
     {"4K · 120 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 120},
     {"1440p · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 2560, 1440, 60},
@@ -75,18 +76,21 @@ static const Quality kQualities[] = {
     {"1080p · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1920, 1080, 60},
     {"1080p · 120 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1920, 1080, 120},
     {"720p · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1280, 720, 60},
-    {"Eredeti", "A képernyő saját felbontása, 60 FPS.", 0, 0, 60},
+    {"Eredeti", "A képernyő saját felbontása, H.265 HEVC, 60 FPS.", 0, 0, 60},
 };
-// (the list before 4K and 1440p at 120: its saved place → the same choice in this one)
-static const int kOldQuality[] = {0, 3, 5, 6, 7, 8};
 
-/** The quality chosen last (saved as "quality2"; the older list's place moved over). */
+/** The quality chosen last (saved as "quality3"). H.265 is the default: with nothing saved, the screen's own
+ *  size in H.265. ("quality2" was saved while every choice was H.265 – its first one, then "Eredeti RGB",
+ *  was H.265 too.) */
 static NSInteger savedQuality() {
   NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
   NSInteger n = NSInteger(std::size(kQualities));
-  if ([ud objectForKey:@"quality2"]) return std::min(std::max<NSInteger>([ud integerForKey:@"quality2"], 0), n - 1);
-  NSInteger old = std::min(std::max<NSInteger>([ud integerForKey:@"quality"], 0), NSInteger(std::size(kOldQuality)) - 1);
-  return kOldQuality[old];
+  if ([ud objectForKey:@"quality3"]) return std::min(std::max<NSInteger>([ud integerForKey:@"quality3"], 0), n - 1);
+  if ([ud objectForKey:@"quality2"]) {
+    NSInteger old = std::min(std::max<NSInteger>([ud integerForKey:@"quality2"], 0), n - 1);
+    if (old != 0) return old;
+  }
+  return n - 1;
 }
 
 /* ------------------------------------------------ the password in the Keychain */
@@ -1820,7 +1824,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   NSInteger quality = std::max<NSInteger>(_qualityPopup.indexOfSelectedItem, 0);
   NSInteger monitor = std::max<NSInteger>(_displayPopup.indexOfSelectedItem, 0);
   NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
-  [ud setInteger:quality forKey:@"quality2"];
+  [ud setInteger:quality forKey:@"quality3"];
   [ud setBool:_audio.state == NSControlStateValueOn forKey:@"audio"];
   [ud setBool:_remember.state == NSControlStateValueOn forKey:@"rememberPassword"];
   bool permanent = _permanent.state == NSControlStateValueOn;
@@ -1848,11 +1852,11 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   EngineConfig cfg;
   cfg.server = _server.empty() ? kServer : _server;
   cfg.webSocket = openMacWebSocket;
-  cfg.hevcOnly = true;
+  const Quality& q = kQualities[quality];
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
-  cfg.encoderName = "VideoToolbox HEVC Main / NV12";
+  cfg.encoderName = q.lossless ? "SLP1 · BGRA8 sRGB SDR" : "VideoToolbox HEVC Main / NV12";
   cfg.hardware = false;
-  cfg.losslessVideo = false;
+  cfg.losslessVideo = q.lossless;
   EngineCallbacks cb = [self callbacks:session];
   auto host = std::make_shared<MacHost*>(nullptr);
   cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
@@ -1861,14 +1865,14 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   _engine.reset(new Engine(cfg, cb));
   _hostPipe.reset(new MacHost(*_engine));
   *host = _hostPipe.get();
-  const Quality& q = kQualities[quality];
   MacHost::Options o;
   if (monitor < NSInteger(_displays.size())) o.display = _displays[size_t(monitor)].id;
   o.maxWidth = q.w;
   o.maxHeight = q.h;
   o.fps = q.fps;
   o.audio = _audio.state == NSControlStateValueOn;
-  o.hdr = [NSProcessInfo.processInfo.environment[@"SCREEEN_HDR_PQ"] isEqualToString:@"1"];
+  o.lossless = q.lossless;
+  o.hdr = !q.lossless && [NSProcessInfo.processInfo.environment[@"SCREEEN_HDR_PQ"] isEqualToString:@"1"];
   _hostPipe->start(o);
   _live = true;
   _roomLink.clear();
@@ -1929,7 +1933,6 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
   EngineConfig cfg;
   cfg.server = _server.empty() ? kServer : _server;
   cfg.webSocket = openMacWebSocket;
-  cfg.hevcOnly = true;
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
   _player.reset(new MacPlayer(_video.layer));
   _audioOut.reset(new MacAudioOut());
@@ -2284,6 +2287,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
     char b[200];
     if (!i.error.empty()) {
       s = i.error == "permission" ? "A macOS nem engedi a képernyőfelvételt: Rendszerbeállítások → Adatvédelem és biztonság → Képernyő- és rendszerhangfelvétel → Screen Share, majd indítsd újra."
+          : i.error == "lossless-frame-too-large" ? "A képernyő túl nagy a veszteségmentes képhez (legfeljebb kb. 16 millió pixel). Válassz egy H.265-ös minőséget (pl. 4K · 60 FPS)."
+          : i.error == "hevc-hardware-encoder-unavailable" ? "Ezen a Macen nem indul a H.265 kódoló. Válaszd a veszteségmentes minőséget (Eredeti RGB)."
                                   : "A kép nem indult el: " + i.error;
     } else if (i.width) {
       snprintf(b, sizeof b, "Kép: %d×%d · %s%s", i.width, i.height, i.encoder.c_str(), i.hardware ? " (hardveres)" : "");
@@ -2768,7 +2773,6 @@ static int smoke(NSArray<NSString*>* args) {
   EngineConfig cfg;
   cfg.server = server;
   cfg.webSocket = openMacWebSocket;
-  cfg.hevcOnly = true;
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
   cfg.forceTcp = getenv("SS_FORCE_TCP") != nullptr; // (CI: the WebSocket path, as to a browser)
   EngineCallbacks cb;
@@ -2782,7 +2786,8 @@ static int smoke(NSArray<NSString*>* args) {
     while ([until timeIntervalSinceNow] > 0) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
   };
   if (mode == "--smoke-host") {
-    cfg.losslessVideo = false; cfg.hardware = false; cfg.encoderName = "VideoToolbox HEVC Main / NV12";
+    const bool lossless = getenv("SS_LOSSLESS") != nullptr; // (CI: the lossless picture)
+    cfg.losslessVideo = lossless; cfg.hardware = false; cfg.encoderName = lossless ? "SLP1 · BGRA8 sRGB SDR" : "VideoToolbox HEVC Main / NV12";
     MacHost* hostPtr = nullptr;
     cb.streaming = [&](bool on) { if (hostPtr) hostPtr->setStreaming(on); };
     cb.keyframe = [&] { if (hostPtr) hostPtr->keyframe(); };
@@ -2792,6 +2797,7 @@ static int smoke(NSArray<NSString*>* args) {
     hostPtr = &host;
     MacHost::Options o;
     o.fps = 30;
+    o.lossless = lossless;
     host.start(o);
     engine.host(secret);
     runFor(seconds);

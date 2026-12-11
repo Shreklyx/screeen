@@ -263,6 +263,7 @@ struct Engine::Impl {
   Bytes roomKey; // the room's own key (see roomkey): the sharer's – or the viewer's, from the link
   bool streaming = false;
   double lastKey = -1e9;
+  double lastKeyAsk = -1e9; // (viewer) the last keyframe request sent
   int keyTimer = 0;
   double encodeMs = NAN;
   int encW = 0, encH = 0, encFps = 0;
@@ -1407,7 +1408,13 @@ void Engine::leave() {
 
 void Engine::requestKeyframe() {
   Impl* impl = impl_.get();
-  impl->loop.post([impl] { if (impl->ep && impl->view) impl->ep->keyframe("host"); });
+  impl->loop.post([impl] {
+    // a decoder waiting for a keyframe asks with every frame it drops: one request per 200 ms reaches the sharer
+    double now = nowMs();
+    if (!impl->ep || !impl->view || now - impl->lastKeyAsk < 200) return;
+    impl->lastKeyAsk = now;
+    impl->ep->keyframe("host");
+  });
 }
 
 void Engine::reportLatency(double ms, double fps) {

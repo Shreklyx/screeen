@@ -23,7 +23,8 @@
   const ROLE = { host: 1, viewer: 2 };
   const HEADER = 14;
   const MEDIA_HEADER = 32;
-  const PART_BYTES = 65536, PARTS = 16, MAX_HEVC_FRAME = 32 * 1024 * 1024;
+  // the largest frame: a lossless SLP1 one (64 MiB of pixels and its header – as the apps); H.265 ones are smaller
+  const PART_BYTES = 65536, PARTS = 16, MAX_FRAME = 64 * 1024 * 1024 + 13;
   const WHOLE = 4; // media flag: the whole frame in this one packet
   // how long frames may queue on their way to a viewer that confirms them (a keyframe longer: it is big,
   // and what comes after it needs it) – beyond that they are dropped, not delayed. Only a line clearly
@@ -389,7 +390,7 @@
       let data = body.subarray(MEDIA_HEADER);
       const flags = body[1], split = Boolean(flags & PARTS);
       if (!(flags & WHOLE) || stream > 1 || !count || index >= count || data.length > PART_BYTES ||
-          (split ? stream !== 0 || count < 2 || count > Math.ceil(MAX_HEVC_FRAME / PART_BYTES) || !data.length || (index < count - 1 && data.length !== PART_BYTES) : index !== 0 || count !== 1)) return;
+          (split ? stream !== 0 || count < 2 || count > Math.ceil(MAX_FRAME / PART_BYTES) || !data.length || (index < count - 1 && data.length !== PART_BYTES) : index !== 0 || count !== 1)) return;
       peer.stats.packets++;
       if (stream === 1) { this.emit('media', { stream: 1, sub: body[2], ts, capture, key: true }, data); return; }
       if (peer.parts && (!split || peer.parts.id !== frameId || peer.parts.next !== index)) {
@@ -465,7 +466,7 @@
       for (const peer of this.peers.values()) {
         if (peer.state !== 'connected' || !peer.ws) continue;
         const queued = peer.ws.bufferedAmount;
-        if (data.byteLength > MAX_HEVC_FRAME || (!video && data.byteLength > PART_BYTES)) {
+        if (data.byteLength > MAX_FRAME || (!video && data.byteLength > PART_BYTES)) {
           if (video) peer.droppedVideo++;
           else peer.droppedAudio++;
           continue;
@@ -481,7 +482,8 @@
             const oldest = peer.inFlight[0];
             late = t - oldest.at - (Number.isFinite(base) ? base : 0) > (oldest.key ? KEY_QUEUE_MS : QUEUE_MS);
           }
-          const full = queued > limit || queued + data.byteLength > 32 * 1024 * 1024 || late || (meta.independent && queued > 0);
+          // (an empty socket always takes one frame, a big lossless one too; behind others at most 32 MiB in all)
+          const full = queued > limit || (queued > 0 && queued + data.byteLength > 32 * 1024 * 1024) || late || (meta.independent && queued > 0);
           if (meta.independent && full) { peer.droppedVideo++; continue; }
           if (full || (peer.dropping && !meta.key)) {
             // dropped: the viewer's picture goes on only from a keyframe – asked for as the dropping starts,

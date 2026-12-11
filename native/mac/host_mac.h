@@ -25,6 +25,9 @@ class MacHost {
     bool audio = true;
     // Explicit experimental HDR/PQ opt-in; SDR remains the interoperable default.
     bool hdr = false;
+    // The picture's format: false – H.265 (VideoToolbox, the default); true – lossless SLP1 (BGRA8 sRGB
+    // SDR, every pixel exact, only for a fast network; hdr is not used with it).
+    bool lossless = false;
   };
   struct Info {
     std::string encoder = "VideoToolbox HEVC";

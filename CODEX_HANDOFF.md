@@ -4,6 +4,55 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
+## 2026-12-11 — lossless picture path back next to H.265 (Claude Code, cloud Linux)
+
+User decision (2026-12-11): the lossless picture works again next to H.265; H.265 stays the default; the sharer chooses; FLAC sound in both. Supersedes the 2026-12-05 HEVC-only checkpoint. Nothing pushed or deployed.
+
+### Changed
+- `native/windows/{main.cpp,host.h,host.cpp,player.cpp}`: quality list entry "Eredeti RGB · 60 FPS · veszteségmentes" (SLP1) next to the H.265 entries; H.265 "Eredeti" is the default (saved as `Quality3`; an old saved lossless value maps to the default once). New `Host::runLossless` (D3D11 staging copy → `pixel::encode` → paced `sendLosslessVideo`, frame-size check `lossless-frame-too-large`). The player accepts SLP1 frames (up to 64 MiB + 13). `cfg.hevcOnly` no longer set. Error texts for the H.265 encoder failures added.
+- `native/mac/{main_mac.mm,host_mac.h,host_mac.mm,player_mac.mm}`: the same quality choice; lossless captures BGRA8 sRGB, `encodeLossless` (pixel codec, paced send); the player decodes SLP1 into a BGRA pixel buffer pool and shows it with an sRGB layer. **Bug fixed from the earlier 2026-12-11 commit:** in `player_mac.mm` the line that shows a decoded H.265 frame had been joined into a `//` comment, so the Mac viewer would never have shown an H.265 picture.
+- `public/app.js`, `public/index.html`, `public/style.css`: picture format select (share form and the "Kódolás" box, default H.265). Lossless sharing encodes SLP1 in the WASM pixel worker and sends independent frames; switching the format while sharing restarts each viewer's stream in the new format. A viewer offers HEVC (if it can decode it) and SLP1; it plays the profile the sharer offers, otherwise it is told why (`hevc` / `profile`). Lossless bitrate: the user's setting, else 80 Mbit/s; pacing by frame size.
+- `public/direct-web.js`: frame limit 64 MiB + 13 for any frame (was the H.265 limit); an empty socket always takes one frame.
+- `test/browser-hevc-transport.test.js`: 2 new tests (a 40 MiB lossless frame is sent in parts and rebuilt exactly; a frame over the limit is not sent).
+
+### Verified here (Linux x86_64; same toolchain as above)
+- `npm test`: 77/77 passed. `node --test test/browser-hevc-transport.test.js`: 7/7.
+- Native CTest 9/9. CI "Native apps / core" steps run locally: 9/9 passed (core tests, 4K lossless speed, FLAC vs ffmpeg, native sharer→viewer, H.265 incl. refusal and switch to lossless, end-to-end key, rooms after restart, kept room, chat).
+- Stalled line (iptables, 2 s total loss): lossless TCP 750 frames, longest gap 3201 ms, last 11 ms; UDP 827 / 2027 / 11 ms — pass. H.265 TCP 785 frames, 0 damaged, 3186 / 6 ms; UDP 906, 0 damaged, 2029 / 11 ms — pass.
+- C++ server: server tests against the native server 26/26; native sessions through the native server: pass.
+- Windows app cross-compiled with MinGW-w64: `ScreenShare.exe` and tests build with no warnings. Not MSVC, not run.
+
+### Not verified (needs the platform)
+- macOS: not compiled here (no SDK); the Mac lossless sharer/player and the H.265 show fix are reviewed only.
+- Windows: not run on hardware (D3D11 capture into the lossless path, NVENC/MF for H.265, the player).
+- Browsers: no browser could be downloaded here, so the format select, browser lossless sharing/viewing and H.265 in browsers are untested. Test on Chrome/Edge/Safari.
+
+
+## 2026-12-11 — H.265 path: review, fixes, Linux verification (Claude Code, cloud Linux)
+
+Base: `claude/elegant-gauss-mi4rl5` at 3537b6e (newest; contains `metal-hevc-release`). Nothing pushed or deployed.
+
+### Fixed
+- `native/mac/player_mac.mm`: after a decode error the dead VTDecompressionSession was kept (the keyframe path returned early on an equal format), so after sleep/wake or a GPU change every frame failed until the viewer joined again. Now the session is closed and remade at the next keyframe. Parse, configure and decode failures now ask the sharer for a keyframe at once (before: only the forced keyframe every 2 s). Keyframe requests from dropped frames are limited to one per 250 ms and sent outside the inbox lock. `CVMetalTextureCacheFlush` after each commit.
+- `native/mac/host_mac.mm`: a frame VideoToolbox dropped (`kVTEncodeInfo_FrameDropped`) no longer forces a keyframe (it made rate overshoot worse). `DataRateLimits` is best effort with 1.5× headroom; before, an encoder refusing it failed `openEncoder`/every encode (no picture).
+- `native/core/engine.cpp`: a viewer sends at most one keyframe request per 200 ms (every platform's player asked with every dropped frame).
+- `native/windows/mfenc.cpp`: the Media Foundation encoder's keyframe is decided from the NAL units too (not only `MFSampleExtension_CleanPoint`, which some vendors leave out); a keyframe without VPS/SPS/PPS gets them from `MF_MT_MPEG_SEQUENCE_HEADER`; output that is not Annex B H.265 fails the encoder visibly instead of sending it.
+- `public/app.js`: a VideoDecoder error (a damaged frame, a GPU reset) no longer ends the viewer's picture for good with the "no H.265/FLAC" message; the decoder is made anew from the next keyframe, and the viewer is refused only if it never produced a frame (3 errors). A bitrate change reconfigures the same VideoEncoder (no new encoder, no forced keyframe, no frames lost while it is made); a rebuild only if it is refused. Viewer keyframe requests served at most every 250 ms. `hvc1` codec strings tried after `hev1`. The sharer is told before sharing when the browser cannot encode H.265.
+- `.github/workflows/native.yml`: new step "A stalled line: the H.265 picture comes back" (as the lossless one, with the H.265 fixture).
+
+### Verified here (Linux x86_64 container; Node 22, GCC 13, Boost 1.83, ICU 74)
+- `npm test`: 75/75 passed (coturn installed: the TURN test ran). C++ server: `node --test test/server.test.js test/server-relay.test.js` 26/26, `security_smoke.py` 6/6.
+- Native CTest 9/9. CI "Native apps / core" steps run locally: 9/9 passed (core tests, 4K lossless speed, FLAC vs ffmpeg, native sharer→viewer, H.265 incl. refusal and switch, end-to-end key, rooms after restart, kept room, chat).
+- "Latency: every path" and "A stalled line" cannot run here (no `sch_netem` kernel module). Run instead with iptables (2 s total loss, no added delay): lossless pattern TCP 755 frames, longest gap 3191 ms, last gap 8 ms; UDP 828 / 2024 / 2 ms — pass. H.265: TCP 789 frames, 0 damaged, gap 3192 ms, last 3 ms; UDP 905, 0 damaged, 2025 / 0 ms — pass. H.265 without added delay: direct UDP 593 frames, median 0.4 ms, p95 1.4 ms; relay UDP 593, 0.9 / 1.4 ms; WebSocket 586, 0.9 / 1.2 ms; 0 damaged (localhost transport only).
+- C++ relay fan-out: 6 viewers SDR fixture passed (1 relay packet dropped), 2 viewers Main10/PQ fixture passed.
+- Windows app cross-compiled with MinGW-w64 (GCC 13, posix threads): `ScreenShare.exe` and all tests build with no warnings. Not MSVC, not run.
+
+### Not verified (needs the platform)
+- macOS: no SDK here; the Mac changes are reviewed, not compiled. Run the "Metal HEVC validation" workflow or build on the M4.
+- Windows: no run on hardware (NVENC, Intel/AMD MF encoders, the HEVC Video Extensions decoder).
+- Browsers: Playwright's browser download was blocked here; Linux Chromium has no software H.265 decoder anyway. Test on Safari / Chrome / Edge with hardware H.265.
+
+
 ## 2026-12-05 HEVC-only development checkpoint
 
 The current user decision supersedes the older dual-mode roadmap: production desktop/browser clients use HEVC Main video only, lossless FLAC audio, and a configurable network budget up to 3,000,000 kbit/s (3 Gbit/s). SLP code remains for legacy fixtures and is not an active production video fallback. The actual HEVC Main codec target is limited to 800,000 kbit/s at most, and further limited by device capabilities and congestion; this is not a measured 3 Gbit/s throughput or aggregate network rate guarantee. No deployment or platform build is claimed. See `HEVC_UPGRADE.md` for exact work and limitations.
