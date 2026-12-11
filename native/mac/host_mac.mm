@@ -132,6 +132,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   // on the video queue
   VTCompressionSessionRef encoder = nullptr;
   double appliedBitrate = 0;
+  bool lowLatency = false; // the encoder runs in VideoToolbox's low-latency rate control
   CVPixelBufferRef lastImage = nullptr;
   bool pendingImage = false;
   double pendingCapture = 0;
@@ -233,19 +234,32 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   }
   const char* encoderName() const {
     if (opts.lossless) return "SLP1 · BGRA8 sRGB SDR";
-    return opts.hdr ? "VideoToolbox HEVC Main10 / PQ (experimental)" : "VideoToolbox HEVC Main / NV12";
+    if (opts.hdr) return lowLatency ? "VideoToolbox HEVC Main10 / PQ (experimental) · low latency" : "VideoToolbox HEVC Main10 / PQ (experimental)";
+    return lowLatency ? "VideoToolbox HEVC Main / NV12 · low latency" : "VideoToolbox HEVC Main / NV12";
   }
+  /** The HEVC session, in VideoToolbox's low-latency rate control first (made for real-time video: no frame
+   *  waits in the encoder, the frame sizes kept even, so a big one does not hold up the line) where this
+   *  Mac's encoder has it for HEVC, else the usual real-time session (SS_VT_NO_LOW_LATENCY=1: the usual one,
+   *  to compare). */
   bool openEncoder(int w,int h) {
-    closeEncoder(); appliedBitrate=0;
-    NSDictionary* spec=@{(__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
+    if (!getenv("SS_VT_NO_LOW_LATENCY") && openEncoder(w,h,true)) return true;
+    return openEncoder(w,h,false);
+  }
+  bool openEncoder(int w,int h,bool fast) {
+    closeEncoder(); appliedBitrate=0; lowLatency=false;
+    NSMutableDictionary* spec=[@{(__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
+    if (fast) spec[(__bridge NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl]=@YES;
     NSDictionary* attrs=@{(__bridge NSString*)kCVPixelBufferPixelFormatTypeKey:@(pixelFormat()), (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey:@YES};
-    if (VTCompressionSessionCreate(nullptr,w,h,kCMVideoCodecType_HEVC,(__bridge CFDictionaryRef)spec,(__bridge CFDictionaryRef)attrs,nullptr,encodedFrame,this,&encoder)!=noErr) return false;
+    if (VTCompressionSessionCreate(nullptr,w,h,kCMVideoCodecType_HEVC,(__bridge CFDictionaryRef)spec,(__bridge CFDictionaryRef)attrs,nullptr,encodedFrame,this,&encoder)!=noErr) { encoder=nullptr; return false; }
+    // no frame held back in the encoder (best effort: an encoder that does not take it keeps its own)
+    VTSessionSetProperty(encoder,kVTCompressionPropertyKey_MaxFrameDelayCount,(__bridge CFNumberRef)@0);
     NSDictionary* props=@{(__bridge NSString*)kVTCompressionPropertyKey_RealTime:@YES, (__bridge NSString*)kVTCompressionPropertyKey_AllowFrameReordering:@NO, (__bridge NSString*)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString*)(opts.hdr ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel), (__bridge NSString*)kVTCompressionPropertyKey_ExpectedFrameRate:@(opts.fps), (__bridge NSString*)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(opts.fps*2)};
     if (opts.hdr) {
       NSDictionary* color=@{(__bridge NSString*)kVTCompressionPropertyKey_ColorPrimaries:(__bridge NSString*)kCVImageBufferColorPrimaries_ITU_R_2020, (__bridge NSString*)kVTCompressionPropertyKey_TransferFunction:(__bridge NSString*)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, (__bridge NSString*)kVTCompressionPropertyKey_YCbCrMatrix:(__bridge NSString*)kCVImageBufferYCbCrMatrix_ITU_R_2020};
       if (VTSessionSetProperties(encoder,(__bridge CFDictionaryRef)color)!=noErr) { closeEncoder(); return false; }
     }
     if (VTSessionSetProperties(encoder,(__bridge CFDictionaryRef)props)!=noErr || !updateEncoderRate() || VTCompressionSessionPrepareToEncodeFrames(encoder)!=noErr) { closeEncoder(); return false; }
+    lowLatency=fast;
     return true;
   }
 
