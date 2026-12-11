@@ -781,6 +781,39 @@ jobs:
             if (!(got.hevcFrames > 10 && got.hevcFirstKey && got.hevcBad === 0)) problems.push('the native viewer got too few H.265 frames from the app');
             if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
           "
+      # The H.265 encoder's two modes side by side on the same runner, in turns (a shared machine: one run of each
+      # tells little): capture to arrival at a native viewer, median and p95 of each run. Reported, not a failure.
+      - name: "Latency: H.265 encoder, low-latency rate control or the usual one"
+        run: |
+          PORT=8087 HOST_PASSWORD=ci DIRECT_PORT=3477 node server/server.js &
+          sleep 3
+          app="dist/Screen Share.app/Contents/MacOS/Screen Share"
+          cli=build-arm64/ss-cli
+          one() { # mode, round
+            if [ "$1" = usual ]; then export SS_VT_NO_LOW_LATENCY=1; else unset SS_VT_NO_LOW_LATENCY; fi
+            "$app" --smoke-host http://127.0.0.1:8087 ci 14 ab-host.log &
+            appPid=$!
+            for i in $(seq 1 80); do grep -q '^CODE' ab-host.log 2>/dev/null && break; sleep 0.25; done
+            code=$(grep '^CODE' ab-host.log 2>/dev/null | awk '{print $2}' | tr -d '\r' || true)
+            "$cli" view --server http://127.0.0.1:8087 --code "$code" --seconds 10 --hevc > ab-view.log || true
+            wait $appPid || true
+            echo "$1|$(grep '^RESULT' ab-host.log | cut -c8-)|$(grep '^RESULT' ab-view.log | cut -c8-)" >> ab.txt
+          }
+          for round in 1 2 3; do one low $round; one usual $round; done
+          unset SS_VT_NO_LOW_LATENCY
+          node -e "
+            const fs = require('fs');
+            const rows = fs.readFileSync('ab.txt', 'utf8').trim().split('\n').map((l) => l.split('|'));
+            const all = { low: [], usual: [] };
+            for (const [mode, h, v] of rows) {
+              let host = {}, got = {};
+              try { host = JSON.parse(h); got = JSON.parse(v); } catch {}
+              console.log(mode.padEnd(6), (host.encoder || host.error || '?').padEnd(46), 'frames', String(got.hevcFrames).padStart(4), 'median', String(got.latMedian).padStart(6), 'p95', String(Math.round((got.latP95 ?? NaN) * 10) / 10).padStart(6), 'kB', Math.round((got.bytes || 0) / 1024));
+              if (got.latMedian != null) all[mode].push(got.latMedian);
+            }
+            const mid = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : null; };
+            console.log('median of the medians: low latency', mid(all.low), 'ms, usual', mid(all.usual), 'ms');
+          "
       - name: "UI: the chat (a window watches and talks)"
         run: |
           PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 node server/server.js &
