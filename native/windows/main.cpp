@@ -106,7 +106,7 @@ enum Id {
   ID_NONE = 0,
   ID_PASSWORD = 100, ID_CODE, ID_CHAT, ID_NAME, ID_ACCESS, ID_JOIN_ACCESS,
   B_SHARE = 200, B_JOIN, B_REMEMBER, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
-  B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL,
+  B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
 };
 const UINT kMenuMonitor0 = 1000, kMenuQuality0 = 2000; // the pop-up menus' items
 
@@ -116,8 +116,10 @@ struct Quality {
   int w, h, fps;
   bool lossless = false; // the lossless picture (SLP1) instead of H.265
 };
+// the lossless picture: its own switch on the share screen ("Veszteségmentes kép"), always the original size
+const Quality kLosslessQuality = {L"Eredeti RGB · 60 FPS", L"Veszteségmentes kép (SLP1): eredeti méret, minden képpont pontos. Gyors hálózat kell hozzá, a hálózat az FPS-t korlátozhatja. A nézőnek is az asztali alkalmazás vagy egy WebAssemblyt futtató böngésző kell.", 0, 0, 60, true};
+// the H.265 (HEVC) qualities
 const Quality kQualities[] = {
-    {L"Eredeti RGB · 60 FPS · veszteségmentes", L"Veszteségmentes SDR (SLP1), eredeti rögzítési méret, minden képpont pontos. Gyors hálózat kell hozzá, a hálózat az FPS-t korlátozhatja. A nézőnek is az asztali alkalmazás vagy egy WebAssemblyt futtató böngésző kell.", 0, 0, 60, true},
     {L"4K · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 60},
     {L"4K · 120 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 120},
     {L"1440p · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 2560, 1440, 60},
@@ -181,6 +183,7 @@ struct App {
   std::vector<Monitor> monitors;
   int monitor = 0, quality = 0;
   bool remember = false, audio = true;
+  bool lossless = false;  // the picture: lossless (SLP1) instead of H.265 – the sharer's switch
   bool permanent = false; // a permanent room: always the same code (the server keeps it, also after it starts again)
   bool spatial = false;   // spatial sound for headphones (common/spatial.h)
 
@@ -248,6 +251,9 @@ struct App {
 };
 
 App g;
+
+/** What the sharer chose: the lossless picture, or the chosen H.265 quality. */
+const Quality& currentQuality() { return g.lossless ? kLosslessQuality : kQualities[g.quality]; }
 
 int px(float dips) { return int(std::lround(dips * float(g.dpi) / 96.0f)); }
 float dip(int pixels) { return float(pixels) * 96.0f / float(g.dpi); }
@@ -665,17 +671,19 @@ float sharePane(float x0, float y, float cw) {
   rowTitle({x0, y + 40, cw, 40}, L"Jelszó megjegyzése");
   toggleSwitch(B_REMEMBER, {x0, y + 40, cw, 40}, g.remember);
   y += 80 + 14;
-  // what, how, with sound
-  group({x0, y, cw, 126}, {y + 40, y + 80});
+  // what, in which picture format, how, with sound
+  group({x0, y, cw, 172}, {y + 40, y + 86, y + 126});
   rowTitle({x0, y, cw, 40}, L"Képernyő");
   float mw = popupWidth(g.monitors.size(), [](size_t i) { return g.monitors[i].name; }, cw * 0.62f);
   popup(B_MONITOR, {x0 + cw - 12 - mw, y + 9, mw, 22}, g.monitors.empty() ? L"Nem találok képernyőt" : g.monitors[size_t(g.monitor)].name, !g.monitors.empty());
-  rowTitle({x0, y + 40, cw, 40}, L"Minőség");
+  rowTitle({x0, y + 40, cw, 46}, L"Veszteségmentes kép", g.lossless ? L"bekapcsolva: minden képpont pontos (SLP1)" : L"kikapcsolva: H.265 (HEVC)");
+  toggleSwitch(B_LOSSLESS, {x0, y + 40, cw, 46}, g.lossless);
+  rowTitle({x0, y + 86, cw, 40}, L"Minőség");
   float qw = popupWidth(std::size(kQualities), [](size_t i) { return std::wstring(kQualities[i].name); }, cw * 0.5f);
-  popup(B_QUALITY, {x0 + cw - 12 - qw, y + 49, qw, 22}, kQualities[g.quality].name);
-  rowTitle({x0, y + 80, cw, 46}, L"A gép hangja", L"5.1 / 7.1 térhang is");
-  toggleSwitch(B_AUDIO, {x0, y + 80, cw, 46}, g.audio);
-  y += 126 + 14;
+  popup(B_QUALITY, {x0 + cw - 12 - qw, y + 95, qw, 22}, currentQuality().name, !g.lossless);
+  rowTitle({x0, y + 126, cw, 46}, L"A gép hangja", L"5.1 / 7.1 térhang is");
+  toggleSwitch(B_AUDIO, {x0, y + 126, cw, 46}, g.audio);
+  y += 172 + 14;
   // the room: permanent (always the same code) and an entry password for viewers
   group({x0, y, cw, 86}, {y + 46});
   rowTitle({x0, y, cw, 46}, L"Állandó szoba", L"mindig ugyanaz a kód – a szerver újraindulása után is");
@@ -683,7 +691,7 @@ float sharePane(float x0, float y, float cw) {
   rowTitle({x0, y + 46, cw, 40}, L"Belépési jelszó");
   field(ID_ACCESS, {x0 + cw - 12 - 210, y + 54, 210, 24});
   y += 86 + 6;
-  y += note(kQualities[g.quality].hint, x0 + 12, y, cw - 24, 11, cMuted) + 22;
+  y += note(currentQuality().hint, x0 + 12, y, cw - 24, 11, cMuted) + 22;
   button(B_SHARE, {std::floor(x0 + cw / 2 - 115), y, 230, 28}, L"Megosztás indítása", Style::Primary);
   y += 28;
   return errorText(g.shareErr, "shareErr", x0, y, cw);
@@ -1446,7 +1454,7 @@ void openMenu(int id) {
   DestroyMenu(m);
   if (cmd >= kMenuQuality0 && cmd < kMenuQuality0 + std::size(kQualities)) {
     g.quality = int(cmd - kMenuQuality0);
-    saveDword(L"Quality3", DWORD(g.quality));
+    saveDword(L"Quality4", DWORD(g.quality));
   } else if (cmd >= kMenuMonitor0 && cmd < kMenuMonitor0 + g.monitors.size()) {
     g.monitor = int(cmd - kMenuMonitor0);
     saveDword(L"Monitor", DWORD(g.monitor));
@@ -1711,7 +1719,8 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
     setError(g.shareErr, L"Nem találok képernyőt.", "shareErr");
     return;
   }
-  saveDword(L"Quality3", DWORD(g.quality));
+  saveDword(L"Quality4", DWORD(g.quality));
+  saveDword(L"Lossless", g.lossless);
   saveDword(L"Monitor", DWORD(g.monitor));
   saveDword(L"Audio", g.audio);
   saveDword(L"Remember", g.remember);
@@ -1734,7 +1743,7 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   EngineConfig cfg;
   cfg.server = g.server;
   cfg.webSocket = openAppWebSocket;
-  const Quality& q = kQualities[g.quality];
+  const Quality& q = currentQuality();
   cfg.hevcDecode = VideoPlayer::hevcSupported();
   cfg.losslessVideo = q.lossless; cfg.hardware = false; cfg.encoderName = q.lossless ? "SLP1 RGB lossless" : "H.265 HEVC";
   EngineCallbacks cb = callbacks(session);
@@ -2321,6 +2330,7 @@ void onClick(int id) {
     case B_JOIN: startWatching(parseCode(getText(g.code))); break;
     case B_REMEMBER: g.remember = !g.remember; break;
     case B_AUDIO: g.audio = !g.audio; break;
+    case B_LOSSLESS: g.lossless = !g.lossless; saveDword(L"Lossless", g.lossless); break;
     case B_PERMANENT: g.permanent = !g.permanent; break;
     case B_ABOUT: showAbout(); break;
     case B_COPY: copyLink(); break;
@@ -2427,9 +2437,14 @@ void createControls() {
   g.audio = loadDword(L"Audio", 1) != 0;
   g.permanent = loadDword(L"Permanent", 0) != 0;
   g.spatial = loadDword(L"Spatial", 0) != 0;
-  // (Quality2: saved while every choice was H.265 – its first one, then "Eredeti RGB", was H.265 too)
-  DWORD saved2 = loadDword(L"Quality2", DWORD(kDefaultQuality));
-  g.quality = int(std::min<DWORD>(loadDword(L"Quality3", saved2 == 0 ? DWORD(kDefaultQuality) : saved2), DWORD(std::size(kQualities) - 1)));
+  // Quality4 + Lossless: now. Before: Quality3 (its first entry was the lossless picture, the rest
+  // these H.265 qualities) and Quality2 (all H.265; its first one, "Eredeti RGB", is "Eredeti" now)
+  const DWORD none = 0xFFFFFFFF;
+  DWORD q4 = loadDword(L"Quality4", none), q3 = loadDword(L"Quality3", none), q2 = loadDword(L"Quality2", none);
+  DWORD old = q3 != none ? q3 : q2;
+  g.lossless = loadDword(L"Lossless", q3 == 0 ? 1 : 0) != 0;
+  DWORD q = q4 != none ? q4 : old != none && old > 0 ? old - 1 : DWORD(kDefaultQuality);
+  g.quality = int(std::min<DWORD>(q, DWORD(std::size(kQualities) - 1)));
   g.monitors = listMonitors();
   g.monitor = int(std::min<DWORD>(loadDword(L"Monitor", 0), DWORD(g.monitors.empty() ? 0 : g.monitors.size() - 1)));
   g.volume = float(std::min<DWORD>(loadDword(L"Volume", 100), 100)) / 100.0f;
@@ -2810,6 +2825,11 @@ int uiShots(const std::wstring& dir) {
   };
   SetWindowTextW(g.pass, L"titok123");
   snap(L"1-home-share", g.wnd);
+  const bool wasLossless = g.lossless;
+  g.lossless = true; // the picture switch on: lossless, the quality list greyed out
+  invalidate();
+  snap(L"1b-home-share-lossless", g.wnd);
+  g.lossless = wasLossless;
   setTab(1);
   snap(L"2-home-watch", g.wnd);
   setTab(0);

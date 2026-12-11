@@ -386,6 +386,9 @@ jobs:
         run: |
           PORT=8090 HOST_PASSWORD=ci DIRECT_PORT=3479 node server/server.js &
           sleep 3
+          # these checks are of the lossless picture (pixel exact): the app's "Veszteségmentes kép" switch on;
+          # H.265 has its own step below
+          export SS_LOSSLESS=1
           app=build/windows/ScreenShare.exe
           cli=build/ss-cli.exe
           # the pointer moves while the app shares, so that it is drawn into the frames (the alpha check below)
@@ -427,6 +430,31 @@ jobs:
             if (got.notOpaque !== 0 || tcp.notOpaque !== 0) problems.push('frames from the app with alpha other than 255: ' + got.notOpaque + ' / ' + tcp.notOpaque + ', the first: ' + JSON.stringify(got.firstNotOpaque || tcp.firstNotOpaque));
             if (!(view.received > 100)) problems.push('the app received too few frames');
             if (!(view.shownFps > 10)) problems.push('the app did not decode / show the picture');
+            if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
+          "
+      - name: "Smoke: the app shares H.265 to a native viewer (where the runner has an H.265 encoder)"
+        shell: bash
+        run: |
+          PORT=8085 HOST_PASSWORD=ci DIRECT_PORT=3475 node server/server.js &
+          sleep 3
+          app=build/windows/ScreenShare.exe
+          cli=build/ss-cli.exe
+          "$app" --smoke-host http://127.0.0.1:8085 ci 16 hevc-host.log &
+          appPid=$!
+          for i in $(seq 1 80); do grep -q '^CODE' hevc-host.log 2>/dev/null && break; sleep 0.25; done
+          code=$(grep '^CODE' hevc-host.log 2>/dev/null | awk '{print $2}' | tr -d '\r' || true)
+          "$cli" view --server http://127.0.0.1:8085 --code "$code" --seconds 8 --hevc | tee hevc-view.log | grep -E 'RESULT' || true
+          wait $appPid || true
+          node -e "
+            const fs = require('fs');
+            const res = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8').split(/\r?\n/).find((l) => l.startsWith('RESULT ')).slice(7)); } catch { return {}; } };
+            const host = res('hevc-host.log'), got = res('hevc-view.log');
+            console.log('app as H.265 sharer:', JSON.stringify(host));
+            console.log('native viewer got:', JSON.stringify(got));
+            if (/hevc/.test(host.error || '')) { console.log('::warning::this runner has no H.265 encoder (' + host.error + ') – H.265 sharing not checked here'); process.exit(0); }
+            const problems = [];
+            if (!host.width) problems.push('the app captured nothing: ' + host.error);
+            if (!(got.hevcFrames > 10 && got.hevcFirstKey && got.hevcBad === 0)) problems.push('the native viewer got too few H.265 frames from the app');
             if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
           "
       # Every screen drawn with made-up content and saved as a picture (to look at: the artifact); a
@@ -674,6 +702,9 @@ jobs:
         run: |
           PORT=8090 HOST_PASSWORD=ci DIRECT_PORT=3479 node server/server.js &
           sleep 3
+          # these checks are of the lossless picture (pixel exact): the app's "Veszteségmentes kép" switch on;
+          # H.265 has its own step below
+          export SS_LOSSLESS=1
           app="dist/Screen Share.app/Contents/MacOS/Screen Share"
           cli=build-arm64/ss-cli
           "$cli" host --server http://127.0.0.1:8090 --password ci --pattern --seconds 25 > cli-host.log &
@@ -725,6 +756,31 @@ jobs:
       # Six viewers in one app (as six of its windows): every one gets and shows the picture
       # The chat in a real window: it watches a room and writes; its message has to come back as its
       # own, the sharer's answer has to show in the panel; the window is saved to look at
+      - name: "Smoke: the app shares H.265 to a native viewer (where the runner has an H.265 encoder)"
+        run: |
+          PORT=8086 HOST_PASSWORD=ci DIRECT_PORT=3476 node server/server.js &
+          sleep 3
+          app="dist/Screen Share.app/Contents/MacOS/Screen Share"
+          cli=build-arm64/ss-cli
+          "$app" --smoke-host http://127.0.0.1:8086 ci 16 hevc-host.log &
+          appPid=$!
+          for i in $(seq 1 80); do grep -q '^CODE' hevc-host.log 2>/dev/null && break; sleep 0.25; done
+          code=$(grep '^CODE' hevc-host.log 2>/dev/null | awk '{print $2}' | tr -d '\r' || true)
+          "$cli" view --server http://127.0.0.1:8086 --code "$code" --seconds 8 --hevc | tee hevc-view.log | grep -E 'RESULT' || true
+          wait $appPid || true
+          node -e "
+            const fs = require('fs');
+            const res = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8').split(/\r?\n/).find((l) => l.startsWith('RESULT ')).slice(7)); } catch { return {}; } };
+            const host = res('hevc-host.log'), got = res('hevc-view.log');
+            console.log('app as H.265 sharer:', JSON.stringify(host));
+            console.log('native viewer got:', JSON.stringify(got));
+            if (host.error === 'permission' || host.error === 'no-screen-access') { console.log('::warning::this runner may not record the screen (' + host.error + ') – sharing not checked'); process.exit(0); }
+            if (/hevc/.test(host.error || '')) { console.log('::warning::this runner has no H.265 encoder (' + host.error + ') – H.265 sharing not checked here'); process.exit(0); }
+            const problems = [];
+            if (!host.width) problems.push('the app captured nothing: ' + host.error);
+            if (!(got.hevcFrames > 10 && got.hevcFirstKey && got.hevcBad === 0)) problems.push('the native viewer got too few H.265 frames from the app');
+            if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
+          "
       - name: "UI: the chat (a window watches and talks)"
         run: |
           PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 node server/server.js &

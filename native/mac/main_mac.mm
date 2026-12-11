@@ -67,8 +67,10 @@ struct Quality {
   int w, h, fps;
   bool lossless = false; // the lossless picture (SLP1) instead of H.265
 };
+// the lossless picture: its own switch on the share screen ("Veszteségmentes kép"), always the original size
+static const Quality kLosslessQuality = {"Eredeti RGB · 60 FPS", "Veszteségmentes kép (SLP1): eredeti méret, minden képpont pontos. Gyors hálózat kell hozzá, a hálózat az FPS-t korlátozhatja. A nézőnek is az asztali alkalmazás vagy egy WebAssemblyt futtató böngésző kell.", 0, 0, 60, true};
+// the H.265 (HEVC) qualities
 static const Quality kQualities[] = {
-    {"Eredeti RGB · 60 FPS · veszteségmentes", "Veszteségmentes SDR (SLP1), eredeti rögzítési méret, minden képpont pontos. Gyors hálózat kell hozzá, a hálózat az FPS-t korlátozhatja. A nézőnek is az asztali alkalmazás vagy egy WebAssemblyt futtató böngésző kell.", 0, 0, 60, true},
     {"4K · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 60},
     {"4K · 120 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 120},
     {"1440p · 60 FPS", "Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 2560, 1440, 60},
@@ -79,18 +81,24 @@ static const Quality kQualities[] = {
     {"Eredeti", "A képernyő saját felbontása, H.265 HEVC, 60 FPS.", 0, 0, 60},
 };
 
-/** The quality chosen last (saved as "quality3"). H.265 is the default: with nothing saved, the screen's own
- *  size in H.265. ("quality2" was saved while every choice was H.265 – its first one, then "Eredeti RGB",
- *  was H.265 too.) */
+/** The H.265 quality chosen last (saved as "quality4"). H.265 is the default: with nothing saved, the
+ *  screen's own size in H.265. Before: "quality3" (its first entry was the lossless picture, the rest these
+ *  qualities) and "quality2" (all H.265; its first one, "Eredeti RGB", is "Eredeti" now). */
 static NSInteger savedQuality() {
   NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
   NSInteger n = NSInteger(std::size(kQualities));
-  if ([ud objectForKey:@"quality3"]) return std::min(std::max<NSInteger>([ud integerForKey:@"quality3"], 0), n - 1);
-  if ([ud objectForKey:@"quality2"]) {
-    NSInteger old = std::min(std::max<NSInteger>([ud integerForKey:@"quality2"], 0), n - 1);
-    if (old != 0) return old;
-  }
+  auto clamp = [n](NSInteger i) { return std::min(std::max<NSInteger>(i, 0), n - 1); };
+  if ([ud objectForKey:@"quality4"]) return clamp([ud integerForKey:@"quality4"]);
+  NSString* old = [ud objectForKey:@"quality3"] ? @"quality3" : [ud objectForKey:@"quality2"] ? @"quality2" : nil;
+  if (old && [ud integerForKey:old] > 0) return clamp([ud integerForKey:old] - 1);
   return n - 1;
+}
+
+/** The picture switch saved last: on = lossless (before: the first entry of "quality3"). */
+static BOOL savedLossless() {
+  NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+  if ([ud objectForKey:@"lossless"]) return [ud boolForKey:@"lossless"];
+  return [ud objectForKey:@"quality3"] && [ud integerForKey:@"quality3"] == 0;
 }
 
 /* ------------------------------------------------ the password in the Keychain */
@@ -982,6 +990,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   NSSecureTextField* _password;
   NSTextField* _code;
   NSSwitch *_remember, *_audio;
+  NSSwitch* _lossless;                          // the picture: lossless (SLP1) instead of H.265
   NSSwitch* _permanent;                         // a permanent room: always the same code
   NSSecureTextField *_roomAccess, *_joinAccess; // the room's entry password: to set (sharing) / to give (watching)
   NSString* _savedAccess;                       // (as the keychain has it: saved only when it changes)
@@ -1289,9 +1298,12 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   [_qualityPopup selectItemAtIndex:savedQuality()];
   _qualityPopup.target = self;
   _qualityPopup.action = @selector(qualityChanged);
+  _lossless = makeSwitch(savedLossless());
+  _lossless.target = self;
+  _lossless.action = @selector(qualityChanged);
   _audio = makeSwitch(!([ud objectForKey:@"audio"] && ![ud boolForKey:@"audio"]));
   SSGroup* picture = [SSGroup new];
-  [picture setRows:@[ formRow(@"Képernyő", nil, _displayPopup), formRow(@"Minőség", nil, _qualityPopup), formRow(@"A gép hangja", @"macOS 13-tól", _audio) ]];
+  [picture setRows:@[ formRow(@"Képernyő", nil, _displayPopup), formRow(@"Veszteségmentes kép", @"ki: H.265 (HEVC) · be: minden képpont pontos", _lossless), formRow(@"Minőség", nil, _qualityPopup), formRow(@"A gép hangja", @"macOS 13-tól", _audio) ]];
   _qualityHint = label(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
   // the room: permanent (always the same code) and an entry password for viewers
   _permanent = makeSwitch([ud boolForKey:@"permanentRoom"]);
@@ -1394,9 +1406,17 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   else if (!_password.stringValue.length) [_window makeFirstResponder:_password];
 }
 
+/** What the sharer chose: the lossless picture, or the chosen H.265 quality. */
+- (const Quality*)chosenQuality {
+  if (_lossless.state == NSControlStateValueOn) return &kLosslessQuality;
+  return &kQualities[std::max<NSInteger>(_qualityPopup.indexOfSelectedItem, 0)];
+}
+
 - (void)qualityChanged {
-  NSInteger i = std::max<NSInteger>(_qualityPopup.indexOfSelectedItem, 0);
-  _qualityHint.stringValue = @(kQualities[i].hint);
+  const bool lossless = _lossless.state == NSControlStateValueOn;
+  _qualityPopup.enabled = !lossless; // (the lossless picture is always the original size)
+  _qualityHint.stringValue = @([self chosenQuality]->hint);
+  [NSUserDefaults.standardUserDefaults setBool:lossless forKey:@"lossless"];
 }
 
 - (void)setError:(NSTextField*)l text:(NSString*)text {
@@ -1824,7 +1844,8 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   NSInteger quality = std::max<NSInteger>(_qualityPopup.indexOfSelectedItem, 0);
   NSInteger monitor = std::max<NSInteger>(_displayPopup.indexOfSelectedItem, 0);
   NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
-  [ud setInteger:quality forKey:@"quality3"];
+  [ud setInteger:quality forKey:@"quality4"];
+  [ud setBool:_lossless.state == NSControlStateValueOn forKey:@"lossless"];
   [ud setBool:_audio.state == NSControlStateValueOn forKey:@"audio"];
   [ud setBool:_remember.state == NSControlStateValueOn forKey:@"rememberPassword"];
   bool permanent = _permanent.state == NSControlStateValueOn;
@@ -1852,7 +1873,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   EngineConfig cfg;
   cfg.server = _server.empty() ? kServer : _server;
   cfg.webSocket = openMacWebSocket;
-  const Quality& q = kQualities[quality];
+  const Quality& q = *[self chosenQuality];
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
   cfg.encoderName = q.lossless ? "SLP1 · BGRA8 sRGB SDR" : "VideoToolbox HEVC Main / NV12";
   cfg.hardware = false;
