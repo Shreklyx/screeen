@@ -114,9 +114,10 @@ struct Quality {
   const wchar_t* name;  // in the pop-up
   const wchar_t* hint;  // under the settings
   int w, h, fps;
+  bool lossless = false; // the lossless picture (SLP1) instead of H.265
 };
 const Quality kQualities[] = {
-    {L"Eredeti RGB · 60 FPS", L"Veszteségmentes SDR, eredeti rögzítési méret. A hálózat az FPS-t korlátozhatja.", 0, 0, 60},
+    {L"Eredeti RGB · 60 FPS · veszteségmentes", L"Veszteségmentes SDR (SLP1), eredeti rögzítési méret, minden képpont pontos. Gyors hálózat kell hozzá, a hálózat az FPS-t korlátozhatja. A nézőnek is az asztali alkalmazás vagy egy WebAssemblyt futtató böngésző kell.", 0, 0, 60, true},
     {L"4K · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 60},
     {L"4K · 120 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 3840, 2160, 120},
     {L"1440p · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 2560, 1440, 60},
@@ -124,10 +125,10 @@ const Quality kQualities[] = {
     {L"1080p · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1920, 1080, 60},
     {L"1080p · 120 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1920, 1080, 120},
     {L"720p · 60 FPS", L"Választott rögzítési méret, H.265 HEVC. Az FPS hálózat- és hardverfüggő.", 1280, 720, 60},
-    {L"Eredeti", L"A képernyő saját felbontása, 60 FPS.", 0, 0, 60},
+    {L"Eredeti", L"A képernyő saját felbontása, H.265 HEVC, 60 FPS.", 0, 0, 60},
 };
-// (the list before 4K and 1440p at 120: its saved place → the same choice in this one)
-const int kOldQuality[] = {0, 3, 5, 6, 7, 8};
+// H.265 is the default: with nothing saved, the screen's own size in H.265
+const int kDefaultQuality = int(std::size(kQualities)) - 1;
 
 struct Hit {
   Rect r;
@@ -1445,7 +1446,7 @@ void openMenu(int id) {
   DestroyMenu(m);
   if (cmd >= kMenuQuality0 && cmd < kMenuQuality0 + std::size(kQualities)) {
     g.quality = int(cmd - kMenuQuality0);
-    saveDword(L"Quality2", DWORD(g.quality));
+    saveDword(L"Quality3", DWORD(g.quality));
   } else if (cmd >= kMenuMonitor0 && cmd < kMenuMonitor0 + g.monitors.size()) {
     g.monitor = int(cmd - kMenuMonitor0);
     saveDword(L"Monitor", DWORD(g.monitor));
@@ -1670,8 +1671,12 @@ std::string hostErrorText(const std::string& code) {
     return "a kijelzőn be van kapcsolva a HDR. A megosztás egyelőre csak SDR képet visz veszteségmentesen: kapcsold ki "
            "a HDR-t (Gépház → Rendszer → Kijelző → HDR használata), és indítsd újra a megosztást.";
   if (code == "lossless-frame-too-large")
-    return "a képernyő túl nagy a veszteségmentes képhez (legfeljebb kb. 16 millió pixel): válassz kisebbet a minőségnél "
-           "(pl. 4K).";
+    return "a képernyő túl nagy a veszteségmentes képhez (legfeljebb kb. 16 millió pixel): válassz egy H.265-ös minőséget "
+           "(pl. 4K · 60 FPS).";
+  if (code == "hevc-encoder-unavailable")
+    return "ezen a gépen nem indul H.265 kódoló. Frissítsd a videokártya illesztőprogramját, vagy válaszd a veszteségmentes "
+           "minőséget (Eredeti RGB).";
+  if (code == "hevc-encode-failed") return "a H.265 kódoló leállt. Indítsd újra a megosztást.";
   return code;
 }
 
@@ -1706,7 +1711,7 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
     setError(g.shareErr, L"Nem találok képernyőt.", "shareErr");
     return;
   }
-  saveDword(L"Quality2", DWORD(g.quality));
+  saveDword(L"Quality3", DWORD(g.quality));
   saveDword(L"Monitor", DWORD(g.monitor));
   saveDword(L"Audio", g.audio);
   saveDword(L"Remember", g.remember);
@@ -1729,9 +1734,9 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   EngineConfig cfg;
   cfg.server = g.server;
   cfg.webSocket = openAppWebSocket;
-  cfg.hevcOnly = true;
+  const Quality& q = kQualities[g.quality];
   cfg.hevcDecode = VideoPlayer::hevcSupported();
-  cfg.losslessVideo = false; cfg.hardware = false; cfg.encoderName = "H.265 HEVC";
+  cfg.losslessVideo = q.lossless; cfg.hardware = false; cfg.encoderName = q.lossless ? "SLP1 RGB lossless" : "H.265 HEVC";
   EngineCallbacks cb = callbacks(session);
   // the pipeline exists before the engine can call it
   auto host = std::make_shared<HostPipeline*>(nullptr);
@@ -1741,13 +1746,13 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   g.engine.reset(new Engine(cfg, cb));
   g.host.reset(new HostPipeline(*g.engine));
   *host = g.host.get();
-  const Quality& q = kQualities[g.quality];
   HostPipeline::Options o;
   o.monitor = g.monitors[size_t(g.monitor)].rect;
   o.maxWidth = q.w;
   o.maxHeight = q.h;
   o.fps = q.fps;
   o.audio = g.audio;
+  o.lossless = q.lossless;
   g.host->start(o);
   g.live = true;
   g.viewers = Json::array();
@@ -1799,7 +1804,6 @@ void startWatching(const std::string& code) {
   EngineConfig cfg;
   cfg.server = g.server;
   cfg.webSocket = openAppWebSocket;
-  cfg.hevcOnly = true;
   cfg.hevcDecode = VideoPlayer::hevcSupported();
   g.player.reset(new VideoPlayer(g.video));
   g.audioOut.reset(new AudioPlayer());
@@ -2423,8 +2427,9 @@ void createControls() {
   g.audio = loadDword(L"Audio", 1) != 0;
   g.permanent = loadDword(L"Permanent", 0) != 0;
   g.spatial = loadDword(L"Spatial", 0) != 0;
-  DWORD old = std::min<DWORD>(loadDword(L"Quality", 0), DWORD(std::size(kOldQuality) - 1));
-  g.quality = int(std::min<DWORD>(loadDword(L"Quality2", DWORD(kOldQuality[old])), DWORD(std::size(kQualities) - 1)));
+  // (Quality2: saved while every choice was H.265 – its first one, then "Eredeti RGB", was H.265 too)
+  DWORD saved2 = loadDword(L"Quality2", DWORD(kDefaultQuality));
+  g.quality = int(std::min<DWORD>(loadDword(L"Quality3", saved2 == 0 ? DWORD(kDefaultQuality) : saved2), DWORD(std::size(kQualities) - 1)));
   g.monitors = listMonitors();
   g.monitor = int(std::min<DWORD>(loadDword(L"Monitor", 0), DWORD(g.monitors.empty() ? 0 : g.monitors.size() - 1)));
   g.volume = float(std::min<DWORD>(loadDword(L"Volume", 100), 100)) / 100.0f;
@@ -2984,7 +2989,6 @@ int smoke(int argc, wchar_t** argv) {
   EngineConfig cfg;
   cfg.server = server;
   cfg.webSocket = openAppWebSocket;
-  cfg.hevcOnly = true;
   cfg.hevcDecode = VideoPlayer::hevcSupported();
   cfg.forceTcp = GetEnvironmentVariableA("SS_FORCE_TCP", nullptr, 0) > 0; // (CI: the WebSocket path, as to a browser)
   EngineCallbacks cb;
@@ -2994,7 +2998,8 @@ int smoke(int argc, wchar_t** argv) {
   };
   Json result = Json::object();
   if (mode == "--smoke-host") {
-    cfg.losslessVideo = false; cfg.hardware = false; cfg.encoderName = "H.265 HEVC";
+    const bool lossless = GetEnvironmentVariableA("SS_LOSSLESS", nullptr, 0) > 0; // (CI: the lossless picture)
+    cfg.losslessVideo = lossless; cfg.hardware = false; cfg.encoderName = lossless ? "SLP1 RGB lossless" : "H.265 HEVC";
     HostPipeline* hostPtr = nullptr;
     cb.streaming = [&](bool on) { if (hostPtr) hostPtr->setStreaming(on); };
     cb.keyframe = [&] { if (hostPtr) hostPtr->keyframe(); };
@@ -3007,6 +3012,7 @@ int smoke(int argc, wchar_t** argv) {
     if (!mons.empty()) o.monitor = mons[0].rect;
     o.audio = true;
     o.fps = 30;
+    o.lossless = lossless;
     host.start(o);
     engine.host(secret);
     Sleep(DWORD(seconds) * 1000);

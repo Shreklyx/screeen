@@ -62,3 +62,19 @@ test('TCP FLAC payload removes only the redundant prior frame, not current sampl
   f.deliver(f.packets[0]);
   assert.deepEqual(f.frames[0].data, payload.subarray(0,5));
 });
+
+test('lossless SLP1 frame above 32 MiB: sent from an empty socket in parts, reassembled exactly', () => {
+  const f = fixture(), bytes = new Uint8Array(40 * 1024 * 1024 + 13);
+  for (let i = 0; i < bytes.length; i += 4093) bytes[i] = i % 253;
+  f.sender.sendMedia({ ...media, independent: true }, bytes);
+  assert.equal(f.packets.length, Math.ceil(bytes.length / 65536));
+  for (const packet of f.packets) f.deliver(packet);
+  assert.equal(f.frames.length, 1);
+  assert.equal(f.frames[0].data.length, bytes.length);
+  assert.ok(Buffer.from(f.frames[0].data).equals(Buffer.from(bytes)));
+});
+test('a frame bigger than the lossless limit (64 MiB + header) is not sent', () => {
+  const f = fixture();
+  f.sender.sendMedia({ ...media, independent: true }, new Uint8Array(64 * 1024 * 1024 + 14));
+  assert.equal(f.packets.length, 0);
+});

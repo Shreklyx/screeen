@@ -19,6 +19,7 @@
 #include <vector>
 #include <deque>
 #include "hevc_annexb.h"
+#include "pixel_lossless.h"
 
 #include "audio_ring.h"
 #include <cstring>
@@ -29,7 +30,8 @@ namespace ss {
 /* ------------------------------------------------ picture */
 
 namespace {
-// The decoded NV12 frame is converted on the GPU; BGRA remains the non-Metal fallback.
+// The decoded NV12 frame (H.265) is converted on the GPU; a lossless frame (SLP1) is BGRA sRGB as it came,
+// and BGRA is also the non-Metal fallback.
 // The decoded frame is letterboxed into the drawable. Scaled
 // with care: smaller on the screen, each screen pixel is the average of the picture's pixels under it
 // (one bilinear sample shimmers and makes text ragged); larger, bicubic (Catmull-Rom, sharper than
@@ -90,18 +92,21 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
   CALayer* layer = nil;
   dispatch_queue_t queue = dispatch_queue_create("ss.decode", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
   std::mutex inbox;
-  struct Encoded { std::vector<uint8_t> data; double capture; bool key; };
+  struct Encoded { std::vector<uint8_t> data; double capture; bool key; bool lossless; };
   std::deque<Encoded> pendingFrames;
   bool waitForKey = true;
   VTDecompressionSessionRef decoder = nullptr;
   CMVideoFormatDescriptionRef hevcFormat = nullptr;
   bool decodeNeedsKey = true;
   bool scheduled = false, accepting = true;
+  double lastKeyAsk = -1e9; // (under inbox) a keyframe asked for at most every 250 ms
   CVPixelBufferRef shown = nullptr;
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> commands = nil;
   id<MTLRenderPipelineState> pipeline = nil, planarPipeline = nil, hdrPipeline = nil;
-  bool hdrOutput = false;
+  CFStringRef outputSpace = kCGColorSpaceITUR_709; // the drawable's colour space: H.265 SDR, PQ or sRGB (lossless)
+  CVPixelBufferPoolRef pool = nullptr; // the lossless frames' images
+  uint32_t poolWidth = 0, poolHeight = 0;
   CAMetalLayer* metal = nil;
   CVMetalTextureCacheRef cache = nullptr;
 
@@ -119,6 +124,7 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
     closeDecoder();
     if (shown) CVPixelBufferRelease(shown);
     if (cache) CFRelease(cache);
+    if (pool) CFRelease(pool);
   }
 
   /** On the main thread, at the start. */
@@ -173,13 +179,15 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
     CFTypeRef mx=CVBufferGetAttachment(image,kCVImageBufferYCbCrMatrixKey,nullptr);
     const bool pq = ten && tf && CFEqual(tf,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ);
     if (ten && (!pq || !cp || !mx || !CFEqual(cp,kCVImageBufferColorPrimaries_ITU_R_2020) || !CFEqual(mx,kCVImageBufferYCbCrMatrix_ITU_R_2020) || !hdrPipeline)) return false;
-    if (pq != hdrOutput) {
-      CGColorSpaceRef cs=CGColorSpaceCreateWithName(pq ? kCGColorSpaceITUR_2100_PQ : kCGColorSpaceITUR_709);
+    // (the lossless BGRA picture is sRGB, as captured: shown in sRGB, every pixel as it was)
+    CFStringRef space = pq ? kCGColorSpaceITUR_2100_PQ : planar ? kCGColorSpaceITUR_709 : kCGColorSpaceSRGB;
+    if (space != outputSpace) {
+      CGColorSpaceRef cs=CGColorSpaceCreateWithName(space);
       if (!cs) return false;
       metal.colorspace=cs; CGColorSpaceRelease(cs);
       metal.pixelFormat=pq ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
       metal.wantsExtendedDynamicRangeContent=pq;
-      hdrOutput=pq;
+      outputSpace=space;
     }
     if (!planar && format != kCVPixelFormatType_32BGRA) return false;
     if (planar && CVPixelBufferGetPlaneCount(image) != 2) return false;
@@ -251,6 +259,7 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
       if (chroma) CFRelease(chroma);
     }];
     [cb commit];
+    CVMetalTextureCacheFlush(cache, 0); // (textures no frame uses any more give their surfaces back)
     return true;
   }
 
@@ -290,10 +299,17 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
     {std::lock_guard<std::mutex> l(mu);stats.hardware=accelerated;}
     return true;
   }
+  /** A frame could not be decoded: the frames after it cannot be either, so the next one that comes
+   *  without being a keyframe asks the sharer for one (push), and the queued ones go. */
+  void askKey() {
+    decodeNeedsKey = true;
+    std::lock_guard<std::mutex> l(inbox);
+    if (accepting) waitForKey = true;
+  }
   void decode(const std::vector<uint8_t>& data, double capture, bool key) {
     std::vector<hevc::Nal> nal;
-    if(!hevc::parse(data.data(),data.size(),nal)){++rejected;decodeNeedsKey=true;return;}
-    if(key && (!hevc::isIrap(nal)||!configureHevc(nal))){++rejected;decodeNeedsKey=true;return;}
+    if(!hevc::parse(data.data(),data.size(),nal)){++rejected;askKey();return;}
+    if(key && (!hevc::isIrap(nal)||!configureHevc(nal))){++rejected;askKey();return;}
     if(!decoder||(decodeNeedsKey&&!key)){++dropped;return;}
     std::vector<uint8_t> sampleBytes; sampleBytes.reserve(data.size());
     for(auto& n:nal){if(n.type>=32&&n.type<=34)continue;hevc::appendLength(sampleBytes,n.size);sampleBytes.insert(sampleBytes.end(),n.data,n.data+n.size);}
@@ -307,8 +323,45 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
     if(status==noErr)status=VTDecompressionSessionDecodeFrame(decoder,sample,0,&out,nullptr);
     if(status==noErr)status=VTDecompressionSessionWaitForAsynchronousFrames(decoder);
     if(sample)CFRelease(sample);if(block)CFRelease(block);
-    if(status!=noErr||out.status!=noErr){++rejected;decodeNeedsKey=true;}else{decodeNeedsKey=false;if(out.image)show(out.image,capture);}
+    // (a dead session – sleep, a GPU change – is made anew at the keyframe)
+    if(status!=noErr||out.status!=noErr){++rejected;closeDecoder();askKey();}
+    else{decodeNeedsKey=false;if(out.image)show(out.image,capture);}
     if(out.image)CVPixelBufferRelease(out.image);
+  }
+  bool preparePool(uint32_t w, uint32_t h) {
+    if (pool && w == poolWidth && h == poolHeight) return true;
+    if (pool) { CFRelease(pool); pool = nullptr; }
+    NSDictionary* attrs = @{
+      (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+      (__bridge NSString*)kCVPixelBufferWidthKey: @(w),
+      (__bridge NSString*)kCVPixelBufferHeightKey: @(h),
+      (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{},
+      (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey: @YES
+    };
+    if (CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attrs, &pool) != kCVReturnSuccess) { pool = nullptr; return false; }
+    poolWidth = w;
+    poolHeight = h;
+    return true;
+  }
+  /** The lossless picture (SLP1): every frame stands alone, decoded into a BGRA image. */
+  void decodeLossless(const std::vector<uint8_t>& data, double capture) {
+    uint32_t w, h;
+    if (!pixel::dimensions(data.data(), data.size(), w, h) || w > 16384 || h > 16384) { ++rejected; return; }
+    if (!preparePool(w, h)) { ++dropped; return; }
+    NSDictionary* limits = @{(__bridge NSString*)kCVPixelBufferPoolAllocationThresholdKey: @3};
+    CVPixelBufferRef image = nullptr;
+    if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nullptr, pool, (__bridge CFDictionaryRef)limits, &image) != kCVReturnSuccess) {
+      ++dropped;
+      return;
+    }
+    if (CVPixelBufferLockBaseAddress(image, 0) == kCVReturnSuccess) {
+      auto* dst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(image));
+      bool valid = pixel::decodeInto(data.data(), data.size(), dst, CVPixelBufferGetDataSize(image), CVPixelBufferGetBytesPerRow(image));
+      CVPixelBufferUnlockBaseAddress(image, 0);
+      if (valid) show(image, capture);
+      else ++rejected;
+    } else ++dropped;
+    CVPixelBufferRelease(image);
   }
   void drain() {
     for (;;) {
@@ -318,7 +371,10 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
         if(pendingFrames.empty()){scheduled=false;return;}
         frame=std::move(pendingFrames.front());pendingFrames.pop_front();
       }
-      @autoreleasepool {decode(frame.data,frame.capture,frame.key);}
+      @autoreleasepool {
+        if (frame.lossless) decodeLossless(frame.data, frame.capture);
+        else decode(frame.data,frame.capture,frame.key);
+      }
     }
   }
 
@@ -373,14 +429,38 @@ void MacPlayer::detach() {
 }
 
 void MacPlayer::push(const uint8_t* data, size_t n, bool key, double captureMs) {
-  if(!data||n<6||n>hevc::maxAccessUnit||!hevc::startCode(data,n,0)){++impl_->rejected;return;}
-  std::lock_guard<std::mutex> lock(impl_->inbox);
-  if(!impl_->accepting)return;
-  if(impl_->pendingFrames.size()>=4){impl_->dropped+=impl_->pendingFrames.size();impl_->pendingFrames.clear();impl_->waitForKey=true;}
-  if(impl_->waitForKey&&!key){++impl_->dropped;if(needKeyframe)needKeyframe();return;}
-  impl_->waitForKey=false;
-  impl_->pendingFrames.push_back({std::vector<uint8_t>(data,data+n),captureMs,key});
-  if(!impl_->scheduled){impl_->scheduled=true;auto s=impl_;dispatch_async(s->queue,^{s->drain();});}
+  if(!data){++impl_->rejected;return;}
+  // the lossless picture (SLP1): every frame stands alone – only the newest waits
+  uint32_t w=0,h=0;
+  if(n>=4&&std::memcmp(data,"SLP1",4)==0){
+    if(!pixel::dimensions(data,n,w,h)||w>16384||h>16384){++impl_->rejected;return;}
+    std::lock_guard<std::mutex> lock(impl_->inbox);
+    if(!impl_->accepting)return;
+    impl_->dropped+=impl_->pendingFrames.size();
+    impl_->pendingFrames.clear();
+    impl_->waitForKey=true; // (H.265 after it starts at a keyframe)
+    impl_->pendingFrames.push_back({std::vector<uint8_t>(data,data+n),captureMs,true,true});
+    if(!impl_->scheduled){impl_->scheduled=true;auto s=impl_;dispatch_async(s->queue,^{s->drain();});}
+    return;
+  }
+  // H.265: one Annex B access unit
+  if(n<6||n>hevc::maxAccessUnit||!hevc::startCode(data,n,0)){++impl_->rejected;return;}
+  bool ask=false;
+  {
+    std::lock_guard<std::mutex> lock(impl_->inbox);
+    if(!impl_->accepting)return;
+    if(impl_->pendingFrames.size()>=4){impl_->dropped+=impl_->pendingFrames.size();impl_->pendingFrames.clear();impl_->waitForKey=true;}
+    if(impl_->waitForKey&&!key){
+      ++impl_->dropped;
+      // one request per 250 ms: every dropped frame asking would make the sharer send keyframe after keyframe
+      double now=nowMs(); if(now-impl_->lastKeyAsk>250){impl_->lastKeyAsk=now;ask=true;}
+    } else {
+      impl_->waitForKey=false;
+      impl_->pendingFrames.push_back({std::vector<uint8_t>(data,data+n),captureMs,key,false});
+      if(!impl_->scheduled){impl_->scheduled=true;auto s=impl_;dispatch_async(s->queue,^{s->drain();});}
+    }
+  }
+  if(ask&&needKeyframe)needKeyframe(); // (outside the lock: the engine may call back)
 }
 
 MacPlayer::Stats MacPlayer::stats() const {

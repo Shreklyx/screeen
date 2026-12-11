@@ -1,8 +1,12 @@
 # Screeen — persistent Codex instructions
 
-## 2026-12-05 HEVC-only development checkpoint
+## 2026-12-11 user decision: H.265 default + lossless picture, both active
 
-The current user decision supersedes the older dual-mode roadmap: production desktop/browser clients use HEVC Main video only, lossless FLAC audio, and a configurable network budget up to 3,000,000 kbit/s (3 Gbit/s). SLP code remains for legacy fixtures and is not an active production video fallback. The actual HEVC Main codec target is limited to 800,000 kbit/s at most, and further limited by device capabilities and congestion; this is not a measured 3 Gbit/s throughput or aggregate network rate guarantee. No deployment or platform build is claimed. See `HEVC_UPGRADE.md` for exact work and limitations.
+The user asked (2026-12-11) for the lossless picture path to work again next to H.265. This supersedes the 2026-12-05 HEVC-only checkpoint below. The sharer chooses the picture format per session on every client (Mac, Windows, browser): H.265 (HEVC, the default) or the strictly lossless picture (SLP1, BGRA8 sRGB SDR). Sound is lossless FLAC in both. A viewer lists the profiles it plays; one that cannot play the sharer's choice is told why and gets no picture, never the other format. `EngineConfig.hevcOnly` is no longer set by the apps. See the 2026-12-11 sections of `CODEX_HANDOFF.md` for the work and the actual test counts.
+
+## 2026-12-05 HEVC-only development checkpoint (superseded on 2026-12-11)
+
+The 2026-12-05 user decision superseded the older dual-mode roadmap: production desktop/browser clients use HEVC Main video only, lossless FLAC audio, and a configurable network budget up to 3,000,000 kbit/s (3 Gbit/s). SLP code remains for legacy fixtures and is not an active production video fallback. The actual HEVC Main codec target is limited to 800,000 kbit/s at most, and further limited by device capabilities and congestion; this is not a measured 3 Gbit/s throughput or aggregate network rate guarantee. No deployment or platform build is claimed. See `HEVC_UPGRADE.md` for exact work and limitations.
 
 
 ## Mission

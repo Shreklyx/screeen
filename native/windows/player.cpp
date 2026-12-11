@@ -635,7 +635,20 @@ void VideoPlayer::detach() {
 }
 
 void VideoPlayer::push(const uint8_t* data, size_t n, bool key, double captureMs) {
-  if (!data || n < 6 || n > (32u << 20) || data[0] || data[1] || (data[2] != 1 && (data[2] || data[3] != 1))) return;
+  if (!data) return;
+  // the lossless picture (SLP1): every frame stands alone – only the newest waits
+  if (n >= 13 && n <= (64u << 20) + 13 && std::memcmp(data, "SLP1", 4) == 0) {
+    {
+      std::lock_guard<std::mutex> l(impl_->mu);
+      if (impl_->quit) return;
+      impl_->queue.clear();
+      impl_->queue.push_back(Frame{std::vector<uint8_t>(data, data + n), true, captureMs});
+    }
+    impl_->cv.notify_all();
+    return;
+  }
+  // H.265: one Annex B access unit
+  if (n < 6 || n > (32u << 20) || data[0] || data[1] || (data[2] != 1 && (data[2] || data[3] != 1))) return;
   bool request = false;
   {
     std::lock_guard<std::mutex> l(impl_->mu);

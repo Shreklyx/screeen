@@ -1,6 +1,7 @@
 // The sharer's pipeline on Windows: a thread captures the chosen screen, and while a viewer is
-// connected encodes each new image (NVENC on an NVIDIA card, the GPU's own Media Foundation encoder
-// on Intel / AMD, software as the last resort) and hands it to the engine; the system sound beside.
+// connected encodes each new image – in H.265 (NVENC on an NVIDIA card, the GPU's own Media Foundation
+// encoder on Intel / AMD, software as the last resort) or, when the sharer chose it, losslessly (SLP1) –
+// and hands it to the engine; the system sound beside.
 #pragma once
 
 #include <windows.h>
@@ -19,6 +20,9 @@ class HostPipeline {
     int maxWidth = 0, maxHeight = 0; // the picture is never larger (keeps the aspect)
     int fps = 60;
     bool audio = true;
+    // the picture's format: false – H.265 (the GPU's encoder); true – lossless SLP1 (every pixel exact,
+    // only for a fast network). The sharer chooses; the engine is told the same (EngineConfig.losslessVideo).
+    bool lossless = false;
   };
   struct Info {
     std::string encoder; // "NVENC", "Intel Quick Sync", "szoftveres"
