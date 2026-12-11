@@ -4,6 +4,14 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
+## 2026-12-11 — latency audit (Claude Code; branch `claude/latency-2026-12-11`, not merged)
+
+Read through every path for added waiting: capture (ScreenCaptureKit, Desktop Duplication), encode (VideoToolbox, NVENC, Media Foundation, WebCodecs), the engine's pacing and queues (UDP, relay, WebSocket parts and 50 ms queue limit), the server (TCP_NODELAY on the C++ server, `ws` defaults on Node), decode and display (Metal with display sync off and 2 drawables; DXGI flip-discard, tearing, frame latency 1; the browser's desynchronized canvas with only the newest frame kept) and sound (Mac 64-frame device buffer; WASAPI short periods). No deliberate buffer was found that could go without a quality or stability cost. Media Foundation's and NVENC's 4-frame VBV is a recorded quality choice and was left as is.
+
+Measured on GitHub at 38fb4d1 ("Latency: every path", Linux, netem, lossless pattern 12 Mbit/s): our part over the network: direct UDP +2.2 ms, relay UDP +2.2 ms, WebSocket +3.8 ms (median); 1% loss: UDP +2.3 / +2.2 ms, WebSocket +127.7 ms with CUBIC and +7.8 ms with BBR (the server's install sets BBR).
+
+Tried: the Mac H.265 session in VideoToolbox's low-latency rate control with MaxFrameDelayCount 0 (falls back to the usual session). On the GitHub Mac runner it opened ("· low latency") but did not lower latency: capture to arrival median 8.4 ms in both modes in the side-by-side step (only its first round produced frames), 7.7 vs 5.5 ms in two separate runs, with more bytes sent. Not merged; worth measuring on a real M4 before using.
+
 ## 2026-12-11 — lossless picture path back next to H.265 (Claude Code, cloud Linux)
 
 User decision (2026-12-11): the lossless picture works again next to H.265; H.265 stays the default; the sharer chooses; FLAC sound in both. Supersedes the 2026-12-05 HEVC-only checkpoint. Nothing pushed or deployed.
