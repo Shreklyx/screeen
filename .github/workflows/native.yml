@@ -1042,11 +1042,12 @@ jobs:
           echo "room $room"
           link=$(grep '^PAIRLINK' agent.log | head -1 | awk '{print $2}')
           "$cli" account --server $srv --token-file phone.token --seconds 3 > phone-list.log
+          # (--hevc: the phone plays H.265, as the apps do – the Mac shares H.265, and a viewer that cannot play it gets no session to pair in)
           # a device not paired with this Mac: nothing (as in every remote-desktop room)
-          "$cli" view --server $srv --code "$room" --seconds 4 --kind remote --device-key other.key --account-token-file phone.token > other-view.log
+          "$cli" view --server $srv --code "$room" --seconds 4 --kind remote --hevc --device-key other.key --account-token-file phone.token > other-view.log
           # pairing: the room's link and the owner's yes (in CI the agent says yes by itself)
-          "$cli" view --server $srv --code "$link" --seconds 6 --kind remote --device-key phone.key --device-name "Telefon" --account-token-file phone.token --pair > phone-pair.log
-          "$cli" view --server $srv --code "$room" --seconds 6 --kind remote --device-key phone.key --account-token-file phone.token --expect-host "$dev" --control 50 > phone-view.log
+          "$cli" view --server $srv --code "$link" --seconds 6 --kind remote --hevc --device-key phone.key --device-name "Telefon" --account-token-file phone.token --pair > phone-pair.log
+          "$cli" view --server $srv --code "$room" --seconds 6 --kind remote --hevc --device-key phone.key --account-token-file phone.token --expect-host "$dev" --control 50 > phone-view.log
           kill $s; wait $s 2>/dev/null || true
           sleep 2
           PORT=8098 HOST_PASSWORD=ci DIRECT_PORT=3498 DATA_DIR=$data node server/server.js > ag-srv2.log 2>&1 &
