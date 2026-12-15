@@ -707,6 +707,7 @@ static NSColor* latencyColor(double ms) {
   // the sound it gets, said (never switched silently): Opus (lossy, low delay) or lossless FLAC
   NSString* audio = v["audio"].str("") == "opus" ? @" · hang: Opus (veszteséges, gyors)" : v["audio"].str("") == "flac" ? @" · hang: FLAC (veszteségmentes)" : @"";
   if (v["audioWhy"].isString()) audio = [audio stringByAppendingFormat:@" – %@", S(v["audioWhy"].str(""))];
+  if (v["guest"].b(false)) audio = [audio stringByAppendingString:@" · vendég (meghívóval), csak néz"];
   _sub.stringValue = connected                 ? [[@"közvetlen mód · " stringByAppendingString:pathName(v["path"].str(""))] stringByAppendingString:audio]
                      : state == "unsupported" ? [@"nem tud nézni: " stringByAppendingString:S(v["whyText"].str(""))]
                      : state == "retrying"    ? [@"kapcsolat újra… " stringByAppendingString:S(v["whyText"].str(""))]
@@ -980,6 +981,16 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
 - (bool)chatReady;
 @end
 
+// Temporary invitations: how long, how many guests, how many at a time (the server checks them; guests only watch).
+struct InvitePreset { const char* name; int ttl, uses, viewers; }; // (a C string: no object pointers in a struct under ARC)
+static const InvitePreset kInvitePresets[] = {
+  {"10 percig, 1 vendég", 600, 1, 1},
+  {"1 óráig, 1 vendég", 3600, 1, 1},
+  {"1 napig, legfeljebb 5 vendég", 86400, 5, 5},
+  {"7 napig, bárki a linkkel (egyszerre 5)", 604800, 0, 5},
+};
+static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 4100;
+
 @implementation SSWin {
   NSWindow* _window;
   NSView *_stage, *_current;
@@ -1006,7 +1017,9 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   NSView *_livePill, *_liveDot, *_statusDot;
   NSTextField *_liveText, *_roomCode, *_link, *_status, *_info, *_viewerCount;
   NSProgressIndicator* _statusSpinner;
-  NSButton *_pauseButton, *_copyButton;
+  NSButton *_pauseButton, *_copyButton, *_inviteButton;
+  Json _invites; // the room's temporary invitations (the server's list)
+  bool _inviteOnly;
   SSGroup* _viewersGroup;
   NSView* _noViewers;
   std::map<std::string, SSViewerRow*> _rows;
@@ -1461,6 +1474,12 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   _copyButton = button(@"Link másolása", @"doc.on.doc", self, @selector(copyLink));
   _copyButton.controlSize = NSControlSizeLarge;
   [_copyButton.widthAnchor constraintGreaterThanOrEqualToConstant:200].active = YES;
+  // temporary read-only invitations: a new one (its link to the clipboard), invite-only, revoking one
+  _inviteButton = button(@"Ideiglenes meghívó…", @"person.badge.plus", self, @selector(inviteMenu:));
+  _inviteButton.controlSize = NSControlSizeLarge;
+  _inviteButton.enabled = NO;
+  _invites = Json::array();
+  NSStackView* linkButtons = hstack(@[ _copyButton, _inviteButton ], 8);
   // how it goes
   _statusSpinner = [NSProgressIndicator new];
   _statusSpinner.style = NSProgressIndicatorStyleSpinning;
@@ -1502,7 +1521,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   [_hostChat.heightAnchor constraintEqualToConstant:290].active = YES;
   SSGroup* chatGroup = [SSGroup new];
   [chatGroup setRows:@[ _hostChat ]];
-  _hostContent = vstack(@[ _livePill, caption, _roomCode, _link, _copyButton, status, chatHead, chatGroup, viewersHead, _viewersGroup, buttons ], 4);
+  _hostContent = vstack(@[ _livePill, caption, _roomCode, _link, linkButtons, status, chatHead, chatGroup, viewersHead, _viewersGroup, buttons ], 4);
   [_hostContent setCustomSpacing:7 afterView:chatHead];
   [_hostContent setCustomSpacing:22 afterView:chatGroup];
   stretch(chatHead, _hostContent);
@@ -1510,7 +1529,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   [_hostContent setCustomSpacing:14 afterView:_livePill];
   [_hostContent setCustomSpacing:0 afterView:caption];
   [_hostContent setCustomSpacing:14 afterView:_link];
-  [_hostContent setCustomSpacing:24 afterView:_copyButton];
+  [_hostContent setCustomSpacing:24 afterView:linkButtons];
   [_hostContent setCustomSpacing:22 afterView:status];
   [_hostContent setCustomSpacing:7 afterView:viewersHead];
   [_hostContent setCustomSpacing:22 afterView:_viewersGroup];
@@ -1905,6 +1924,9 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   _roomCode.stringValue = @"······";
   _link.stringValue = @"A link a kapcsolódás után jelenik meg…";
   _copyButton.enabled = NO;
+  _inviteButton.enabled = NO;
+  _invites = Json::array();
+  _inviteOnly = false;
   _info.stringValue = @"A kép indul…";
   [self setStatus:@"Kapcsolódás a szerverhez…" kind:""];
   [self updateBadge];
@@ -1924,7 +1946,15 @@ static std::string parseCode(NSString* text) {
   std::string s = U(text);
   size_t hash = s.find('#');
   if (hash != std::string::npos) s = s.substr(hash + 1);
-  std::string code, key;
+  std::string code, key, invite;
+  // a temporary invitation's token after "~" (as it is: its letters' case counts)
+  size_t tilde = s.find('~');
+  if (tilde != std::string::npos) {
+    for (char ch : s.substr(tilde + 1))
+      if (isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_') invite += ch;
+    s = s.substr(0, tilde);
+    if (invite.size() != 22) invite.clear();
+  }
   bool inKey = false;
   for (char ch : s) {
     if (ch == '.' && !inKey) {
@@ -1935,11 +1965,11 @@ static std::string parseCode(NSString* text) {
     if (!inKey && isalnum(static_cast<unsigned char>(c))) code += c;
     else if (inKey && ((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7'))) key += c;
   }
-  return key.size() == 26 ? code + "." + key : code;
+  return (key.size() == 26 ? code + "." + key : code) + (invite.empty() ? "" : "~" + invite);
 }
 
-/** The code alone, as shown (without the key). */
-static std::string codeOnly(const std::string& room) { return room.substr(0, room.find('.')); }
+/** The code alone, as shown (without the key or an invitation). */
+static std::string codeOnly(const std::string& room) { return room.substr(0, std::min(room.find('.'), room.find('~'))); }
 
 - (void)join {
   [self watch:parseCode(_code.stringValue)];
@@ -2089,6 +2119,52 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
   _livePill.layer.backgroundColor = [c colorWithAlphaComponent:0.15].CGColor;
 }
 
+- (void)inviteMenu:(NSButton*)sender {
+  NSMenu* menu = [NSMenu new];
+  menu.autoenablesItems = NO;
+  NSMenuItem* head = [menu addItemWithTitle:@"Csak nézésre: a vendég nem irányíthat, és bármikor visszavonhatod" action:nil keyEquivalent:@""];
+  head.enabled = NO;
+  for (size_t i = 0; i < std::size(kInvitePresets); i++) {
+    NSMenuItem* it = [menu addItemWithTitle:[@"Új meghívó: " stringByAppendingString:@(kInvitePresets[i].name)] action:@selector(inviteChosen:) keyEquivalent:@""];
+    it.target = self;
+    it.tag = kInviteTag0 + NSInteger(i);
+  }
+  [menu addItem:NSMenuItem.separatorItem];
+  NSMenuItem* only = [menu addItemWithTitle:@"Csak meghívóval lehet belépni" action:@selector(inviteChosen:) keyEquivalent:@""];
+  only.target = self;
+  only.tag = kInviteOnlyTag;
+  only.state = _inviteOnly ? NSControlStateValueOn : NSControlStateValueOff;
+  const std::vector<Json> list = _invites.items();
+  if (!list.empty()) [menu addItem:NSMenuItem.separatorItem];
+  NSDateFormatter* f = [NSDateFormatter new];
+  f.dateFormat = @"MM.dd. HH:mm";
+  for (size_t i = 0; i < list.size() && i < 20; i++) {
+    const Json& inv = list[i];
+    NSString* until = [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:inv["expires"].num() / 1000]];
+    NSString* who = inv["label"].str("").empty() ? @"meghívó" : S(inv["label"].str(""));
+    NSString* left = inv["uses"].isNumber() ? [NSString stringWithFormat:@"még %d belépés", int(inv["uses"].num())] : @"korlátlan";
+    NSMenuItem* it = [menu addItemWithTitle:[NSString stringWithFormat:@"Visszavonás: %@ · %@-ig · %@ · %d néz", who, until, left, int(inv["watching"].num())]
+                                     action:@selector(inviteChosen:) keyEquivalent:@""];
+    it.target = self;
+    it.tag = kRevokeTag0 + NSInteger(i);
+  }
+  [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height + 4) inView:sender];
+}
+
+- (void)inviteChosen:(NSMenuItem*)item {
+  if (!_engine) return;
+  const NSInteger tag = item.tag;
+  const std::vector<Json> list = _invites.items();
+  if (tag >= kInviteTag0 && tag < kInviteTag0 + NSInteger(std::size(kInvitePresets))) {
+    const InvitePreset& p = kInvitePresets[tag - kInviteTag0];
+    _engine->createInvite(p.ttl, p.uses, p.viewers);
+  } else if (tag == kInviteOnlyTag) {
+    _engine->setInviteOnly(!_inviteOnly);
+  } else if (tag >= kRevokeTag0 && size_t(tag - kRevokeTag0) < list.size()) {
+    _engine->revokeInvite(list[size_t(tag - kRevokeTag0)]["id"].str());
+  }
+}
+
 - (void)copyLink {
   if (_roomLink.empty()) return;
   [NSPasteboard.generalPasteboard clearContents];
@@ -2207,6 +2283,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
     _link.stringValue = S(_roomLink);
     _window.title = [@"Megosztás · " stringByAppendingString:S(e["code"].str())];
     _copyButton.enabled = YES;
+    _inviteButton.enabled = YES;
     [self rememberRoom:e["code"].str() host:true token:e["token"].str()];
     if (e["permanent"].b()) [NSUserDefaults.standardUserDefaults setObject:@{@"code" : S(e["code"].str()), @"token" : S(e["token"].str())} forKey:@"permanentRoomCode"];
     _restoring = false;
@@ -2227,6 +2304,21 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
       NSView* pane = _sharePane;
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ shake(pane); });
     }
+  } else if (type == "invite") {
+    // a new temporary invitation: its link (shown only now – the server keeps only its hash) to the clipboard
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:S(e["link"].str()) forType:NSPasteboardTypeString];
+    _inviteButton.title = @"Meghívó kimásolva";
+    __weak NSButton* b = _inviteButton;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ b.title = @"Ideiglenes meghívó…"; });
+  } else if (type == "invites") {
+    _invites = e["list"];
+    _inviteOnly = e["only"].b(false);
+  } else if (type == "invite-error") {
+    const std::string c = e["code"].str();
+    [self ask:@"Nem készült meghívó"
+         text:c == "invite-limit" ? @"Egy szobához legfeljebb 20 meghívó lehet. Vonj vissza egyet." : @"A meghívó beállításai érvénytelenek."
+           ok:@"Rendben" cancel:nil danger:NO action:nil];
   } else if (type == "viewers") {
     [self updateViewers:e["list"]];
   } else if (type == "closed" && _current == _host) {
@@ -2253,6 +2345,13 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
       NSView* pane = _watchPane;
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ shake(pane); });
     }
+  } else if (type == "join-error" && e["code"].str() == "invite") {
+    // an invitation that is not good (any more): not tried again
+    [self forgetSaved];
+    [self stopToHome];
+    _tabs.selectedSegment = 1;
+    [self applyTab];
+    [self setError:_joinError text:@"Ez a meghívó lejárt, elfogyott vagy visszavonták – kérj újat a megosztótól."];
   } else if (type == "join-error" && _restoring && e["code"].str() == "notfound") {
     std::string code = codeOnly(_savedCode);
     [self stopToHome];

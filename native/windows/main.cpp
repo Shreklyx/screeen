@@ -111,9 +111,18 @@ enum Id {
   ID_PASSWORD = 100, ID_CODE, ID_CHAT, ID_NAME, ID_ACCESS, ID_JOIN_ACCESS,
   B_SHARE = 200, B_JOIN, B_REMEMBER, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
   B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
-  B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW,
+  B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW, B_INVITE,
 };
 const UINT kMenuMonitor0 = 1000, kMenuQuality0 = 2000, kMenuKind0 = 3000; // the pop-up menus' items
+const UINT kMenuInvite0 = 4000, kMenuInviteOnly = 4090, kMenuRevoke0 = 4100; // (temporary invitations)
+// Temporary read-only invitations: how long, how many guests, how many at a time (the server checks them).
+struct InvitePreset { const wchar_t* name; int ttl, uses, viewers; };
+const InvitePreset kInvitePresets[] = {
+  {L"10 percig, 1 vendég", 600, 1, 1},
+  {L"1 óráig, 1 vendég", 3600, 1, 1},
+  {L"1 napig, legfeljebb 5 vendég", 86400, 5, 5},
+  {L"7 napig, bárki a linkkel (egyszerre 5)", 604800, 0, 5},
+};
 
 /** What the sharing is for. Watching (screen, cinema): anyone with the code or link watches, nobody controls this
  *  computer. Control (remote desktop, gaming): only the devices paired with this computer come in at all. */
@@ -245,6 +254,9 @@ struct App {
   std::string statusKind, roomLink;
   Json viewers = Json::array(), viewStats;
   double copiedAt = -1e9;
+  Json invites = Json::array(); // the room's temporary invitations (the server's list)
+  bool inviteOnly = false;
+  double inviteCopiedAt = -1e9;
 
   // a question or a note over the screen (instead of a system message box)
   struct Modal {
@@ -892,6 +904,7 @@ void viewerRow(const Json& v, const Rect& r) {
   // the sound it gets, said (never switched silently): Opus (lossy, low delay) or lossless FLAC
   std::wstring audio = v["audio"].str("") == "opus" ? L" · hang: Opus (veszteséges, gyors)" : v["audio"].str("") == "flac" ? L" · hang: FLAC (veszteségmentes)" : L"";
   if (v["audioWhy"].isString()) audio += L" – " + toW(v["audioWhy"].str(""));
+  if (v["guest"].b(false)) audio += L" · vendég (meghívóval), csak néz";
   std::wstring sub = connected ? L"közvetlen mód · " + pathName(v["path"].str("")) + audio
                      : state == "unsupported" ? L"nem tud nézni: " + toW(v["whyText"].str(""))
                      : state == "retrying"    ? L"kapcsolat újra… " + toW(v["whyText"].str(""))
@@ -1060,6 +1073,19 @@ float drawHosting(float W, float) {
     rowTitle({x0, y, cw - 160, 50}, g.controlBy.empty() ? L"Senki nem irányítja" : g.controlBy + L" irányítja", sub);
     if (!g.controlBy.empty()) button(B_TAKE_CONTROL, {x0 + cw - 12 - 150, y + 11, 150, 28}, L"Irányítás vissza", Style::Danger);
     else button(B_PAIR, {x0 + cw - 12 - 150, y + 11, 150, 28}, open ? L"Párosítás nyitva" : L"Eszköz párosítása", Style::Secondary, true, Icon::Plus, !open);
+    y += 50 + 22;
+  } else {
+    // watching rooms: temporary read-only invitations (a guest never controls this computer)
+    const size_t n = g.invites.items().size();
+    const bool fresh = A().now() - g.inviteCopiedAt < 2500;
+    if (fresh && !g.measuring) A().keepGoing();
+    std::wstring sub = fresh ? L"Az új meghívó linkje a vágólapon – küldd el. Csak most látható."
+                     : n ? std::to_wstring(n) + L" érvényes meghívó" + (g.inviteOnly ? L" · csak meghívóval lehet belépni" : L"")
+                         : L"Csak nézésre szól, lejár, és bármikor visszavonható";
+    group({x0, y, cw, 50});
+    rowTitle({x0, y, cw - 160, 50}, L"Ideiglenes meghívó", sub);
+    button(B_INVITE, {x0 + cw - 12 - 150, y + 11, 150, 28}, fresh ? L"Kimásolva" : L"Meghívó…", fresh ? Style::Success : Style::Secondary, true,
+           fresh ? Icon::Check : Icon::Plus, !g.roomLink.empty());
     y += 50 + 22;
   }
   // how it goes
@@ -1549,6 +1575,47 @@ void setTab(int tab) {
   else SetFocus(g.wnd);
 }
 
+/** The invitations' menu: a new one (its link goes to the clipboard), invite-only, revoking one. */
+void openInviteMenu() {
+  auto it = g.controlRects.find(B_INVITE);
+  if (it == g.controlRects.end() || !g.engine) return;
+  Rect r = it->second;
+  HMENU m = CreatePopupMenu();
+  for (size_t i = 0; i < std::size(kInvitePresets); i++) AppendMenuW(m, MF_STRING, kMenuInvite0 + UINT(i), (L"Új meghívó: " + std::wstring(kInvitePresets[i].name)).c_str());
+  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m, MF_STRING | (g.inviteOnly ? MF_CHECKED : 0), kMenuInviteOnly, L"Csak meghívóval lehet belépni");
+  const std::vector<Json> list = g.invites.items();
+  if (!list.empty()) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  for (size_t i = 0; i < list.size() && i < 20; i++) {
+    const Json& inv = list[i];
+    time_t t = time_t(inv["expires"].num() / 1000);
+    tm lt{};
+    localtime_s(&lt, &t);
+    wchar_t until[32];
+    wcsftime(until, 32, L"%m.%d. %H:%M", &lt);
+    std::wstring label = inv["label"].str("").empty() ? L"meghívó" : toW(inv["label"].str(""));
+    std::wstring left = inv["uses"].isNumber() ? L"még " + std::to_wstring(int(inv["uses"].num())) + L" belépés" : L"korlátlan";
+    AppendMenuW(m, MF_STRING, kMenuRevoke0 + UINT(i), (L"Visszavonás: " + label + L" · " + until + L"-ig · " + left + L" · " +
+                                                        std::to_wstring(int(inv["watching"].num())) + L" néz").c_str());
+  }
+  POINT pt{px(r.x), px(r.bottom() - g.scroll + 3)};
+  ClientToScreen(g.wnd, &pt);
+  g.pressed = g.hover = ID_NONE;
+  invalidate();
+  UINT cmd = UINT(TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, pt.x, pt.y, g.wnd, nullptr));
+  DestroyMenu(m);
+  if (cmd >= kMenuInvite0 && cmd < kMenuInvite0 + std::size(kInvitePresets)) {
+    const InvitePreset& p = kInvitePresets[cmd - kMenuInvite0];
+    g.engine->createInvite(p.ttl, p.uses, p.viewers);
+  } else if (cmd == kMenuInviteOnly) {
+    g.engine->setInviteOnly(!g.inviteOnly);
+  } else if (cmd >= kMenuRevoke0 && cmd < kMenuRevoke0 + list.size()) {
+    g.engine->revokeInvite(list[cmd - kMenuRevoke0]["id"].str());
+  }
+}
+
+void copyText(const std::string& text);
+
 /** A pop-up's menu, under it (Windows' own, dark): the choice is kept. */
 void openMenu(int id) {
   auto it = g.controlRects.find(id);
@@ -1818,6 +1885,8 @@ void endSession() {
   g.controlId.clear();
   g.controlBy.clear();
   g.pairingUntil = 0;
+  g.invites = Json::array();
+  g.inviteOnly = false;
   g.viewKind = "screen";
   g.viewControl = "off";
   g.host.reset();
@@ -1921,7 +1990,15 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
 std::string parseCode(std::wstring s) {
   size_t hash = s.find(L'#');
   if (hash != std::wstring::npos) s = s.substr(hash + 1);
-  std::string code, key;
+  std::string code, key, invite;
+  // a temporary invitation's token after "~" (as it is: its letters' case counts)
+  size_t tilde = s.find(L'~');
+  if (tilde != std::wstring::npos) {
+    for (wchar_t c : s.substr(tilde + 1))
+      if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_') invite += char(c);
+    s = s.substr(0, tilde);
+    if (invite.size() != 22) invite.clear();
+  }
   bool inKey = false;
   for (wchar_t c : s) {
     if (c == L'.' && !inKey) {
@@ -1932,11 +2009,11 @@ std::string parseCode(std::wstring s) {
     if (!inKey && ((l >= L'a' && l <= L'z') || (l >= L'0' && l <= L'9'))) code += char(l);
     else if (inKey && ((l >= L'a' && l <= L'z') || (l >= L'2' && l <= L'7'))) key += char(l);
   }
-  return key.size() == 26 ? code + "." + key : code;
+  return (key.size() == 26 ? code + "." + key : code) + (invite.empty() ? "" : "~" + invite);
 }
 
 /** The code alone, as shown (without the key). */
-std::string codeOnly(const std::string& room) { return room.substr(0, room.find('.')); }
+std::string codeOnly(const std::string& room) { return room.substr(0, std::min(room.find('.'), room.find('~'))); }
 
 void startWatching(const std::string& code) {
   if (code.size() < 4) {
@@ -2182,6 +2259,22 @@ void onEngineEvent(const Json& e) {
     show(Screen::Home);
     setError(g.shareErr, text, "shareErr");
     if (c == "auth" && !g.restoring) g.shakeAt = nowMs() + 260;
+  } else if (type == "invite") {
+    // a new temporary invitation: its link (shown only now – the server keeps only its hash) to the clipboard
+    copyText(e["link"].str());
+    g.inviteCopiedAt = nowMs();
+    animate();
+  } else if (type == "invites") {
+    bool changed = e["list"].items().size() != g.invites.items().size();
+    g.invites = e["list"];
+    g.inviteOnly = e["only"].b(false);
+    if (changed) relayout();
+    else invalidate();
+  } else if (type == "invite-error") {
+    const std::string c = e["code"].str();
+    ask(L"Nem készült meghívó", c == "invite-limit" ? L"Egy szobához legfeljebb 20 meghívó lehet. Vonj vissza egyet."
+                                : c == "kind"       ? L"Távoli vezérlés és játék módban nincs meghívó: oda csak párosított eszközök léphetnek be."
+                                                    : L"A meghívó beállításai érvénytelenek.", L"Rendben", L"", false, nullptr);
   } else if (type == "viewers") {
     for (const Json& v : e["list"].items()) {
       std::string id = "v" + v["id"].str("");
@@ -2284,13 +2377,18 @@ void onEngineEvent(const Json& e) {
     SetFocus(g.joinAccess);
     SendMessageW(g.joinAccess, EM_SETSEL, 0, -1);
     if (wrong) g.shakeAt = nowMs() + 260; // (once the screens have crossed over)
+  } else if (type == "join-error" && e["code"].str() == "invite") {
+    // an invitation that is not good (any more): not tried again
+    forgetSaved();
+    stopToHome(L"Ez a meghívó lejárt, elfogyott vagy visszavonták – kérj újat a megosztótól.");
+    setTab(1);
   } else if (type == "join-error" && g.restoring && e["code"].str() == "notfound") {
     std::wstring code = toW(codeOnly(g.savedCode));
     stopToHome(L"A szoba (" + code + L"), amit néztél, közben bezárult.");
     setTab(1); // (the note is on the Nézés tab)
   } else if (type == "closed" && g.screen == Screen::Viewing) {
     g.picture = false;
-    forgetSaved(); // (the sharer ended it)
+    forgetSaved(); // (the sharer ended it – or put us out: the overlay says which)
   }
   animate();
 }
@@ -2606,6 +2704,17 @@ LRESULT CALLBACK aboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 /* ------------------------------------------------ input */
 
+void copyText(const std::string& text) {
+  if (text.empty() || !OpenClipboard(g.wnd)) return;
+  std::wstring t = toW(text);
+  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
+  std::memcpy(GlobalLock(mem), t.c_str(), (t.size() + 1) * sizeof(wchar_t));
+  GlobalUnlock(mem);
+  EmptyClipboard();
+  SetClipboardData(CF_UNICODETEXT, mem);
+  CloseClipboard();
+}
+
 void copyLink() {
   if (g.roomLink.empty() || !OpenClipboard(g.wnd)) return;
   std::wstring t = toW(g.roomLink);
@@ -2635,6 +2744,7 @@ void onClick(int id) {
     case B_PERMANENT: g.permanent = !g.permanent; break;
     case B_ABOUT: showAbout(); break;
     case B_COPY: copyLink(); break;
+    case B_INVITE: openInviteMenu(); break;
     case B_PAUSE:
       g.live = !g.live;
       if (g.engine) g.engine->setLive(g.live);
