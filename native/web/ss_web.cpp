@@ -65,6 +65,10 @@ EXPORT(ss_hkdf_sha256) int ss_hkdf_sha256(const uint8_t* salt, int saltLen, cons
 EXPORT(ss_scrypt) int ss_scrypt(const uint8_t* pass, int passLen, const uint8_t* salt, int saltLen, uint32_t N, uint32_t r, uint32_t p, uint8_t* out, int outLen) {
   return sc::scrypt(pass, size_t(passLen), salt, size_t(saltLen), N, r, p, out, size_t(outLen)) ? 1 : 0;
 }
+/** ECDSA P-256 (passkeys): key x, y, hash, r, s – 32 bytes each, one after another. 1: the signature holds. */
+EXPORT(ss_p256_verify) int ss_p256_verify(const uint8_t* in) { return sc::p256Verify(in, in + 32, in + 64, in + 96, in + 128) ? 1 : 0; }
+/** Whether x, y (32 bytes each, one after the other) is a point on P-256. */
+EXPORT(ss_p256_valid) int ss_p256_valid(const uint8_t* in) { return sc::p256Valid(in, in + 32) ? 1 : 0; }
 /** AES-128-GCM: a key's state (ss_gcm_free wipes it), then seal / open in place (iv: 12 bytes, tag: 16). */
 EXPORT(ss_gcm_new) sc::Gcm* ss_gcm_new(const uint8_t* key) {
   sc::Gcm* g = static_cast<sc::Gcm*>(malloc(sizeof(sc::Gcm)));

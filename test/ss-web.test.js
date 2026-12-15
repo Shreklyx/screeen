@@ -58,6 +58,40 @@ test('our crypto in WebAssembly: SHA-256, SHA-1, HMAC, HKDF, scrypt – the stan
   assert.equal(c.scrypt('x', salt, { N: 1000 }), null, 'an N that is no power of two');
 });
 
+test('our crypto in WebAssembly: ECDSA P-256 (passkeys) as OpenSSL – 200 signatures, each also spoiled', async () => {
+  const nodeCrypto = await import('node:crypto');
+  const n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+  const be32 = (v) => unhex(v.toString(16).padStart(64, '0'));
+  let checked = 0;
+  for (let k = 0; k < 20; k++) {
+    const { privateKey, publicKey } = nodeCrypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const jwk = publicKey.export({ format: 'jwk' });
+    const x = new Uint8Array(Buffer.from(jwk.x, 'base64url')), y = new Uint8Array(Buffer.from(jwk.y, 'base64url'));
+    assert.ok(c.p256Valid(x, y));
+    for (let i = 0; i < 10; i++) {
+      const msg = nodeCrypto.randomBytes(1 + i * 13);
+      const sig = nodeCrypto.sign('sha256', msg, { key: privateKey, dsaEncoding: 'ieee-p1363' });
+      const hash = new Uint8Array(nodeCrypto.createHash('sha256').update(msg).digest());
+      const r = new Uint8Array(sig.subarray(0, 32)), s = new Uint8Array(sig.subarray(32));
+      assert.ok(c.p256Verify(x, y, hash, r, s), 'OpenSSL’s signature holds');
+      const highS = be32(n - BigInt('0x' + hex(s)));
+      assert.equal(c.p256Verify(x, y, hash, r, highS), nodeCrypto.verify('sha256', msg, { key: publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.concat([r, highS])), 'n - s as OpenSSL');
+      const bad = Uint8Array.from(hash);
+      bad[i % 32] ^= 1 << (i % 8);
+      assert.equal(c.p256Verify(x, y, bad, r, s), false, 'another hash');
+      const badS = Uint8Array.from(s);
+      badS[31 - i] ^= 0x40;
+      assert.equal(c.p256Verify(x, y, hash, r, badS), false, 'another s');
+      checked++;
+    }
+    const offCurve = Uint8Array.from(y);
+    offCurve[31] ^= 1;
+    assert.equal(c.p256Valid(x, offCurve), false, 'a key off the curve');
+  }
+  assert.equal(checked, 200);
+  assert.equal(c.p256Verify(new Uint8Array(31), new Uint8Array(32), new Uint8Array(32), new Uint8Array(32), new Uint8Array(32)), false, 'a short key');
+});
+
 test('our crypto in WebAssembly: X25519 (RFC 7748) and with OpenSSL; AES-128-GCM as OpenSSL, a changed byte refused', async () => {
   const nodeCrypto = await import('node:crypto');
   assert.equal(

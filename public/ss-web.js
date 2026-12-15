@@ -239,6 +239,23 @@
         wipe(total);
         return result;
       },
+      /** ECDSA P-256 (FIPS 186-5): whether (r, s) signs the 32-byte hash under the key (x, y); 32 bytes each. */
+      p256Verify(px, py, hash, r, s) {
+        if ([px, py, hash, r, s].some((v) => v.length !== 32)) return false;
+        const at = room(160);
+        const m = bytes();
+        [px, py, hash, r, s].forEach((v, i) => m.set(v, at + 32 * i));
+        return x.ss_p256_verify(at) === 1;
+      },
+      /** Whether (x, y), 32 bytes each, is a point on P-256. */
+      p256Valid(px, py) {
+        if (px.length !== 32 || py.length !== 32) return false;
+        const at = room(64);
+        const m = bytes();
+        m.set(px, at);
+        m.set(py, at + 32);
+        return x.ss_p256_valid(at) === 1;
+      },
       /** AES-128-GCM with a key (16 bytes): seal(iv, aad, plain[, out, at]) → the ciphertext and its tag
        *  (in out at `at` when given); open(iv, aad, sealed) → the plaintext, or null when it does not
        *  open. close() wipes the key. */

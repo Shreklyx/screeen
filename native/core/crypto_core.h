@@ -48,6 +48,13 @@ bool aegisOpen(const uint8_t key[16], const uint8_t nonce[16], const uint8_t* aa
 /** Whether this CPU has AES instructions (otherwise AES and AEGIS run in software). */
 bool hasAesInstructions();
 
+/** ECDSA over P-256 with SHA-256 (FIPS 186-5; WebAuthn's ES256 – passkeys): whether (r, s) signs the 32-byte
+ *  hash under the public key (x, y), all big-endian. False too for a key not on the curve, or r or s out of
+ *  [1, n-1]. Verification only: nothing secret goes through it. */
+bool p256Verify(const uint8_t x[32], const uint8_t y[32], const uint8_t hash[32], const uint8_t r[32], const uint8_t s[32]);
+/** Whether (x, y) is a point on P-256 (not the point at infinity; both under p). */
+bool p256Valid(const uint8_t x[32], const uint8_t y[32]);
+
 /** What runs AES and GHASH here: "x86 AES-NI + PCLMULQDQ", "ARMv8 AES + PMULL" or "portable". */
 const char* engineName();
 /** Zeros the compiler keeps (a key out of memory). */
