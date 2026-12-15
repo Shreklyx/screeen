@@ -484,6 +484,12 @@ static int view(int argc, char** argv) {
   cfg.sessionType = kindArg(argc, argv);
   cfg.device = deviceArg(argc, argv);
   cfg.expectHost = arg(argc, argv, "--expect-host");
+  // --follow-kind: the room's kind decides (as the apps); --trust-file: the computers paired with (kept on pairing)
+  cfg.followRoomKind = flag(argc, argv, "--follow-kind");
+  Trusted trusted;
+  trusted.path = arg(argc, argv, "--trust-file");
+  trusted.load();
+  if (!trusted.path.empty()) cfg.pairedDevice = [&trusted](const std::string& pub) { return trusted.find(pub); };
   cfg.testInputWithoutControl = flag(argc, argv, "--spoof-input");
   const int controlMoves = std::atoi(arg(argc, argv, "--control", "0").c_str());
   const bool pair = flag(argc, argv, "--pair");
@@ -502,7 +508,10 @@ static int view(int argc, char** argv) {
       controlState = e["state"].str();
       granted = controlState == "granted";
     }
-    if (e["type"].str() == "paired") { std::lock_guard<std::mutex> l(mu); pairedPub = e["pub"].str(); line("PAIRED " + pairedPub); }
+    if (e["type"].str() == "paired") {
+      { std::lock_guard<std::mutex> l(mu); pairedPub = e["pub"].str(); line("PAIRED " + pairedPub); }
+      trusted.add(e["pub"].str(), e["name"].str());
+    }
     if (!chat.on(e)) line("EVENT " + e.dump());
   };
   cb.media = [&](const MediaMeta& m, const uint8_t* d, size_t n) {

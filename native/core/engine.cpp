@@ -115,6 +115,14 @@ std::string proof(const Bytes& key, const char* role, const std::string& session
 
 }  // namespace roomkey
 
+std::optional<SessionType> sessionTypeFrom(const std::string& k) {
+  if (k == "screen") return SessionType::ScreenShare;
+  if (k == "cinema") return SessionType::Cinema;
+  if (k == "remote") return SessionType::RemoteDesktop;
+  if (k == "gaming") return SessionType::EsportGaming;
+  return std::nullopt;
+}
+
 const char* sessionTypeName(SessionType t) {
   switch (t) {
     case SessionType::Cinema: return "cinema";
@@ -362,6 +370,7 @@ struct Engine::Impl {
   };
   std::unique_ptr<View> view;
   bool pairWanted = false;   // (viewer) requestPairing: ask when the computer's offer comes
+  SessionType viewKind = SessionType::ScreenShare; // (viewer) this session's kind: the config's, or the room's
   std::string pairedHost;    // (viewer) the computer we were just paired with (until the app restarts us)
   std::string pairNonce;
   Json pendingOffer;
@@ -607,7 +616,7 @@ struct Engine::Impl {
 
   // pairing (viewer)
   void requestPairing() {
-    if (!cfg.device || !controlSession(cfg.sessionType)) return emit(Json::object().set("type", "pair-error").set("why", "unsupported"));
+    if (!cfg.device || !controlSession(viewKind)) return emit(Json::object().set("type", "pair-error").set("why", "unsupported"));
     if (roomKey.size() != 16) return emit(Json::object().set("type", "pair-error").set("why", "insecure")); // (only with the link)
     pairWanted = true;
     if (wsOpen && mode == "viewer") send(Json::object().set("t", "signal").set("to", "host").set("data", Json::object().set("type", "recall")));
@@ -745,7 +754,11 @@ struct Engine::Impl {
       setControlState("off");
       return;
     }
-    if (!controlSession(cfg.sessionType)) { wantControl = false; return setControlState("denied", "session"); }
+    if (!controlSession(viewKind)) {
+      if (cfg.followRoomKind && !everJoined) return setControlState("asked"); // (the room's kind decides, when we are in)
+      wantControl = false;
+      return setControlState("denied", "session");
+    }
     setControlState("asked");
     askControl();
   }
@@ -1308,6 +1321,7 @@ struct Engine::Impl {
     // "code.key" from the link: the code goes to the server, the key never
     viewCode = c.substr(0, c.find('.'));
     roomKey = roomkey::fromRoom(c);
+    viewKind = cfg.sessionType;
     viewClosed = false;
     ensureEndpoint(DirectEndpoint::Role::Viewer);
     viewState("Csatlakozás a szobához…");
@@ -1331,7 +1345,7 @@ struct Engine::Impl {
     Json m = Json::object();
     m.set("t", "join").set("code", viewCode).set("caps", caps);
     // (remote desktop / gaming: which device this is – the server lets no one else in; the sharer checks its proof)
-    if (cfg.device && controlSession(cfg.sessionType)) m.set("device", device::pubOf(cfg.device->key));
+    if (cfg.device && (controlSession(viewKind) || cfg.followRoomKind)) m.set("device", device::pubOf(cfg.device->key));
     if (!access.empty()) m.set("access", access);
     if (!myName.empty()) m.set("name", myName);
     send(m);
@@ -1345,7 +1359,12 @@ struct Engine::Impl {
       viewLive = msg["live"].b(false);
       Json e = Json::object();
       // (the room as the app keeps it: with its key)
+      if (cfg.followRoomKind) {
+        if (auto k = sessionTypeFrom(msg["kind"].str("screen"))) viewKind = *k;
+        if (wantControl && !controlSession(viewKind)) { wantControl = false; setControlState("denied", "session"); }
+      }
       e.set("type", "joined").set("code", msg["code"].str(viewCode) + (roomKey.size() == 16 ? "." + roomkey::base32(roomKey) : ""));
+      e.set("kind", sessionTypeName(viewKind));
       emit(e);
       chatJoined(msg["id"].str(), msg);
       if (!msg["hostPresent"].b(false)) viewState("A megosztó épp nincs bent. Várakozás…");
@@ -1491,10 +1510,11 @@ struct Engine::Impl {
     const bool proveRoom = !psk.empty();
     view->deviceAuth = false;
     std::string deviceProof;
-    if (controlSession(cfg.sessionType)) {
+    if (controlSession(viewKind)) {
       // remote desktop / gaming: only our paired computer (its device key) – then our device key goes in too
       const std::string hostDev = data["device"].str("");
-      const std::string want = pairedHost.empty() ? cfg.expectHost : pairedHost;
+      std::string want = pairedHost.empty() ? cfg.expectHost : pairedHost;
+      if (!hostDev.empty() && cfg.pairedDevice && cfg.pairedDevice(hostDev)) want = hostDev; // (one of our computers)
       uint8_t secret[32];
       if (!cfg.device || want.empty() || !device::equal(hostDev, want) || !device::shared(cfg.device->key, hostDev, secret)) {
         closeView();

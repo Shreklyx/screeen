@@ -43,8 +43,8 @@ struct DeviceIdentity {
 struct EngineConfig {
   SessionType sessionType = SessionType::ScreenShare;
   std::optional<DeviceIdentity> device; // required for RemoteDesktop / EsportGaming, both sides
-  // sharer, control sessions: the name of a paired device (its public key, base64) – nullopt: not paired.
-  // Called on the engine's thread.
+  // the name of a paired device (its public key, base64) – nullopt: not paired. The sharer: the devices that may
+  // connect; the viewer: the computers it may connect to (besides expectHost). Called on the engine's thread.
   std::function<std::optional<std::string>(const std::string& pub)> pairedDevice;
   // sharer, control sessions: a paired device controls at once (the owner allowed it when pairing); false: the
   // owner is asked each time (control-request)
@@ -52,6 +52,9 @@ struct EngineConfig {
   // viewer, control sessions: the computer we connect to – its device public key (base64), from pairing.
   // Empty: we can only pair (requestPairing), never control.
   std::string expectHost;
+  // viewer: the room's own kind decides (the server says it when we join): a control room makes this a control
+  // session (our device key goes with the join), a watching room a watching one. false: sessionType alone.
+  bool followRoomKind = false;
   std::string server = "https://mozizas.hu"; // http(s)://host[:port]
   WebSocketFactory webSocket;                // wss:// (and ws://) connections
   std::string encoderName = "H.265";   // shown to the viewers ("NVENC", "VideoToolbox", "SLP1", …)

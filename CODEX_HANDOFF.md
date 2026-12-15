@@ -17,11 +17,18 @@ First stage of the esport engine + permanent remote access program. Order: sessi
 
 ### Verified here (Linux x86_64)
 - `npm test` 78/78 (new: session types / device-only control room). C++ server: `test/server.test.js` + `test/server-relay.test.js` 27/27.
-- Native CTest 10/10; `input_test` (ASan/UBSan too): loss, duplicates, replay, a 3-packet gap fixed by state, quiet release, 20000-packet fuzz, truncated packets, 8000 Hz with 30% loss (8000/8000 deltas, 2220 recovered).
-- `native/tests/control_session.sh` 16/16 with the Node server and 16/16 with the C++ server (twice each): screen room ignores spoofed input and refuses control; remote room refuses a guest, shows nothing to an unpaired device; pairing with link + yes (same code both sides), refused without yes or without the link; a paired device gets picture and control, exactly 700/700 mouse steps applied, 0 keys left held after a device leaves holding one; an impostor host key gets nothing.
+- Native CTest 11/11; `input_test` (ASan/UBSan too): loss, duplicates, replay, a 3-packet gap fixed by state, quiet release, 20000-packet fuzz, truncated packets, 8000 Hz with 30% loss (8000/8000 deltas, 2220 recovered).
+- `native/tests/control_session.sh` 18/18 with the Node server and 18/18 with the C++ server: screen room ignores spoofed input and refuses control; remote room refuses a guest, shows nothing to an unpaired device; pairing with link + yes (same code both sides), refused without yes or without the link; a paired device gets picture and control, exactly 700/700 mouse steps applied, 0 keys left held after a device leaves holding one; an impostor host key gets nothing.
+
+### Windows app (second commit)
+- Share screen: "Mód" (Képernyőmegosztás / Mozi / Távoli asztal / Játék, saved as `Kind`). Control kinds: the device key (`DeviceKey`, DPAPI), paired devices in `HKCU\Software\ScreenShare\Paired` (pub → name), "Eszköz párosítása" opens pairing for 2 minutes, the owner's yes/no dialog shows the 6-digit code, "Irányítás vissza" takes control back.
+- `native/windows/inject.{h,cpp}`: SendInput (scancodes from `common/hid_keys.h`, relative / absolute on the shared monitor, buttons, wheels); marked with `dwExtraInfo`; refusals (UIPI: elevated windows, secure desktop) counted and shown, not worked around.
+- Watching: the room's kind decides (`followRoomKind`); paired computers in `HKCU\Software\ScreenShare\Computers`. Bar: "Párosítás" (needs the link) / "Irányítás". Raw input while the picture was clicked: remote desktop absolute on the letterboxed picture, gaming raw relative with ClipCursor; Ctrl+Alt (left) returns; another window, leaving or losing control stops it and sends an empty key state. No system-wide hooks.
+- `common/hid_keys.h` + `keys_test` (129 keys; 123 on the Mac): HID usage ↔ Windows set-1 scancode (+E0) ↔ Mac kVK.
+- Checked here: mingw-w64 `-fsyntax-only` of `main.cpp` and `inject.cpp`. Not run on Windows yet (needs a Windows machine: a real pairing and control session).
 
 ### Not done yet / needs the platform
-- No OS input injection yet (Windows SendInput next), no client capture (Windows raw input, Mac, browser), no owner UI for pairing/control. Opus low-delay audio, temporary invitations, accounts, service/agent, capture/encoder work: later stages.
+- Mac host injection (CGEvent, needs Accessibility permission) and Mac/browser capture; Opus low-delay audio, temporary invitations, accounts, service/agent, capture/encoder work: later stages.
 
 ## 2026-12-11 — latency audit (Claude Code; branch `claude/latency-2026-12-11`, merged on the user's word 2026-12-11)
 

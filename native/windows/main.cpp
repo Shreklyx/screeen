@@ -39,6 +39,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,9 +47,12 @@
 #include "audio.h"
 #include "capture.h"
 #include "clock.h"
+#include "bytes.h"
 #include "engine.h"
+#include "hid_keys.h"
 #include "gpu.h"
 #include "host.h"
+#include "inject.h"
 #include "player.h"
 #include "ui.h"
 #include "update.h"
@@ -107,8 +111,23 @@ enum Id {
   ID_PASSWORD = 100, ID_CODE, ID_CHAT, ID_NAME, ID_ACCESS, ID_JOIN_ACCESS,
   B_SHARE = 200, B_JOIN, B_REMEMBER, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
   B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
+  B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW,
 };
-const UINT kMenuMonitor0 = 1000, kMenuQuality0 = 2000; // the pop-up menus' items
+const UINT kMenuMonitor0 = 1000, kMenuQuality0 = 2000, kMenuKind0 = 3000; // the pop-up menus' items
+
+/** What the sharing is for. Watching (screen, cinema): anyone with the code or link watches, nobody controls this
+ *  computer. Control (remote desktop, gaming): only the devices paired with this computer come in at all. */
+struct Kind {
+  SessionType type;
+  const wchar_t* name; // in the pop-up
+  const wchar_t* hint; // under it
+};
+const Kind kKinds[] = {
+    {SessionType::ScreenShare, L"Képernyőmegosztás", L"Bárki nézheti, akinek megadod a kódot vagy a linket. Senki nem irányíthatja ezt a gépet."},
+    {SessionType::Cinema, L"Mozi", L"Nézésre, mint a képernyőmegosztás: irányítás nincs. A legszebb képhez kapcsold be a veszteségmentes képet."},
+    {SessionType::RemoteDesktop, L"Távoli asztal", L"Csak a párosított eszközeid csatlakozhatnak, és csak ők irányíthatják ezt a gépet. A kód vagy a link önmagában senkit nem enged be."},
+    {SessionType::EsportGaming, L"Játék", L"Mint a távoli asztal (csak párosított eszköz), az egér nyers mozgásával, a kép közepén tartott mutatóval."},
+};
 
 struct Quality {
   const wchar_t* name;  // in the pop-up
@@ -186,6 +205,16 @@ struct App {
   bool lossless = false;  // the picture: lossless (SLP1) instead of H.265 – the sharer's switch
   bool permanent = false; // a permanent room: always the same code (the server keeps it, also after it starts again)
   bool spatial = false;   // spatial sound for headphones (common/spatial.h)
+  int kind = 0;           // kKinds: what the sharing is for
+
+  // remote control. Sharing: who controls this computer, pairing open until; watching: the room's kind, our state
+  std::unique_ptr<Injector> injector;
+  std::string controlId;
+  std::wstring controlBy;
+  double pairingUntil = 0;
+  std::string viewKind = "screen", viewControl = "off";
+  bool capturing = false;  // this device's keyboard and mouse go to the computer watched
+  bool ctrlHeld = false, altHeld = false;
 
   std::unique_ptr<Engine> engine;
   std::unique_ptr<HostPipeline> host;
@@ -222,7 +251,7 @@ struct App {
     bool open = false;
     std::wstring title, text, ok, cancel;
     bool danger = false;
-    std::function<void()> action;
+    std::function<void()> action, cancelAction;
   } modal;
 
   UpdateInfo update;
@@ -251,6 +280,10 @@ struct App {
 };
 
 App g;
+
+void startCapture();
+void stopCapture();
+void onRawInput(HRAWINPUT handle);
 
 /** What the sharer chose: the lossless picture, or the chosen H.265 quality. */
 const Quality& currentQuality() { return g.lossless ? kLosslessQuality : kQualities[g.quality]; }
@@ -400,6 +433,46 @@ std::wstring loadSecret(const wchar_t* name) {
   std::wstring pw(reinterpret_cast<wchar_t*>(out.pbData), out.cbData / sizeof(wchar_t));
   LocalFree(out.pbData);
   return pw;
+}
+
+/* ---- remote control: this computer's device key (DPAPI, as the passwords) and the paired ones */
+
+const wchar_t* kPairedKey = L"Software\\ScreenShare\\Paired";      // sharing: the devices that may control this computer
+const wchar_t* kComputersKey = L"Software\\ScreenShare\\Computers"; // watching: the computers this device may control
+
+/** This computer's long-term device key: made once, kept encrypted for this Windows user. */
+DeviceIdentity deviceIdentity() {
+  Bytes kept = base64Decode(narrow(loadSecret(L"DeviceKey").c_str()));
+  uint8_t secret[32];
+  if (kept.size() == 32) {
+    std::memcpy(secret, kept.data(), 32);
+  } else {
+    randomBytes(secret, 32);
+    saveSecret(L"DeviceKey", widen(base64Encode(secret, 32)));
+  }
+  DeviceIdentity d;
+  d.key = X25519::fromSecret(secret);
+  SecureZeroMemory(secret, sizeof secret);
+  SecureZeroMemory(kept.data(), kept.size());
+  wchar_t name[MAX_COMPUTERNAME_LENGTH + 1];
+  DWORD n = DWORD(std::size(name));
+  d.name = GetComputerNameW(name, &n) ? narrow(name) : "Windows";
+  return d;
+}
+
+/** A paired device's (or computer's) name; nullopt: not paired. (Any thread.) */
+std::optional<std::string> pairedName(const wchar_t* where, const std::string& pub) {
+  if (pub.size() != 44) return std::nullopt;
+  wchar_t buf[128] = {};
+  DWORD size = sizeof buf - sizeof(wchar_t);
+  if (RegGetValueW(HKEY_CURRENT_USER, where, widen(pub).c_str(), RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return std::nullopt;
+  return narrow(buf);
+}
+
+void keepPaired(const wchar_t* where, const std::string& pub, const std::string& name) {
+  if (pub.size() != 44) return;
+  std::wstring n = widen(name.substr(0, 60));
+  RegSetKeyValueW(HKEY_CURRENT_USER, where, widen(pub).c_str(), REG_SZ, n.c_str(), DWORD((n.size() + 1) * sizeof(wchar_t)));
 }
 
 std::wstring loadPassword() {
@@ -664,6 +737,13 @@ float errorText(const std::wstring& s, const char* animKey, float x, float y, fl
 /* ------------------------------------------------ the screens (each returns its content's bottom) */
 
 float sharePane(float x0, float y, float cw) {
+  // what it is for
+  group({x0, y, cw, 40});
+  rowTitle({x0, y, cw, 40}, L"Mód");
+  float kw = popupWidth(std::size(kKinds), [](size_t i) { return std::wstring(kKinds[i].name); }, cw * 0.5f);
+  popup(B_KIND, {x0 + cw - 12 - kw, y + 9, kw, 22}, kKinds[size_t(g.kind)].name);
+  y += 40 + 6;
+  y += note(kKinds[size_t(g.kind)].hint, x0 + 12, y, cw - 24, 11, cMuted) + 14;
   // the password
   group({x0, y, cw, 80}, {y + 40});
   rowTitle({x0, y, cw, 40}, L"Jelszó");
@@ -967,6 +1047,18 @@ float drawHosting(float W, float) {
   button(B_COPY, {std::floor(W / 2 - 100), y, 200, 30}, copied ? L"Kimásolva" : L"Link másolása", copied ? Style::Success : Style::Secondary, true,
          copied ? Icon::Check : Icon::Copy, !g.roomLink.empty());
   y += 30 + 24;
+  // remote desktop / gaming: who controls this computer; pairing a new device; taking control back
+  if (controlSession(kKinds[size_t(g.kind)].type)) {
+    const bool open = g.pairingUntil > nowMs();
+    std::wstring sub = open ? L"Párosítás nyitva: a másik eszközön nyisd meg ennek a szobának a linkjét"
+                     : g.injector && g.injector->refused() ? L"Rendszergazdai (UAC) ablakba távolról nem lehet írni"
+                                                          : L"Csak a párosított eszközeid csatlakozhatnak";
+    group({x0, y, cw, 50});
+    rowTitle({x0, y, cw - 160, 50}, g.controlBy.empty() ? L"Senki nem irányítja" : g.controlBy + L" irányítja", sub);
+    if (!g.controlBy.empty()) button(B_TAKE_CONTROL, {x0 + cw - 12 - 150, y + 11, 150, 28}, L"Irányítás vissza", Style::Danger);
+    else button(B_PAIR, {x0 + cw - 12 - 150, y + 11, 150, 28}, open ? L"Párosítás nyitva" : L"Eszköz párosítása", Style::Secondary, true, Icon::Plus, !open);
+    y += 50 + 22;
+  }
   // how it goes
   float ih = 0;
   c.measure(g.info.empty() ? L" " : g.info, 11.5f, Regular, cw - 24, &ih);
@@ -1023,7 +1115,7 @@ const float kBarH = 52;
 
 /** The viewer's bar: where its parts are (the drawing and the volume drag use the same numbers). */
 struct BarLayout {
-  Rect leave, full, volume, mute, spatial, more, chat;
+  Rect leave, full, volume, mute, spatial, more, chat, control;
   float textRight;
 };
 
@@ -1043,7 +1135,13 @@ BarLayout barLayout(float W) {
   b.more = {right - 34, 11, 34, 30};
   right -= 34 + 8;
   b.chat = {right - 34, 11, 34, 30};
-  b.textRight = right - 34 - 12;
+  right -= 34 + 8;
+  // (remote desktop / gaming: pairing, then control)
+  if (g.viewKind == "remote" || g.viewKind == "gaming") {
+    b.control = {right - 120, 11, 120, 30};
+    right -= 120 + 8;
+  }
+  b.textRight = right - 12;
   return b;
 }
 
@@ -1065,6 +1163,17 @@ float drawViewing(float W, float H) {
     tip(B_NEW, L"Új ablak – még egy szoba nézése (Ctrl+N)");
     button(B_CHAT, b.chat, L"", g.chatOpen ? Style::Secondary : Style::Ghost, true, Icon::Chat);
     tip(B_CHAT, g.chatOpen ? L"Chat bezárása (C)" : L"Chat (C)");
+    if (b.control.w > 0) {
+      if (!g.picture) {
+        button(B_PAIR_VIEW, b.control, L"Párosítás", Style::Secondary);
+        tip(B_PAIR_VIEW, L"Ezt az eszközt párosítja a géppel (a gép tulajdonosa engedélyezi; a szoba linkjével)");
+      } else {
+        const bool on = g.viewControl == "granted" || g.viewControl == "asked";
+        button(B_CONTROL, b.control, g.viewControl == "granted" ? L"Irányítás ki" : g.viewControl == "asked" ? L"Kérve…" : L"Irányítás",
+               on ? Style::Primary : Style::Secondary);
+        tip(B_CONTROL, L"Az egér és a billentyűzet a távoli gépre megy, ha a képre kattintasz. Vissza: Ctrl+Alt");
+      }
+    }
     if (g.unread > 0 && !g.chatOpen) { // what came while it was closed
       std::wstring n = g.unread > 99 ? L"99+" : std::to_wstring(g.unread);
       float bw = std::max(17.0f, c.measure(n, 10.5f, Bold) + 9);
@@ -1178,6 +1287,7 @@ void ask(const std::wstring& title, const std::wstring& text, const std::wstring
   g.modal.cancel = cancel;
   g.modal.danger = danger;
   g.modal.action = std::move(action);
+  g.modal.cancelAction = nullptr;
   g.hover = g.pressed = ID_NONE;
   SetFocus(g.wnd);
   InvalidateRect(g.wnd, nullptr, FALSE);
@@ -1186,9 +1296,10 @@ void ask(const std::wstring& title, const std::wstring& text, const std::wstring
 void closeModal(bool confirmed) {
   if (!g.modal.open) return;
   g.modal.open = false;
-  std::function<void()> action = std::move(g.modal.action);
-  g.modal.action = nullptr;
+  std::function<void()> action = std::move(g.modal.action), cancelAction = std::move(g.modal.cancelAction);
+  g.modal.action = g.modal.cancelAction = nullptr;
   if (confirmed && action) action();
+  if (!confirmed && cancelAction) cancelAction();
   InvalidateRect(g.wnd, nullptr, FALSE);
 }
 
@@ -1441,7 +1552,9 @@ void openMenu(int id) {
   if (it == g.controlRects.end()) return;
   Rect r = it->second;
   HMENU m = CreatePopupMenu();
-  if (id == B_MONITOR) {
+  if (id == B_KIND) {
+    for (size_t i = 0; i < std::size(kKinds); i++) AppendMenuW(m, MF_STRING | (int(i) == g.kind ? MF_CHECKED : 0), kMenuKind0 + UINT(i), kKinds[i].name);
+  } else if (id == B_MONITOR) {
     for (size_t i = 0; i < g.monitors.size(); i++) AppendMenuW(m, MF_STRING | (int(i) == g.monitor ? MF_CHECKED : 0), kMenuMonitor0 + UINT(i), g.monitors[i].name.c_str());
   } else {
     for (size_t i = 0; i < std::size(kQualities); i++) AppendMenuW(m, MF_STRING | (int(i) == g.quality ? MF_CHECKED : 0), kMenuQuality0 + UINT(i), kQualities[i].name);
@@ -1455,6 +1568,9 @@ void openMenu(int id) {
   if (cmd >= kMenuQuality0 && cmd < kMenuQuality0 + std::size(kQualities)) {
     g.quality = int(cmd - kMenuQuality0);
     saveDword(L"Quality4", DWORD(g.quality));
+  } else if (cmd >= kMenuKind0 && cmd < kMenuKind0 + std::size(kKinds)) {
+    g.kind = int(cmd - kMenuKind0);
+    saveDword(L"Kind", DWORD(g.kind));
   } else if (cmd >= kMenuMonitor0 && cmd < kMenuMonitor0 + g.monitors.size()) {
     g.monitor = int(cmd - kMenuMonitor0);
     saveDword(L"Monitor", DWORD(g.monitor));
@@ -1693,7 +1809,14 @@ void endSession() {
   hidePop();
   if (g.host) g.host->stop(); // no more frames to the engine
   if (g.player) g.player->detach(); // its decoding thread calls the engine no more
+  stopCapture();
   g.engine.reset();           // says goodbye to the server; no more callbacks after this
+  g.injector.reset();         // (after the engine: it lets go of what it held there first)
+  g.controlId.clear();
+  g.controlBy.clear();
+  g.pairingUntil = 0;
+  g.viewKind = "screen";
+  g.viewControl = "off";
   g.host.reset();
   g.player.reset();
   g.audioOut.reset();
@@ -1747,6 +1870,17 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   cfg.hevcDecode = VideoPlayer::hevcSupported();
   cfg.losslessVideo = q.lossless; cfg.hardware = false; cfg.encoderName = q.lossless ? "SLP1 RGB lossless" : "H.265 HEVC";
   EngineCallbacks cb = callbacks(session);
+  // remote desktop / gaming: this computer's device key, the devices paired with it, their input pressed here
+  const Kind& kind = kKinds[size_t(g.kind)];
+  cfg.sessionType = kind.type;
+  saveDword(L"Kind", DWORD(g.kind));
+  if (controlSession(kind.type)) {
+    cfg.device = deviceIdentity();
+    cfg.pairedDevice = [](const std::string& pub) { return pairedName(kPairedKey, pub); };
+    g.injector.reset(new Injector(g.monitors[size_t(g.monitor)].rect));
+    Injector* injector = g.injector.get();
+    cb.input = [injector](const input::Event& e) { injector->apply(e); };
+  }
   // the pipeline exists before the engine can call it
   auto host = std::make_shared<HostPipeline*>(nullptr);
   cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
@@ -1818,6 +1952,10 @@ void startWatching(const std::string& code) {
   g.audioOut.reset(new AudioPlayer());
   g.audioOut->setVolume(g.muted ? 0.0f : g.volume);
   g.audioOut->setSpatial(g.spatial);
+  // the room decides whether it is a control room; there only our paired computers (and pairing with the link)
+  cfg.followRoomKind = true;
+  cfg.device = deviceIdentity();
+  cfg.pairedDevice = [](const std::string& pub) { return pairedName(kComputersKey, pub); };
   EngineCallbacks cb = callbacks(session);
   VideoPlayer* player = g.player.get();
   AudioPlayer* audio = g.audioOut.get();
@@ -1893,6 +2031,123 @@ void restoreRooms() {
       newWindow(true, r.code);
     }
   }
+}
+
+/* ------------------------------------------------ remote control: this device's keyboard and mouse there */
+
+// Only while the computer watched gave us control and the picture was clicked. Remote desktop: the pointer's
+// place on the picture; gaming: the mouse's raw motion, the pointer held over the picture. Ctrl+Alt (both, left)
+// gives them back to this computer, as does another window, leaving, or losing control. Nothing is hooked
+// system-wide: Windows' own keys (Ctrl+Alt+Del, Win+L, Alt+Tab) stay this computer's.
+
+/** The picture inside the video window (letterboxed as the player draws it), in the video window's pixels. */
+RECT pictureRect() {
+  RECT r{};
+  GetClientRect(g.video, &r);
+  VideoPlayer::Stats st = g.player ? g.player->stats() : VideoPlayer::Stats{};
+  const int ww = r.right, wh = r.bottom;
+  if (st.width <= 0 || st.height <= 0 || ww <= 0 || wh <= 0) return r;
+  const double k = std::min(double(ww) / st.width, double(wh) / st.height);
+  const int dw = std::max(1, int(std::lround(st.width * k))), dh = std::max(1, int(std::lround(st.height * k)));
+  const int x0 = (ww - std::min(dw, ww)) / 2, y0 = (wh - std::min(dh, wh)) / 2;
+  return {x0, y0, x0 + dw, y0 + dh};
+}
+
+void sendRemote(const input::Event& e) {
+  if (g.engine) g.engine->sendInput(&e, 1);
+}
+
+void startCapture() {
+  if (g.capturing || g.viewControl != "granted" || !g.video) return;
+  RAWINPUTDEVICE rid[2] = {{0x01, 0x02, 0, g.wnd}, {0x01, 0x06, 0, g.wnd}}; // the mouse, the keyboard (while we have the focus)
+  if (!RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE))) return;
+  g.capturing = true;
+  g.ctrlHeld = g.altHeld = false;
+  if (g.viewKind == "gaming") {
+    RECT pr = pictureRect();
+    MapWindowPoints(g.video, nullptr, reinterpret_cast<POINT*>(&pr), 2);
+    ClipCursor(&pr);
+    while (ShowCursor(FALSE) >= 0) {}
+  }
+  relayout();
+}
+
+void stopCapture() {
+  if (!g.capturing) return;
+  g.capturing = false;
+  RAWINPUTDEVICE rid[2] = {{0x01, 0x02, RIDEV_REMOVE, nullptr}, {0x01, 0x06, RIDEV_REMOVE, nullptr}};
+  RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE));
+  ClipCursor(nullptr);
+  while (ShowCursor(TRUE) < 0) {}
+  input::Event none; // nothing held any more: the computer lets go of every key and button
+  none.type = input::kState;
+  sendRemote(none);
+  relayout();
+}
+
+void onRawInput(HRAWINPUT handle) {
+  alignas(8) BYTE buf[256];
+  UINT size = sizeof buf;
+  if (GetRawInputData(handle, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == UINT(-1)) return;
+  const RAWINPUT& ri = *reinterpret_cast<const RAWINPUT*>(buf);
+  input::Event e;
+  if (ri.header.dwType == RIM_TYPEKEYBOARD) {
+    const RAWKEYBOARD& k = ri.data.keyboard;
+    if (k.ExtraInformation == Injector::kMark || k.VKey == 0xFF) return; // (our own presses; Windows' fake Shift)
+    const bool down = !(k.Flags & RI_KEY_BREAK);
+    const unsigned vk = (k.Flags & RI_KEY_E1) || k.VKey == VK_PAUSE ? VK_PAUSE : k.VKey == VK_NUMLOCK ? VK_NUMLOCK : 0;
+    const uint8_t usage = keys::usageFromWindows(k.MakeCode, (k.Flags & RI_KEY_E0) != 0, vk);
+    if (!usage) return;
+    if (usage == 0xE0) g.ctrlHeld = down;
+    if (usage == 0xE2) g.altHeld = down;
+    if (g.ctrlHeld && g.altHeld) return stopCapture(); // (both: back to this computer)
+    e.type = input::kKey;
+    e.a = usage;
+    e.b = down;
+    return sendRemote(e);
+  }
+  if (ri.header.dwType != RIM_TYPEMOUSE) return;
+  const RAWMOUSE& m = ri.data.mouse;
+  if (m.ulExtraInformation == Injector::kMark) return;
+  bool inside = true;
+  if (g.viewKind == "gaming") {
+    if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE) && (m.lLastX || m.lLastY)) {
+      e.type = input::kMoveRel;
+      e.a = std::clamp<LONG>(m.lLastX, -32768, 32767);
+      e.b = std::clamp<LONG>(m.lLastY, -32768, 32767);
+      sendRemote(e);
+    }
+  } else {
+    // the pointer's place on the picture
+    POINT pt;
+    GetCursorPos(&pt);
+    ScreenToClient(g.video, &pt);
+    RECT pr = pictureRect();
+    inside = pt.x >= pr.left && pt.x < pr.right && pt.y >= pr.top && pt.y < pr.bottom;
+    if (inside && (m.lLastX || m.lLastY || (m.usFlags & MOUSE_MOVE_ABSOLUTE))) {
+      e.type = input::kMoveAbs;
+      e.a = int(std::lround(double(pt.x - pr.left) * 65535 / std::max<LONG>(1, pr.right - pr.left - 1)));
+      e.b = int(std::lround(double(pt.y - pr.top) * 65535 / std::max<LONG>(1, pr.bottom - pr.top - 1)));
+      e.a = std::clamp(e.a, 0, 65535);
+      e.b = std::clamp(e.b, 0, 65535);
+      sendRemote(e);
+    }
+  }
+  const USHORT f = m.usButtonFlags;
+  const struct { USHORT down, up; input::Button b; } buttons[] = {
+      {RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, input::kLeft},
+      {RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, input::kRight},
+      {RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, input::kMiddle},
+      {RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, input::kBack},
+      {RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, input::kForward},
+  };
+  for (const auto& b : buttons) {
+    // (a press outside the picture is this window's own – a release always goes, so nothing stays down there)
+    if ((f & b.down) && inside) { e.type = input::kButton; e.a = b.b; e.b = 1; sendRemote(e); }
+    if (f & b.up) { e.type = input::kButton; e.a = b.b; e.b = 0; sendRemote(e); }
+  }
+  if ((f & RI_MOUSE_WHEEL) && inside) { e.type = input::kWheel; e.a = SHORT(m.usButtonData); e.b = 0; sendRemote(e); }
+  if ((f & RI_MOUSE_HWHEEL) && inside) { e.type = input::kWheel; e.a = 0; e.b = SHORT(m.usButtonData); sendRemote(e); }
 }
 
 /* ------------------------------------------------ engine events (UI thread) */
@@ -1971,7 +2226,46 @@ void onEngineEvent(const Json& e) {
     SendMessageW(g.nameEdit, EM_SETCUEBANNER, TRUE, LPARAM(cue.c_str()));
   } else if (type == "view-stats") {
     g.viewStats = e;
+  } else if (type == "pair-request" && g.screen == Screen::Hosting) {
+    // a device asks to be paired (it has the room's link): the owner decides, comparing the code on both
+    const std::string id = e["id"].str();
+    ask(L"Párosítod ezt az eszközt?",
+        L"„" + toW(e["name"].str("eszköz")) + L"” szeretné távolról irányítani ezt a gépet. Csak akkor engedd, ha a te eszközöd, és ugyanezt a kódot mutatja: " +
+            toW(e["code"].str()) + L". Párosítva később kód nélkül is csatlakozhat, és irányíthatja a gépet.",
+        L"Párosítás", L"Elutasítás", false, [id] { if (g.engine) g.engine->approvePairing(id, true); });
+    g.modal.cancelAction = [id] { if (g.engine) g.engine->approvePairing(id, false); };
+    if (GetForegroundWindow() != g.wnd) {
+      FLASHWINFO f{sizeof f, g.wnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0};
+      FlashWindowEx(&f);
+    }
+  } else if (type == "paired") {
+    if (g.screen == Screen::Hosting) {
+      keepPaired(kPairedKey, e["pub"].str(), e["name"].str());
+      g.pairingUntil = 0;
+    } else {
+      keepPaired(kComputersKey, e["pub"].str(), e["name"].str());
+      g.overlayText = L"Párosítva ezzel: " + toW(e["name"].str()) + L" (kód: " + toW(e["code"].str()) + L"). Csatlakozás…";
+    }
+  } else if (type == "pair-error" && g.screen == Screen::Viewing) {
+    const std::string why = e["why"].str();
+    g.overlayText = why == "insecure"    ? L"A párosításhoz a szoba teljes linkje kell (a kód önmagában nem elég)."
+                  : why == "unsupported" ? L"Ez a szoba nem távoli asztal – itt nincs párosítás."
+                                         : L"A gép tulajdonosa nem engedélyezte a párosítást.";
+  } else if (type == "control") {
+    if (g.screen == Screen::Hosting) {
+      g.controlId = e["on"].b() ? e["id"].str() : "";
+      g.controlBy.clear();
+      for (const Json& v : g.viewers.items())
+        if (v["id"].str() == g.controlId) g.controlBy = toW(v["name"].str("Egy eszköz"));
+      if (!g.controlId.empty() && g.controlBy.empty()) g.controlBy = L"Egy eszköz";
+    } else {
+      g.viewControl = e["state"].str("off");
+      if (g.viewControl != "granted") stopCapture();
+    }
+    relayout();
   } else if (type == "joined") {
+    g.viewKind = e["kind"].str("screen");
+    relayout();
     rememberRoom(e["code"].str(), false, "");
     g.restoring = false;
   } else if (type == "join-error" && e["code"].str() == "access") {
@@ -2053,6 +2347,8 @@ void tick() {
     } else {
       s = "Várakozás a képre…";
     }
+    if (g.capturing) s = "Irányítod a gépet · vissza: Ctrl+Alt · " + s;
+    else if (g.viewControl == "granted") s = "Irányítás: kattints a képre · " + s;
     g.viewInfo = toW(s);
     invalidate();
   }
@@ -2341,6 +2637,27 @@ void onClick(int id) {
     case B_STOP:
       ask(L"Befejezed a megosztást?", L"A nézőknél megáll a kép, és a szoba bezárul.", L"Befejezés", L"Mégse", true, [] { stopToHome(); });
       break;
+    case B_PAIR:
+      if (g.engine) {
+        g.engine->allowPairing(120);
+        g.pairingUntil = nowMs() + 120000;
+      }
+      break;
+    case B_TAKE_CONTROL:
+      if (g.engine && !g.controlId.empty()) g.engine->allowControl(g.controlId, false);
+      break;
+    case B_PAIR_VIEW:
+      if (g.engine) g.engine->requestPairing();
+      break;
+    case B_CONTROL:
+      if (!g.engine) break;
+      if (g.viewControl == "granted" || g.viewControl == "asked") {
+        stopCapture();
+        g.engine->requestControl(false);
+      } else {
+        g.engine->requestControl(true);
+      }
+      break;
     case B_MODAL_OK: closeModal(true); break;
     case B_MODAL_CANCEL: closeModal(false); break;
     case B_FULL: toggleFullscreen(); break;
@@ -2366,7 +2683,10 @@ int hitAt(float x, float y) {
 LRESULT CALLBACK videoProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_LBUTTONDBLCLK: toggleFullscreen(); return 0;
-    case WM_LBUTTONDOWN: SetFocus(g.wnd); return 0;
+    case WM_LBUTTONDOWN:
+      SetFocus(g.wnd);
+      if (g.viewControl == "granted") startCapture();
+      return 0;
     case WM_ERASEBKGND: return 1; // the swap chain draws
     default: return DefWindowProcW(h, msg, wp, lp);
   }
@@ -2443,6 +2763,7 @@ void createControls() {
   DWORD q4 = loadDword(L"Quality4", none), q3 = loadDword(L"Quality3", none), q2 = loadDword(L"Quality2", none);
   DWORD old = q3 != none ? q3 : q2;
   g.lossless = loadDword(L"Lossless", q3 == 0 ? 1 : 0) != 0;
+  g.kind = int(std::min<DWORD>(loadDword(L"Kind", 0), DWORD(std::size(kKinds) - 1)));
   DWORD q = q4 != none ? q4 : old != none && old > 0 ? old - 1 : DWORD(kDefaultQuality);
   g.quality = int(std::min<DWORD>(q, DWORD(std::size(kQualities) - 1)));
   g.monitors = listMonitors();
@@ -2565,7 +2886,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
       float x = dip(GET_X_LPARAM(lp)), y = dip(GET_Y_LPARAM(lp));
       g.pressed = hitAt(x, y);
-      if (g.pressed == B_MONITOR || g.pressed == B_QUALITY) { // a pop-up's menu opens on the press
+      if (g.pressed == B_MONITOR || g.pressed == B_QUALITY || g.pressed == B_KIND) { // a pop-up's menu opens on the press
         SetFocus(h);
         openMenu(g.pressed);
         return 0;
@@ -2598,7 +2919,21 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       animate();
       return 0;
     }
+    case WM_INPUT:
+      if (g.capturing) onRawInput(HRAWINPUT(lp));
+      return DefWindowProcW(h, msg, wp, lp);
+    case WM_ACTIVATE:
+      if (LOWORD(wp) == WA_INACTIVE) stopCapture(); // (another window: the keyboard and mouse are this computer's again)
+      return DefWindowProcW(h, msg, wp, lp);
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+    case WM_SYSCHAR:
+    case WM_KEYUP:
+    case WM_CHAR:
+      if (g.capturing) return 0; // (Alt+F4 and the rest: the remote computer's)
+      return DefWindowProcW(h, msg, wp, lp);
     case WM_KEYDOWN:
+      if (g.capturing) return 0;
       if (g.modal.open) {
         if (wp == VK_ESCAPE) closeModal(false);
         else if (wp == VK_RETURN) closeModal(true);
