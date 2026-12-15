@@ -1172,3 +1172,128 @@ async function expectAccountError(c, msg, code, wrong) {
   const got = await c.next((m) => ['error', 'account', 'account-totp'].includes(m.t));
   assert.deepEqual(got, wrong ? { t: 'error', code, wrong: true } : { t: 'error', code }, JSON.stringify(msg));
 }
+
+/* ---- passkeys: a software authenticator (WebAuthn's "none" attestation, ES256) made with Node's own crypto */
+function cborEncode(v) {
+  const head = (major, n) => {
+    if (n < 24) return Buffer.from([(major << 5) | n]);
+    if (n < 256) return Buffer.from([(major << 5) | 24, n]);
+    if (n < 65536) { const b = Buffer.alloc(3); b[0] = (major << 5) | 25; b.writeUInt16BE(n, 1); return b; }
+    const b = Buffer.alloc(5); b[0] = (major << 5) | 26; b.writeUInt32BE(n, 1); return b;
+  };
+  if (Number.isInteger(v)) return v >= 0 ? head(0, v) : head(1, -1 - v);
+  if (Buffer.isBuffer(v)) return Buffer.concat([head(2, v.length), v]);
+  if (typeof v === 'string') { const b = Buffer.from(v); return Buffer.concat([head(3, b.length), b]); }
+  if (v instanceof Map) return Buffer.concat([head(5, v.size), ...[...v].flatMap(([k, x]) => [cborEncode(k), cborEncode(x)])]);
+  throw new Error('cbor');
+}
+
+function softAuthenticator() {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwk = publicKey.export({ format: 'jwk' });
+  const id = crypto.randomBytes(32);
+  let count = 0;
+  const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+  const clientData = (type, challenge, origin) => Buffer.from(JSON.stringify({ type, challenge, origin, crossOrigin: false }));
+  return {
+    id: id.toString('base64url'),
+    create(options, origin, { flags = 0x45, rpId = options.rpId } = {}) {
+      const cose = cborEncode(new Map([[1, 2], [3, -7], [-1, 1], [-2, Buffer.from(jwk.x, 'base64url')], [-3, Buffer.from(jwk.y, 'base64url')]]));
+      const idLen = Buffer.alloc(2);
+      idLen.writeUInt16BE(id.length);
+      const authData = Buffer.concat([crypto.createHash('sha256').update(rpId).digest(), Buffer.from([flags]), u32(count), Buffer.alloc(16), idLen, id, cose]);
+      return {
+        id: id.toString('base64url'),
+        clientDataJSON: clientData('webauthn.create', options.challenge, origin).toString('base64url'),
+        attestationObject: cborEncode(new Map([['fmt', 'none'], ['attStmt', new Map()], ['authData', authData]])).toString('base64url'),
+      };
+    },
+    get(options, origin, { flags = 0x05, rpId = options.rpId, at, spoil = false } = {}) {
+      count = at ?? count + 1;
+      const cd = clientData('webauthn.get', options.challenge, origin);
+      const authData = Buffer.concat([crypto.createHash('sha256').update(rpId).digest(), Buffer.from([flags]), u32(count)]);
+      const signature = crypto.sign('sha256', Buffer.concat([authData, crypto.createHash('sha256').update(cd).digest()]), privateKey); // (DER)
+      if (spoil) signature[signature.length - 3] ^= 1;
+      return { id: id.toString('base64url'), clientDataJSON: cd.toString('base64url'), authenticatorData: authData.toString('base64url'), signature: signature.toString('base64url') };
+    },
+  };
+}
+
+test('passkeys: added with the password from a signed-in page, then a sign-in by themselves; every check refuses a spoiled answer', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const a = await store.connect();
+  a.send({ t: 'account-register', user: 'bela', password: 'hosszu-jelszo-1', hostPassword: 'titok123' });
+  assert.deepEqual((await a.next(is('account'))).passkeys, []);
+  let origin = `http://${a.ws.url.split('/')[2]}`;
+  const key = softAuthenticator();
+  const options = async (c, msg) => {
+    c.send({ t: 'passkey-options', ...msg });
+    return c.next((m) => ['passkey-options', 'error'].includes(m.t));
+  };
+
+  // a new passkey: the password again; the options name this host
+  await expectAccountError(a, { t: 'passkey-options', mode: 'register', password: 'nem-ez' }, 'account-auth');
+  let opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  assert.equal(opt.rpId, '127.0.0.1');
+  assert.match(opt.challenge, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(opt.user.name, 'bela');
+  assert.deepEqual(opt.exclude, []);
+  // spoiled: another page's origin; no user verification; another site's id; a challenge used already
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, 'https://evil.example') }, 'passkey');
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, origin) }, 'passkey'); // (that challenge is gone)
+  opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, origin, { flags: 0x41 }) }, 'passkey');
+  opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, origin, { rpId: 'evil.example' }) }, 'passkey');
+  opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  a.send({ t: 'passkey-register', name: 'Telefon', ...key.create(opt, origin) });
+  const added = await a.next(is('account'));
+  assert.deepEqual(added.passkeys.map((k) => [k.id, k.name]), [[key.id, 'Telefon']]);
+  opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  assert.deepEqual(opt.exclude, [key.id]);
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, origin) }, 'passkey-exists');
+
+  // signing in with it, after a restart too: no password, no code
+  await store.start();
+  const b = await store.connect();
+  const oldOrigin = origin;
+  origin = `http://${b.ws.url.split('/')[2]}`; // (a new port)
+  opt = await options(b, { mode: 'login' });
+  await expectAccountError(b, { t: 'passkey-login', ...key.get(opt, oldOrigin) }, 'account-auth'); // (another origin)
+  opt = await options(b, { mode: 'login' });
+  b.send({ t: 'passkey-login', label: 'tablet', ...key.get(opt, origin) });
+  const signed = await b.next(is('account'));
+  assert.equal(signed.user, 'bela');
+  assert.match(signed.token, /^[A-Za-z0-9_-]{43}$/);
+
+  // refused: a spoiled signature, a counter that did not grow (a copied key), another origin, no challenge, an unknown key
+  const c = await store.connect();
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, origin, { spoil: true }) }, 'account-auth');
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, origin, { at: 1 }) /* (the sign-in above was 1) */ }, 'account-auth');
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, 'https://evil.example') }, 'account-auth');
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, origin) }, 'account-auth');
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...softAuthenticator().get(opt, origin) }, 'account-auth');
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, origin, { flags: 0x01 }) }, 'account-auth'); // (not verified)
+
+  // an app (no page, no origin) cannot use passkeys here
+  const app = new WebSocket(`ws://${b.ws.url.split('/')[2]}/ws`);
+  await new Promise((resolve) => app.once('open', resolve));
+  const got = new Promise((resolve) => app.once('message', (raw) => resolve(JSON.parse(raw.toString()))));
+  app.send(JSON.stringify({ t: 'passkey-options', mode: 'login' }));
+  assert.deepEqual(await got, { t: 'error', code: 'passkey-origin' });
+  app.close();
+
+  // removed (the password again): it no longer signs in
+  await expectAccountError(b, { t: 'passkey-remove', id: key.id, password: 'nem-ez' }, 'account-auth');
+  b.send({ t: 'passkey-remove', id: key.id, password: 'hosszu-jelszo-1' });
+  assert.deepEqual((await b.next(is('account'))).passkeys, []);
+  const d = await store.connect();
+  opt = await options(d, { mode: 'login' });
+  await expectAccountError(d, { t: 'passkey-login', ...key.get(opt, origin) }, 'account-auth');
+});

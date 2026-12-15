@@ -15,6 +15,7 @@ import { createRelay, TCP_MESSAGE_MAX } from './direct-relay.js';
 import * as own from './own-crypto.js';
 import { openRoomStore, INVITE_LIMITS } from './room-store.js';
 import { openAccountStore, ACCOUNT_LIMITS } from './account-store.js';
+import { verifyRegistration, verifyAssertion, PASSKEY } from './webauthn.js';
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const STATIC_FILES = {
@@ -598,7 +599,7 @@ export function createApp(config = loadConfig()) {
 
   function accountInfo(a, conn, token) {
     return { t: 'account', user: a.user, totp: Boolean(a.totp), computers: computerList(a), computer: conn.computer,
-      ...(token ? { token } : {}) };
+      passkeys: (a.passkeys || []).map(({ id, name, added }) => ({ id, name, added })), ...(token ? { token } : {}) };
   }
 
   // A new sign-in: its token (once, to this device), its hash kept; old and expired ones go.
@@ -726,6 +727,7 @@ export function createApp(config = loadConfig()) {
     'account-revoke-sessions'(conn, msg) {
       const a = conn.account && accounts.get(conn.account);
       if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
       if (!accessMatches(msg.password, a.password)) {
         authLimiter.hit(conn.ip);
         return send(conn, { t: 'error', code: 'account-auth' });
@@ -754,6 +756,7 @@ export function createApp(config = loadConfig()) {
     'account-delete'(conn, msg) {
       const a = conn.account && accounts.get(conn.account);
       if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
       if (!accessMatches(msg.password, a.password)) {
         authLimiter.hit(conn.ip);
         return send(conn, { t: 'error', code: 'account-auth' });
@@ -795,6 +798,88 @@ export function createApp(config = loadConfig()) {
       const account = { ...a, totp: null, totpLast: 0 };
       if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
       send(conn, accountInfo(account, conn));
+    },
+
+    // Passkeys (WebAuthn): only from a page this server served – its origin and host are the passkey's. A new one
+    // needs the signed-in account's password again; signing in with one needs nothing else (the device checked
+    // its owner: PIN, fingerprint or face), so it also stands in for the authenticator code.
+    'passkey-options'(conn, msg) {
+      if (!conn.origin) return send(conn, { t: 'error', code: 'passkey-origin' });
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
+      const challenge = crypto.randomBytes(32).toString('base64url');
+      const rpId = new URL(conn.origin).hostname;
+      if (msg.mode === 'register') {
+        const a = conn.account && accounts.get(conn.account);
+        if (!a) return send(conn, { t: 'error', code: 'account' });
+        if (!accessMatches(msg.password, a.password)) {
+          authLimiter.hit(conn.ip);
+          return send(conn, { t: 'error', code: 'account-auth' });
+        }
+        if (a.passkeys.length >= ACCOUNT_LIMITS.passkeys) return send(conn, { t: 'error', code: 'account-full' });
+        conn.passkeyChallenge = { challenge, mode: 'register', user: a.user, expires: Date.now() + PASSKEY.challengeMs };
+        // (the user handle: not the name itself – a hash of it, the same for every passkey of the account)
+        const handle = own.sha256(`passkey-user|${a.user}`).subarray(0, 16).toString('base64url');
+        return send(conn, { t: 'passkey-options', mode: 'register', challenge, rpId, user: { id: handle, name: a.user },
+          exclude: a.passkeys.map((k) => k.id) });
+      }
+      if (msg.mode !== 'login') return send(conn, { t: 'error', code: 'account-bad' });
+      conn.passkeyChallenge = { challenge, mode: 'login', expires: Date.now() + PASSKEY.challengeMs };
+      send(conn, { t: 'passkey-options', mode: 'login', challenge, rpId });
+    },
+
+    'passkey-register'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      const pending = conn.passkeyChallenge;
+      conn.passkeyChallenge = null; // (once)
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (!pending || pending.mode !== 'register' || pending.user !== a.user || pending.expires < Date.now() || !conn.origin)
+        return send(conn, { t: 'error', code: 'passkey' });
+      const key = verifyRegistration(msg, { challenge: pending.challenge, origin: conn.origin, rpId: new URL(conn.origin).hostname });
+      if (!key) return send(conn, { t: 'error', code: 'passkey' });
+      for (const other of accounts.values()) if (other.passkeys.some((k) => k.id === key.id)) return send(conn, { t: 'error', code: 'passkey-exists' });
+      if (a.passkeys.length >= ACCOUNT_LIMITS.passkeys) return send(conn, { t: 'error', code: 'account-full' });
+      const name = cleanText(msg.name, ACCOUNT_LIMITS.computerName) || 'Passkey';
+      const account = { ...a, passkeys: [...a.passkeys, { ...key, name, added: Date.now() }] };
+      if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
+      send(conn, accountInfo(account, conn));
+    },
+
+    'passkey-login'(conn, msg) {
+      const pending = conn.passkeyChallenge;
+      conn.passkeyChallenge = null;
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
+      const fail = () => {
+        authLimiter.hit(conn.ip);
+        return send(conn, { t: 'error', code: 'account-auth' });
+      };
+      if (!pending || pending.mode !== 'login' || pending.expires < Date.now() || !conn.origin || typeof msg.id !== 'string') return fail();
+      let a = null, key = null;
+      for (const x of accounts.values()) {
+        const k = x.passkeys.find((p) => p.id === msg.id);
+        if (k) [a, key] = [x, k];
+      }
+      if (!a) return fail();
+      const count = verifyAssertion(msg, key, { challenge: pending.challenge, origin: conn.origin, rpId: new URL(conn.origin).hostname });
+      if (count === null) return fail();
+      const passkeys = a.passkeys.map((k) => (k.id === key.id ? { ...k, count } : k));
+      const { account, token, hash } = newSession({ ...a, passkeys }, msg.label);
+      if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
+      signIn(conn, a.user, hash);
+      send(conn, accountInfo(account, conn, token));
+      sendComputers(a.user);
+    },
+
+    'passkey-remove'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
+      if (!accessMatches(msg.password, a.password)) {
+        authLimiter.hit(conn.ip);
+        return send(conn, { t: 'error', code: 'account-auth' });
+      }
+      const passkeys = a.passkeys.filter((k) => k.id !== msg.id);
+      if (passkeys.length !== a.passkeys.length && !commitAccount(a.user, { ...a, passkeys })) return send(conn, { t: 'error', code: 'storage' });
+      send(conn, accountInfo(accounts.get(a.user), conn));
     },
 
     // this connection is one of the account's computers (its own key; added the first time it says so)
@@ -1274,6 +1359,9 @@ export function createApp(config = loadConfig()) {
       sessionHash: null,
       computer: null, // this connection is that computer of the account (its key)
       totpPending: null,
+      passkeyChallenge: null,
+      // a page's origin (checked: this host – see verifyClient); the apps send none
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : null,
     };
 
     ws.isAlive = true;
