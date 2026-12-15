@@ -22,6 +22,8 @@
 #include <iterator>
 #include <deque>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <memory>
 #include <string>
 #include <unistd.h>
@@ -1052,8 +1054,7 @@ static LoginItem loginItemState() {
     switch ([SMAppService agentServiceWithPlistName:kAgentPlist].status) {
       case SMAppServiceStatusEnabled: return LoginItem::On;
       case SMAppServiceStatusRequiresApproval: return LoginItem::NeedsApproval;
-      case SMAppServiceStatusNotFound: return LoginItem::Unavailable; // (the plist is not in this build)
-      default: return LoginItem::Off;
+      default: return LoginItem::Off; // (not registered yet; "not found" too, until it is: registering says why)
     }
   }
   return LoginItem::Unavailable;
@@ -1642,7 +1643,7 @@ static NSString* computerState(const Json& c) {
                                NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
   NSTextField* always = label(@"Állandó elérés", 13, NSFontWeightSemibold, NSColor.labelColor);
   _agentGroup = [SSGroup new];
-  NSTextField* alwaysNote = label(@"Bekapcsolva ez a Mac bejelentkezés után, ablak nélkül is elérhető a fiókod eszközeinek. A menüsorban mutatja, hogy áll, és ott ki is kapcsolhatod. Macen a távoli vezérlés még nincs kész: ezt a gépet most csak nézni lehet.",
+  NSTextField* alwaysNote = label(@"Bekapcsolva ez a Mac bejelentkezés után, ablak nélkül is elérhető: a menüsorban mutatja, hogy áll, ott párosíthatod hozzá az eszközeidet, és ott ki is kapcsolhatod. Csak a párosított eszközeid nézhetik. Macen a távoli vezérlés még nincs kész: ezt a gépet most csak nézni lehet.",
                                   11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
   _accSignedIn = vstack(@[ _accWho, heading, _computers, pairing, always, _agentGroup, alwaysNote ], 8);
   [_accSignedIn setCustomSpacing:14 afterView:_accWho];
@@ -3557,8 +3558,12 @@ static Json tcpTo(int port) {
 // launchd starts it at login (the login item, turned on in the Fiók tab) – or CI with --smoke-agent. It keeps this
 // Mac in the account's Saját gépek as a permanent remote-desktop room that only the account's own devices may enter
 // (no sharing password: the account's sign-in is the credential; the server lets in no one else). The engine
-// reconnects by itself and takes the same room back. Watching only for now: this Mac cannot apply input yet, so a
-// device that asks for control is told so ("unsupported"). It is always shown in the menu bar, with how it stands.
+// reconnects by itself and takes the same room back. As in every remote-desktop room, only devices paired with this
+// Mac get anything (the owner pairs one from the menu: the room's link and a yes here, with the code both show).
+// Watching only for now: this Mac cannot apply input yet, so a paired device that asks for control is told so
+// ("unsupported"). It is always shown in the menu bar, with how it stands.
+
+static std::mutex gAgentPairedMu;
 
 @interface SSAgent : NSObject <NSApplicationDelegate, NSMenuDelegate>
 - (instancetype)initSmoke:(NSArray<NSString*>*)args;
@@ -3567,8 +3572,9 @@ static Json tcpTo(int port) {
 
 @implementation SSAgent {
   bool _smoke;
-  std::string _server, _token, _smokeRoom, _code;
+  std::string _server, _token, _smokeRoom, _code, _link;
   int _watching;
+  std::shared_ptr<std::map<std::string, std::string>> _smokePaired; // (CI: the paired devices, in memory only)
   FILE* _log;
   NSStatusItem* _item;
   NSMenuItem *_stateItem, *_screenItem, *_axItem, *_loginItem;
@@ -3589,6 +3595,7 @@ static Json tcpTo(int port) {
     NSString* t = [NSString stringWithContentsOfFile:args[3] encoding:NSUTF8StringEncoding error:nil] ?: @"";
     _token = U([t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
     _log = fopen(args[5].fileSystemRepresentation, "w");
+    _smokePaired = std::make_shared<std::map<std::string, std::string>>();
   }
   _state = @"Indul…";
   return self;
@@ -3619,6 +3626,11 @@ static Json tcpTo(int port) {
   _axItem = [menu addItemWithTitle:@"" action:@selector(openAccessibility) keyEquivalent:@""];
   _axItem.target = self;
   [menu addItem:NSMenuItem.separatorItem];
+  NSMenuItem* pair = [menu addItemWithTitle:@"Eszköz párosítása…" action:@selector(pairDevice) keyEquivalent:@""];
+  pair.target = self;
+  NSMenuItem* forget = [menu addItemWithTitle:@"Párosított eszközök törlése…" action:@selector(forgetDevices) keyEquivalent:@""];
+  forget.target = self;
+  [menu addItem:NSMenuItem.separatorItem];
   NSMenuItem* open = [menu addItemWithTitle:@"Screen Share megnyitása" action:@selector(openApp) keyEquivalent:@""];
   open.target = self;
   _loginItem = [menu addItemWithTitle:@"Állandó elérés kikapcsolása" action:@selector(turnOff) keyEquivalent:@""];
@@ -3646,8 +3658,8 @@ static Json tcpTo(int port) {
 }
 
 - (void)setState:(NSString*)s {
+  if (![s isEqualToString:_state]) [self log:"STATE " + U(s)];
   _state = s;
-  [self log:"STATE " + U(s)];
   _item.button.appearsDisabled = !_connected;
   _stateItem.title = s;
 }
@@ -3700,8 +3712,22 @@ static Json tcpTo(int port) {
   cfg.encoderName = "VideoToolbox HEVC Main / NV12";
   cfg.sessionType = SessionType::RemoteDesktop;
   cfg.device = DeviceIdentity{macDeviceKey(), macComputerName()};
-  // (no input on the Mac yet: nobody is paired, and the engine refuses control as "unsupported")
-  cfg.pairedDevice = [](const std::string&) -> std::optional<std::string> { return std::nullopt; };
+  // the devices the owner paired from the menu (the engine's thread asks; no input on the Mac yet: a paired
+  // device watches, and the engine refuses its control as "unsupported")
+  auto smokePaired = _smokePaired;
+  cfg.pairedDevice = [smokePaired](const std::string& pub) -> std::optional<std::string> {
+    if (smokePaired) {
+      std::lock_guard<std::mutex> l(gAgentPairedMu);
+      auto it = smokePaired->find(pub);
+      if (it == smokePaired->end()) return std::nullopt;
+      return it->second;
+    }
+    @autoreleasepool {
+      NSString* name = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"agentPaired"][S(pub)];
+      if (![name isKindOfClass:NSString.class]) return std::nullopt;
+      return U(name);
+    }
+  };
   EngineCallbacks cb;
   __weak SSAgent* weak = self;
   cb.event = [weak, session](const Json& e) {
@@ -3727,6 +3753,7 @@ static Json tcpTo(int port) {
   _engine->setRoomOptions(true, "");
   _engine->host("", room.count == 2 ? U(room[0]) : "", room.count == 2 ? U(room[1]) : "");
   if (_locked) _engine->setControlLocked(true);
+  if (_smoke) _engine->allowPairing(60); // (CI: a device pairs with the link; the yes is given below)
   [self setState:@"Kapcsolódás a szerverhez…"];
 }
 
@@ -3736,6 +3763,8 @@ static Json tcpTo(int port) {
   const std::string type = e["type"].str();
   if (type == "hosted") {
     _code = e["code"].str();
+    _link = e["link"].str();
+    if (_smoke) [self log:"PAIRLINK " + _link.substr(_link.find('#') + 1)]; // (CI only: the link holds the room's key)
     std::string room = _code + ";" + e["token"].str();
     if (_smoke) _smokeRoom = room;
     else if (![[self keptRoom] isEqualToString:S(room)]) savePassword(S(room), nil, @"agent-room");
@@ -3767,9 +3796,71 @@ static Json tcpTo(int port) {
     if (_connected) [self setState:[self online]];
   } else if (type == "control") {
     [self log:std::string("CONTROL ") + (e["on"].b() ? "on" : "off " + e["why"].str(""))];
+  } else if (type == "pair-request") {
+    [self pairRequest:e];
+  } else if (type == "paired") {
+    const std::string pub = e["pub"].str(), name = e["name"].str("Eszköz");
+    [self log:"PAIRED " + pub];
+    if (_smokePaired) {
+      std::lock_guard<std::mutex> l(gAgentPairedMu);
+      (*_smokePaired)[pub] = name;
+    } else {
+      NSMutableDictionary* d = [[NSUserDefaults.standardUserDefaults dictionaryForKey:@"agentPaired"] mutableCopy] ?: [NSMutableDictionary dictionary];
+      d[S(pub)] = S(name);
+      [NSUserDefaults.standardUserDefaults setObject:d forKey:@"agentPaired"];
+    }
   } else if (type == "control-locked") {
     [self log:std::string("LOCKED ") + (e["locked"].b() ? "on" : "off")];
   }
+}
+
+/** The owner pairs a device: the room's link on the clipboard, requests taken for two minutes, each one asked here. */
+- (void)pairDevice {
+  if (!_engine || _link.empty()) {
+    [self alert:@"Most nem lehet párosítani" text:@"Ez a Mac még nem kapcsolódott a szerverhez. Próbáld újra egy kicsit később."];
+    return;
+  }
+  _engine->allowPairing(120);
+  [NSPasteboard.generalPasteboard clearContents];
+  [NSPasteboard.generalPasteboard setString:S(_link) forType:NSPasteboardTypeString];
+  [self alert:@"Párosítás: 2 percig"
+         text:@"A szoba linkje a vágólapon van. Nyisd meg azon az eszközön, amelyet párosítani szeretnél, és kérd a párosítást. Itt megkérdezem, engedélyezed-e; csak akkor engedd, ha a két eszközön ugyanaz a kód látszik."];
+}
+
+- (void)pairRequest:(const Json&)e {
+  const std::string id = e["id"].str();
+  if (_smoke) {
+    if (_engine) _engine->approvePairing(id, true);
+    return;
+  }
+  [NSApp activateIgnoringOtherApps:YES];
+  NSAlert* a = [NSAlert new];
+  a.messageText = [NSString stringWithFormat:@"%@ párosítást kér ezzel a Mackel", S(e["name"].str("Egy eszköz"))];
+  a.informativeText = [NSString stringWithFormat:@"Ellenőrző kód: %@\n\nCsak akkor engedd, ha a másik eszközön is ez a kód látszik. Párosítva az az eszköz bármikor megnézheti ezt a Macet.", S(e["code"].str())];
+  [a addButtonWithTitle:@"Nem engedem"];
+  [a addButtonWithTitle:@"Engedem"];
+  const bool yes = [a runModal] == NSAlertSecondButtonReturn;
+  if (_engine) _engine->approvePairing(id, yes);
+}
+
+- (void)forgetDevices {
+  [NSApp activateIgnoringOtherApps:YES];
+  NSAlert* a = [NSAlert new];
+  a.messageText = @"Törlöd a párosított eszközöket?";
+  a.informativeText = @"Utána egyik eszköz sem nézheti ezt a Macet, amíg újra nem párosítod.";
+  [a addButtonWithTitle:@"Mégse"];
+  [a addButtonWithTitle:@"Törlés"];
+  if ([a runModal] != NSAlertSecondButtonReturn) return;
+  [NSUserDefaults.standardUserDefaults removeObjectForKey:@"agentPaired"];
+  [self start]; // (whoever watches now is let go)
+}
+
+- (void)alert:(NSString*)title text:(NSString*)text {
+  [NSApp activateIgnoringOtherApps:YES];
+  NSAlert* a = [NSAlert new];
+  a.messageText = title;
+  a.informativeText = text;
+  [a runModal];
 }
 
 - (void)signedOut {

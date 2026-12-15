@@ -1040,7 +1040,12 @@ jobs:
           room=$(grep '^ROOM' agent.log | head -1 | awk '{print $2}')
           dev=$(grep '^DEVICE' agent.log | head -1 | awk '{print $2}')
           echo "room $room"
+          link=$(grep '^PAIRLINK' agent.log | head -1 | awk '{print $2}')
           "$cli" account --server $srv --token-file phone.token --seconds 3 > phone-list.log
+          # a device not paired with this Mac: nothing (as in every remote-desktop room)
+          "$cli" view --server $srv --code "$room" --seconds 4 --kind remote --device-key other.key --account-token-file phone.token > other-view.log
+          # pairing: the room's link and the owner's yes (in CI the agent says yes by itself)
+          "$cli" view --server $srv --code "$link" --seconds 6 --kind remote --device-key phone.key --device-name "Telefon" --account-token-file phone.token --pair > phone-pair.log
           "$cli" view --server $srv --code "$room" --seconds 6 --kind remote --device-key phone.key --account-token-file phone.token --expect-host "$dev" --control 50 > phone-view.log
           kill $s; wait $s 2>/dev/null || true
           sleep 2
@@ -1070,8 +1075,17 @@ jobs:
             if (log.some((l) => l.startsWith("HOST-ERROR"))) problems.push("the room was refused: " + log.filter((l) => l.startsWith("HOST-ERROR")).join(" "));
             if (rooms.length < 2 || rooms[1] !== rooms[0]) problems.push("after the server started again the room did not come back with its code: " + rooms.join(" | "));
             if (!shown || shown.os !== "mac") problems.push("the phone did not see the Mac online with its room: " + JSON.stringify(list));
+            const result = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8").split(/\r?\n/).filter((l) => l.startsWith("RESULT ")).pop().slice(7)); } catch { return {}; } };
+            if (result("other-view.log").frames !== 0) problems.push("a device not paired with the Mac got the picture");
+            const paired = (fs.readFileSync("phone-pair.log", "utf8").match(/^PAIRED (\S+)/m) || [])[1];
+            const dev = (log.find((l) => l.startsWith("DEVICE ")) || "").slice(7);
+            if (!paired || paired !== dev || !log.some((l) => l.startsWith("PAIRED "))) problems.push("pairing with the link did not work: " + paired + " / " + dev);
             if (!view.includes("\"type\":\"joined\"")) problems.push("the account'"'"'s phone did not get in");
             if (!view.includes("\"why\":\"unsupported\"") || view.includes("\"state\":\"granted\"")) problems.push("control was not refused as not ready on the Mac");
+            const pic = result("phone-view.log");
+            const perm = log.find((l) => l.startsWith("PERMISSIONS ")) || "";
+            if (perm.includes("screen=yes") && !(pic.frames > 0)) problems.push("the paired phone got no picture: " + JSON.stringify(pic));
+            console.log("paired phone:", pic.frames, "frames;", perm);
             if (!log.includes("END")) problems.push("the agent did not end cleanly");
             if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
             console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
