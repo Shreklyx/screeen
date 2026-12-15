@@ -3797,6 +3797,7 @@ static std::mutex gAgentPairedMu;
   } else if (type == "control") {
     [self log:std::string("CONTROL ") + (e["on"].b() ? "on" : "off " + e["why"].str(""))];
   } else if (type == "pair-request") {
+    [self log:"PAIR-REQUEST " + e["name"].str("")];
     [self pairRequest:e];
   } else if (type == "paired") {
     const std::string pub = e["pub"].str(), name = e["name"].str("Eszköz");

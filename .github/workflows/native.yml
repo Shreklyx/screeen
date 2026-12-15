@@ -602,7 +602,7 @@ jobs:
             const fs = require("fs");
             const log = fs.readFileSync("agent.log", "utf8").split(/\r?\n/);
             const rooms = log.filter((l) => l.startsWith("ROOM ")).map((l) => l.slice(5));
-            // the phone's list: in its sign-in's answer, then COMPUTERS lines as it changes
+            // the list of computers: in the answer to the sign-in, then COMPUTERS lines as it changes
             const lists = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).flatMap((l) => {
               if (l.startsWith("COMPUTERS ")) return [JSON.parse(l.slice(10))];
               if (l.startsWith("EVENT ")) { const e = JSON.parse(l.slice(6)); if (e.type === "account" && Array.isArray(e.computers)) return [e.computers]; }
@@ -1055,12 +1055,12 @@ jobs:
           wait $a || true
           kill $s || true
           cat agent.log
-          grep -E '"type":"(joined|control)"' phone-view.log | head -5 || true
+          grep -E '^PAIRED|"type":"(joined|control|pair-error|paired)"' phone-pair.log phone-view.log | head -8 || true
           node -e '
             const fs = require("fs");
             const log = fs.readFileSync("agent.log", "utf8").split(/\r?\n/);
             const rooms = log.filter((l) => l.startsWith("ROOM ")).map((l) => l.slice(5));
-            // the phone's list: in its sign-in's answer, then COMPUTERS lines as it changes
+            // the list of computers: in the answer to the sign-in, then COMPUTERS lines as it changes
             const lists = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).flatMap((l) => {
               if (l.startsWith("COMPUTERS ")) return [JSON.parse(l.slice(10))];
               if (l.startsWith("EVENT ")) { const e = JSON.parse(l.slice(6)); if (e.type === "account" && Array.isArray(e.computers)) return [e.computers]; }
