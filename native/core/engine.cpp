@@ -1,6 +1,7 @@
 #include "engine.h"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -103,11 +104,12 @@ Bytes unbase32(const std::string& s) {
   return out;
 }
 
-/** The room's key from "code.key" (none: empty). */
+/** The room's key from "code.key" or "code.key~invitation" (none: empty). */
 Bytes fromRoom(const std::string& room) {
   size_t dot = room.find('.');
   if (dot == std::string::npos) return Bytes();
-  Bytes key = unbase32(room.substr(dot + 1));
+  size_t tilde = room.find('~', dot);
+  Bytes key = unbase32(room.substr(dot + 1, tilde == std::string::npos ? std::string::npos : tilde - dot - 1));
   return key.size() == 16 ? key : Bytes();
 }
 
@@ -116,6 +118,17 @@ std::string proof(const Bytes& key, const char* role, const std::string& session
   uint8_t mac[32];
   hmacSha256(key.data(), key.size(), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
   return base64Encode(mac, 16);
+}
+
+/** A temporary invitation's token from "code.key~token" (none or malformed: empty). The server keeps only its hash. */
+std::string invitation(const std::string& room) {
+  size_t tilde = room.find('~');
+  if (tilde == std::string::npos) return {};
+  std::string t = room.substr(tilde + 1);
+  if (t.size() != 22) return {};
+  for (char c : t)
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') return {};
+  return t;
 }
 
 }  // namespace roomkey
@@ -310,7 +323,11 @@ struct Engine::Impl {
     bool deviceAuth = false;  // control sessions: a paired device, proven in this connection (its key in the keys)
     std::string devicePub, deviceName;
     std::string pairPub, pairName; // a pair-request waiting for the owner
+    bool guest = false;    // came in with a temporary invitation: it only ever watches
+    std::string invite;    // (which one)
   };
+  std::string inviteToken, guestToken, inviteAccess; // (viewer) the invitation in the link; ours from the server
+  double inviteExpires = 0;
   double pairingUntil = 0; // (sharer) devices may ask to be paired until then
   std::string password, code, token;
   Json iceServers;
@@ -579,7 +596,7 @@ struct Engine::Impl {
     auto refuse = [&](const char* why) {
       send(Json::object().set("t", "signal").set("to", v.id).set("data", Json::object().set("type", "pair-no").set("session", v.session).set("why", why)));
     };
-    if (!controlSession(cfg.sessionType) || !cfg.device) return refuse("unsupported");
+    if (!controlSession(cfg.sessionType) || !cfg.device || v.guest) return refuse("unsupported");
     if (nowMs() > pairingUntil) return refuse("closed");
     const std::string vpub = data["pub"].str(""), name = data["name"].str("").substr(0, 64), nonce = data["nonce"].str("");
     // the room's key (the link) proves the device is the one the link was given to – and that no one between us
@@ -707,7 +724,7 @@ struct Engine::Impl {
       return;
     }
     if (it == viewers.end() || !it->second.direct || !ep) return;
-    if (!controlSession(cfg.sessionType) || !it->second.deviceAuth) return; // (watching sessions, guests: never)
+    if (!controlSession(cfg.sessionType) || !it->second.deviceAuth || it->second.guest) return; // (watching sessions, guests: never)
     if (!controller.empty() && controller != id) endControl("other", true);
     controller = id;
     inputRx.reset();
@@ -893,7 +910,14 @@ struct Engine::Impl {
     else if (t == "error" && hostPending) hostFailed(msg["code"].str("error"));
     else if (t == "error" && msg["code"].str() == "storage")
       status("A szerver nem tudta menteni a szoba beállításait. A korábbi beállítások maradtak érvényben. Ellenőrizd a szerver adattárát.", "warn");
-    else if (t == "viewer") ensureViewer(msg["id"].str(), msg["caps"], msg["name"].str());
+    else if (t == "viewer") {
+      ensureViewer(msg["id"].str(), msg["caps"], msg["name"].str());
+      markGuest(msg);
+    }
+    else if (t == "invite") emitInvite(msg);
+    else if (t == "invites") emitInvites(msg["list"], msg["only"].b(false));
+    else if (t == "error" && (msg["code"].str() == "invite-bad" || msg["code"].str() == "invite-limit" || msg["code"].str() == "kind"))
+      emit(Json::object().set("type", "invite-error").set("code", msg["code"].str()));
     else if (t == "viewer-name") renameViewer(msg["id"].str(), msg["name"].str());
     else if (t == "viewer-left") dropViewer(msg["id"].str());
     else if (t == "signal") onViewerSignal(msg["from"].str(), msg["data"]);
@@ -932,8 +956,56 @@ struct Engine::Impl {
     std::vector<std::string> gone;
     for (auto& kv : viewers) if (!present.count(kv.first)) gone.push_back(kv.first);
     for (auto& id : gone) dropViewer(id);
-    for (const Json& v : res["viewers"].items()) ensureViewer(v["id"].str(), v["caps"], v["name"].str());
+    for (const Json& v : res["viewers"].items()) {
+      ensureViewer(v["id"].str(), v["caps"], v["name"].str());
+      markGuest(v);
+    }
     chatJoined("host", res);
+    emitInvites(res["invites"], res["inviteOnly"].b(false));
+  }
+
+  /* ------------------------------------------------ temporary invitations (sharer) */
+
+  // A guest only watches: it gets no remote control and no pairing here (the server lets guests into watching
+  // rooms only; this is the sharer's own check besides).
+  void markGuest(const Json& v) {
+    auto it = viewers.find(v["id"].str());
+    if (it == viewers.end() || !v["guest"].b(false)) return;
+    it->second.guest = true;
+    it->second.invite = v["invite"].str();
+    if (controller == it->second.id) endControl("taken", true);
+    emitViewers();
+  }
+
+  static Json inviteJson(const Json& i) {
+    Json o = Json::object();
+    o.set("id", i["id"].str()).set("expires", i["expires"].num()).set("uses", i["uses"]).set("viewers", i["viewers"].num())
+        .set("access", i["access"].b(false)).set("label", i["label"].str()).set("watching", i["watching"].num())
+        .set("admitted", i["admitted"].num());
+    return o;
+  }
+
+  void emitInvite(const Json& msg) {
+    Json e = inviteJson(msg);
+    // the link: the room's code and key, and the invitation's token (shown once – the server keeps only its hash)
+    e.set("type", "invite").set("link", site + "#" + code + "." + roomkey::base32(roomKey) + "~" + msg["token"].str());
+    emit(e);
+  }
+
+  void emitInvites(const Json& list, bool only) {
+    Json out = Json::array();
+    for (const Json& i : list.items()) out.push(inviteJson(i));
+    emit(Json::object().set("type", "invites").set("list", out).set("only", only));
+  }
+
+  void createInvite(int ttlSec, int uses, int viewersMax, const std::string& pw, const std::string& label) {
+    if (mode != "host" || code.empty()) return emit(Json::object().set("type", "invite-error").set("code", "not-hosting"));
+    if (controlSession(cfg.sessionType)) return emit(Json::object().set("type", "invite-error").set("code", "kind"));
+    Json m = Json::object();
+    m.set("t", "invite").set("ttl", ttlSec).set("uses", uses).set("viewers", viewersMax);
+    if (!pw.empty()) m.set("access", pw);
+    if (!label.empty()) m.set("label", label);
+    send(m);
   }
 
   void renameViewer(const std::string& id, const std::string& name) {
@@ -1274,6 +1346,7 @@ struct Engine::Impl {
       Viewer& v = kv.second;
       Json o = Json::object();
       o.set("id", v.id).set("n", v.n).set("name", v.name);
+      if (v.guest) o.set("guest", true).set("invite", v.invite);
       std::string state = v.unsupported ? "unsupported" : !v.direct ? "retrying" : v.state;
       o.set("state", state).set("path", v.path);
       if (v.direct && !v.profile.empty()) {
@@ -1349,8 +1422,13 @@ struct Engine::Impl {
     mode = "viewer";
     everJoined = false;
     // "code.key" from the link: the code goes to the server, the key never
-    viewCode = c.substr(0, c.find('.'));
+    viewCode = c.substr(0, std::min(c.find('.'), c.find('~')));
     roomKey = roomkey::fromRoom(c);
+    // a temporary invitation (watching only): its token goes to the server, which checks it
+    std::string inv = roomkey::invitation(c);
+    if (inv != inviteToken) guestToken.clear();
+    inviteToken = inv;
+    inviteExpires = 0;
     viewKind = cfg.sessionType;
     viewClosed = false;
     ensureEndpoint(DirectEndpoint::Role::Viewer);
@@ -1376,8 +1454,15 @@ struct Engine::Impl {
     Json m = Json::object();
     m.set("t", "join").set("code", viewCode).set("caps", caps);
     // (remote desktop / gaming: which device this is – the server lets no one else in; the sharer checks its proof)
-    if (cfg.device && (controlSession(viewKind) || cfg.followRoomKind)) m.set("device", device::pubOf(cfg.device->key));
-    if (!access.empty()) m.set("access", access);
+    if (!inviteToken.empty()) {
+      // a guest: the invitation instead of the room's password (and no device key: guests only watch)
+      m.set("invite", inviteToken);
+      if (!guestToken.empty()) m.set("guest", guestToken);
+      if (!access.empty()) m.set("inviteAccess", access);
+    } else {
+      if (cfg.device && (controlSession(viewKind) || cfg.followRoomKind)) m.set("device", device::pubOf(cfg.device->key));
+      if (!access.empty()) m.set("access", access);
+    }
     if (!myName.empty()) m.set("name", myName);
     send(m);
   }
@@ -1396,6 +1481,13 @@ struct Engine::Impl {
       }
       e.set("type", "joined").set("code", msg["code"].str(viewCode) + (roomKey.size() == 16 ? "." + roomkey::base32(roomKey) : ""));
       e.set("kind", sessionTypeName(viewKind));
+      if (!inviteToken.empty()) {
+        // (the server's token for this guest: coming back after a lost connection uses no more of the invitation)
+        if (msg["guest"].isString()) guestToken = msg["guest"].str();
+        inviteExpires = msg["inviteExpires"].num();
+        e.set("guest", true).set("inviteExpires", inviteExpires);
+        e.set("code", e["code"].str() + "~" + inviteToken);
+      }
       emit(e);
       chatJoined(msg["id"].str(), msg);
       if (!msg["hostPresent"].b(false)) viewState("A megosztó épp nincs bent. Várakozás…");
@@ -1405,10 +1497,16 @@ struct Engine::Impl {
       joinPending = false;
       std::string c = msg["code"].str();
       Json je = Json::object();
-      je.set("type", "join-error").set("code", c); // (an app going back into a room it had: notfound – gone)
+      // (an invitation's own password is asked as the room's is: the apps ask for "access")
+      je.set("type", "join-error").set("code", c == "invite-access" ? "access" : c); // (an app going back into a room it had: notfound – gone)
+      if (c == "invite-access" || c == "invite") je.set("invite", true);
       emit(je);
-      if (c == "access") { // (the app asks for it: setAccess joins again)
-        viewState(access.empty() ? "Ebbe a szobába jelszóval lehet belépni." : "Hibás jelszó.");
+      if (c == "access" || c == "invite-access") { // (the app asks for it: setAccess joins again)
+        viewState(access.empty() ? (c == "invite-access" ? "Ehhez a meghívóhoz jelszó tartozik." : "Ebbe a szobába jelszóval lehet belépni.") : "Hibás jelszó.");
+        return;
+      }
+      if (c == "invite") { // final: no retrying with an invitation that is not good (any more)
+        viewState(inviteToken.empty() ? "Ebbe a szobába csak meghívóval lehet belépni." : "Ez a meghívó lejárt, elfogyott vagy visszavonták. Kérj újat a megosztótól.");
         return;
       }
       // a room that was there and is not now: its server started again – the sharer brings it back
@@ -1436,7 +1534,13 @@ struct Engine::Impl {
       Json e = Json::object();
       e.set("type", "closed").set("reason", msg["reason"].str("closed"));
       emit(e);
-      viewState(msg["reason"].str() == "timeout" ? "A megosztó nem tért vissza, a szoba bezárult." : "A megosztó befejezte a megosztást. Köszi, hogy néztél!");
+      const std::string why = msg["reason"].str();
+      viewState(why == "timeout"       ? "A megosztó nem tért vissza, a szoba bezárult."
+                : why == "revoked"     ? "A megosztó visszavonta a meghívódat."
+                : why == "expired"     ? "A meghívód lejárt."
+                : why == "invite-only" ? "A szobába ezentúl csak meghívóval lehet belépni."
+                : why == "kind"        ? "A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be."
+                                       : "A megosztó befejezte a megosztást. Köszi, hogy néztél!");
       mode.clear();
       closeSignal();
     }
@@ -1724,6 +1828,21 @@ void Engine::setRoomOptions(bool permanent, const std::string& access) {
     // while sharing: the server gets them now (the room keeps its code)
     if (impl->mode == "host" && !impl->hostPending && impl->wsOpen && !impl->code.empty()) impl->sendHost();
   });
+}
+
+void Engine::createInvite(int ttlSec, int uses, int viewers, const std::string& password, const std::string& label) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, ttlSec, uses, viewers, password, label] { impl->createInvite(ttlSec, uses, viewers, password, label); });
+}
+
+void Engine::revokeInvite(const std::string& id) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, id] { if (impl->mode == "host") impl->send(Json::object().set("t", "revoke").set("id", id)); });
+}
+
+void Engine::setInviteOnly(bool on) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, on] { if (impl->mode == "host") impl->send(Json::object().set("t", "invite-only").set("on", on)); });
 }
 
 void Engine::setAccess(const std::string& access) {

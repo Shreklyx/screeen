@@ -189,6 +189,16 @@ class Engine {
   /** Both: a chat message to everyone in the room. */
   void sendChat(const std::string& text);
 
+  /** Sharer, watching rooms (screen, cinema): a temporary read-only invitation – it lives ttlSec seconds
+   *  (60 … 7 days), lets in `uses` guests (0: any number), `viewers` of them at a time, with its own password
+   *  ("" = none). Guests only watch: never control, pairing, clipboard or files. The "invite" event brings its
+   *  link (shown once: the server keeps only the token's hash); "invites" lists them all. */
+  void createInvite(int ttlSec, int uses, int viewers, const std::string& password = "", const std::string& label = "");
+  /** Sharer: the invitation is no more; its guests are put out at once. */
+  void revokeInvite(const std::string& id);
+  /** Sharer: only invited guests come in (those in it without an invitation are put out). */
+  void setInviteOnly(bool on);
+
   /** Viewer: joins a room by its code (or "code.key" from a link: the key never goes to the server). */
   void join(const std::string& code);
   /** Viewer: the room's entry password (before join, or after a "join-error" with code "access": then it
@@ -216,6 +226,7 @@ std::string base32(const Bytes& b);
 Bytes unbase32(const std::string& s);
 /** The key from "code.key" (none: empty). */
 Bytes fromRoom(const std::string& room);
+std::string invitation(const std::string& room);
 /** What proves that one side ("host" or "viewer") holds the key: over its public key and the session. */
 std::string proof(const Bytes& key, const char* role, const std::string& session, const std::string& pub);
 }  // namespace roomkey

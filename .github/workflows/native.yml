@@ -43,6 +43,8 @@ jobs:
       # Gaming sound: Opus to the viewers whose session has it, FLAC (bit for bit) to the others of the same sharer
       - name: "Gaming sound: Opus and FLAC side by side, lost packets from the copies"
         run: native/tests/audio_session.sh build 8121 3521
+      - name: "Temporary invitations: guests watch only, single use, revoke, invite-only"
+        run: native/tests/invite_session.sh build 8122 3522
       # The sound paths measured on this machine: raw PCM, FLAC, Opus 2.5 / 5 ms (delay, bitrate, CPU)
       - name: "Sound paths: PCM / FLAC / Opus measured"
         run: build/audio_bench 10

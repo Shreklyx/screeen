@@ -326,13 +326,39 @@ static int host(int argc, char** argv) {
   Applied applied;
   Engine* hostEngine = nullptr;
   const bool logViewers = flag(argc, argv, "--log-viewers"); // (the viewers' list as it changes: their lines)
+  // temporary invitations: --invite TTL:USES:VIEWERS[:PASSWORD] once the room is there, --revoke-after S,
+  // --invite-only-after S (seconds from the start)
+  const std::string inviteSpec = arg(argc, argv, "--invite");
+  const double revokeAfter = std::stod(arg(argc, argv, "--revoke-after", "0"));
+  const double inviteOnlyAfter = std::stod(arg(argc, argv, "--invite-only-after", "0"));
+  std::mutex inviteMu;
+  std::string inviteId;
+  bool invited = false;
   EngineCallbacks cb;
-  cb.event = [&chat, logViewers, &hostEngine, approvePairing, &trusted](const Json& e) {
+  cb.event = [&chat, logViewers, &hostEngine, approvePairing, &trusted, &inviteSpec, &invited, &inviteMu, &inviteId](const Json& e) {
     if (e["type"].str() == "hosted") {
       line("CODE " + e["code"].str());
       line("TOKEN " + e["token"].str());
       const std::string& link = e["link"].str();
       line("ROOM " + link.substr(link.find('#') + 1)); // (code.key: what a viewer with the link joins)
+      if (!inviteSpec.empty() && !invited && hostEngine) {
+        invited = true;
+        std::vector<std::string> f;
+        for (size_t at = 0;;) {
+          size_t c = inviteSpec.find(':', at);
+          f.push_back(inviteSpec.substr(at, c == std::string::npos ? std::string::npos : c - at));
+          if (c == std::string::npos) break;
+          at = c + 1;
+        }
+        hostEngine->createInvite(std::atoi(f[0].c_str()), f.size() > 1 ? std::atoi(f[1].c_str()) : 1,
+                                 f.size() > 2 ? std::atoi(f[2].c_str()) : 1, f.size() > 3 ? f[3] : "");
+      }
+    }
+    if (e["type"].str() == "invite") {
+      const std::string& link = e["link"].str();
+      std::lock_guard<std::mutex> l(inviteMu);
+      if (inviteId.empty()) inviteId = e["id"].str();
+      line("INVITE " + link.substr(link.find('#') + 1) + " " + e["id"].str()); // (code.key~token: the guest's link)
     }
     if (e["type"].str() == "pair-request" && hostEngine) hostEngine->approvePairing(e["id"].str(), approvePairing);
     if (e["type"].str() == "paired") trusted.add(e["pub"].str(), e["name"].str());
@@ -392,7 +418,21 @@ static int host(int argc, char** argv) {
   double start = nowMs(), next = start;
   size_t n = 0, u = 0, hevcSent = 0;
   double lastViewers = 0;
+  bool revoked = false, inviteOnly = false;
   while (nowMs() - start < seconds * 1000) {
+    if (revokeAfter > 0 && !revoked && nowMs() - start >= revokeAfter * 1000) {
+      std::lock_guard<std::mutex> l(inviteMu);
+      if (!inviteId.empty()) {
+        revoked = true;
+        engine.revokeInvite(inviteId);
+        line("REVOKED " + inviteId);
+      }
+    }
+    if (inviteOnlyAfter > 0 && !inviteOnly && nowMs() - start >= inviteOnlyAfter * 1000) {
+      inviteOnly = true;
+      engine.setInviteOnly(true);
+      line("INVITE-ONLY");
+    }
     // the sharer switches the picture's format (its viewers are connected again in the new one)
     if (!lossless && switchAt > 0 && nowMs() - start >= switchAt * 1000) {
       lossless = true;
