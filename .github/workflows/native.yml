@@ -602,7 +602,14 @@ jobs:
             const fs = require("fs");
             const log = fs.readFileSync("agent.log", "utf8").split(/\r?\n/);
             const rooms = log.filter((l) => l.startsWith("ROOM ")).map((l) => l.slice(5));
-            const list = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).filter((l) => l.startsWith("COMPUTERS")).pop() || "";
+            // the phone's list: in its sign-in's answer, then COMPUTERS lines as it changes
+            const lists = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).flatMap((l) => {
+              if (l.startsWith("COMPUTERS ")) return [JSON.parse(l.slice(10))];
+              if (l.startsWith("EVENT ")) { const e = JSON.parse(l.slice(6)); if (e.type === "account" && Array.isArray(e.computers)) return [e.computers]; }
+              return [];
+            });
+            const list = lists.pop() || [];
+            const shown = list.find((c) => c.online && c.kind === "remote" && c.room === (rooms[0] || "-").split(".")[0]);
             const view = fs.readFileSync("phone-view.log", "utf8");
             const problems = [];
             if (!log.includes("TRAY ok")) problems.push("no tray icon");
@@ -610,8 +617,7 @@ jobs:
             if (log.some((l) => l.startsWith("HOST-ERROR"))) problems.push("the room was refused: " + log.filter((l) => l.startsWith("HOST-ERROR")).join(" "));
             if (!rooms.length) problems.push("no room");
             if (rooms.length < 2 || rooms[1] !== rooms[0]) problems.push("after the server started again the room did not come back with its code: " + rooms.join(" | "));
-            if (!(list.includes("\"online\":true") && list.includes("\"kind\":\"remote\"") && list.includes("\"room\":\"" + (rooms[0] || "-").split(".")[0] + "\"")))
-              problems.push("the phone did not see the computer online: " + list);
+            if (!shown || shown.os !== "windows") problems.push("the phone did not see the computer online with its room: " + JSON.stringify(list));
             if (!view.includes("\"type\":\"joined\"")) problems.push("the account'"'"'s phone did not get in: " + view.split("\n").filter((l) => l.startsWith("EVENT")).slice(0, 3).join(" "));
             if (!log.includes("END")) problems.push("the agent did not end cleanly");
             if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
@@ -1049,15 +1055,21 @@ jobs:
             const fs = require("fs");
             const log = fs.readFileSync("agent.log", "utf8").split(/\r?\n/);
             const rooms = log.filter((l) => l.startsWith("ROOM ")).map((l) => l.slice(5));
-            const list = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).filter((l) => l.startsWith("COMPUTERS")).pop() || "";
+            // the phone's list: in its sign-in's answer, then COMPUTERS lines as it changes
+            const lists = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).flatMap((l) => {
+              if (l.startsWith("COMPUTERS ")) return [JSON.parse(l.slice(10))];
+              if (l.startsWith("EVENT ")) { const e = JSON.parse(l.slice(6)); if (e.type === "account" && Array.isArray(e.computers)) return [e.computers]; }
+              return [];
+            });
+            const list = lists.pop() || [];
+            const shown = list.find((c) => c.online && c.kind === "remote" && c.room === (rooms[0] || "-").split(".")[0]);
             const view = fs.readFileSync("phone-view.log", "utf8");
             const problems = [];
             if (!log.includes("STATUSITEM ok")) problems.push("no menu-bar item");
             if (!log.some((l) => l === "ACCOUNT anna")) problems.push("the agent did not resume its sign-in");
             if (log.some((l) => l.startsWith("HOST-ERROR"))) problems.push("the room was refused: " + log.filter((l) => l.startsWith("HOST-ERROR")).join(" "));
             if (rooms.length < 2 || rooms[1] !== rooms[0]) problems.push("after the server started again the room did not come back with its code: " + rooms.join(" | "));
-            if (!(list.includes("\"online\":true") && list.includes("\"kind\":\"remote\"") && list.includes("\"os\":\"mac\"")))
-              problems.push("the phone did not see the Mac online: " + list);
+            if (!shown || shown.os !== "mac") problems.push("the phone did not see the Mac online with its room: " + JSON.stringify(list));
             if (!view.includes("\"type\":\"joined\"")) problems.push("the account'"'"'s phone did not get in");
             if (!view.includes("\"why\":\"unsupported\"") || view.includes("\"state\":\"granted\"")) problems.push("control was not refused as not ready on the Mac");
             if (!log.includes("END")) problems.push("the agent did not end cleanly");
