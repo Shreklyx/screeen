@@ -1077,7 +1077,8 @@ jobs:
             if (rooms.length < 2 || rooms[1] !== rooms[0]) problems.push("after the server started again the room did not come back with its code: " + rooms.join(" | "));
             if (!shown || shown.os !== "mac") problems.push("the phone did not see the Mac online with its room: " + JSON.stringify(list));
             const result = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8").split(/\r?\n/).filter((l) => l.startsWith("RESULT ")).pop().slice(7)); } catch { return {}; } };
-            if (result("other-view.log").frames !== 0) problems.push("a device not paired with the Mac got the picture");
+            const pictures = (r) => (r.frames || 0) + (r.hevcFrames || 0); // (H.265 is counted apart: the phone plays it, it does not decode it)
+            if (pictures(result("other-view.log")) !== 0) problems.push("a device not paired with the Mac got the picture");
             const paired = (fs.readFileSync("phone-pair.log", "utf8").match(/^PAIRED (\S+)/m) || [])[1];
             const dev = (log.find((l) => l.startsWith("DEVICE ")) || "").slice(7);
             if (!paired || paired !== dev || !log.some((l) => l.startsWith("PAIRED "))) problems.push("pairing with the link did not work: " + paired + " / " + dev);
@@ -1085,8 +1086,8 @@ jobs:
             if (!view.includes("\"why\":\"unsupported\"") || view.includes("\"state\":\"granted\"")) problems.push("control was not refused as not ready on the Mac");
             const pic = result("phone-view.log");
             const perm = log.find((l) => l.startsWith("PERMISSIONS ")) || "";
-            if (perm.includes("screen=yes") && !(pic.frames > 0)) problems.push("the paired phone got no picture: " + JSON.stringify(pic));
-            console.log("paired phone:", pic.frames, "frames;", perm);
+            if (perm.includes("screen=yes") && !(pictures(pic) > 0)) problems.push("the paired phone got no picture: " + JSON.stringify(pic));
+            console.log("paired phone:", pictures(pic), "pictures (H.265:", pic.hevcFrames, "with", pic.hevcKeyframes, "keyframes);", perm);
             if (!log.includes("END")) problems.push("the agent did not end cleanly");
             if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
             console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
