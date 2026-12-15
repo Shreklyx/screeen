@@ -531,6 +531,86 @@ jobs:
       # Round trips through a WebSocket and an echo server: the platform's (WinHTTP, what the app uses
       # towards browsers) next to our own (Nagle off). A platform one that holds the end of a message
       # back shows here as long round trips for the big messages.
+      - name: "Always available: the service installs, starts with Windows, comes back after a crash, uninstalls"
+        shell: bash
+        run: |
+          app=build/windows/ScreenShare.exe
+          fail() { echo "::error::$1"; cat "C:/ProgramData/Screeen/service.log" 2>/dev/null || true; exit 1; }
+          "$app" --install-service || fail "install: exit $?"
+          sc.exe qc ScreeenHost | tee qc.log
+          grep -q 'AUTO_START' qc.log || fail "not started with Windows"
+          grep -qi 'Program Files\\Screeen\\ScreeenHost.exe" --service' qc.log || fail "not run from its own copy in Program Files"
+          grep -q 'LocalSystem' qc.log || fail "not LocalSystem"
+          sc.exe qfailure ScreeenHost | tee qf.log
+          grep -q 'RESTART' qf.log || fail "no restart after a failure"
+          sc.exe query ScreeenHost | grep -q RUNNING || fail "not running after install"
+          pid() { sc.exe queryex ScreeenHost | awk '/PID/ {print $3}' | tr -d '\r'; }
+          old=$(pid); echo "service pid $old"
+          taskkill //F //PID "$old"
+          back=""
+          for i in $(seq 1 60); do
+            now=$(pid)
+            if [ -n "$now" ] && [ "$now" != "0" ] && [ "$now" != "$old" ] && sc.exe query ScreeenHost | grep -q RUNNING; then back=$now; break; fi
+            sleep 1
+          done
+          [ -n "$back" ] || fail "the service did not come back after it was killed"
+          echo "came back as pid $back after about $i s"
+          cat "C:/ProgramData/Screeen/service.log"
+          [ "$(grep -c 'szolgáltatás elindult' "C:/ProgramData/Screeen/service.log")" -ge 2 ] || fail "the log does not show both starts"
+          # the agent: started in the signed-in user's session, or the log says why not (no one signed in at the console)
+          grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|ügynök kilépett' "C:/ProgramData/Screeen/service.log" || fail "the log says nothing about the agent"
+          "$app" --uninstall-service || fail "uninstall: exit $?"
+          sleep 2
+          if sc.exe query ScreeenHost > /dev/null 2>&1; then fail "the service is still there"; fi
+          [ ! -e "C:/Program Files/Screeen/ScreeenHost.exe" ] || echo "the copy goes at the next restart (it was still in use)"
+          echo "service ok"
+      - name: "Always available: the agent hosts the account's computer with no password, and gets its room back"
+        shell: bash
+        run: |
+          app=build/windows/ScreenShare.exe
+          cli=build/ss-cli.exe
+          srv=http://127.0.0.1:8097
+          data=$(mktemp -d)
+          PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 DATA_DIR=$data node server/server.js > ag-srv1.log 2>&1 &
+          s=$!
+          sleep 3
+          "$cli" account --server $srv --register "anna:jelszo-12345:ci" --token-file pc.token --seconds 2 > /dev/null
+          "$cli" account --server $srv --login "anna:jelszo-12345" --token-file phone.token --seconds 2 > /dev/null
+          "$app" --smoke-agent $srv pc.token 45 agent.log &
+          a=$!
+          for i in $(seq 1 80); do grep -q '^ROOM' agent.log 2>/dev/null && break; sleep 0.25; done
+          room=$(grep '^ROOM' agent.log | head -1 | awk '{print $2}' | tr -d '\r')
+          echo "room $room"
+          "$cli" account --server $srv --token-file phone.token --seconds 3 > phone-list.log
+          "$cli" view --server $srv --code "$room" --seconds 5 --kind remote --device-key phone.key --account-token-file phone.token > phone-view.log
+          kill $s; wait $s 2>/dev/null || true
+          sleep 2
+          PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 DATA_DIR=$data node server/server.js > ag-srv2.log 2>&1 &
+          s=$!
+          for i in $(seq 1 120); do [ "$(grep -c '^ROOM' agent.log)" -ge 2 ] && break; sleep 0.25; done
+          wait $a || true
+          kill $s || true
+          cat agent.log
+          node -e '
+            const fs = require("fs");
+            const log = fs.readFileSync("agent.log", "utf8").split(/\r?\n/);
+            const rooms = log.filter((l) => l.startsWith("ROOM ")).map((l) => l.slice(5));
+            const list = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).filter((l) => l.startsWith("COMPUTERS")).pop() || "";
+            const view = fs.readFileSync("phone-view.log", "utf8");
+            const problems = [];
+            if (!log.includes("TRAY ok")) problems.push("no tray icon");
+            if (!log.some((l) => l === "ACCOUNT anna")) problems.push("the agent did not resume its sign-in");
+            if (log.some((l) => l.startsWith("HOST-ERROR"))) problems.push("the room was refused: " + log.filter((l) => l.startsWith("HOST-ERROR")).join(" "));
+            if (!rooms.length) problems.push("no room");
+            if (rooms.length < 2 || rooms[1] !== rooms[0]) problems.push("after the server started again the room did not come back with its code: " + rooms.join(" | "));
+            if (!(list.includes("\"online\":true") && list.includes("\"kind\":\"remote\"") && list.includes("\"room\":\"" + (rooms[0] || "-").split(".")[0] + "\"")))
+              problems.push("the phone did not see the computer online: " + list);
+            if (!view.includes("\"type\":\"joined\"")) problems.push("the account'"'"'s phone did not get in: " + view.split("\n").filter((l) => l.startsWith("EVENT")).slice(0, 3).join(" "));
+            if (!log.includes("END")) problems.push("the agent did not end cleanly");
+            if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
+            console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
+          '
+          grep -qF -- "$(cat pc.token)" agent.log && { echo "::error::the sign-in was written in the log"; exit 1; } || true
       - name: "WebSocket round trips: WinHTTP and ours"
         shell: bash
         timeout-minutes: 6

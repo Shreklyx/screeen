@@ -24,6 +24,7 @@
 #include <uxtheme.h>
 #include <wincodec.h>
 #include <windowsx.h>
+#include <wtsapi32.h>
 #include <wrl/client.h>
 
 #include <timeapi.h>
@@ -54,6 +55,7 @@
 #include "host.h"
 #include "inject.h"
 #include "player.h"
+#include "service.h"
 #include "ui.h"
 #include "update.h"
 #include "ws_bench.h"
@@ -83,6 +85,8 @@ const UINT WM_UPDATE = WM_APP + 2; // wParam: 1 asked for; lParam: UpdateInfo* (
 const UINT WM_UPDATE_PROGRESS = WM_APP + 3;
 const UINT WM_UPDATE_DONE = WM_APP + 4; // wParam: ok
 const UINT WM_ACCOUNT = WM_APP + 7; // lParam: std::string* (the account's event as JSON)
+const UINT WM_AGENT_RELOAD = WM_APP + 23; // to the agent's window: its settings changed (it starts sharing again)
+const UINT WM_AGENT_SETUP = WM_APP + 8; // wParam: what the setup (as an administrator) returned; lParam: 1 install, 0 remove
 const UINT WM_CLOSE_FOR_UPDATE = WM_APP + 6; // from another window or the installer: end, an update replaces the app
 
 const UINT_PTR TIMER_TICK = 1, TIMER_ANIM = 3;
@@ -112,7 +116,7 @@ enum Id {
   ID_PASSWORD = 100, ID_CODE, ID_CHAT, ID_NAME, ID_ACCESS, ID_JOIN_ACCESS, ID_MODAL_EDIT, ID_ACC_USER, ID_ACC_PASS, ID_ACC_CODE,
   B_SHARE = 200, B_JOIN, B_REMEMBER, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
   B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
-  B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW, B_INVITE, B_TAB2, B_ACC_LOGIN, B_ACC_LOGOUT,
+  B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW, B_INVITE, B_TAB2, B_ACC_LOGIN, B_ACC_LOGOUT, B_AGENT, B_AGENT_UNATTENDED,
   B_COMPUTER0 = 300, // (… + kMaxComputers: a computer's "Megnézem")
 };
 const int kMaxComputers = 20;
@@ -255,6 +259,10 @@ struct App {
   Json account;                // signed in: {user, computers, computer, totp}; null: signed out
   bool accCodeNeeded = false;  // the password was right: the authenticator code now
   bool accBusy = false;
+  // the always-available host (Fiók tab): on for this user, what it says, setting it up (UAC)
+  bool agentOn = false, agentUnattended = true, agentBusy = false;
+  std::wstring agentText;
+  double agentCheckedAt = 0;
   std::wstring accErr;
   std::wstring chatPending, chatNote; // what was sent and not delivered yet; a note under the box
   double chatNoteAt = -1e9;
@@ -833,6 +841,39 @@ std::wstring computerState(const Json& c) {
   return k == "remote" ? L"távoli asztalt oszt meg" : k == "gaming" ? L"játékot oszt meg" : k == "cinema" ? L"mozit vetít" : L"képernyőt oszt meg";
 }
 
+/** The always-available host, as it is now: on for this user, the service there and running, what the agent says. */
+void refreshAgent() {
+  g.agentCheckedAt = nowMs();
+  g.agentOn = loadDword(L"AgentEnabled", 0) != 0;
+  g.agentUnattended = loadDword(L"AgentUnattended", 1) != 0;
+  if (!g.agentOn) {
+    g.agentText = L"Kikapcsolva: a gép csak akkor érhető el, amikor megosztasz.";
+    return;
+  }
+  svc::State st = svc::query();
+  std::wstring said = loadString(L"AgentState");
+  g.agentText = st == svc::State::NotInstalled ? L"A háttérszolgáltatás nincs telepítve – kapcsold ki és be újra."
+                : st != svc::State::Running    ? L"A háttérszolgáltatás nem fut."
+                : FindWindowW(L"ScreeenAgent", nullptr) == nullptr ? L"Indul…"
+                : !said.empty()                ? said
+                                               : L"Fut.";
+}
+
+float agentRows(float x0, float y, float cw) {
+  if (nowMs() - g.agentCheckedAt > 3000) refreshAgent();
+  group({x0, y, cw, 112}, {y + 64});
+  rowTitle({x0, y, cw, 64}, L"Állandó elérés", g.agentText);
+  button(B_AGENT, {x0 + cw - 12 - 120, y + 20, 120, 24}, g.agentBusy ? L"Telepítés…" : g.agentOn ? L"Kikapcsolás" : L"Bekapcsolás", g.agentOn ? Style::Secondary : Style::Primary, false,
+         Icon::Play, !g.agentBusy);
+  rowTitle({x0, y + 64, cw, 48}, L"Kérés nélküli vezérlés", L"a párosított eszközeid kérdés nélkül irányíthatják");
+  toggleSwitch(B_AGENT_UNATTENDED, {x0, y + 64, cw, 48}, g.agentUnattended);
+  y += 112 + 6;
+  y += note(L"Bekapcsolva a gép a Windows-szal együtt elérhető a Saját gépeid között, akkor is, ha az app nincs megnyitva (ikon a tálcán). "
+            L"Zárolt képernyőn senki nem vezérelheti.",
+            x0 + 12, y, cw - 24, 11, cMuted);
+  return errorText(g.accErr, "accErr", x0, y, cw);
+}
+
 float accountPane(float x0, float y, float cw) {
   if (!g.account.isObject()) {
     // signed out: the account's name and password (and then the code, if the account has one)
@@ -863,8 +904,8 @@ float accountPane(float x0, float y, float cw) {
   y += 18 + 6;
   const auto& list = g.account["computers"].isArray() ? g.account["computers"].items() : Json::Array{};
   if (list.empty()) {
-    y += note(L"Még nincs géped a fiókban.", x0 + 12, y, cw - 24, 11, cMuted);
-    return y;
+    y += note(L"Még nincs géped a fiókban.", x0 + 12, y, cw - 24, 11, cMuted) + 14;
+    return agentRows(x0, y, cw);
   }
   const float rowH = 46;
   size_t n = std::min(list.size(), size_t(kMaxComputers));
@@ -886,8 +927,8 @@ float accountPane(float x0, float y, float cw) {
       button(B_COMPUTER0 + int(i), {x0 + cw - 12 - 100, row.y + 11, 100, 24}, kind == "remote" || kind == "gaming" ? L"Csatlakozás" : L"Megnézem", Style::Secondary);
   }
   y += rowH * float(n) + 6;
-  y += note(L"A távoli asztalhoz és a játékhoz ezt az eszközt egyszer párosítani kell a géppel (a gépen: Párosítás).", x0 + 12, y, cw - 24, 11, cMuted);
-  return errorText(g.accErr, "accErr", x0, y, cw);
+  y += note(L"A távoli asztalhoz és a játékhoz ezt az eszközt egyszer párosítani kell a géppel (a gépen: Párosítás).", x0 + 12, y, cw - 24, 11, cMuted) + 14;
+  return agentRows(x0, y, cw);
 }
 
 float drawHome(float W, float) {
@@ -2980,6 +3021,41 @@ void copyLink() {
   animate();
 }
 
+/** Bekapcsolás: the service (set up once, as an administrator: UAC asks), then on for this user. */
+void agentTurnOn() {
+  auto on = [] {
+    saveDword(L"AgentEnabled", 1);
+    svc::kick();
+    g.agentCheckedAt = 0;
+    relayout();
+  };
+  if (svc::query() == svc::State::Running) return on();
+  ask(L"Bekapcsolod az állandó elérést?",
+      L"A gép a Windows-szal együtt elérhető lesz a Saját gépeid között, az app megnyitása nélkül is. Ehhez egy háttérszolgáltatás kell (Screeen – állandó elérés), "
+      L"amit a Windows rendszergazdai engedéllyel telepít. Bármikor kikapcsolhatod itt vagy a tálcaikonon.",
+      L"Telepítés", L"Mégse", false, [] {
+        g.agentBusy = true;
+        relayout();
+        HWND wnd = g.wnd;
+        std::thread([wnd] { PostMessageW(wnd, WM_AGENT_SETUP, WPARAM(svc::elevated(L"--install-service")), 1); }).detach();
+      });
+}
+
+void agentTurnOff() {
+  saveDword(L"AgentEnabled", 0);
+  if (HWND a = FindWindowW(L"ScreeenAgent", nullptr)) PostMessageW(a, WM_CLOSE, 0, 0);
+  g.agentCheckedAt = 0;
+  relayout();
+  if (svc::query() == svc::State::NotInstalled) return;
+  ask(L"Kikapcsolva", L"Ez a gép most már csak akkor érhető el, amikor megosztasz. A háttérszolgáltatást is eltávolítsam? (Ehhez a Windows rendszergazdai engedélyt kér.)",
+      L"Eltávolítás", L"Maradjon", false, [] {
+        g.agentBusy = true;
+        relayout();
+        HWND wnd = g.wnd;
+        std::thread([wnd] { PostMessageW(wnd, WM_AGENT_SETUP, WPARAM(svc::elevated(L"--uninstall-service")), 0); }).detach();
+      });
+}
+
 void onClick(int id) {
   switch (id) {
     case B_TAB0: setTab(0); break;
@@ -2990,6 +3066,12 @@ void onClick(int id) {
     case B_TAB1: setTab(1); break;
     case B_TAB2: setTab(2); break;
     case B_ACC_LOGIN: accountSignIn(); break;
+    case B_AGENT: g.agentOn ? agentTurnOff() : agentTurnOn(); break;
+    case B_AGENT_UNATTENDED:
+      g.agentUnattended = !g.agentUnattended;
+      saveDword(L"AgentUnattended", g.agentUnattended);
+      if (HWND a = FindWindowW(L"ScreeenAgent", nullptr)) PostMessageW(a, WM_AGENT_RELOAD, 0, 0); // (it starts again with it)
+      break;
     case B_ACC_LOGOUT:
       ask(L"Kijelentkezel a fiókból?", L"Ez a gép lekerül a fiókod elérhető gépei közül, amíg újra be nem lépsz.", L"Kijelentkezés", L"Mégse", false,
           [] { if (g.accountEngine) g.accountEngine->account(Json::object().set("t", "account-logout")); });
@@ -3348,6 +3430,20 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == TIMER_TICK) tick();
       if (wp == TIMER_ANIM) invalidate();
       return 0;
+    case WM_AGENT_SETUP: {
+      g.agentBusy = false;
+      const int rc = int(wp);
+      if (lp == 1 && rc == 0) {
+        saveDword(L"AgentEnabled", 1);
+        svc::kick();
+      } else if (rc != 0) {
+        setError(g.accErr, rc == ERROR_CANCELLED ? L"Nem kaptam rendszergazdai engedélyt, ezért a háttérszolgáltatás nem változott."
+                                                 : L"A háttérszolgáltatás beállítása nem sikerült (hibakód " + std::to_wstring(rc) + L").", "accErr");
+      }
+      g.agentCheckedAt = 0;
+      relayout();
+      return 0;
+    }
     case WM_ACCOUNT: {
       std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
       onAccountEvent(Json::parse(*text));
@@ -3748,6 +3844,365 @@ int uiWatch(const std::string& server, const std::string& code, const std::wstri
   return pictured && share > 0.3 && bars >= 5 && chatted ? 0 : 1;
 }
 
+/* ------------------------------------------------ the always-available host (--agent)
+ *
+ * Started by the service (service.cpp) in the signed-in user's session, as that user, when they turned
+ * "Állandó elérés" on (Fiók tab): no window, an icon in the notification area that always shows what it is doing.
+ * It shares the main screen as a remote desktop in the account's permanent room – this computer in Saját gépek –
+ * where only the account's own devices come in, and only the devices paired with this computer control it.
+ * A locked screen: nobody controls it (the system's secure desktop is never touched). Exit 0: it is not wanted
+ * here (off, signed out, quit from its menu) – the service starts it again only at the next sign-in. */
+
+const UINT WM_AGENT_ENGINE = WM_APP + 20, WM_AGENT_TRAY = WM_APP + 21, WM_AGENT_STOP = WM_APP + 22;
+const UINT kAgentMenuOpen = 1, kAgentMenuOff = 2, kAgentMenuQuit = 3;
+const UINT_PTR TIMER_AGENT_RETRY = 1, TIMER_AGENT_TOKEN = 2;
+
+struct Agent {
+  HWND wnd = nullptr;
+  bool smoke = false;          // CI (--smoke-agent): its token from a file, nothing written to the registry
+  FILE* log = nullptr;
+  std::string server, smokeToken, smokeRoom;
+  std::unique_ptr<Engine> engine;
+  std::unique_ptr<HostPipeline> host;
+  std::unique_ptr<Injector> injector;
+  int session = 0;
+  std::string token;           // the account's sign-in it runs with
+  std::wstring state;          // what the icon says
+  std::string code;            // the room's code
+  bool locked = false, trayOn = false, paused = false;
+  std::wstring controlBy;
+  UINT taskbarCreated = 0;
+  int exitCode = 0;
+};
+Agent agent;
+
+void agentLog(const std::string& s) {
+  if (!agent.log) return;
+  std::fprintf(agent.log, "%s\n", s.c_str());
+  std::fflush(agent.log);
+}
+
+void agentTray(DWORD op, const std::wstring& balloon = L"") {
+  NOTIFYICONDATAW nid{sizeof nid};
+  nid.hWnd = agent.wnd;
+  nid.uID = 1;
+  nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+  nid.uCallbackMessage = WM_AGENT_TRAY;
+  nid.hIcon = LoadIconW(g.inst, MAKEINTRESOURCEW(1));
+  std::wstring tip = L"Screeen – állandó elérés\n" + agent.state;
+  wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+  if (!balloon.empty()) {
+    nid.uFlags |= NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    wcsncpy_s(nid.szInfoTitle, L"Screeen", _TRUNCATE);
+    wcsncpy_s(nid.szInfo, balloon.c_str(), _TRUNCATE);
+  }
+  if (op == NIM_ADD) {
+    agent.trayOn = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    agentLog(std::string("TRAY ") + (agent.trayOn ? "ok" : "failed"));
+  } else if (agent.trayOn) {
+    Shell_NotifyIconW(op, &nid);
+  }
+}
+
+/** What it is doing: on the icon, in the app's Fiók tab (AgentState) and, for CI, in the log. */
+void agentState(const std::wstring& s, const std::wstring& balloon = L"") {
+  agent.state = s;
+  agentTray(NIM_MODIFY, balloon);
+  if (!agent.smoke) {
+    saveString(L"AgentState", s);
+    saveDword(L"AgentStateAt", DWORD(std::time(nullptr)));
+  }
+  agentLog("STATE " + narrow(s.c_str()));
+}
+
+void agentStop() {
+  if (agent.host) agent.host->stop();
+  agent.session++;
+  agent.engine.reset();
+  agent.injector.reset();
+  agent.host.reset();
+  agent.controlBy.clear();
+}
+
+bool agentScreenLocked() {
+  // the desktop that takes input now: not ours (Winlogon's, a secure desktop) while the screen is locked
+  HDESK d = OpenInputDesktop(0, FALSE, GENERIC_READ);
+  if (!d) return true;
+  wchar_t name[64] = {};
+  DWORD n = 0;
+  bool ours = GetUserObjectInformationW(d, UOI_NAME, name, sizeof name - sizeof(wchar_t), &n) && _wcsicmp(name, L"Default") == 0;
+  CloseDesktop(d);
+  return !ours;
+}
+
+void agentStart() {
+  agentStop();
+  KillTimer(agent.wnd, TIMER_AGENT_RETRY);
+  agent.token = agent.smoke ? agent.smokeToken : narrow(loadSecret(L"AccountToken").c_str());
+  if (agent.token.empty()) {
+    agentState(L"Szünetel: lépj be a Screeen appban (Fiók fül)");
+    SetTimer(agent.wnd, TIMER_AGENT_TOKEN, 30000, nullptr);
+    return;
+  }
+  KillTimer(agent.wnd, TIMER_AGENT_TOKEN);
+  std::vector<Monitor> mons = listMonitors();
+  if (mons.empty()) {
+    agentState(L"Nem találok képernyőt – újrapróbálom");
+    SetTimer(agent.wnd, TIMER_AGENT_RETRY, 15000, nullptr);
+    return;
+  }
+  const RECT screen = mons[0].rect; // (the main screen)
+  int session = ++agent.session;
+  EngineConfig cfg;
+  cfg.server = agent.server;
+  cfg.webSocket = openAppWebSocket;
+  cfg.accountToken = agent.token;
+  DeviceIdentity d = deviceIdentity();
+  cfg.computerId = base64Encode(d.key.pub.data(), 32);
+  cfg.computerName = d.name;
+  cfg.computerOs = "windows";
+  cfg.hevcDecode = VideoPlayer::hevcSupported();
+  cfg.opusDecode = true;
+  cfg.losslessVideo = false;
+  cfg.hardware = false;
+  cfg.encoderName = "H.265 HEVC";
+  cfg.sessionType = SessionType::RemoteDesktop;
+  cfg.device = d;
+  cfg.pairedDevice = [](const std::string& pub) { return pairedName(kPairedKey, pub); };
+  // the owner chose (Fiók tab) whether a paired device controls at once, or is asked for at this computer
+  cfg.unattendedControl = agent.smoke || loadDword(L"AgentUnattended", 1) != 0;
+  EngineCallbacks cb;
+  HWND wnd = agent.wnd;
+  cb.event = [wnd, session](const Json& e) { PostMessageW(wnd, WM_AGENT_ENGINE, WPARAM(session), LPARAM(new std::string(e.dump()))); };
+  agent.injector.reset(new Injector(screen));
+  Injector* injector = agent.injector.get();
+  cb.input = [injector](const input::Event& e) { injector->apply(e); };
+  auto host = std::make_shared<HostPipeline*>(nullptr);
+  cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
+  cb.keyframe = [host] { if (*host) (*host)->keyframe(); };
+  cb.bitrate = [host](double bps) { if (*host) (*host)->setBitrate(bps); };
+  agent.engine.reset(new Engine(cfg, cb));
+  agent.host.reset(new HostPipeline(*agent.engine));
+  *host = agent.host.get();
+  HostPipeline::Options o;
+  o.monitor = screen;
+  o.fps = 60;
+  o.audio = true;
+  agent.host->start(o);
+  // the account's permanent room: the same code every time (kept), no entry password (the account's own devices)
+  std::string room = agent.smoke ? agent.smokeRoom : narrow(loadString(L"AgentRoom").c_str());
+  size_t semi = room.find(';');
+  agent.engine->setName(d.name);
+  agent.engine->setRoomOptions(true, "");
+  agent.engine->host("", semi == std::string::npos ? "" : room.substr(0, semi), semi == std::string::npos ? "" : room.substr(semi + 1));
+  agent.locked = agentScreenLocked();
+  if (agent.locked) agent.engine->setControlLocked(true);
+  agentState(L"Kapcsolódás a szerverhez…");
+}
+
+/** The account's sign-in is no good (any more): nothing shared until the app signs in again. */
+void agentSignedOut() {
+  agentStop();
+  agentState(L"Szünetel: a belépésed lejárt – lépj be újra a Screeen appban", L"Az állandó elérés szünetel: lépj be újra a Screeen appban.");
+  if (!agent.smoke) saveSecret(L"AccountToken", L"");
+  agent.smokeToken.clear();
+  SetTimer(agent.wnd, TIMER_AGENT_TOKEN, 30000, nullptr);
+}
+
+std::wstring agentOnline() {
+  if (agent.locked) return L"Elérhető, a képernyő zárolva (most senki nem vezérelheti)";
+  if (!agent.controlBy.empty()) return agent.controlBy + L" vezérli ezt a gépet";
+  return L"Elérhető a Saját gépeid között";
+}
+
+void agentEvent(const Json& e) {
+  const std::string type = e["type"].str();
+  if (type == "hosted") {
+    agent.code = e["code"].str();
+    std::string room = e["code"].str() + ";" + e["token"].str();
+    if (agent.smoke) agent.smokeRoom = room;
+    else saveString(L"AgentRoom", widen(room));
+    agentLog("ROOM " + agent.code);
+    agentState(agentOnline());
+  } else if (type == "host-error") {
+    const std::string c = e["code"].str();
+    agentLog("HOST-ERROR " + c);
+    if (c == "auth") return agentSignedOut();
+    agentStop();
+    agentState(L"Nem érem el a szervert – újrapróbálom");
+    SetTimer(agent.wnd, TIMER_AGENT_RETRY, c == "rate" ? 60000 : 15000, nullptr);
+  } else if (type == "account") {
+    if (!e["user"].isString()) {
+      agentLog("ACCOUNT - " + e["reason"].str(""));
+      agentSignedOut();
+    } else {
+      agentLog("ACCOUNT " + e["user"].str());
+    }
+  } else if (type == "status") {
+    const std::string kind = e["kind"].str();
+    if (kind == "warn") agentState(L"Újracsatlakozás…");
+    else if (!agent.code.empty() && kind == "ok") agentState(agentOnline());
+  } else if (type == "control") {
+    if (e["on"].b()) {
+      std::wstring name = L"Egy eszköz";
+      for (const Json& v : g.viewers.items()) if (v["id"].str() == e["id"].str()) name = toW(v["name"].str("Egy eszköz"));
+      agent.controlBy = name;
+      agentLog("CONTROL on");
+      agentState(agentOnline(), name + L" átvette a gép irányítását.");
+    } else {
+      agent.controlBy.clear();
+      agentLog("CONTROL off " + e["why"].str(""));
+      agentState(agentOnline());
+    }
+  } else if (type == "viewers") {
+    g.viewers = e["list"]; // (names, for the note above)
+  } else if (type == "control-request") {
+    // the owner wants to be asked: whoever is at this computer says yes or no
+    std::wstring who = toW(e["name"].str("Egy eszköz"));
+    int answer = MessageBoxW(nullptr, (who + L" szeretné irányítani ezt a gépet. Engeded?").c_str(), L"Screeen – állandó elérés", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+    if (agent.engine) agent.engine->allowControl(e["id"].str(), answer == IDYES);
+  } else if (type == "control-locked") {
+    agentLog(std::string("LOCKED ") + (e["locked"].b() ? "on" : "off"));
+  }
+}
+
+void agentMenu() {
+  HMENU m = CreatePopupMenu();
+  AppendMenuW(m, MF_STRING | MF_GRAYED, 0, agent.state.c_str());
+  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m, MF_STRING, kAgentMenuOpen, L"A Screeen megnyitása");
+  AppendMenuW(m, MF_STRING, kAgentMenuOff, L"Állandó elérés kikapcsolása");
+  AppendMenuW(m, MF_STRING, kAgentMenuQuit, L"Kilépés (a következő bejelentkezésig)");
+  POINT pt;
+  GetCursorPos(&pt);
+  SetForegroundWindow(agent.wnd);
+  UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, agent.wnd, nullptr);
+  DestroyMenu(m);
+  if (cmd == kAgentMenuOpen) {
+    // the app the user installed (it says where it is), else this copy
+    std::wstring app = loadString(L"AppPath");
+    if (app.empty() || GetFileAttributesW(app.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      wchar_t self[MAX_PATH];
+      GetModuleFileNameW(nullptr, self, MAX_PATH);
+      app = self;
+    }
+    ShellExecuteW(nullptr, L"open", app.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  } else if (cmd == kAgentMenuOff) {
+    saveDword(L"AgentEnabled", 0);
+    DestroyWindow(agent.wnd);
+  } else if (cmd == kAgentMenuQuit) {
+    DestroyWindow(agent.wnd);
+  }
+}
+
+LRESULT CALLBACK agentProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == WM_AGENT_ENGINE) {
+    std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
+    if (int(wp) == agent.session) agentEvent(Json::parse(*text));
+    return 0;
+  }
+  if (msg == WM_AGENT_TRAY) {
+    const UINT ev = LOWORD(lp);
+    if (ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP || ev == NIN_SELECT || ev == NIN_KEYSELECT) agentMenu();
+    return 0;
+  }
+  if (agent.taskbarCreated && msg == agent.taskbarCreated) { // (Explorer started again: the icon again)
+    agentTray(NIM_ADD);
+    return 0;
+  }
+  switch (msg) {
+    case WM_WTSSESSION_CHANGE:
+      if (wp == WTS_SESSION_LOCK || wp == WTS_CONSOLE_DISCONNECT || wp == WTS_REMOTE_CONNECT) agent.locked = true;
+      else if (wp == WTS_SESSION_UNLOCK || wp == WTS_CONSOLE_CONNECT) agent.locked = agentScreenLocked();
+      else return 0;
+      if (agent.engine) agent.engine->setControlLocked(agent.locked);
+      if (!agent.code.empty()) agentState(agentOnline());
+      return 0;
+    case WM_TIMER:
+      if (wp == TIMER_AGENT_RETRY) {
+        KillTimer(wnd, TIMER_AGENT_RETRY);
+        agentStart();
+      } else if (wp == TIMER_AGENT_TOKEN && !agent.smoke && !loadSecret(L"AccountToken").empty()) {
+        agentStart(); // (signed in again in the app)
+      }
+      return 0;
+    case WM_AGENT_RELOAD:
+      if (!agent.smoke) agentStart();
+      return 0;
+    case WM_AGENT_STOP: // the service ends it (it is stopping, or another user is at the screen)
+    case WM_CLOSE:
+      DestroyWindow(wnd);
+      return 0;
+    case WM_DESTROY:
+      agentStop();
+      agentTray(NIM_DELETE);
+      if (!agent.smoke) saveString(L"AgentState", L"");
+      WTSUnRegisterSessionNotification(wnd);
+      PostQuitMessage(0);
+      return 0;
+  }
+  return DefWindowProcW(wnd, msg, wp, lp);
+}
+
+/** --agent (from the service) and --smoke-agent <server> <token file> <seconds> <log> (CI). */
+int runAgent(int argc, wchar_t** argv) {
+  agent.smoke = argc == 6 && std::wstring(argv[1]) == L"--smoke-agent";
+  agent.server = g.server;
+  if (agent.smoke) {
+    agent.server = narrow(argv[2]);
+    FILE* t = _wfopen(argv[3], L"r");
+    char buf[256] = {};
+    if (t) {
+      if (!std::fgets(buf, sizeof buf, t)) buf[0] = 0;
+      std::fclose(t);
+    }
+    agent.smokeToken = buf;
+    while (!agent.smokeToken.empty() && (agent.smokeToken.back() == '\n' || agent.smokeToken.back() == '\r')) agent.smokeToken.pop_back();
+    SecureZeroMemory(buf, sizeof buf);
+    agent.log = _wfopen(argv[5], L"w");
+  } else {
+    // one for each user's session; only for whoever turned it on
+    HANDLE one = CreateMutexW(nullptr, TRUE, L"Local\\ScreeenAgent");
+    if (!one || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (loadDword(L"AgentEnabled", 0) == 0) return 0;
+  }
+  WNDCLASSEXW wc{sizeof wc};
+  wc.lpfnWndProc = agentProc;
+  wc.hInstance = g.inst;
+  wc.lpszClassName = L"ScreeenAgent";
+  RegisterClassExW(&wc);
+  agent.wnd = CreateWindowExW(0, L"ScreeenAgent", L"Screeen – állandó elérés", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, g.inst, nullptr);
+  if (!agent.wnd) return 1;
+  agent.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+  WTSRegisterSessionNotification(agent.wnd, NOTIFY_FOR_THIS_SESSION);
+  agent.state = L"Indul…";
+  agentTray(NIM_ADD);
+  // the service's signal to end (set when it stops, or when another user is at the screen)
+  if (HANDLE stop = OpenEventW(SYNCHRONIZE, FALSE, svc::kStopEvent)) {
+    HWND wnd = agent.wnd;
+    std::thread([stop, wnd] {
+      WaitForSingleObject(stop, INFINITE);
+      PostMessageW(wnd, WM_AGENT_STOP, 0, 0);
+      CloseHandle(stop);
+    }).detach();
+  }
+  agentStart();
+  if (agent.smoke) SetTimer(agent.wnd, 99, UINT(_wtoi(argv[4])) * 1000, [](HWND w, UINT, UINT_PTR, DWORD) { DestroyWindow(w); });
+  MSG msg;
+  while (GetMessageW(&msg, nullptr, 0, 0)) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  if (agent.log) {
+    std::fprintf(agent.log, "END\n");
+    std::fclose(agent.log);
+  }
+  return agent.exitCode;
+}
+
 /* ------------------------------------------------ smoke tests (CI): the real pipeline, no UI */
 
 // --smoke-host <server> <password> <seconds> <log>: captures, encodes and shares the main screen
@@ -3906,8 +4361,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
     std::fclose(log);
     return 0;
   }
-  g.shots = (argc == 3 && std::wstring(argv[1]) == L"--ui-shot") || (argc == 5 && std::wstring(argv[1]) == L"--ui-watch");
   if (const char* e = std::getenv("SS_SERVER")) g.server = e; // (tests, troubleshooting: another server)
+  // the always-available host: the service (its manager starts it), its setup (as an administrator), its agent
+  if (argc == 2 && std::wstring(argv[1]) == L"--service") return svc::run();
+  if (argc == 2 && std::wstring(argv[1]) == L"--install-service") return svc::install();
+  if (argc == 2 && std::wstring(argv[1]) == L"--uninstall-service") return svc::uninstall();
+  if ((argc == 2 && std::wstring(argv[1]) == L"--agent") || (argc == 6 && std::wstring(argv[1]) == L"--smoke-agent")) {
+    int code = runAgent(argc, argv);
+    timeEndPeriod(1);
+    MFShutdown();
+    CoUninitialize();
+    return code;
+  }
+  g.shots = (argc == 3 && std::wstring(argv[1]) == L"--ui-shot") || (argc == 5 && std::wstring(argv[1]) == L"--ui-watch");
+  {
+    // where the user's own app is (the agent's menu opens it) – not the service's copy
+    wchar_t self[MAX_PATH];
+    if (!g.shots && GetModuleFileNameW(nullptr, self, MAX_PATH) && _wcsicmp(self, svc::hostExe().c_str()) != 0) saveString(L"AppPath", self);
+  }
   darkMenus();
   // compact (as the Mac's): as tall as the home screen, not resized by hand; watching makes it large
   HWND wnd = CreateWindowExW(0, L"ScreenShare", L"Screen Share", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
