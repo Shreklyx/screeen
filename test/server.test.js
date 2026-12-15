@@ -795,6 +795,9 @@ test('corrupt room records cannot silently remove password protection or downgra
     JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ id: 'x', hash: 'bad' }] }], temporary: [] }),
     JSON.stringify({ version: 2, rooms: [{ ...entry, invites: {} }], temporary: [] }),
     JSON.stringify({ version: 2, rooms: [{ ...entry, inviteOnly: 'yes' }], temporary: [] }),
+    // a numeric invitation must keep its code's hash; it cannot lose it
+    JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ id: '0123456789abcdef', hash: crypto.randomBytes(32).toString('base64'),
+      expires: Date.now() + 60e3, uses: 1, viewers: 1, access: null, label: '', guests: [], numeric: true }] }], temporary: [] }),
   ]) {
     fs.writeFileSync(store.file, data);
     await assert.rejects(store.start(), 'invalid room store must prevent startup');
@@ -892,7 +895,8 @@ test('temporary invitations: read-only guests, single use, own password and view
   assert.equal(left.list[0].id, inv.id);
 
   // bad parameters
-  for (const bad of [{ ttl: 10 }, { ttl: 8 * 24 * 3600 }, { ttl: 'x' }, { uses: -1 }, { viewers: 0 }, { viewers: 21 }, { access: 5 }]) {
+  for (const bad of [{ ttl: 10 }, { ttl: 299 }, { ttl: -1 }, { ttl: 8 * 24 * 3600 }, { ttl: 'x' }, { uses: -1 }, { viewers: 0 }, { viewers: 21 }, { access: 5 },
+    { numeric: 'yes' }, { numeric: true, access: 'pw' }]) {
     h.send({ t: 'invite', ...bad });
     assert.deepEqual(await h.next((m) => m.t === 'error' || m.t === 'invite'), { t: 'error', code: 'invite-bad' }, JSON.stringify(bad));
   }
@@ -947,4 +951,81 @@ test('invitations are kept (hashed) across a restart and expire on time, closing
   assert.deepEqual((await h3.next((m) => m.t === 'invites' && m.list.length === 0)).list, []);
   await store.start();
   assert.ok(!JSON.parse(fs.readFileSync(store.file, 'utf8')).rooms[0].invites, 'nothing expired is kept');
+});
+
+test('invitation lifetimes: 5 minutes to 24 hours and custom, or until the sharer ends the session; numeric access codes', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', password: 'titok123', permanent: true });
+  const hosted = await h.next(is('hosted'));
+  const { code } = hosted;
+
+  // the apps' choices (5, 15, 30 minutes, 1 and 24 hours) and a custom one all go
+  for (const ttl of [300, 900, 1800, 3600, 86400, 4321]) {
+    h.send({ t: 'invite', ttl });
+    const made = await h.next(is('invite'));
+    assert.equal(made.session, false);
+    assert.ok(made.expires > Date.now() + (ttl - 10) * 1000 && made.expires <= Date.now() + ttl * 1000, String(ttl));
+    h.send({ t: 'revoke', id: made.id });
+  }
+  await h.next((m) => m.t === 'invites' && m.list.length === 0);
+
+  // until the sharer ends the session: no expiry, never on disk
+  h.send({ t: 'invite', ttl: 0, uses: 0, viewers: 2 });
+  const session = await h.next(is('invite'));
+  assert.equal(session.session, true);
+  assert.equal(session.expires, null);
+  assert.equal(JSON.parse(fs.readFileSync(store.file, 'utf8')).rooms[0].invites, undefined, 'a session invitation is not kept');
+
+  // a numeric access code: six digits, shown to the sharer once, typed by the guest
+  h.send({ t: 'invite', ttl: 900, numeric: true });
+  const numeric = await h.next(is('invite'));
+  assert.match(numeric.code, /^[0-9]{6}$/);
+  assert.equal(numeric.access, true);
+  assert.equal(numeric.numeric, true);
+  assert.ok(!fs.readFileSync(store.file, 'utf8').includes(`"${numeric.code}"`), 'the code is kept hashed');
+  const n1 = await store.connect();
+  await expectError(n1, { t: 'join', code, invite: numeric.token }, 'invite-access');
+  n1.send({ t: 'join', code, invite: numeric.token, inviteAccess: numeric.code });
+  assert.equal((await n1.next(is('joined'))).inviteExpires, numeric.expires);
+  // (single use: the code alone lets nobody else in)
+  const n2 = await store.connect();
+  await expectError(n2, { t: 'join', code, invite: numeric.token, inviteAccess: numeric.code }, 'invite');
+
+  // five wrong codes, and the invitation is gone (with its guest)
+  h.send({ t: 'invite', ttl: 900, uses: 0, viewers: 3, numeric: true });
+  const guarded = await h.next(is('invite'));
+  const w = await store.connect();
+  w.send({ t: 'join', code, invite: guarded.token, inviteAccess: guarded.code });
+  await w.next(is('joined'));
+  const bad = guarded.code === '000000' ? '000001' : '000000';
+  for (let i = 0; i < 4; i++) await expectError(n2, { t: 'join', code, invite: guarded.token, inviteAccess: bad }, 'invite-access');
+  await expectError(n2, { t: 'join', code, invite: guarded.token, inviteAccess: bad }, 'invite');
+  assert.equal((await w.next(is('closed'))).reason, 'attempts');
+  await expectError(n2, { t: 'join', code, invite: guarded.token, inviteAccess: guarded.code }, 'invite');
+
+  // the session invitation's guests watch until the sharer goes; then it and they are gone
+  const s1 = await store.connect();
+  s1.send({ t: 'join', code, invite: session.token });
+  assert.equal((await s1.next(is('joined'))).inviteExpires, null);
+  h.close();
+  assert.equal((await s1.next(is('closed'))).reason, 'ended');
+  assert.equal((await n1.next(is('host-away'))).t, 'host-away', 'the numeric guest stays, its invitation has a time');
+  const h2 = await store.connect();
+  h2.send({ t: 'host', resume: { code, token: hosted.token } });
+  const back = await h2.next(is('hosted'));
+  assert.deepEqual(back.invites.map((i) => i.id), [numeric.id]);
+  const s2 = await store.connect();
+  await expectError(s2, { t: 'join', code, invite: session.token }, 'invite');
+
+  // and a session invitation does not survive a restart
+  h2.send({ t: 'invite', ttl: 0 });
+  const again = await h2.next(is('invite'));
+  await store.start();
+  const h3 = await store.connect();
+  h3.send({ t: 'host', resume: { code, token: hosted.token } });
+  assert.deepEqual((await h3.next(is('hosted'))).invites.map((i) => i.id), [numeric.id]);
+  const s3 = await store.connect();
+  await expectError(s3, { t: 'join', code, invite: again.token }, 'invite');
 });

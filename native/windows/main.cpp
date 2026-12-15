@@ -108,20 +108,25 @@ enum class Screen { Home, Hosting, Viewing };
 // what can be clicked (and the text boxes)
 enum Id {
   ID_NONE = 0,
-  ID_PASSWORD = 100, ID_CODE, ID_CHAT, ID_NAME, ID_ACCESS, ID_JOIN_ACCESS,
+  ID_PASSWORD = 100, ID_CODE, ID_CHAT, ID_NAME, ID_ACCESS, ID_JOIN_ACCESS, ID_MODAL_EDIT,
   B_SHARE = 200, B_JOIN, B_REMEMBER, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
   B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
   B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW, B_INVITE,
 };
 const UINT kMenuMonitor0 = 1000, kMenuQuality0 = 2000, kMenuKind0 = 3000; // the pop-up menus' items
 const UINT kMenuInvite0 = 4000, kMenuInviteOnly = 4090, kMenuRevoke0 = 4100; // (temporary invitations)
-// Temporary read-only invitations: how long, how many guests, how many at a time (the server checks them).
-struct InvitePreset { const wchar_t* name; int ttl, uses, viewers; };
-const InvitePreset kInvitePresets[] = {
-  {L"10 percig, 1 vendég", 600, 1, 1},
-  {L"1 óráig, 1 vendég", 3600, 1, 1},
-  {L"1 napig, legfeljebb 5 vendég", 86400, 5, 5},
-  {L"7 napig, bárki a linkkel (egyszerre 5)", 604800, 0, 5},
+// Temporary read-only invitations: who (how many guests, how many at a time, a numeric access code) and how
+// long (the server checks them). A lifetime of 0: until the sharer ends the session; -1: the sharer types it.
+struct InviteKind { const wchar_t* name; int uses, viewers; bool numeric; };
+const InviteKind kInviteKinds[] = {
+  {L"Új meghívó: 1 vendég, egyszer használható", 1, 1, false},
+  {L"Új meghívó számkóddal: 1 vendég, egyszer használható", 1, 1, true},
+  {L"Új meghívó: bárki a linkkel (egyszerre 5)", 0, 5, false},
+};
+struct InviteLifetime { const wchar_t* name; int ttl; };
+const InviteLifetime kInviteLifetimes[] = {
+  {L"5 percig", 300}, {L"15 percig", 900}, {L"30 percig", 1800}, {L"1 óráig", 3600}, {L"24 óráig", 86400},
+  {L"Egyéni…", -1}, {L"Amíg be nem fejezem a megosztást", 0},
 };
 
 /** What the sharing is for. Watching (screen, cinema): anyone with the code or link watches, nobody controls this
@@ -189,6 +194,7 @@ struct App {
 
   HWND pass = nullptr, code = nullptr, video = nullptr;
   HWND access = nullptr, joinAccess = nullptr; // the room's entry password: to set (sharing) / to give (watching)
+  HWND modalEdit = nullptr; // the dialog's text box (askText)
   std::string watchRoom;                       // the room being watched, as given (code.key)
   std::map<int, Rect> fieldRects;   // where the text boxes go (DIPs, in the scrolled content)
   std::map<int, Rect> controlRects; // where the pop-ups are (their menus open under them)
@@ -263,6 +269,7 @@ struct App {
     bool open = false;
     std::wstring title, text, ok, cancel;
     bool danger = false;
+    bool input = false; // with a text box (see askText)
     std::function<void()> action, cancelAction;
   } modal;
 
@@ -636,6 +643,7 @@ HWND editFor(int id) {
     case ID_JOIN_ACCESS: return g.joinAccess;
     case ID_CHAT: return g.chatEdit;
     case ID_NAME: return g.nameEdit;
+    case ID_MODAL_EDIT: return g.modalEdit;
     default: return nullptr;
   }
 }
@@ -1282,7 +1290,8 @@ void drawModal(float W, float H) {
   c.fillRect({0, 0, W, H}, rgb(0x000000, 0.45f));
   float w = std::min(360.0f, W - 40), th = 0;
   c.measure(g.modal.text, 13, Regular, w - 48, &th);
-  float h = 24 + 22 + 8 + th + 22 + 30 + 22;
+  const float boxH = g.modal.input ? 28 + 14 : 0;
+  float h = 24 + 22 + 8 + th + 22 + boxH + 30 + 22;
   Rect r{std::floor((W - w) / 2), std::floor((H - h) / 2), w, h};
   c.pushScale(A().spring("modalScale", g.modal.open ? 1.0f : 0.94f, 380, 0.7f), r.cx(), r.cy()); // (up on a spring)
   c.shadow(r, 14, 1.4f);
@@ -1293,6 +1302,13 @@ void drawModal(float W, float H) {
   y += 22 + 8;
   c.text(g.modal.text, {x, y, w - 48, th + 4}, 13, Regular, cMuted, Left, false, true);
   y += th + 22;
+  if (g.modal.input) {
+    Rect f{x, y, w - 48, 28};
+    c.fillRound(f, 6, cField);
+    c.strokeRound(f, 6, rgb(0xFFFFFF, 0.14f), 1);
+    g.fieldRects[ID_MODAL_EDIT] = f.offset(0, g.scroll); // (the dialog does not scroll: placeChild takes the scroll off)
+    y += boxH;
+  }
   float bw = (w - 48 - 10) / 2;
   if (g.modal.cancel.empty()) {
     button(B_MODAL_OK, {x, y, w - 48, 30}, g.modal.ok, Style::Primary);
@@ -1315,6 +1331,7 @@ void ask(const std::wstring& title, const std::wstring& text, const std::wstring
   g.modal.ok = ok;
   g.modal.cancel = cancel;
   g.modal.danger = danger;
+  g.modal.input = false;
   g.modal.action = std::move(action);
   g.modal.cancelAction = nullptr;
   g.hover = g.pressed = ID_NONE;
@@ -1322,9 +1339,27 @@ void ask(const std::wstring& title, const std::wstring& text, const std::wstring
   InvalidateRect(g.wnd, nullptr, FALSE);
 }
 
+void updateChildren();
+
+/** A question with a text box (a number, say): done gets what was typed, on OK. */
+void askText(const std::wstring& title, const std::wstring& text, const std::wstring& ok, const std::wstring& initial,
+             std::function<void(const std::wstring&)> done) {
+  ask(title, text, ok, L"Mégse", false, [done] { done(getText(g.modalEdit)); });
+  g.modal.input = true;
+  SetWindowTextW(g.modalEdit, initial.c_str());
+  updateChildren();
+  SetFocus(g.modalEdit);
+  SendMessageW(g.modalEdit, EM_SETSEL, 0, -1);
+}
+
 void closeModal(bool confirmed) {
   if (!g.modal.open) return;
   g.modal.open = false;
+  if (g.modal.input) {
+    g.modal.input = false;
+    updateChildren();
+    SetFocus(g.wnd);
+  }
   std::function<void()> action = std::move(g.modal.action), cancelAction = std::move(g.modal.cancelAction);
   g.modal.action = g.modal.cancelAction = nullptr;
   if (confirmed && action) action();
@@ -1458,6 +1493,7 @@ void updateChildren() {
   bool chat = !g.transitioning && !g.modal.open && (g.screen == Screen::Hosting || (g.screen == Screen::Viewing && g.chatOpen));
   placeChild(ID_CHAT, g.chatEdit, chat);
   placeChild(ID_NAME, g.nameEdit, chat);
+  placeChild(ID_MODAL_EDIT, g.modalEdit, g.modal.open && g.modal.input);
   // (the window only once a frame is on it: before that a new swap chain shows whatever was there)
   bool video = g.screen == Screen::Viewing && g.picture && !g.transitioning && g.player && g.player->hasPicture();
   if (video) {
@@ -1581,7 +1617,11 @@ void openInviteMenu() {
   if (it == g.controlRects.end() || !g.engine) return;
   Rect r = it->second;
   HMENU m = CreatePopupMenu();
-  for (size_t i = 0; i < std::size(kInvitePresets); i++) AppendMenuW(m, MF_STRING, kMenuInvite0 + UINT(i), (L"Új meghívó: " + std::wstring(kInvitePresets[i].name)).c_str());
+  for (size_t k = 0; k < std::size(kInviteKinds); k++) {
+    HMENU sub = CreatePopupMenu(); // (DestroyMenu takes it with m)
+    for (size_t i = 0; i < std::size(kInviteLifetimes); i++) AppendMenuW(sub, MF_STRING, kMenuInvite0 + UINT(k * 10 + i), kInviteLifetimes[i].name);
+    AppendMenuW(m, MF_POPUP, UINT_PTR(sub), kInviteKinds[k].name);
+  }
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING | (g.inviteOnly ? MF_CHECKED : 0), kMenuInviteOnly, L"Csak meghívóval lehet belépni");
   const std::vector<Json> list = g.invites.items();
@@ -1591,12 +1631,14 @@ void openInviteMenu() {
     time_t t = time_t(inv["expires"].num() / 1000);
     tm lt{};
     localtime_s(&lt, &t);
-    wchar_t until[32];
-    wcsftime(until, 32, L"%m.%d. %H:%M", &lt);
+    wchar_t until[48];
+    if (inv["session"].b(false)) wcscpy_s(until, L"a megosztás végé"); // (+ "-ig")
+    else wcsftime(until, 48, L"%m.%d. %H:%M", &lt);
     std::wstring label = inv["label"].str("").empty() ? L"meghívó" : toW(inv["label"].str(""));
     std::wstring left = inv["uses"].isNumber() ? L"még " + std::to_wstring(int(inv["uses"].num())) + L" belépés" : L"korlátlan";
     AppendMenuW(m, MF_STRING, kMenuRevoke0 + UINT(i), (L"Visszavonás: " + label + L" · " + until + L"-ig · " + left + L" · " +
-                                                        std::to_wstring(int(inv["watching"].num())) + L" néz").c_str());
+                                                        std::to_wstring(int(inv["watching"].num())) + L" néz" +
+                                                        (inv["numeric"].b(false) ? L" · kóddal" : L"")).c_str());
   }
   POINT pt{px(r.x), px(r.bottom() - g.scroll + 3)};
   ClientToScreen(g.wnd, &pt);
@@ -1604,9 +1646,24 @@ void openInviteMenu() {
   invalidate();
   UINT cmd = UINT(TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, pt.x, pt.y, g.wnd, nullptr));
   DestroyMenu(m);
-  if (cmd >= kMenuInvite0 && cmd < kMenuInvite0 + std::size(kInvitePresets)) {
-    const InvitePreset& p = kInvitePresets[cmd - kMenuInvite0];
-    g.engine->createInvite(p.ttl, p.uses, p.viewers);
+  if (cmd >= kMenuInvite0 && cmd < kMenuInvite0 + 10 * std::size(kInviteKinds) && (cmd - kMenuInvite0) % 10 < std::size(kInviteLifetimes)) {
+    const InviteKind& k = kInviteKinds[(cmd - kMenuInvite0) / 10];
+    const int ttl = kInviteLifetimes[(cmd - kMenuInvite0) % 10].ttl;
+    if (ttl >= 0) {
+      g.engine->createInvite(ttl, k.uses, k.viewers, "", "", k.numeric);
+    } else {
+      askText(L"Egyéni érvényesség", L"Hány percig legyen érvényes a meghívó? 5 perctől 7 napig (10080 perc).", L"Meghívó készítése",
+              loadString(L"InviteMinutes").empty() ? L"120" : loadString(L"InviteMinutes"), [k](const std::wstring& typed) {
+                int minutes = 0;
+                try { minutes = std::stoi(typed); } catch (...) {}
+                if (minutes < 5 || minutes > 7 * 24 * 60) {
+                  ask(L"Nem készült meghívó", L"Az érvényesség 5 perc és 7 nap (10080 perc) között lehet.", L"Rendben", L"", false, nullptr);
+                  return;
+                }
+                saveString(L"InviteMinutes", std::to_wstring(minutes));
+                if (g.engine) g.engine->createInvite(minutes * 60, k.uses, k.viewers, "", "", k.numeric);
+              });
+    }
   } else if (cmd == kMenuInviteOnly) {
     g.engine->setInviteOnly(!g.inviteOnly);
   } else if (cmd >= kMenuRevoke0 && cmd < kMenuRevoke0 + list.size()) {
@@ -2264,6 +2321,9 @@ void onEngineEvent(const Json& e) {
     copyText(e["link"].str());
     g.inviteCopiedAt = nowMs();
     animate();
+    if (e["code"].isString()) // its numeric access code: shown once, here (the guest types it after the link)
+      ask(L"Kész a meghívó", L"A link a vágólapon. A vendég belépőkódja:\n\n" + toW(e["code"].str()) +
+          L"\n\nKüldd el külön a linktől. Most látod utoljára; öt hibás kód után a meghívó megszűnik.", L"Rendben", L"", false, nullptr);
   } else if (type == "invites") {
     bool changed = e["list"].items().size() != g.invites.items().size();
     g.invites = e["list"];
@@ -2814,6 +2874,11 @@ LRESULT CALLBACK editProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, D
     else if (int(id) == ID_CODE || int(id) == ID_JOIN_ACCESS) startWatching(parseCode(getText(g.code)));
     else if (int(id) == ID_CHAT) sendChat();
     else if (int(id) == ID_NAME) SetFocus(g.chatEdit); // (keeps the name: it loses the focus)
+    else if (int(id) == ID_MODAL_EDIT) closeModal(true);
+    return 0;
+  }
+  if (msg == WM_KEYDOWN && wp == VK_ESCAPE && int(id) == ID_MODAL_EDIT) {
+    closeModal(false);
     return 0;
   }
   if (msg == WM_KEYDOWN && wp == VK_ESCAPE && (int(id) == ID_CHAT || int(id) == ID_NAME)) {
@@ -2846,7 +2911,7 @@ void makeEditFont() {
   HFONT old = g.editFont;
   g.editFont = CreateFontW(-px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
                            L"Segoe UI");
-  for (HWND h : {g.pass, g.code, g.access, g.joinAccess, g.chatEdit, g.nameEdit})
+  for (HWND h : {g.pass, g.code, g.access, g.joinAccess, g.chatEdit, g.nameEdit, g.modalEdit})
     if (h) SendMessageW(h, WM_SETFONT, WPARAM(g.editFont), TRUE);
   if (old) DeleteObject(old);
   g.placed.clear();
@@ -2866,6 +2931,8 @@ void createControls() {
   SendMessageW(g.chatEdit, EM_LIMITTEXT, 500, 0);
   g.nameEdit = makeEdit(ID_NAME, 0, loadString(L"ChatName"), L"a neved a chatben");
   SendMessageW(g.nameEdit, EM_LIMITTEXT, 24, 0);
+  g.modalEdit = makeEdit(ID_MODAL_EDIT, ES_NUMBER, L"", nullptr);
+  SendMessageW(g.modalEdit, EM_LIMITTEXT, 5, 0);
   g.chatOpen = loadDword(L"ChatOpen", 1) != 0;
   g.video = CreateWindowExW(0, L"SSVideo", L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10, g.wnd, nullptr, g.inst, nullptr);
   g.remember = loadDword(L"Remember", 1) != 0; // (on unless turned off, as on the Mac)

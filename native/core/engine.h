@@ -190,10 +190,14 @@ class Engine {
   void sendChat(const std::string& text);
 
   /** Sharer, watching rooms (screen, cinema): a temporary read-only invitation – it lives ttlSec seconds
-   *  (60 … 7 days), lets in `uses` guests (0: any number), `viewers` of them at a time, with its own password
-   *  ("" = none). Guests only watch: never control, pairing, clipboard or files. The "invite" event brings its
-   *  link (shown once: the server keeps only the token's hash); "invites" lists them all. */
-  void createInvite(int ttlSec, int uses, int viewers, const std::string& password = "", const std::string& label = "");
+   *  (the apps offer 5, 15, 30 minutes, 1 and 24 hours; any value from 300 to 7 days goes), or with ttlSec 0
+   *  until the sharer ends the session. It lets in `uses` guests (0: any number; 1: single use), `viewers` of
+   *  them at a time, with its own password ("" = none) or, with numericCode, a 6-digit access code the server
+   *  draws (five wrong codes and the invitation is gone). Guests only watch: never control, pairing, clipboard
+   *  or files. The "invite" event brings its link and code (shown once: the server keeps only hashes);
+   *  "invites" lists them all. */
+  void createInvite(int ttlSec, int uses, int viewers, const std::string& password = "", const std::string& label = "",
+                    bool numericCode = false);
   /** Sharer: the invitation is no more; its guests are put out at once. */
   void revokeInvite(const std::string& id);
   /** Sharer: only invited guests come in (those in it without an invitation are put out). */

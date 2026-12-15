@@ -981,7 +981,7 @@ struct Engine::Impl {
     Json o = Json::object();
     o.set("id", i["id"].str()).set("expires", i["expires"].num()).set("uses", i["uses"]).set("viewers", i["viewers"].num())
         .set("access", i["access"].b(false)).set("label", i["label"].str()).set("watching", i["watching"].num())
-        .set("admitted", i["admitted"].num());
+        .set("admitted", i["admitted"].num()).set("session", i["session"].b(false)).set("numeric", i["numeric"].b(false));
     return o;
   }
 
@@ -989,6 +989,8 @@ struct Engine::Impl {
     Json e = inviteJson(msg);
     // the link: the room's code and key, and the invitation's token (shown once – the server keeps only its hash)
     e.set("type", "invite").set("link", site + "#" + code + "." + roomkey::base32(roomKey) + "~" + msg["token"].str());
+    // its numeric access code, drawn by the server (shown once too): the guest types it
+    if (msg["code"].isString()) e.set("code", msg["code"].str());
     emit(e);
   }
 
@@ -998,12 +1000,13 @@ struct Engine::Impl {
     emit(Json::object().set("type", "invites").set("list", out).set("only", only));
   }
 
-  void createInvite(int ttlSec, int uses, int viewersMax, const std::string& pw, const std::string& label) {
+  void createInvite(int ttlSec, int uses, int viewersMax, const std::string& pw, const std::string& label, bool numeric) {
     if (mode != "host" || code.empty()) return emit(Json::object().set("type", "invite-error").set("code", "not-hosting"));
     if (controlSession(cfg.sessionType)) return emit(Json::object().set("type", "invite-error").set("code", "kind"));
     Json m = Json::object();
     m.set("t", "invite").set("ttl", ttlSec).set("uses", uses).set("viewers", viewersMax);
-    if (!pw.empty()) m.set("access", pw);
+    if (numeric) m.set("numeric", true);
+    else if (!pw.empty()) m.set("access", pw);
     if (!label.empty()) m.set("label", label);
     send(m);
   }
@@ -1484,7 +1487,7 @@ struct Engine::Impl {
       if (!inviteToken.empty()) {
         // (the server's token for this guest: coming back after a lost connection uses no more of the invitation)
         if (msg["guest"].isString()) guestToken = msg["guest"].str();
-        inviteExpires = msg["inviteExpires"].num();
+        inviteExpires = msg["inviteExpires"].num(); // (0: until the sharer ends the session)
         e.set("guest", true).set("inviteExpires", inviteExpires);
         e.set("code", e["code"].str() + "~" + inviteToken);
       }
@@ -1538,6 +1541,8 @@ struct Engine::Impl {
       viewState(why == "timeout"       ? "A megosztó nem tért vissza, a szoba bezárult."
                 : why == "revoked"     ? "A megosztó visszavonta a meghívódat."
                 : why == "expired"     ? "A meghívód lejárt."
+                : why == "ended"       ? "A megosztó befejezte a megosztást, ezzel a meghívód is megszűnt."
+                : why == "attempts"    ? "Túl sok hibás belépőkód miatt a meghívó megszűnt."
                 : why == "invite-only" ? "A szobába ezentúl csak meghívóval lehet belépni."
                 : why == "kind"        ? "A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be."
                                        : "A megosztó befejezte a megosztást. Köszi, hogy néztél!");
@@ -1830,9 +1835,12 @@ void Engine::setRoomOptions(bool permanent, const std::string& access) {
   });
 }
 
-void Engine::createInvite(int ttlSec, int uses, int viewers, const std::string& password, const std::string& label) {
+void Engine::createInvite(int ttlSec, int uses, int viewers, const std::string& password, const std::string& label,
+                          bool numericCode) {
   Impl* impl = impl_.get();
-  impl->loop.post([impl, ttlSec, uses, viewers, password, label] { impl->createInvite(ttlSec, uses, viewers, password, label); });
+  impl->loop.post([impl, ttlSec, uses, viewers, password, label, numericCode] {
+    impl->createInvite(ttlSec, uses, viewers, password, label, numericCode);
+  });
 }
 
 void Engine::revokeInvite(const std::string& id) {

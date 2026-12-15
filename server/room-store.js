@@ -59,7 +59,7 @@ function validBase64(value, size) {
 }
 
 // Temporary read-only invitations (see server.js): only the token's hash is kept, never the token.
-export const INVITE_LIMITS = { perRoom: 20, guests: 50, uses: 1000, label: 40 };
+export const INVITE_LIMITS = { perRoom: 20, guests: 50, uses: 1000, label: 40, attempts: 5, codeDigits: 6 };
 
 function validAccess(access) {
   return access === null || (validBase64(access?.salt, 16) && validBase64(access?.hash, 32));
@@ -70,23 +70,27 @@ function decodeInvites(list, viewersLimit) {
   if (!Array.isArray(list) || list.length > INVITE_LIMITS.perRoom) throw new Error('Invalid persisted invitation');
   const ids = new Set();
   return list.map((inv) => {
-    const { id, hash, expires, uses, viewers, access, label, guests } = inv || {};
+    const { id, hash, expires, uses, viewers, access, label, guests, numeric } = inv || {};
     if (typeof id !== 'string' || !/^[0-9a-f]{16}$/.test(id) || ids.has(id) || !validBase64(hash, 32) ||
         !Number.isSafeInteger(expires) || expires <= 0 ||
         !(uses === null || (Number.isSafeInteger(uses) && uses >= 0 && uses <= INVITE_LIMITS.uses)) ||
         !(Number.isSafeInteger(viewers) && viewers >= 1 && viewers <= viewersLimit) || !validAccess(access) ||
         typeof label !== 'string' || [...label].length > INVITE_LIMITS.label ||
-        !Array.isArray(guests) || guests.length > INVITE_LIMITS.guests || !guests.every((g) => validBase64(g, 32)))
+        !Array.isArray(guests) || guests.length > INVITE_LIMITS.guests || !guests.every((g) => validBase64(g, 32)) ||
+        !(numeric === undefined || (numeric === true && access !== null)))
       throw new Error('Invalid persisted invitation');
     ids.add(id);
-    return { id, hash, expires, uses, viewers, access: access && { salt: access.salt, hash: access.hash }, label, guests: [...guests] };
+    return { id, hash, expires, uses, viewers, access: access && { salt: access.salt, hash: access.hash }, label,
+      guests: [...guests], numeric: numeric === true };
   });
 }
 
+// (an invitation that lasts until its sharer ends the session – expires null – is never written: it cannot
+// outlive the server either)
 function encodeInvites(invites) {
   const list = invites instanceof Map ? [...invites.values()] : invites || [];
-  return list.map(({ id, hash, expires, uses, viewers, access, label, guests }) =>
-    ({ id, hash, expires, uses, viewers, access, label, guests: [...guests] }));
+  return list.filter((inv) => inv.expires !== null).map(({ id, hash, expires, uses, viewers, access, label, guests, numeric }) =>
+    ({ id, hash, expires, uses, viewers, access, label, guests: [...guests], ...(numeric ? { numeric: true } : {}) }));
 }
 
 function decode(raw, limit, viewersLimit = 20) {

@@ -326,7 +326,8 @@ static int host(int argc, char** argv) {
   Applied applied;
   Engine* hostEngine = nullptr;
   const bool logViewers = flag(argc, argv, "--log-viewers"); // (the viewers' list as it changes: their lines)
-  // temporary invitations: --invite TTL:USES:VIEWERS[:PASSWORD] once the room is there, --revoke-after S,
+  // temporary invitations: --invite TTL:USES:VIEWERS[:PASSWORD|#] once the room is there (TTL 0: until the
+  // session ends; #: a numeric access code), --revoke-after S,
   // --invite-only-after S (seconds from the start)
   const std::string inviteSpec = arg(argc, argv, "--invite");
   const double revokeAfter = std::stod(arg(argc, argv, "--revoke-after", "0"));
@@ -350,15 +351,18 @@ static int host(int argc, char** argv) {
           if (c == std::string::npos) break;
           at = c + 1;
         }
+        // (TTL 0: until the sharer ends the session; PASSWORD "#": a numeric access code the server draws)
+        const bool numeric = f.size() > 3 && f[3] == "#";
         hostEngine->createInvite(std::atoi(f[0].c_str()), f.size() > 1 ? std::atoi(f[1].c_str()) : 1,
-                                 f.size() > 2 ? std::atoi(f[2].c_str()) : 1, f.size() > 3 ? f[3] : "");
+                                 f.size() > 2 ? std::atoi(f[2].c_str()) : 1, f.size() > 3 && !numeric ? f[3] : "", "", numeric);
       }
     }
     if (e["type"].str() == "invite") {
       const std::string& link = e["link"].str();
       std::lock_guard<std::mutex> l(inviteMu);
       if (inviteId.empty()) inviteId = e["id"].str();
-      line("INVITE " + link.substr(link.find('#') + 1) + " " + e["id"].str()); // (code.key~token: the guest's link)
+      // (code.key~token: the guest's link; then its id, and its numeric access code if it has one)
+      line("INVITE " + link.substr(link.find('#') + 1) + " " + e["id"].str() + (e["code"].isString() ? " " + e["code"].str() : ""));
     }
     if (e["type"].str() == "pair-request" && hostEngine) hostEngine->approvePairing(e["id"].str(), approvePairing);
     if (e["type"].str() == "paired") trusted.add(e["pub"].str(), e["name"].str());

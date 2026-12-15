@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <ctime>
 #include <cstdio>
+#include <cstring>
 
 namespace sc {
 // The media profiles (the picture's codec and the sound's format; server/server.js: the same). A viewer lists
@@ -88,7 +89,7 @@ static std::optional<int64_t> whole(const Object& m,std::string_view key,int64_t
   if (n<min || n>max) return std::nullopt;
   return n;
 }
-static constexpr int kInvitesPerRoom=20, kInviteGuests=50, kInviteUses=1000, kInviteLabel=40, kViewersPerRoom=20;
+static constexpr int kInvitesPerRoom=20, kInviteGuests=50, kInviteUses=1000, kInviteLabel=40, kViewersPerRoom=20, kInviteAttempts=5;
 static Invite loadInvite(const json::value& value) {
   if (!value.is_object()) throw std::runtime_error("invalid persisted invitation");
   const auto& o=value.as_object();
@@ -101,7 +102,8 @@ static Invite loadInvite(const json::value& value) {
       !(uses.is_null() || (o.contains("uses") && whole(o,"uses",0,kInviteUses,0))) ||
       !o.contains("access") || !(field(o,"access").is_null() || (field(o,"access").is_object() && validAccess(object(o,"access")))) ||
       !field(o,"label").is_string() || codePoints(str(o,"label"))>size_t(kInviteLabel) ||
-      !field(o,"guests").is_array() || field(o,"guests").as_array().size()>size_t(kInviteGuests))
+      !field(o,"guests").is_array() || field(o,"guests").as_array().size()>size_t(kInviteGuests) ||
+      (o.contains("numeric") && !(field(o,"numeric").is_bool() && field(o,"numeric").as_bool() && field(o,"access").is_object())))
     throw std::runtime_error("invalid persisted invitation");
   for (const auto& g:field(o,"guests").as_array()) {
     if (!canonical64(g,32)) throw std::runtime_error("invalid persisted invitation");
@@ -113,13 +115,16 @@ static Invite loadInvite(const json::value& value) {
   inv.uses=uses.is_null() ? -1 : int(*whole(o,"uses",0,kInviteUses,0));
   inv.access=field(o,"access");
   inv.label=str(o,"label");
+  inv.numeric=o.contains("numeric");
   return inv;
 }
 static Object inviteRecord(const Invite& inv) {
   Array guests;
   for (const auto& g:inv.guests) guests.emplace_back(g);
-  return {{"id",inv.id},{"hash",inv.hash},{"expires",inv.expires},{"uses",inv.uses<0 ? json::value(nullptr) : json::value(inv.uses)},
+  Object o{{"id",inv.id},{"hash",inv.hash},{"expires",inv.expires},{"uses",inv.uses<0 ? json::value(nullptr) : json::value(inv.uses)},
     {"viewers",inv.viewers},{"access",inv.access},{"label",inv.label},{"guests",guests}};
+  if (inv.numeric) o["numeric"]=true;
+  return o;
 }
 static Object viewerInfo(const Client& v) {
   Object o{{"id",v.id},{"name",v.name},{"caps",v.caps}};
@@ -129,9 +134,9 @@ static Object viewerInfo(const Client& v) {
 Object Rooms::inviteInfo(const Invite& inv,const Room& room) const {
   int watching=0;
   for (const auto& [id,v]:room.viewers) if (v->invite==inv.id) watching++;
-  return {{"id",inv.id},{"expires",inv.expires},{"uses",inv.uses<0 ? json::value(nullptr) : json::value(inv.uses)},
-    {"viewers",inv.viewers},{"access",!inv.access.is_null()},{"label",inv.label},{"watching",watching},
-    {"admitted",inv.guests.size()}};
+  return {{"id",inv.id},{"expires",inv.expires ? json::value(inv.expires) : json::value(nullptr)},{"session",inv.expires==0},
+    {"uses",inv.uses<0 ? json::value(nullptr) : json::value(inv.uses)},{"viewers",inv.viewers},{"access",!inv.access.is_null()},
+    {"numeric",inv.numeric},{"label",inv.label},{"watching",watching},{"admitted",inv.guests.size()}};
 }
 void Rooms::sendInvites(Room& room) {
   if (!room.host) return;
@@ -140,7 +145,7 @@ void Rooms::sendInvites(Room& room) {
   room.host->wire.message({{"t","invites"},{"list",list},{"only",room.inviteOnly}});
 }
 // Revocation and expiry act in memory at once, even when the file cannot be written (later sweeps retry it).
-void Rooms::dropInvite(Room& room,const std::string& id,const char* reason) {
+void Rooms::dropInvite(Room& room,std::string id,const char* reason) {
   room.invites.erase(id);
   if (!save()) pendingExpirySave=true;
   std::vector<Client*> out;
@@ -155,7 +160,7 @@ void Rooms::expireInvites() {
   auto now=nowMs();
   for (auto& [code,room]:rooms) {
     std::vector<std::string> gone;
-    for (const auto& [id,inv]:room.invites) if (inv.expires<=now) gone.push_back(id);
+    for (const auto& [id,inv]:room.invites) if (inv.expires && inv.expires<=now) gone.push_back(id);
     for (const auto& id:gone) dropInvite(room,id,"expired");
   }
   if (pendingExpirySave && save()) pendingExpirySave=false;
@@ -163,9 +168,27 @@ void Rooms::expireInvites() {
 void Rooms::invite(Client& c,Room& r,const Object& m) {
   if (controlKind(r.kind)) return error(c,"kind");
   if (r.invites.size()>=size_t(kInvitesPerRoom)) return error(c,"invite-limit");
-  auto ttl=whole(m,"ttl",60,7*24*3600,3600), uses=whole(m,"uses",0,kInviteUses,1), viewers=whole(m,"viewers",1,kViewersPerRoom,1);
-  if (!ttl || !uses || !viewers || (m.contains("access") && !field(m,"access").is_string())) return error(c,"invite-bad");
-  auto pw=limitedPassword(str(m,"access"));
+  // 5 min, 15 min, 30 min, 1 hour or 24 hours (the apps' choices), any other number of seconds from 5 minutes
+  // to 7 days, or 0: until the sharer ends the session
+  auto session=whole(m,"ttl",0,0,-1);
+  auto ttl=session && *session==0 ? session : whole(m,"ttl",300,7*24*3600,3600);
+  auto uses=whole(m,"uses",0,kInviteUses,1), viewers=whole(m,"viewers",1,kViewersPerRoom,1);
+  const bool numeric=m.contains("numeric") && field(m,"numeric").is_bool() && field(m,"numeric").as_bool();
+  if (!ttl || !uses || !viewers || (m.contains("access") && !field(m,"access").is_string()) ||
+      (m.contains("numeric") && !field(m,"numeric").is_bool()) || (numeric && m.contains("access")))
+    return error(c,"invite-bad");
+  // a numeric access code: the server draws it, the sharer sees it once (beside the link), and the guest types it
+  std::string code;
+  if (numeric) {
+    uint32_t n;
+    do {
+      auto bytes=randomBytes(4);
+      std::memcpy(&n,bytes.data(),4);
+    } while (n>=4294000000u); // (a multiple of 10^6: every code as likely)
+    code=std::to_string(n%1000000);
+    code.insert(0,6-code.size(),'0');
+  }
+  auto pw=numeric ? code : limitedPassword(str(m,"access"));
   auto token=b64(randomBytes(16),true);
   Invite inv;
   do {
@@ -173,7 +196,8 @@ void Rooms::invite(Client& c,Room& r,const Object& m) {
     inv.id=ss::toHex(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size());
   } while (r.invites.contains(inv.id));
   inv.hash=inviteHash(token);
-  inv.expires=nowMs()+*ttl*1000;
+  inv.expires=*ttl==0 ? 0 : nowMs()+*ttl*1000;
+  inv.numeric=numeric;
   inv.uses=*uses==0 ? -1 : int(*uses);
   inv.viewers=int(*viewers);
   if (!pw.empty()) inv.access=hashPassword(pw);
@@ -188,6 +212,7 @@ void Rooms::invite(Client& c,Room& r,const Object& m) {
   auto info=inviteInfo(r.invites.at(id),r);
   info["t"]="invite";
   info["token"]=token;
+  if (numeric) info["code"]=code;
   c.wire.message(info);
   sendInvites(r);
 }
@@ -256,9 +281,10 @@ bool Rooms::save(const Room* omit) const {
       Object entry={{"code",code},{"access",r.access},{"nonce",nullptr}};
       if (!r.nonce.empty()) entry["nonce"]=r.nonce;
       if (r.kind!="screen") entry["kind"]=r.kind;
-      if (!r.invites.empty()) {
-        Array list;
-        for (const auto& [id,inv]:r.invites) list.emplace_back(inviteRecord(inv));
+      // (one that lasts until its sharer ends the session is never written: it cannot outlive the server)
+      Array list;
+      for (const auto& [id,inv]:r.invites) if (inv.expires) list.emplace_back(inviteRecord(inv));
+      if (!list.empty()) {
         entry["invites"]=std::move(list);
       }
       if (r.inviteOnly) entry["inviteOnly"]=true;
@@ -298,6 +324,10 @@ void Rooms::leave(Client& c) {
     room.host=nullptr;
     room.expires=room.permanent ? Time::max() : Clock::now()+10min;
     relay.remove(c.room);
+    // the sharer's session is over: the invitations made to last as long as it go, and their guests with them
+    std::vector<std::string> ended;
+    for (const auto& [id,inv]:room.invites) if (!inv.expires) ended.push_back(id);
+    for (const auto& id:ended) dropInvite(room,id,"ended");
     broadcast(room,{{"t","host-away"}});
   } else {
     room.viewers.erase(c.id);
@@ -420,14 +450,21 @@ void Rooms::join(Client& c,const Object& m) {
       auto h=inviteHash(token);
       for (auto& [id,i]:r.invites) if (equal(i.hash,h)) inv=&i;
     }
-    if (!inv || inv->expires<=nowMs()) {
+    if (!inv || (inv->expires && inv->expires<=nowMs())) {
       auth.limited(c.wire.ip,true);
       return error(c,"invite");
     }
     if (!inv->access.is_null()) {
       auto pw=str(m,"inviteAccess");
       if (!checkPassword(inv->access.as_object(),pw)) {
-        if (!pw.empty()) auth.limited(c.wire.ip,true);
+        if (!pw.empty()) {
+          auth.limited(c.wire.ip,true);
+          // a few wrong codes, from anywhere, and the invitation is gone (a 6-digit code is not guessed so)
+          if (++inv->fails>=kInviteAttempts) {
+            dropInvite(r,inv->id,"attempts");
+            return error(c,"invite");
+          }
+        }
         return error(c,"invite-access");
       }
     }
@@ -491,7 +528,7 @@ void Rooms::join(Client& c,const Object& m) {
   r.viewers[c.id]=&c;
   Object joined{{"t","joined"},{"id",c.id},{"code",code},{"iceServers",iceServers(cfg)},{"live",r.live},
     {"hostPresent",bool(r.host)},{"name",c.name},{"chat",r.chat},{"kind",r.kind}};
-  if (inv) { joined["guest"]=guest; joined["inviteExpires"]=inv->expires; }
+  if (inv) { joined["guest"]=guest; joined["inviteExpires"]=inv->expires ? json::value(inv->expires) : json::value(nullptr); }
   c.wire.message(joined);
   if (r.host) {
     auto seen=viewerInfo(c);

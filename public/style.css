@@ -1122,3 +1122,5 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
 .invite-list li strong { color: var(--text); font-weight: 600; }
 .invites-box .check { margin-top: 10px; }
 .viewer-guest { color: var(--text-muted); font-size: 12px; margin-left: 6px; }
+.invite-code { margin: 8px 0 0; font-size: 14px; }
+.invite-code strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; letter-spacing: 0.15em; }

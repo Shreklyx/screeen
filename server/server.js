@@ -96,7 +96,9 @@ const LIMITS = {
   chatBurst: 5, // messages one person may send at once …
   chatPerSec: 1, // … and then this many a second
   // temporary invitations (watching rooms only): how long one may live
-  inviteTtlMin: 60,
+  // an invitation lasts 5 min, 15 min, 30 min, 1 hour or 24 hours (the apps' choices), any other number of
+  // seconds from 5 minutes to 7 days, or (ttl 0) until its sharer ends the session
+  inviteTtlMin: 300,
   inviteTtlMax: 7 * 24 * 3600,
   inviteTtlDefault: 3600,
 };
@@ -338,8 +340,8 @@ const GUEST_TOKEN = /^[A-Za-z0-9_-]{22}$/;
 function inviteInfo(inv, room) {
   let guests = 0;
   for (const v of room.viewers.values()) if (v.invite === inv.id) guests++;
-  return { id: inv.id, expires: inv.expires, uses: inv.uses, viewers: inv.viewers, access: Boolean(inv.access),
-    label: inv.label, watching: guests, admitted: inv.guests.size };
+  return { id: inv.id, expires: inv.expires, session: inv.expires === null, uses: inv.uses, viewers: inv.viewers,
+    access: Boolean(inv.access), numeric: Boolean(inv.numeric), label: inv.label, watching: guests, admitted: inv.guests.size };
 }
 
 /* ------------------------------------------------------------ signaling */
@@ -375,7 +377,7 @@ export function createApp(config = loadConfig()) {
           dirty = true; // (gone from the file at the next save)
           continue;
         }
-        room.invites.set(inv.id, { ...inv, guests: new Set(inv.guests), timer: null });
+        room.invites.set(inv.id, { ...inv, guests: new Set(inv.guests), timer: null, fails: 0 });
       }
     } else if (record.invites.length) dirty = true;
     for (const inv of room.invites.values()) scheduleExpiry(room, inv);
@@ -396,6 +398,7 @@ export function createApp(config = loadConfig()) {
 
   function scheduleExpiry(room, inv) {
     clearTimeout(inv.timer);
+    if (inv.expires === null) return; // until the sharer ends the session (see leave)
     inv.timer = setTimeout(() => {
       if (rooms.get(room.code) !== room || room.invites.get(inv.id) !== inv) return;
       dropInvite(room, inv, 'expired', true);
@@ -572,6 +575,8 @@ export function createApp(config = loadConfig()) {
       if (conn.invite) sendInvites(room);
     } else if (conn.role === 'host' && room.host === conn) {
       room.host = null;
+      // the sharer's session is over: the invitations made to last as long as it go, and their guests with them
+      for (const inv of [...room.invites.values()]) if (inv.expires === null) dropInvite(room, inv, 'ended', true);
       for (const v of room.viewers.values()) send(v, { t: 'host-away' });
       if (!closing && !room.permanent) waitForHost(room);
     }
@@ -598,12 +603,19 @@ export function createApp(config = loadConfig()) {
     const hash = token && inviteHash(token);
     let inv = null;
     for (const i of room.invites.values()) if (hash && own.equal(Buffer.from(i.hash, 'base64'), Buffer.from(hash, 'base64'))) inv = i;
-    if (!inv || inv.expires <= Date.now()) {
+    if (!inv || (inv.expires !== null && inv.expires <= Date.now())) {
       authLimiter.hit(conn.ip);
       return { error: 'invite' };
     }
     if (inv.access && !accessMatches(msg.inviteAccess, inv.access)) {
-      if (typeof msg.inviteAccess === 'string' && msg.inviteAccess) authLimiter.hit(conn.ip);
+      if (typeof msg.inviteAccess === 'string' && msg.inviteAccess) {
+        authLimiter.hit(conn.ip);
+        // a few wrong codes, from anywhere, and the invitation is gone (a 6-digit code is not guessed so)
+        if (++inv.fails >= INVITE_LIMITS.attempts) {
+          dropInvite(room, inv, 'attempts', true);
+          return { error: 'invite' };
+        }
+      }
       return { error: 'invite-access' };
     }
     // a guest who came in before (a reload, a lost connection) comes back without using the invitation up
@@ -745,25 +757,30 @@ export function createApp(config = loadConfig()) {
       if (CONTROL_KINDS.has(room.kind)) return send(conn, { t: 'error', code: 'kind' });
       if (room.invites.size >= INVITE_LIMITS.perRoom) return send(conn, { t: 'error', code: 'invite-limit' });
       const int = (v, min, max, def) => (v === undefined ? def : Number.isSafeInteger(v) && v >= min && v <= max ? v : NaN);
-      const ttl = int(msg.ttl, LIMITS.inviteTtlMin, LIMITS.inviteTtlMax, LIMITS.inviteTtlDefault);
+      const ttl = msg.ttl === 0 ? 0 : int(msg.ttl, LIMITS.inviteTtlMin, LIMITS.inviteTtlMax, LIMITS.inviteTtlDefault);
       const uses = int(msg.uses, 0, INVITE_LIMITS.uses, 1);
       const viewers = int(msg.viewers, 1, LIMITS.viewersPerRoom, 1);
-      if ([ttl, uses, viewers].some(Number.isNaN) || (msg.access !== undefined && typeof msg.access !== 'string'))
+      if ([ttl, uses, viewers].some(Number.isNaN) || (msg.access !== undefined && typeof msg.access !== 'string') ||
+          (msg.numeric !== undefined && typeof msg.numeric !== 'boolean') || (msg.numeric && msg.access))
         return send(conn, { t: 'error', code: 'invite-bad' });
-      const pw = typeof msg.access === 'string' ? msg.access.slice(0, 128) : '';
+      // a numeric access code: the server draws it, the sharer sees it once (beside the link), and the guest types it
+      const numeric = msg.numeric === true
+        ? String(crypto.randomInt(10 ** INVITE_LIMITS.codeDigits)).padStart(INVITE_LIMITS.codeDigits, '0') : null;
+      const pw = numeric || (typeof msg.access === 'string' ? msg.access.slice(0, 128) : '');
       const token = crypto.randomBytes(16).toString('base64url');
       let id;
       do id = crypto.randomBytes(8).toString('hex'); while (room.invites.has(id));
       const inv = {
-        id, hash: inviteHash(token), expires: Date.now() + ttl * 1000, uses: uses === 0 ? null : uses, viewers,
-        access: pw ? hashAccess(pw) : null, label: cleanText(msg.label, INVITE_LIMITS.label), guests: new Set(), timer: null,
+        id, hash: inviteHash(token), expires: ttl === 0 ? null : Date.now() + ttl * 1000, uses: uses === 0 ? null : uses,
+        viewers, access: pw ? hashAccess(pw) : null, numeric: Boolean(numeric), label: cleanText(msg.label, INVITE_LIMITS.label),
+        guests: new Set(), timer: null, fails: 0,
       };
       const invites = new Map(room.invites).set(id, inv);
       if (!persistWith(room, { invites })) return send(conn, { t: 'error', code: 'storage' });
       room.invites.set(id, inv);
       scheduleExpiry(room, inv);
       // the token goes to the sharer once, here; the server cannot show it again
-      send(conn, { t: 'invite', ...inviteInfo(inv, room), token });
+      send(conn, { t: 'invite', ...inviteInfo(inv, room), token, ...(numeric ? { code: numeric } : {}) });
       sendInvites(room);
     },
 

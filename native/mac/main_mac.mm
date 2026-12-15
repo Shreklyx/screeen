@@ -982,12 +982,19 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
 @end
 
 // Temporary invitations: how long, how many guests, how many at a time (the server checks them; guests only watch).
-struct InvitePreset { const char* name; int ttl, uses, viewers; }; // (a C string: no object pointers in a struct under ARC)
-static const InvitePreset kInvitePresets[] = {
-  {"10 percig, 1 vendég", 600, 1, 1},
-  {"1 óráig, 1 vendég", 3600, 1, 1},
-  {"1 napig, legfeljebb 5 vendég", 86400, 5, 5},
-  {"7 napig, bárki a linkkel (egyszerre 5)", 604800, 0, 5},
+// Temporary read-only invitations: who (how many guests, how many at a time, a numeric access code) and how
+// long. A lifetime of 0: until the sharer ends the session; -1: the sharer types it. (C strings: no object
+// pointers in a struct under ARC.)
+struct InviteKind { const char* name; int uses, viewers; bool numeric; };
+static const InviteKind kInviteKinds[] = {
+  {"Új meghívó: 1 vendég, egyszer használható", 1, 1, false},
+  {"Új meghívó számkóddal: 1 vendég, egyszer használható", 1, 1, true},
+  {"Új meghívó: bárki a linkkel (egyszerre 5)", 0, 5, false},
+};
+struct InviteLifetime { const char* name; int ttl; };
+static const InviteLifetime kInviteLifetimes[] = {
+  {"5 percig", 300}, {"15 percig", 900}, {"30 percig", 1800}, {"1 óráig", 3600}, {"24 óráig", 86400},
+  {"Egyéni…", -1}, {"Amíg be nem fejezem a megosztást", 0},
 };
 static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 4100;
 
@@ -2124,10 +2131,16 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   menu.autoenablesItems = NO;
   NSMenuItem* head = [menu addItemWithTitle:@"Csak nézésre: a vendég nem irányíthat, és bármikor visszavonhatod" action:nil keyEquivalent:@""];
   head.enabled = NO;
-  for (size_t i = 0; i < std::size(kInvitePresets); i++) {
-    NSMenuItem* it = [menu addItemWithTitle:[@"Új meghívó: " stringByAppendingString:@(kInvitePresets[i].name)] action:@selector(inviteChosen:) keyEquivalent:@""];
-    it.target = self;
-    it.tag = kInviteTag0 + NSInteger(i);
+  for (size_t k = 0; k < std::size(kInviteKinds); k++) {
+    NSMenuItem* kind = [menu addItemWithTitle:@(kInviteKinds[k].name) action:nil keyEquivalent:@""];
+    NSMenu* sub = [NSMenu new];
+    sub.autoenablesItems = NO;
+    for (size_t i = 0; i < std::size(kInviteLifetimes); i++) {
+      NSMenuItem* it = [sub addItemWithTitle:@(kInviteLifetimes[i].name) action:@selector(inviteChosen:) keyEquivalent:@""];
+      it.target = self;
+      it.tag = kInviteTag0 + NSInteger(k * 10 + i);
+    }
+    kind.submenu = sub;
   }
   [menu addItem:NSMenuItem.separatorItem];
   NSMenuItem* only = [menu addItemWithTitle:@"Csak meghívóval lehet belépni" action:@selector(inviteChosen:) keyEquivalent:@""];
@@ -2140,10 +2153,12 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   f.dateFormat = @"MM.dd. HH:mm";
   for (size_t i = 0; i < list.size() && i < 20; i++) {
     const Json& inv = list[i];
-    NSString* until = [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:inv["expires"].num() / 1000]];
+    NSString* until = inv["session"].b(false) ? @"a megosztás végé" // (+ "-ig")
+                                               : [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:inv["expires"].num() / 1000]];
     NSString* who = inv["label"].str("").empty() ? @"meghívó" : S(inv["label"].str(""));
     NSString* left = inv["uses"].isNumber() ? [NSString stringWithFormat:@"még %d belépés", int(inv["uses"].num())] : @"korlátlan";
-    NSMenuItem* it = [menu addItemWithTitle:[NSString stringWithFormat:@"Visszavonás: %@ · %@-ig · %@ · %d néz", who, until, left, int(inv["watching"].num())]
+    NSMenuItem* it = [menu addItemWithTitle:[NSString stringWithFormat:@"Visszavonás: %@ · %@-ig · %@ · %d néz%@", who, until, left, int(inv["watching"].num()),
+                                                                     inv["numeric"].b(false) ? @" · kóddal" : @""]
                                      action:@selector(inviteChosen:) keyEquivalent:@""];
     it.target = self;
     it.tag = kRevokeTag0 + NSInteger(i);
@@ -2151,13 +2166,43 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height + 4) inView:sender];
 }
 
+/** A custom lifetime: the sharer types it, in minutes (5 … 7 days). */
+- (void)askInviteMinutes:(int)uses viewers:(int)viewers numeric:(bool)numeric {
+  NSAlert* a = [NSAlert new];
+  a.messageText = @"Egyéni érvényesség";
+  a.informativeText = @"Hány percig legyen érvényes a meghívó? 5 perctől 7 napig (10080 perc).";
+  [a addButtonWithTitle:@"Meghívó készítése"];
+  [a addButtonWithTitle:@"Mégse"].keyEquivalent = @"\033";
+  NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 220, 24)];
+  NSString* last = [NSUserDefaults.standardUserDefaults stringForKey:@"InviteMinutes"];
+  field.stringValue = last.length ? last : @"120";
+  a.accessoryView = field;
+  a.window.initialFirstResponder = field;
+  __weak SSWin* weakSelf = self;
+  [a beginSheetModalForWindow:_window
+            completionHandler:^(NSModalResponse r) {
+              SSWin* me = weakSelf;
+              if (!me || r != NSAlertFirstButtonReturn) return;
+              const NSInteger minutes = field.integerValue;
+              if (minutes < 5 || minutes > 7 * 24 * 60) {
+                [me ask:@"Nem készült meghívó" text:@"Az érvényesség 5 perc és 7 nap (10080 perc) között lehet." ok:@"Rendben" cancel:nil danger:NO action:nil];
+                return;
+              }
+              [NSUserDefaults.standardUserDefaults setObject:[NSString stringWithFormat:@"%ld", long(minutes)] forKey:@"InviteMinutes"];
+              if (me->_engine) me->_engine->createInvite(int(minutes) * 60, uses, viewers, "", "", numeric);
+            }];
+}
+
 - (void)inviteChosen:(NSMenuItem*)item {
   if (!_engine) return;
   const NSInteger tag = item.tag;
   const std::vector<Json> list = _invites.items();
-  if (tag >= kInviteTag0 && tag < kInviteTag0 + NSInteger(std::size(kInvitePresets))) {
-    const InvitePreset& p = kInvitePresets[tag - kInviteTag0];
-    _engine->createInvite(p.ttl, p.uses, p.viewers);
+  if (tag >= kInviteTag0 && tag < kInviteTag0 + 10 * NSInteger(std::size(kInviteKinds)) &&
+      size_t((tag - kInviteTag0) % 10) < std::size(kInviteLifetimes)) {
+    const InviteKind k = kInviteKinds[(tag - kInviteTag0) / 10];
+    const int ttl = kInviteLifetimes[(tag - kInviteTag0) % 10].ttl;
+    if (ttl >= 0) _engine->createInvite(ttl, k.uses, k.viewers, "", "", k.numeric);
+    else [self askInviteMinutes:k.uses viewers:k.viewers numeric:k.numeric];
   } else if (tag == kInviteOnlyTag) {
     _engine->setInviteOnly(!_inviteOnly);
   } else if (tag >= kRevokeTag0 && size_t(tag - kRevokeTag0) < list.size()) {
@@ -2311,6 +2356,11 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     _inviteButton.title = @"Meghívó kimásolva";
     __weak NSButton* b = _inviteButton;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ b.title = @"Ideiglenes meghívó…"; });
+    if (e["code"].isString()) // its numeric access code: shown once, here (the guest types it after the link)
+      [self ask:@"Kész a meghívó"
+           text:[NSString stringWithFormat:@"A link a vágólapon. A vendég belépőkódja:\n\n%@\n\nKüldd el külön a linktől. Most látod utoljára; öt hibás kód után a meghívó megszűnik.",
+                                           S(e["code"].str())]
+             ok:@"Rendben" cancel:nil danger:NO action:nil];
   } else if (type == "invites") {
     _invites = e["list"];
     _inviteOnly = e["only"].b(false);

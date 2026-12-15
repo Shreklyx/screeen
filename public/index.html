@@ -168,11 +168,18 @@
             <div class="field">
               <label for="inviteTtl">Érvényes</label>
               <select id="inviteTtl">
-                <option value="600">10 percig</option>
+                <option value="300">5 percig</option>
+                <option value="900">15 percig</option>
+                <option value="1800">30 percig</option>
                 <option value="3600" selected>1 óráig</option>
-                <option value="86400">1 napig</option>
-                <option value="604800">7 napig</option>
+                <option value="86400">24 óráig</option>
+                <option value="custom">Egyéni…</option>
+                <option value="0">Amíg be nem fejezem a megosztást</option>
               </select>
+            </div>
+            <div class="field" id="inviteCustomField" hidden>
+              <label for="inviteCustom">Hány percig (5 perctől 7 napig)</label>
+              <input id="inviteCustom" type="number" min="5" max="10080" step="1" value="120" inputmode="numeric">
             </div>
             <div class="field">
               <label for="inviteUses">Hány vendég léphet be vele</label>
@@ -191,6 +198,7 @@
               </select>
             </div>
             <input id="inviteLabel" type="text" maxlength="40" placeholder="Kinek szól (nem kötelező)" aria-label="Kinek szól a meghívó">
+            <label class="check"><input id="inviteNumeric" type="checkbox"> 6 jegyű belépőkóddal (a vendég a link mellé ezt is beírja)</label>
             <input id="inviteAccess" type="password" autocomplete="new-password" placeholder="Jelszó a meghívóhoz (nem kötelező)" aria-label="Jelszó a meghívóhoz">
             <button id="btnInvite" class="btn btn-primary" type="submit" disabled>Meghívó készítése</button>
           </form>
@@ -198,7 +206,8 @@
             <input id="inviteLink" type="text" readonly aria-label="Az új meghívó linkje">
             <button id="btnInviteCopy" class="btn" type="button">Másolás</button>
           </div>
-          <p id="inviteNewHint" class="hint" hidden>Ezt a linket csak most látod: a szerver nem őrzi meg, csak az ujjlenyomatát.</p>
+          <p id="inviteCode" class="invite-code" hidden>Belépőkód: <strong id="inviteCodeValue"></strong></p>
+          <p id="inviteNewHint" class="hint" hidden>Ezt a linket (és a kódot) csak most látod: a szerver nem őrzi meg, csak az ujjlenyomatát. Öt hibás kód után a meghívó megszűnik.</p>
           <ul id="inviteList" class="invite-list"></ul>
           <label class="check"><input id="inviteOnly" type="checkbox" disabled> Csak meghívóval lehet belépni</label>
         </section>

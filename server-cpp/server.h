@@ -118,10 +118,12 @@ struct Client {
 // A temporary invitation to watch (server/server.js: invitations). Only the token's hash is kept.
 struct Invite {
   std::string id, hash, label;
-  int64_t expires = 0; // milliseconds since 1970 (what the Node server keeps too)
+  int64_t expires = 0; // milliseconds since 1970 (what the Node server keeps too); 0: until the sharer ends the session
   int uses = -1; // left; -1: no limit
   int viewers = 1; // at a time
   json::value access = nullptr;
+  bool numeric = false; // its access code is the server's 6 digits
+  int fails = 0; // wrong access codes (in memory): a few, and it is gone
   std::set<std::string> guests; // hashes of the guests' own tokens (they come back without using it up)
 };
 struct Room {
@@ -163,7 +165,7 @@ class Rooms {
   void close(Room&, const char* reason);
   bool save(const Room* omit = nullptr) const;
   void invite(Client&, Room&, const Object&);
-  void dropInvite(Room&, const std::string& id, const char* reason);
+  void dropInvite(Room&, std::string id, const char* reason); // (a copy: the invitation it names is erased)
   void sendInvites(Room&);
   Object inviteInfo(const Invite&, const Room&) const;
 public:

@@ -2,7 +2,8 @@
 # Temporary read-only invitations, end to end (the server, a native sharer, native guests – ss-cli): a guest
 # comes in with the invitation's link even into a room with a password, watches, and gets no control; a
 # single-use invitation lets no one else in; revoking puts its guests out at once; an invitation's own password;
-# invite-only puts out those who came in without one.
+# invite-only puts out those who came in without one; an invitation that lasts until the sharer ends the session;
+# a numeric access code.
 # Usage: [SCREEEN_SERVER_BINARY=…] native/tests/invite_session.sh BUILD_DIR [HTTP_PORT] [UDP_PORT]
 set -u
 B=${1:-build}
@@ -17,6 +18,7 @@ ok() { echo "ok - $1"; }
 bad() { echo "not ok - $1"; fail=1; }
 check() { node -e "const r=JSON.parse(require('fs').readFileSync('$1','utf8').split('\n').find(l=>l.startsWith('RESULT ')).slice(7)); process.exit(($2)?0:1)" 2>/dev/null; }
 result() { grep '^RESULT' "$1" | cut -c1-300; }
+code_of() { grep '^INVITE' "$1" | head -1 | awk '{print $4}'; }
 invite_of() { for i in $(seq 1 80); do grep -q '^INVITE' "$1" 2>/dev/null && break; sleep 0.1; done; grep '^INVITE' "$1" | head -1 | awk '{print $2}'; }
 room_of() { for i in $(seq 1 60); do grep -q '^ROOM' "$1" 2>/dev/null && break; sleep 0.1; done; grep '^ROOM' "$1" | awk '{print $2}'; }
 # an event line with all the given parts (the engine writes its keys in alphabetical order)
@@ -66,6 +68,27 @@ event "$dir/p-nopw.log" '"type":"join-error"' '"code":"access"' '"invite":true' 
 wait $p
 check "$dir/p-guest.log" "r.hevcFrames>50" && ! event "$dir/p-guest.log" '"type":"closed"' && ok "with it the guest watches (and stays when the room becomes invite-only)" || bad "pw guest: $(result "$dir/p-guest.log")"
 event "$dir/p-plain.log" '"type":"closed"' '"reason":"invite-only"' && ok "invite-only: the viewer without an invitation is put out" || bad "invite-only: $(grep '^EVENT' "$dir/p-plain.log" | grep -v stats | tail -3)"
+wait $h
+
+# 4. until the sharer ends the session: its guest goes when the sharer does (it ends the room: "closed"; a lost
+#    sharer: "ended", see test/server.test.js)
+"$cli" host --server $srv --password ci --hevc $h265 --invite 0:0:2 --seconds 6 > "$dir/s-host.log" &
+h=$!; inv=$(invite_of "$dir/s-host.log")
+"$cli" view --server $srv --code "$inv" --seconds 9 --hevc > "$dir/s-guest.log"
+wait $h
+check "$dir/s-guest.log" "r.hevcFrames>30" && event "$dir/s-guest.log" '"type":"joined"' '"inviteExpires":0' \
+  && { event "$dir/s-guest.log" '"type":"closed"' '"reason":"ended"' || event "$dir/s-guest.log" '"type":"closed"' '"reason":"closed"'; } && ok "a session invitation: the guest watches until the sharer ends it" \
+  || bad "session: $(grep '^EVENT' "$dir/s-guest.log" | grep -v stats | tail -3)"
+
+# 5. a numeric access code (single use): the wrong one is refused, the right one lets the guest in
+"$cli" host --server $srv --password ci --hevc $h265 --invite 900:1:1:# --seconds 8 > "$dir/n-host.log" &
+h=$!; inv=$(invite_of "$dir/n-host.log"); num=$(code_of "$dir/n-host.log")
+case "$num" in [0-9][0-9][0-9][0-9][0-9][0-9]) ok "the sharer gets a 6-digit access code";; *) bad "numeric code: '$num'";; esac
+wrong=000000; [ "$num" = 000000 ] && wrong=000001
+"$cli" view --server $srv --code "$inv" --access $wrong --seconds 2 --hevc > "$dir/n-wrong.log"
+event "$dir/n-wrong.log" '"type":"join-error"' '"code":"access"' '"invite":true' && ok "a wrong code is refused" || bad "wrong code: $(grep '^EVENT' "$dir/n-wrong.log" | head -3)"
+"$cli" view --server $srv --code "$inv" --access "$num" --seconds 4 --hevc > "$dir/n-guest.log"
+check "$dir/n-guest.log" "r.hevcFrames>30" && ok "with the code the guest watches" || bad "code guest: $(result "$dir/n-guest.log")"
 wait $h
 
 [ $fail = 0 ] && echo "invite sessions: all passed" || echo "invite sessions: FAILED"

@@ -66,7 +66,7 @@ const ERROR_TEXT = {
   notfound: 'Ez a szoba nem létezik, vagy már bezárult.',
   access: 'Ebbe a szobába jelszóval lehet belépni.',
   invite: 'Ez a meghívó lejárt, elfogyott vagy visszavonták. Kérj újat a megosztótól.',
-  'invite-access': 'Ehhez a meghívóhoz jelszó tartozik.',
+  'invite-access': 'Ehhez a meghívóhoz jelszó vagy belépőkód tartozik.',
   offline: 'Nem sikerült elérni a szervert.',
   timeout: 'A szerver nem válaszolt időben.',
 };
@@ -525,12 +525,24 @@ function markGuest(msg) {
 function createInvite(e) {
   e.preventDefault();
   if (!host.signal || !host.code) return;
-  const access = $('#inviteAccess').value;
+  const numeric = $('#inviteNumeric').checked;
+  const access = numeric ? '' : $('#inviteAccess').value;
+  let ttl = Number($('#inviteTtl').value);
+  if ($('#inviteTtl').value === 'custom') {
+    const minutes = Math.round(Number($('#inviteCustom').value));
+    if (!(minutes >= 5 && minutes <= 7 * 24 * 60)) return toast('Egyéni érvényesség: 5 perctől 7 napig (10080 perc).', 'error', 4000);
+    ttl = minutes * 60;
+  }
   host.signal.send({
-    t: 'invite', ttl: Number($('#inviteTtl').value), uses: Number($('#inviteUses').value), viewers: Number($('#inviteViewers').value),
-    label: $('#inviteLabel').value, ...(access ? { access } : {}),
+    t: 'invite', ttl, uses: Number($('#inviteUses').value), viewers: Number($('#inviteViewers').value),
+    label: $('#inviteLabel').value, ...(numeric ? { numeric: true } : access ? { access } : {}),
   });
   $('#inviteAccess').value = '';
+}
+
+function inviteFormChanged() {
+  $('#inviteCustomField').hidden = $('#inviteTtl').value !== 'custom';
+  $('#inviteAccess').hidden = $('#inviteNumeric').checked; // (a code or a password: not both)
 }
 
 function showNewInvite(msg) {
@@ -538,6 +550,9 @@ function showNewInvite(msg) {
   $('#inviteLink').value = `${SITE_URL}#${host.code}.${base32(host.key)}~${msg.token}`;
   $('#inviteNew').hidden = false;
   $('#inviteNewHint').hidden = false;
+  const code = typeof msg.code === 'string' && /^[0-9]{6}$/.test(msg.code) ? msg.code : '';
+  $('#inviteCodeValue').textContent = code;
+  $('#inviteCode').hidden = !code;
   $('#inviteLabel').value = '';
   toast('Kész a meghívó – másold ki, és küldd el.', 'info', 3000);
 }
@@ -552,7 +567,9 @@ function renderInvites(list = [], only = false) {
     const who = document.createElement('strong');
     who.textContent = inv.label || 'Meghívó';
     const left = inv.uses == null ? 'korlátlan' : `még ${inv.uses} belépés`;
-    text.append(who, ` · ${fmtUntil(inv.expires)}-ig · ${left} · ${inv.watching || 0}/${inv.viewers} néz${inv.access ? ' · jelszóval' : ''}`);
+    const until = inv.expires == null ? 'a megosztás végéig' : `${fmtUntil(inv.expires)}-ig`;
+    const guard = inv.numeric ? ' · belépőkóddal' : inv.access ? ' · jelszóval' : '';
+    text.append(who, ` · ${until} · ${left} · ${inv.watching || 0}/${inv.viewers} néz${guard}`);
     const revoke = document.createElement('button');
     revoke.type = 'button';
     revoke.className = 'btn btn-sm';
@@ -1074,6 +1091,8 @@ async function initHostUi() {
   $('#btnCopy').addEventListener('click', copyLink);
   $('#roomLink').addEventListener('focus', (e) => e.target.select());
   $('#inviteForm').addEventListener('submit', createInvite);
+  $('#inviteTtl').addEventListener('change', inviteFormChanged);
+  $('#inviteNumeric').addEventListener('change', inviteFormChanged);
   $('#inviteOnly').addEventListener('change', (e) => host.signal?.send({ t: 'invite-only', on: e.target.checked }));
   $('#inviteLink').addEventListener('focus', (e) => e.target.select());
   $('#btnInviteCopy').addEventListener('click', async () => {
@@ -1936,14 +1955,14 @@ async function joinRoom() {
 function askAccess() {
   const wrong = Boolean(viewer.access);
   if (wrong && !viewer.invite && roomAccess.get(viewer.code) === viewer.access) roomAccess.set(viewer.code, ''); // (the room's password changed)
-  setOverlay(wrong ? 'Hibás jelszó. Próbáld újra:' : viewer.invite ? 'Ehhez a meghívóhoz jelszó tartozik:' : 'Ebbe a szobába jelszóval lehet belépni:', { spinner: false });
+  setOverlay(wrong ? 'Hibás jelszó. Próbáld újra:' : viewer.invite ? 'Ehhez a meghívóhoz jelszó vagy belépőkód tartozik:' : 'Ebbe a szobába jelszóval lehet belépni:', { spinner: false });
   const form = document.createElement('form');
   form.className = 'access-form';
   const input = document.createElement('input');
   input.type = 'password';
   input.autocomplete = 'current-password';
-  input.placeholder = 'A szoba jelszava';
-  input.setAttribute('aria-label', 'A szoba jelszava');
+  input.placeholder = viewer.invite ? 'A meghívó jelszava vagy belépőkódja' : 'A szoba jelszava';
+  input.setAttribute('aria-label', input.placeholder);
   input.value = viewer.access; // (a wrong one stays, selected: what is typed now takes its place)
   const button = document.createElement('button');
   button.type = 'submit';
@@ -2031,6 +2050,8 @@ const CLOSED_TEXT = {
   timeout: 'A megosztó nem tért vissza, a szoba bezárult.',
   revoked: 'A megosztó visszavonta a meghívódat.',
   expired: 'A meghívód lejárt.',
+  ended: 'A megosztó befejezte a megosztást, ezzel a meghívód is megszűnt.',
+  attempts: 'Túl sok hibás belépőkód miatt a meghívó megszűnt.',
   'invite-only': 'A szobába ezentúl csak meghívóval lehet belépni.',
   kind: 'A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be.',
 };
