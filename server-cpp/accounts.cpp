@@ -397,15 +397,19 @@ Array Rooms::computerList(const Account& a) const {
   Array out;
   auto conns = accountConns.find(a.user);
   for (const auto& c : a.computers) {
-    const Client* agent = nullptr;
-    if (conns != accountConns.end())
-      for (auto* x : conns->second) if (x->computer == c.id) agent = x;
+    // (an app can be the computer on more than one connection – its sign-in and the session it shares)
+    bool online = false;
     const Room* room = nullptr;
-    if (agent && agent->host && !agent->room.empty()) {
-      auto it = rooms.find(agent->room);
-      if (it != rooms.end() && it->second.host == agent) room = &it->second;
-    }
-    out.emplace_back(Object{{"id", c.id}, {"name", c.name}, {"os", c.os}, {"added", c.added}, {"online", agent != nullptr},
+    if (conns != accountConns.end())
+      for (auto* x : conns->second) {
+        if (x->computer != c.id) continue;
+        online = true;
+        if (!room && x->host && !x->room.empty()) {
+          auto it = rooms.find(x->room);
+          if (it != rooms.end() && it->second.host == x) room = &it->second;
+        }
+      }
+    out.emplace_back(Object{{"id", c.id}, {"name", c.name}, {"os", c.os}, {"added", c.added}, {"online", online},
       {"room", room ? json::value(room->code) : json::value(nullptr)}, {"kind", room ? json::value(room->kind) : json::value(nullptr)}});
   }
   return out;
@@ -642,8 +646,6 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
       if (!commitAccount(a.user, &a)) return error(c, "storage"), true;
     }
     auto user = c.account;
-    // (another connection that said it is this computer is not any more: the newest one is)
-    for (auto* x : accountConns[user]) if (x != &c && x->computer == id) x->computer.clear();
     c.computer = id;
     c.wire.message(accountInfo(accounts.at(user), c));
     sendComputers(user);

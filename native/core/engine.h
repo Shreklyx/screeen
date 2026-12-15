@@ -58,6 +58,13 @@ struct EngineConfig {
   // session (our device key goes with the join), a watching room a watching one. false: sessionType alone.
   bool followRoomKind = false;
   std::string server = "https://mozizas.hu"; // http(s)://host[:port]
+  // The account this app is signed in to: the token a sign-in gave (kept by the app, encrypted – DPAPI / the
+  // Keychain). Every connection to the server resumes it first, before the room: a computer's room is then its
+  // account's, and a control room of an account lets in only that account's devices. Empty: no account.
+  std::string accountToken;
+  // This computer in the account's "Saját gépek" (with `device`'s key): its name and system ("windows", "mac").
+  // Empty: the app does not list itself (a viewer only).
+  std::string computerName, computerOs;
   WebSocketFactory webSocket;                // wss:// (and ws://) connections
   std::string encoderName = "H.265";   // shown to the viewers ("NVENC", "VideoToolbox", "SLP1", …)
   bool hardware = false;
@@ -107,6 +114,15 @@ struct EngineCallbacks {
    *   pair-request {id, name, pub, code}                    sharer: a device asks to be paired (code: compare)
    *   paired {pub, name, code}                              both: done – keep the other side's key
    *   pair-error {why: closed|denied|unsupported|insecure}  viewer: not paired
+   *   the account (accountToken, account()):
+   *   account      {user, totp, computers, computer, passkeys, token?, reason?}  signed in (token: a new sign-in –
+   *                                                         keep it, encrypted) – or out (user null; reason
+   *                                                         "expired": the kept token is no good, "signed-out")
+   *   computers    {list: [{id, name, os, added, online, room, kind}]}  the account's computers, as they change
+   *   account-totp {secret, uri}                            a new authenticator secret, to confirm with a code
+   *   account-error {code, wrong}                           account-auth (wrong password), account-code (a code is
+   *                                                         needed; wrong: it was not right), rate, account-bad,
+   *                                                         account-exists, account-full, storage, offline, timeout
    *   remote control (control sessions, paired devices only; one viewer at a time):
    *   control-request {id, n, name}                        sharer: a viewer asks to control this computer
    *   control {id, on, why}                                sharer: who controls it now (on) or no longer
@@ -217,6 +233,15 @@ class Engine {
   double clockOffset() const;
 
   std::string siteUrl() const;
+
+  /** The account: one request to the server – {t: "account-login", user, password, code?, label},
+   *  "account-register" {user, password, hostPassword, label}, "account-logout", "account-revoke-sessions"
+   *  {password}, "account-password" {password, newPassword, label}, "account-delete" {password}, "account-totp",
+   *  "account-totp-on" {code}, "account-totp-off" {password, code}, "computer-remove" {id}; and at the app's
+   *  start "account-resume" {token}: its kept sign-in (resumed on every connection from then). One at a time, never
+   *  while a room is being opened or joined; the answer comes as an event ("account", "account-error", …). An
+   *  engine that was asked this keeps its connection to the server while signed in (the app's own sign-in). */
+  void account(const Json& request);
 
  private:
   void sendAudioPacket(int sub, const uint8_t* data, size_t n, double tsUs);

@@ -157,6 +157,15 @@
     }
   }
 
+  // the form signs up (a new account) or in
+  function setRegistering(on) {
+    registering = on;
+    $('#accountServerPassword').hidden = !on;
+    $('#accountPassword').autocomplete = on ? 'new-password' : 'current-password';
+    $('#accountLogin').textContent = on ? 'Fiók létrehozása' : 'Belépés';
+    $('#accountNew').textContent = on ? 'Van már fiókom' : 'Új fiók';
+  }
+
   async function signIn(e) {
     e.preventDefault();
     error($('#accountError'), null);
@@ -173,6 +182,7 @@
       $('#accountServerPassword').value = '';
       codeNeeded = false;
       $('#accountCode').hidden = true;
+      setRegistering(false); // (signed out later, the form signs in again)
     } catch (err) {
       if (err.code === 'account-code' && !codeNeeded) {
         // the password was right: now the code
@@ -258,11 +268,7 @@
     $('#accountPasskey').hidden = !passkeys;
     $('#accountPasskey').addEventListener('click', passkeySignIn);
     $('#accountNew').addEventListener('click', () => {
-      registering = !registering;
-      $('#accountServerPassword').hidden = !registering;
-      $('#accountPassword').autocomplete = registering ? 'new-password' : 'current-password';
-      $('#accountLogin').textContent = registering ? 'Fiók létrehozása' : 'Belépés';
-      $('#accountNew').textContent = registering ? 'Van már fiókom' : 'Új fiók';
+      setRegistering(!registering);
       error($('#accountError'), null);
     });
     $('#passkeyAdd').addEventListener('click', passkeyAdd);

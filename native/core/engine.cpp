@@ -295,6 +295,20 @@ struct Engine::Impl {
   bool wsOpen = false, wsWanted = false;
   int wsGen = 0, wsAttempt = 0, wsTimer = 0;
   std::string mode; // "", "host", "viewer"
+
+  /* ---- the account: resumed on every connection, before the room (its answer first: the room is then the
+   *      account's). One request at a time, never while a room is being opened or joined – so an "error" belongs
+   *      to the one request waiting for it. */
+  std::string accountToken;       // the config's, then what a sign-in gave
+  bool accountStay = false;       // account() was used: the connection stays while signed in (the app's sign-in)
+  bool accountOn = false;         // signed in on this connection
+  bool computerSent = false;      // this connection told the server it is our computer
+  bool accountAwait = false, awaitUser = false; // an account request's answer is due (the app's own: awaitUser)
+  std::string awaitKind;          // which request it was
+  int accountTimer = 0;
+  bool roomAwait = false;         // host / join sent, its answer not here yet
+  bool roomHeld = false;          // host / join waits for the account's answer
+  std::deque<Json> accountQueue;  // the app's requests, in order
   bool keep = false; // the room is kept when this engine ends (keepRoom)
   std::string myName, myId; // the chat: the name given (""= the server's), who we are in the room ("host" or a viewer's id)
 
@@ -428,6 +442,7 @@ struct Engine::Impl {
     tcpUrl = std::string(tls ? "wss://" : "ws://") + hostport + "/direct";
     site = std::string(tls ? "https://" : "http://") + hostport + "/";
     if (!cfg.webSocket) cfg.webSocket = openPlainWebSocket;
+    accountToken = cfg.accountToken;
     loop.start();
   }
 
@@ -488,6 +503,8 @@ struct Engine::Impl {
   }
 
   void closeSignal() {
+    accountConnLost();
+    accountQueue.clear();
     wsWanted = false;
     loop.cancel(wsTimer);
     wsGen++;
@@ -503,13 +520,16 @@ struct Engine::Impl {
   void onSignalOpen() {
     wsOpen = true;
     wsAttempt = 0;
-    if (mode == "host") sendHost();
+    if (!accountToken.empty()) sendAccount(Json::object().set("t", "account-resume").set("token", accountToken), false);
+    if (mode == "host") sendHost();      // (held until the account answered)
     else if (mode == "viewer") sendJoin();
+    pump();
   }
 
   void onSignalClosed() {
     ws.reset();
     wsOpen = false;
+    accountConnLost();
     if (!wsWanted) return;
     if (mode == "host") {
       if (!code.empty()) status("Megszakadt a kapcsolat a szerverrel, újracsatlakozás… (a nézők látnak tovább)", "warn");
@@ -522,10 +542,147 @@ struct Engine::Impl {
   }
 
   void onSignalMessage(const Json& msg) {
-    const std::string& t = msg["t"].str();
+    const std::string t = msg["t"].str();
+    if (t == "computers") {
+      if (accountAwait && awaitKind == "computer-remove") { // (its answer is the list)
+        accountAwait = awaitUser = false;
+        loop.cancel(accountTimer);
+        accountTimer = 0;
+      }
+      accountEvent("computers", msg);
+      return pump();
+    }
+    if (t == "account" || t == "account-totp" || (t == "error" && accountAwait)) return onAccountMessage(t, msg);
     if (t == "chat" || t == "chat-limit") return onChat(t, msg);
     if (mode == "host") onHostMessage(t, msg);
     else if (mode == "viewer") onViewerMessage(t, msg);
+    if (roomAwait && (t == "hosted" || t == "joined" || t == "error" || t == "replaced")) {
+      roomAwait = false;
+      pump();
+    }
+  }
+
+  /* ------------------------------------------------ the account */
+
+  bool signedInHere() const { return accountStay && (accountOn || !accountToken.empty() || !accountQueue.empty()); }
+  // a room is over: the connection goes too – unless it is the app's sign-in
+  void closeUnlessSignedIn() {
+    if (!signedInHere()) closeSignal();
+  }
+
+  void accountEvent(const char* type, const Json& msg) {
+    Json e = Json::object();
+    for (const auto& [k, v] : msg.fields()) if (k != "t") e.set(k, v);
+    e.set("type", type);
+    emit(e);
+  }
+
+  void accountError(const std::string& code, bool wrong = false) {
+    emit(Json::object().set("type", "account-error").set("code", code).set("wrong", wrong));
+  }
+
+  void sendAccount(const Json& m, bool fromUser) {
+    accountAwait = true;
+    awaitUser = fromUser;
+    awaitKind = m["t"].str();
+    send(m);
+    loop.cancel(accountTimer);
+    // (a server without accounts drops what it does not know: no answer – the room is not held for ever)
+    accountTimer = loop.setTimer(10000, [this] {
+      accountTimer = 0;
+      if (!accountAwait) return;
+      if (awaitUser) accountError("timeout");
+      accountAwait = awaitUser = false;
+      pump();
+    });
+  }
+
+  // what waits goes now: the room first, then the app's requests, one at a time
+  void pump() {
+    if (!wsOpen || accountAwait) return;
+    if (roomHeld) {
+      roomHeld = false;
+      if (mode == "host") sendHost();
+      else if (mode == "viewer") sendJoin();
+    }
+    if (roomAwait || accountQueue.empty()) return;
+    Json m = accountQueue.front();
+    accountQueue.pop_front();
+    sendAccount(m, true);
+  }
+
+  void accountConnLost() {
+    if (accountAwait && awaitUser) accountError("offline"); // (not sent again: the app asks again if it still wants it)
+    accountAwait = awaitUser = false;
+    loop.cancel(accountTimer);
+    accountTimer = 0;
+    accountOn = computerSent = roomAwait = roomHeld = false;
+  }
+
+  void accountRequest(const Json& req) {
+    static const char* const kinds[] = {"account-login", "account-register", "account-logout", "account-revoke-sessions",
+                                        "account-password", "account-delete", "account-totp", "account-totp-on",
+                                        "account-totp-off", "computer-remove"};
+    const std::string t = req.isObject() ? req["t"].str() : std::string();
+    if (t == "account-resume") { // (the app's start: its kept sign-in – every connection resumes it)
+      if (!req["token"].isString() || req["token"].str().empty()) return;
+      accountStay = true;
+      const bool again = accountToken != req["token"].str() || !accountOn;
+      accountToken = req["token"].str();
+      if (!wsOpen) return openSignal();
+      if (again && accountQueue.size() < 8) accountQueue.push_back(req);
+      return pump();
+    }
+    if (std::none_of(std::begin(kinds), std::end(kinds), [&](const char* k) { return t == k; })) return accountError("account-bad");
+    if (accountQueue.size() >= 8) return accountError("rate");
+    accountStay = true;
+    accountQueue.push_back(req);
+    if (!wsOpen) openSignal();
+    else pump();
+  }
+
+  void onAccountMessage(const std::string& t, const Json& msg) {
+    const bool fromUser = awaitUser;
+    if (t != "account" || accountAwait) { // (an account message nobody asked for: signed out on another device)
+      accountAwait = awaitUser = false;
+      loop.cancel(accountTimer);
+      accountTimer = 0;
+    }
+    if (t == "error") {
+      const std::string c = msg["code"].str("error");
+      if ((!fromUser || awaitKind == "account-resume") && c == "account-auth" && !accountOn) {
+        // the kept sign-in is no good (it ran out, or it was signed out elsewhere): the app forgets it
+        accountToken.clear();
+        emit(Json::object().set("type", "account").set("user", Json()).set("reason", "expired"));
+      } else {
+        accountError(c, msg["wrong"].b(false));
+      }
+    } else if (t == "account-totp") {
+      accountEvent("account-totp", msg);
+    } else if (msg["user"].isString()) {
+      accountOn = true;
+      if (msg["token"].isString()) accountToken = msg["token"].str();
+      accountEvent("account", msg);
+      // this computer in the account's list (its own key; once a connection)
+      if (cfg.device && !cfg.computerOs.empty() && !computerSent) {
+        computerSent = true;
+        Json m = Json::object();
+        m.set("t", "computer").set("id", device::pubOf(cfg.device->key)).set("name", cfg.computerName).set("os", cfg.computerOs);
+        sendAccount(m, false);
+        return;
+      }
+    } else {
+      accountOn = computerSent = false;
+      accountToken.clear();
+      Json e = Json::object();
+      e.set("type", "account").set("user", Json()).set("reason", msg["reason"].str(""));
+      emit(e);
+      if (mode.empty() && accountQueue.empty() && !accountAwait) {
+        closeSignal();
+        return;
+      }
+    }
+    pump();
   }
 
   /* ------------------------------------------------ the room's chat */
@@ -885,6 +1042,11 @@ struct Engine::Impl {
   }
 
   void sendHost() {
+    if (accountAwait) { // (the account answers first: the room is then the account's)
+      roomHeld = true;
+      return;
+    }
+    roomAwait = true;
     Json m = Json::object();
     m.set("t", "host").set("password", password).set("kind", sessionTypeName(cfg.sessionType));
     if (!myName.empty()) m.set("name", myName);
@@ -901,7 +1063,7 @@ struct Engine::Impl {
     emit(e);
     if (code.empty()) {
       mode.clear();
-      closeSignal();
+      closeUnlessSignedIn();
     }
   }
 
@@ -930,7 +1092,7 @@ struct Engine::Impl {
       e.set("type", "closed").set("reason", "replaced");
       emit(e);
       mode.clear();
-      closeSignal();
+      closeUnlessSignedIn();
     }
   }
 
@@ -1443,6 +1605,11 @@ struct Engine::Impl {
 
   void sendJoin() {
     loop.cancel(retryJoin);
+    if (accountAwait) {
+      roomHeld = true;
+      return;
+    }
+    roomAwait = true;
     joinPending = true;
     // what this app plays: H.265 when it decodes it, and the lossless format (an older sharer reads only
     // "profile": the lossless one)
@@ -1545,9 +1712,10 @@ struct Engine::Impl {
                 : why == "attempts"    ? "Túl sok hibás belépőkód miatt a meghívó megszűnt."
                 : why == "invite-only" ? "A szobába ezentúl csak meghívóval lehet belépni."
                 : why == "kind"        ? "A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be."
+                : why == "owner"       ? "Kijelentkeztél a fiókból, ezért a gép vezérlése is véget ért."
                                        : "A megosztó befejezte a megosztást. Köszi, hogy néztél!");
       mode.clear();
-      closeSignal();
+      closeUnlessSignedIn();
     }
   }
 
@@ -1760,7 +1928,7 @@ struct Engine::Impl {
     viewTimer = 0;
     loop.cancel(retryJoin);
     mode.clear();
-    closeSignal();
+    closeUnlessSignedIn();
   }
 
   void viewStatsTick() {
@@ -1799,6 +1967,11 @@ void Engine::host(const std::string& password, const std::string& resumeCode, co
   impl->loop.post([impl, password, resumeCode, resumeToken] { impl->startHost(password, resumeCode, resumeToken); });
 }
 
+void Engine::account(const Json& request) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, request] { impl->accountRequest(request); });
+}
+
 void Engine::keepRoom() {
   Impl* impl = impl_.get();
   impl->loop.post([impl] { impl->keep = true; });
@@ -1820,7 +1993,7 @@ void Engine::stopHosting(bool forget) {
     impl->send(Json::object().set("t", "close").set("forget", forget));
     impl->clearHost();
     impl->mode.clear();
-    impl->closeSignal();
+    impl->closeUnlessSignedIn();
   });
 }
 

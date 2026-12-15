@@ -585,9 +585,10 @@ export function createApp(config = loadConfig()) {
   function computerList(a) {
     const conns = [...(accountConns.get(a.user) || [])];
     return a.computers.map((c) => {
-      const agent = conns.find((x) => x.computer === c.id);
-      const room = agent && agent.role === 'host' && agent.room?.host === agent ? agent.room : null;
-      return { id: c.id, name: c.name, os: c.os, added: c.added, online: Boolean(agent), room: room?.code || null, kind: room?.kind || null };
+      // (an app can be the computer on more than one connection – its sign-in and the session it shares)
+      const agents = conns.filter((x) => x.computer === c.id);
+      const room = agents.map((x) => (x.role === 'host' && x.room?.host === x ? x.room : null)).find(Boolean) || null;
+      return { id: c.id, name: c.name, os: c.os, added: c.added, online: agents.length > 0, room: room?.code || null, kind: room?.kind || null };
     });
   }
 
@@ -903,8 +904,6 @@ export function createApp(config = loadConfig()) {
           : [...a.computers, { id, name, os, added: Date.now() }];
         if (!commitAccount(a.user, { ...a, computers })) return send(conn, { t: 'error', code: 'storage' });
       }
-      // (another connection that said it is this computer is not any more: the newest one is)
-      for (const c of accountConns.get(a.user) || []) if (c !== conn && c.computer === id) c.computer = null;
       conn.computer = id;
       send(conn, accountInfo(accounts.get(a.user), conn));
       sendComputers(a.user);

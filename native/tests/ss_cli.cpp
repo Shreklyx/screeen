@@ -213,6 +213,31 @@ static std::optional<DeviceIdentity> deviceArg(int argc, char** argv) {
   return d;
 }
 
+/** The account: --account-token-file FILE (the token a sign-in kept there; none: no account), --computer
+ *  NAME:OS (this run is that computer in the account's list – with --device-key). */
+static std::string readToken(const std::string& path) {
+  std::ifstream in(path);
+  std::string t;
+  std::getline(in, t);
+  return t;
+}
+static void accountArgs(int argc, char** argv, EngineConfig& cfg) {
+  const std::string tokenFile = arg(argc, argv, "--account-token-file");
+  if (!tokenFile.empty()) cfg.accountToken = readToken(tokenFile);
+  if (!arg(argc, argv, "--account-token").empty()) cfg.accountToken = arg(argc, argv, "--account-token");
+  const std::string computer = arg(argc, argv, "--computer");
+  const size_t colon = computer.rfind(':');
+  if (colon != std::string::npos) {
+    cfg.computerName = computer.substr(0, colon);
+    cfg.computerOs = computer.substr(colon + 1);
+  }
+}
+/** An event as the log shows it: a sign-in's token is not written out. */
+static std::string logged(Json e) {
+  if (e["token"].isString() && (e["type"].str() == "account")) e.set("token", "<kept>");
+  return e.dump();
+}
+
 /** --trust-file FILE: the paired devices' keys, one per line ("pub name"). */
 struct Trusted {
   std::string path;
@@ -317,6 +342,7 @@ static int host(int argc, char** argv) {
   cfg.sessionType = kindArg(argc, argv);
   cfg.audioCodec = arg(argc, argv, "--audio", "auto"); // (auto: Opus in gaming sessions, to the viewers that play it)
   cfg.device = deviceArg(argc, argv);
+  accountArgs(argc, argv, cfg);
   Trusted trusted;
   trusted.path = arg(argc, argv, "--trust-file");
   trusted.load();
@@ -366,7 +392,7 @@ static int host(int argc, char** argv) {
     }
     if (e["type"].str() == "pair-request" && hostEngine) hostEngine->approvePairing(e["id"].str(), approvePairing);
     if (e["type"].str() == "paired") trusted.add(e["pub"].str(), e["name"].str());
-    if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + e.dump());
+    if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + logged(e));
   };
   cb.input = [&applied](const input::Event& e) { applied.on(e); };
   cb.streaming = [&](bool on) {
@@ -548,6 +574,7 @@ static int view(int argc, char** argv) {
   cfg.sessionType = kindArg(argc, argv);
   cfg.audioCodec = arg(argc, argv, "--audio", "auto"); // (auto: Opus in gaming sessions, to the viewers that play it)
   cfg.device = deviceArg(argc, argv);
+  accountArgs(argc, argv, cfg);
   cfg.expectHost = arg(argc, argv, "--expect-host");
   // --follow-kind: the room's kind decides (as the apps); --trust-file: the computers paired with (kept on pairing)
   cfg.followRoomKind = flag(argc, argv, "--follow-kind");
@@ -577,7 +604,7 @@ static int view(int argc, char** argv) {
       { std::lock_guard<std::mutex> l(mu); pairedPub = e["pub"].str(); line("PAIRED " + pairedPub); }
       trusted.add(e["pub"].str(), e["name"].str());
     }
-    if (!chat.on(e)) line("EVENT " + e.dump());
+    if (!chat.on(e)) line("EVENT " + logged(e));
   };
   cb.media = [&](const MediaMeta& m, const uint8_t* d, size_t n) {
     std::lock_guard<std::mutex> l(mu);
@@ -793,6 +820,70 @@ static int view(int argc, char** argv) {
              : 0;
 }
 
+/** ss-cli account: the app's own sign-in, without a room. --token-file FILE: the sign-in kept there (read at
+ *  the start, written when a new one comes, emptied when signed out). Then, in order: --register USER:PW:HOSTPW,
+ *  --login USER:PW[:CODE], --remove-computer ID, --logout, --logout-all PW; --seconds S: how long it stays on
+ *  (the computers' list as it changes: COMPUTERS lines). With --device-key and --computer NAME:OS it is that
+ *  computer. */
+static int account(int argc, char** argv) {
+  EngineConfig cfg;
+  cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
+  cfg.device = deviceArg(argc, argv);
+  const std::string tokenFile = arg(argc, argv, "--token-file");
+  accountArgs(argc, argv, cfg);
+  if (!tokenFile.empty()) cfg.accountToken = readToken(tokenFile);
+  std::mutex mu;
+  std::string user;
+  int answers = 0;
+  EngineCallbacks cb;
+  cb.event = [&](const Json& e) {
+    const std::string type = e["type"].str();
+    if (type == "account") {
+      std::lock_guard<std::mutex> l(mu);
+      if (e["token"].isString() && !tokenFile.empty()) std::ofstream(tokenFile, std::ios::trunc) << e["token"].str() << '\n';
+      if (e["user"].isNull() && !tokenFile.empty()) std::ofstream(tokenFile, std::ios::trunc);
+      user = e["user"].str("");
+      line("ACCOUNT " + (user.empty() ? std::string("-") : user) + " " + e["reason"].str(""));
+      answers++;
+    }
+    if (type == "computers") line("COMPUTERS " + e["list"].dump());
+    if (type == "account-error") {
+      std::lock_guard<std::mutex> l(mu);
+      answers++;
+    }
+    line("EVENT " + logged(e));
+  };
+  Engine engine(cfg, cb);
+  auto split = [](const std::string& v) {
+    std::vector<std::string> parts;
+    size_t at = 0;
+    for (size_t c; (c = v.find(':', at)) != std::string::npos; at = c + 1) parts.push_back(v.substr(at, c - at));
+    parts.push_back(v.substr(at));
+    return parts;
+  };
+  // (the sign-in kept: the app's start)
+  if (!cfg.accountToken.empty()) engine.account(Json::object().set("t", "account-resume").set("token", cfg.accountToken));
+  if (!arg(argc, argv, "--register").empty()) {
+    auto p = split(arg(argc, argv, "--register"));
+    if (p.size() < 3) return 2;
+    engine.account(Json::object().set("t", "account-register").set("user", p[0]).set("password", p[1]).set("hostPassword", p[2]).set("label", "ss-cli"));
+  }
+  if (!arg(argc, argv, "--login").empty()) {
+    auto p = split(arg(argc, argv, "--login"));
+    Json m = Json::object();
+    m.set("t", "account-login").set("user", p[0]).set("password", p.size() > 1 ? p[1] : "").set("label", "ss-cli");
+    if (p.size() > 2) m.set("code", p[2]);
+    engine.account(m);
+  }
+  if (!arg(argc, argv, "--remove-computer").empty()) engine.account(Json::object().set("t", "computer-remove").set("id", arg(argc, argv, "--remove-computer")));
+  if (flag(argc, argv, "--logout")) engine.account(Json::object().set("t", "account-logout"));
+  if (!arg(argc, argv, "--logout-all").empty()) engine.account(Json::object().set("t", "account-revoke-sessions").set("password", arg(argc, argv, "--logout-all")));
+  std::this_thread::sleep_for(std::chrono::milliseconds(int(std::stod(arg(argc, argv, "--seconds", "3")) * 1000)));
+  std::lock_guard<std::mutex> l(mu);
+  line("RESULT " + Json::object().set("user", user.empty() ? Json() : Json(user)).set("answers", answers).dump());
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::printf("usage: ss-cli host|view …\n");
@@ -801,6 +892,7 @@ int main(int argc, char** argv) {
   std::string mode = argv[1];
   if (mode == "host") return host(argc, argv);
   if (mode == "view") return view(argc, argv);
+  if (mode == "account") return account(argc, argv);
   if (mode == "ws-bench") {
     line("BENCH " + wsBench(openPlainWebSocket, arg(argc, argv, "--url"), std::atoi(arg(argc, argv, "--count", "240").c_str())).dump());
     return 0;

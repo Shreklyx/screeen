@@ -45,6 +45,8 @@ jobs:
         run: native/tests/audio_session.sh build 8121 3521
       - name: "Temporary invitations: guests watch only, single use, revoke, invite-only"
         run: native/tests/invite_session.sh build 8122 3522
+      - name: "Accounts in the app: kept sign-in, My Computers, the account's own control room"
+        run: native/tests/account_session.sh build 8123 3523
       # The sound paths measured on this machine: raw PCM, FLAC, Opus 2.5 / 5 ms (delay, bitrate, CPU)
       - name: "Sound paths: PCM / FLAC / Opus measured"
         run: build/audio_bench 10

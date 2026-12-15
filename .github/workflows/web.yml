@@ -66,6 +66,7 @@ jobs:
           SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" native/tests/control_session.sh build-native 8278 3678
           SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" native/tests/audio_session.sh build-native 8279 3679
           SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" native/tests/invite_session.sh build-native 8280 3680
+          SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" native/tests/account_session.sh build-native 8281 3681
       # Real sessions through it: one native ss-cli shares (the picture and lossless sound), another watches –
       # straight over UDP, through its UDP relay, in its WebSocket (also as a browser would: ChaCha20-Poly1305);
       # every frame has to arrive exact, every FLAC frame whole
