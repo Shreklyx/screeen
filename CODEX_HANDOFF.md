@@ -53,7 +53,19 @@ First stage of the esport engine + permanent remote access program. Order: sessi
 - `test/ss-web.test.js`: 200 OpenSSL signatures on 20 fresh keys verified by the WebAssembly build, n−s agreed with OpenSSL, changed hash/s refused. ~0.6 ms per verification in Node.
 - `test/webauthn.test.js`: DER and CBOR parsers (found and fixed: a 33-byte integer without a leading zero was taken).
 - `npm test` 89/89. C++ server: `test/server.test.js` + `test/server-relay.test.js` 34/34 (accounts, TOTP, My Computers/owner, passkeys with a software authenticator: wrong origin, no UV, other rpId, reused challenge, spoiled signature, non-growing counter, unknown key, removed key, no Origin). CTest 12/12.
-- Not done yet: the website's account panel and passkey buttons, the apps' sign-in (password + code, token in DPAPI / Keychain) and My Computers list, account token on the engine's signaling connection.
+- Website account panel (ccfef23, `public/account.js`): sign in with password, authenticator code or passkey; My Computers; security settings. `test/browser/account_session.py` runs it in Chromium with the virtual authenticator (CI only). CI found a real bug there: after a sign-up the form still sent `account-register` on the next sign-in – fixed (b16ec28).
+
+### Accounts in the apps (b16ec28, e9b5a4e)
+- Engine (`EngineConfig::accountToken`, `computerId/Name/Os`, `Engine::account()`): every signaling connection resumes the kept sign-in first, then says `computer`, then hosts/joins; one account request at a time, never while a room request waits; 10 s timeout for servers without accounts; an `account-auth` answer to a resume forgets the token (`account {user:null, reason:"expired"}`). Events `account`, `computers`, `account-totp`, `account-error`. Join error `owner` is final.
+- Servers (Node + C++): a computer may be on several connections at once (the app's sign-in and its sharing session); the list shows it online if any connection claims it.
+- `ss-cli account` (sign-up, sign-in, remove computer, sign out here / everywhere; `--account-token-file`, `--computer NAME:OS` on host/view; the token never printed).
+- Windows: Fiók tab (name, password, code when asked; Saját gépek with state and Megnézem/Csatlakozás; sign out). Token in DPAPI (`AccountToken`), computer id = the device key. ui-shots `2b-home-account-code`, `2c-home-account`.
+- Mac: Fiók tab, the same; token and a new device key in the keychain (`account-token`, `device-key`). Apps sign in with password + code (no passkeys in the apps).
+
+### Verified here (apps' accounts)
+- `native/tests/account_session.sh` 14/14 with the Node server and 14/14 with the C++ server (kept sign-in not logged, duplicate name, wrong password, second device, resume before the room, My Computers shows it online with room and kind, other account and no account refused with `owner`, own device joins, bad token forgotten and the room still opens, computer removed, sign out empties the token, sign out everywhere makes the old token expire, no token in the server log). In native.yml and web.yml.
+- `npm test` 89/89, CTest 12/12, C++ server tests 34/34.
+- Windows `main.cpp`: mingw-w64 `-fsyntax-only -Wall` clean; MSVC build and screenshots in CI. Mac `main_mac.mm`: not compiled here (CI). Neither app's Fiók tab has been used on a real machine.
 
 ### Opus for gaming sessions (third commit; the user approved building in libopus, BSD, 2026-12-15)
 - `native/CMakeLists.txt`: libopus v1.5.2 (Xiph, commit ddbe4838…) via FetchContent; no DRED/OSCE, no programs/tests; static MSVC runtime. New static library `ssaudio` (audio_ring, lossless, spatial, opus_audio) linked by the apps, ss-cli and the tests.
