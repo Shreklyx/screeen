@@ -864,6 +864,7 @@ struct Engine::Impl {
         ep->sendControl(id, Json::object().set("granted", false).set("why", "session"));
         return;
       }
+      if (controlLocked) { ep->sendControl(id, Json::object().set("granted", false).set("why", "locked")); return; }
       if (controller == id) { ep->sendControl(id, Json::object().set("granted", true)); return; }
       if (cfg.unattendedControl) return allowControl(id, true); // (the owner allowed it when pairing)
       Json e = Json::object();
@@ -883,6 +884,7 @@ struct Engine::Impl {
     }
     if (it == viewers.end() || !it->second.direct || !ep) return;
     if (!controlSession(cfg.sessionType) || !it->second.deviceAuth || it->second.guest) return; // (watching sessions, guests: never)
+    if (controlLocked) { ep->sendControl(id, Json::object().set("granted", false).set("why", "locked")); return; }
     if (!controller.empty() && controller != id) endControl("other", true);
     controller = id;
     inputRx.reset();
@@ -893,6 +895,15 @@ struct Engine::Impl {
     inputTimer = loop.setTimer(50, [this] { inputRx.tick(nowMs(), inputSink()); }, true);
     emit(Json::object().set("type", "control").set("id", id).set("on", true));
     emitViewers();
+  }
+
+  bool controlLocked = false; // the screen is locked: nobody controls (setControlLocked)
+
+  void setControlLocked(bool locked) {
+    if (locked == controlLocked) return;
+    controlLocked = locked;
+    if (locked) endControl("locked", true);
+    emit(Json::object().set("type", "control-locked").set("locked", locked));
   }
 
   void endControl(const std::string& why, bool tell) {
@@ -2111,6 +2122,11 @@ void Engine::requestPairing() {
 void Engine::allowControl(const std::string& viewerId, bool allow) {
   Impl* impl = impl_.get();
   impl->loop.post([impl, viewerId, allow] { impl->allowControl(viewerId, allow); });
+}
+
+void Engine::setControlLocked(bool locked) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, locked] { impl->setControlLocked(locked); });
 }
 
 void Engine::requestControl(bool want) {

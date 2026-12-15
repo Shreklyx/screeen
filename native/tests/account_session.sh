@@ -67,6 +67,15 @@ echo "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" > "$dir/bad.token"
 "$cli" host --server $srv --password ci --pattern --seconds 3 --device-key "$dir/pc.key" --account-token-file "$dir/bad.token" --computer "Irodai gép:windows" > "$dir/bad.log"
 event "$dir/bad.log" '"type":"account"' '"reason":"expired"' && [ -n "$(room_of "$dir/bad.log")" ] && ok "a bad sign-in: forgotten, the room opens anyway" || bad "bad token: $(grep EVENT "$dir/bad.log" | head -3)"
 
+# 4b. the always-available host: the account's own computer opens its room with no sharing password (its sign-in
+#     is the credential); without a good sign-in, no password: refused
+"$cli" host --server $srv --pattern --seconds 3 --kind remote --permanent --device-key "$dir/pc.key" --account-token-file "$dir/pc.token" --computer "Irodai gép:windows" > "$dir/nopw.log"
+[ -n "$(room_of "$dir/nopw.log")" ] && ! event "$dir/nopw.log" '"type":"host-error"' && ok "the account's computer opens its room without the sharing password" || bad "no password, signed in: $(grep EVENT "$dir/nopw.log" | head -3)"
+"$cli" host --server $srv --pattern --seconds 3 --kind remote --device-key "$dir/pc.key" --account-token-file "$dir/bad.token" --computer "Irodai gép:windows" > "$dir/nopw-bad.log"
+event "$dir/nopw-bad.log" '"type":"host-error"' '"code":"auth"' && [ -z "$(room_of "$dir/nopw-bad.log")" ] && ok "no password and no good sign-in: refused" || bad "no password, no sign-in: $(grep EVENT "$dir/nopw-bad.log" | head -3)"
+"$cli" host --server $srv --pattern --seconds 3 --kind remote --account-token-file "$dir/phone.token" > "$dir/nopw-nocomp.log"
+event "$dir/nopw-nocomp.log" '"type":"host-error"' '"code":"auth"' && ok "signed in but not as a computer of the account: the password is still needed" || bad "no computer: $(grep EVENT "$dir/nopw-nocomp.log" | head -3)"
+
 # 5. signing out: the kept sign-in is no good any more; removing a computer from the list
 "$cli" account --server $srv --token-file "$dir/phone.token" --remove-computer "$pcDev" --logout --seconds 2 > "$dir/logout.log"
 grep '^COMPUTERS' "$dir/logout.log" | tail -1 | grep -q '^COMPUTERS \[\]' && ok "the computer taken off the list" || bad "remove: $(grep '^COMPUTERS' "$dir/logout.log" | tail -1)"

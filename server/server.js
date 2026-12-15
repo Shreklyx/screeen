@@ -1107,7 +1107,10 @@ export function createApp(config = loadConfig()) {
         const room = rooms.get(resume.code.toLowerCase());
         if (room && passwordMatches(resume.token, room.token)) return registerHost(conn, room, msg);
       }
-      if (config.hostPassword) {
+      // a signed-in account's own computer opens rooms without the sharing password: the account was made with
+      // it, and its sign-in is a credential of its own (the always-available host, signed in, keeps no password)
+      const accountComputer = Boolean(conn.account && conn.computer && accounts.get(conn.account));
+      if (config.hostPassword && !accountComputer) {
         if (typeof msg.password !== 'string' || !msg.password) return send(conn, { t: 'error', code: 'auth' });
         if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
         if (!passwordMatches(msg.password, config.hostPassword)) {

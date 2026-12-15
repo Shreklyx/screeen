@@ -18,6 +18,7 @@
 //         [--tone (a 440/660 Hz stereo tone as the sound: lossless FLAC, and/or Opus to the viewers whose session has it)]
 //         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
+//         [--lock-at S --unlock-at S (the screen locked: nobody controls it meanwhile)]
 //   both: [--chacha] (ChaCha20-Poly1305 first, as a browser – else AES-128-GCM between two apps)
 //   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
 //         [--verify-pattern [--bars] (every picture exactly the host's fixture)]
@@ -449,7 +450,20 @@ static int host(int argc, char** argv) {
   size_t n = 0, u = 0, hevcSent = 0;
   double lastViewers = 0;
   bool revoked = false, inviteOnly = false;
+  // --lock-at S / --unlock-at S: the screen locked (as the always-available host does on the system's lock)
+  const double lockAt = std::stod(arg(argc, argv, "--lock-at", "0")), unlockAt = std::stod(arg(argc, argv, "--unlock-at", "0"));
+  bool locked = false, unlocked = false;
   while (nowMs() - start < seconds * 1000) {
+    if (lockAt > 0 && !locked && nowMs() - start >= lockAt * 1000) {
+      locked = true;
+      engine.setControlLocked(true);
+      line("LOCKED");
+    }
+    if (unlockAt > 0 && locked && !unlocked && nowMs() - start >= unlockAt * 1000) {
+      unlocked = true;
+      engine.setControlLocked(false);
+      line("UNLOCKED");
+    }
     if (revokeAfter > 0 && !revoked && nowMs() - start >= revokeAfter * 1000) {
       std::lock_guard<std::mutex> l(inviteMu);
       if (!inviteId.empty()) {

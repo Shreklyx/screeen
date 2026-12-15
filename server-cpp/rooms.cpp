@@ -359,7 +359,9 @@ void Rooms::host(Client& c,const Object& m) {
   bool resumed=existing!=rooms.end() && Clock::now()<existing->second.expires &&
     equal(tokenFor(existing->second),str(resume,"token"));
   if (!resumed) {
-    if (!cfg.hostPassword.empty()) {
+    // a signed-in account's own computer opens rooms without the sharing password (the account was made with it)
+    bool accountComputer=!c.account.empty() && !c.computer.empty();
+    if (!cfg.hostPassword.empty() && !accountComputer) {
       auto pw=str(m,"password");
       if (pw.empty()) return error(c,"auth");
       if (auth.limited(c.wire.ip,false)) return error(c,"rate");

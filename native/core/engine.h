@@ -127,6 +127,7 @@ struct EngineCallbacks {
    *   control-request {id, n, name}                        sharer: a viewer asks to control this computer
    *   control {id, on, why}                                sharer: who controls it now (on) or no longer
    *   control {state: asked|granted|denied|off, why}       viewer: whether our input reaches the sharer
+   *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
    */
   std::function<void(const Json& event)> event;
   // sharer
@@ -195,6 +196,10 @@ class Engine {
   void requestPairing();
   /** Sharer: lets this viewer control the computer (one at a time: another one loses it) – or not, or no more. */
   void allowControl(const std::string& viewerId, bool allow);
+  /** The computer's screen is locked (or its user is away from it): nobody controls it meanwhile – who did
+   *  loses control ("locked") and a request is refused ("locked") until it is unlocked. The picture goes on
+   *  (what the system shows of a locked screen). Input never reaches a locked or protected desktop from here. */
+  void setControlLocked(bool locked);
   /** Viewer: asks the sharer for control (true) – or gives it back (false: what we hold is released there). */
   void requestControl(bool want);
   /** Viewer: input events for the sharer's computer – any thread; nothing is sent without control. */

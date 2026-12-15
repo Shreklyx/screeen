@@ -109,6 +109,23 @@ grep -q '"type":"pair-error","why":"denied"' "$dir/g-pair.log" && ! grep -q '^PA
 grep -q '"type":"pair-error","why":"insecure"' "$dir/g-nolink.log" && ok "pairing needs the link" || bad "pairing with the code only: $(grep pair "$dir/g-nolink.log" | head -2)"
 wait $h
 
+# 10. the screen locked (as the always-available host does when the computer locks): who controls loses it, a
+#     request meanwhile is refused, after unlocking control is given again – and no input applied while locked
+"$cli" host --server $srv --password ci --pattern --seconds 16 --kind remote --device-key "$hostKey" --trust-file "$trust" --lock-at 4 --unlock-at 9 > "$dir/l-host.log" &
+h=$!; c=$(code_of "$dir/l-host.log")
+"$cli" view --server $srv --code "$c" --seconds 7 --kind remote --device-key "$phoneKey" --expect-host "$hostDev" --control 50 --keep-control > "$dir/l-held.log" &
+v=$!
+sleep 5.5
+"$cli" view --server $srv --code "$c" --seconds 2.5 --kind remote --device-key "$phoneKey" --expect-host "$hostDev" --control 50 > "$dir/l-asked.log"
+wait $v
+sleep 1.5
+"$cli" view --server $srv --code "$c" --seconds 4 --kind remote --device-key "$phoneKey" --expect-host "$hostDev" --control 100 > "$dir/l-after.log"
+wait $h
+grep -q '"state":"granted"' "$dir/l-held.log" && grep -q '"state":"off","type":"control","why":"locked"' "$dir/l-held.log" && ok "locked: the device that had control loses it (locked)" || bad "locked: $(grep '"type":"control"' "$dir/l-held.log" | head -3)"
+grep -q '"why":"locked"' "$dir/l-asked.log" && ! grep -q '"state":"granted"' "$dir/l-asked.log" && ok "locked: asking for control is refused" || bad "locked, asked: $(grep '"type":"control"' "$dir/l-asked.log" | head -3)"
+grep -q '"state":"granted"' "$dir/l-after.log" && ok "unlocked: control again" || bad "after unlocking: $(grep '"type":"control"' "$dir/l-after.log" | head -3)"
+grep -q '"locked":true,"type":"control-locked"' "$dir/l-host.log" && grep -q '"locked":false,"type":"control-locked"' "$dir/l-host.log" && ok "the sharer is told it is locked and unlocked" || bad "no control-locked events"
+
 if [ $fail != 0 ]; then
   for f in "$dir"/*.log; do echo "== $f"; grep -v '^EVENT {"type":"view-stats"' "$f" | tail -25; done
 fi
