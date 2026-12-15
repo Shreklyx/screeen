@@ -22,6 +22,7 @@ const STATIC_FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/index.html': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/account.js': ['account.js', 'text/javascript; charset=utf-8'], // the account: sign-in, passkeys, My Computers
   '/pixel-worker.js': ['pixel-worker.js', 'text/javascript; charset=utf-8'],
   '/pixel-lossless.js': ['pixel-lossless.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],

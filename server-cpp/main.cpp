@@ -45,7 +45,7 @@ struct Server {
     add("style.css","text/css; charset=utf-8");
     add("manifest.webmanifest","application/manifest+json; charset=utf-8");
     add("ss-web.wasm","application/wasm");
-    for (auto f:{"app.js","pixel-lossless.js","pixel-worker.js","direct-audio.js","direct-web.js","capture-audio.js","room-key.js","ss-web.js"})
+    for (auto f:{"app.js","account.js","pixel-lossless.js","pixel-worker.js","direct-audio.js","direct-web.js","capture-audio.js","room-key.js","ss-web.js"})
       add(f,"text/javascript; charset=utf-8");
     for (auto f:{"apple-touch-icon.png","icon-192.png","icon-512.png","icon-maskable-512.png"}) add(f,"image/png");
     auto addr=net::ip::make_address(this->cfg.host);

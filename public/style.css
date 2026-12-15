@@ -715,7 +715,7 @@ body.viewing::before, body.viewing::after { opacity: 0.45; }
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
 }
 
-.card, .box, .downloads, .howto, .features li, .stats, .toast, .chat-panel {
+.card, .box, .downloads, .account, .howto, .features li, .stats, .toast, .chat-panel {
   background: var(--glass-fill);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);

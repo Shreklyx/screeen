@@ -35,6 +35,8 @@ jobs:
           python -m pip install playwright==1.51.0
           python -m playwright install --with-deps chromium
           python test/browser/pixel_session.py
+      - name: The account in a browser (passkey through Chromium's virtual authenticator)
+        run: python test/browser/account_session.py
 
   # The native server (server-cpp – not deployed yet, the Node server stays until this matches it):
   # built, and the very same server tests run against it.
