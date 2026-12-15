@@ -77,9 +77,11 @@ struct Server {
   }
   Task sweep() {
 
-    while (true) {
-      sweepTimer.expires_after(15s);
+    for (unsigned tick=1;;tick++) {
+      sweepTimer.expires_after(1s);
       co_await sweepTimer.async_wait(use_awaitable);
+      rooms.expireInvites(); // (an invitation ends on time)
+      if (tick%15) continue;
       rooms.sweep(Clock::now());
       relay.sweep(Clock::now());
     }

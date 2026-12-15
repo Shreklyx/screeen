@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { createRelay, TCP_MESSAGE_MAX } from './direct-relay.js';
 import * as own from './own-crypto.js';
-import { openRoomStore } from './room-store.js';
+import { openRoomStore, INVITE_LIMITS } from './room-store.js';
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const STATIC_FILES = {
@@ -95,6 +95,10 @@ const LIMITS = {
   chatHistory: 50, // messages a room keeps for those who come later
   chatBurst: 5, // messages one person may send at once …
   chatPerSec: 1, // … and then this many a second
+  // temporary invitations (watching rooms only): how long one may live
+  inviteTtlMin: 60,
+  inviteTtlMax: 7 * 24 * 3600,
+  inviteTtlDefault: 3600,
 };
 
 // Every WebSocket ping is answered (ws does it; the Mac app's WebSocket learns from that answer that it
@@ -320,12 +324,30 @@ function handleStatic(req, res) {
   res.end(req.method === 'HEAD' ? undefined : file.body);
 }
 
+/* ------------------------------------------------------------ invitations */
+
+// A temporary invitation lets someone watch a watching room (screen, cinema) – never more: guests get
+// no remote control (control rooms take devices only, and refuse invitations outright), and the server
+// gives them no other message the room's viewers do not have. Its token travels only in the link the
+// sharer hands out; the server keeps the token's SHA-256 and checks expiry, uses, its own viewer limit
+// and its own optional password. Revoking it (or its expiry) closes the guests who came in with it.
+const inviteHash = (token) => own.sha256(`invite|${token}`).toString('base64');
+const INVITE_TOKEN = /^[A-Za-z0-9_-]{22}$/; // 16 random bytes, base64url
+const GUEST_TOKEN = /^[A-Za-z0-9_-]{22}$/;
+
+function inviteInfo(inv, room) {
+  let guests = 0;
+  for (const v of room.viewers.values()) if (v.invite === inv.id) guests++;
+  return { id: inv.id, expires: inv.expires, uses: inv.uses, viewers: inv.viewers, access: Boolean(inv.access),
+    label: inv.label, watching: guests, admitted: inv.guests.size };
+}
+
 /* ------------------------------------------------------------ signaling */
 
 export function createApp(config = loadConfig()) {
   const rooms = new Map();
   let closing = false;
-  const store = openRoomStore(config, LIMITS.rooms);
+  const store = openRoomStore(config, LIMITS.rooms, LIMITS.viewersPerRoom);
   let dirty = false;
   const newRoom = (code, nonce = crypto.randomBytes(16).toString('hex')) => ({
     code, nonce, token: store.token(code, nonce),
@@ -340,12 +362,68 @@ export function createApp(config = loadConfig()) {
     permanent: false, // kept on disk: it is there after a restart too, it does not close when its sharer is away
     access: null, // the entry password's hash (see hashAccess): viewers come in only with it
     kind: 'screen', // see KINDS
+    invites: new Map(), // id → temporary invitation (see invitations)
+    inviteOnly: false, // only invited guests come in (the code alone, or the code and password, do not)
   });
 
   for (const record of store.records) {
-    const room = { ...newRoom(record.code, record.nonce), ...record, pending: !record.permanent };
+    const room = { ...newRoom(record.code, record.nonce), ...record, pending: !record.permanent, invites: new Map() };
     rooms.set(room.code, room);
+    if (!CONTROL_KINDS.has(room.kind)) {
+      for (const inv of record.invites) {
+        if (inv.expires <= Date.now()) {
+          dirty = true; // (gone from the file at the next save)
+          continue;
+        }
+        room.invites.set(inv.id, { ...inv, guests: new Set(inv.guests), timer: null });
+      }
+    } else if (record.invites.length) dirty = true;
+    for (const inv of room.invites.values()) scheduleExpiry(room, inv);
     if (room.pending) waitForHost(room);
+  }
+
+  const roomRecord = (room, changes = {}) => ({
+    code: room.code, nonce: room.nonce, permanent: room.permanent, access: room.access, kind: room.kind,
+    invites: room.invites, inviteOnly: room.inviteOnly, ...changes,
+  });
+
+  // Save the rooms as they would be with `room` changed (nothing changes in memory unless that worked).
+  function persistWith(room, changes) {
+    const next = new Map(rooms);
+    next.set(room.code, roomRecord(room, changes));
+    return persist(next.values());
+  }
+
+  function scheduleExpiry(room, inv) {
+    clearTimeout(inv.timer);
+    inv.timer = setTimeout(() => {
+      if (rooms.get(room.code) !== room || room.invites.get(inv.id) !== inv) return;
+      dropInvite(room, inv, 'expired', true);
+    }, Math.max(0, inv.expires - Date.now()));
+    inv.timer.unref();
+  }
+
+  // Revocation and expiry act in memory at once, even when the file cannot be written (it is retried).
+  function dropInvite(room, inv, reason, force = false) {
+    const invites = new Map(room.invites);
+    invites.delete(inv.id);
+    if (!persistWith(room, { invites })) {
+      if (!force) return false;
+      dirty = true;
+    }
+    clearTimeout(inv.timer);
+    room.invites.delete(inv.id);
+    for (const v of [...room.viewers.values()]) {
+      if (v.invite !== inv.id) continue;
+      leave(v);
+      send(v, { t: 'closed', reason });
+    }
+    sendInvites(room);
+    return true;
+  }
+
+  function sendInvites(room) {
+    if (room.host) send(room.host, { t: 'invites', list: [...room.invites.values()].map((i) => inviteInfo(i, room)), only: room.inviteOnly });
   }
 
   // Stage a complete snapshot. Publish changes to live sessions only after the
@@ -371,15 +449,19 @@ export function createApp(config = loadConfig()) {
     }
     const kind = KINDS.has(msg.kind) ? msg.kind : room.kind || 'screen';
     if (!rooms.has(room.code) || permanent !== room.permanent || access !== room.access || kind !== room.kind) {
-      const next = new Map(rooms);
-      next.set(room.code, { code: room.code, nonce: room.nonce, permanent, access, kind });
-      if (!persist(next.values())) return send(conn, { t: 'error', code: 'storage' });
+      // a room that becomes a control room gives up its invitations (guests only ever watch)
+      const control = CONTROL_KINDS.has(kind);
+      const changes = { permanent, access, kind, ...(control ? { invites: new Map(), inviteOnly: false } : {}) };
+      if (!persistWith(room, changes)) return send(conn, { t: 'error', code: 'storage' });
       room.permanent = permanent;
       room.access = access;
       if (kind !== room.kind) {
         room.kind = kind;
-        // a room that became a control room: those in it without a device key go (they came in to watch)
-        if (CONTROL_KINDS.has(kind)) {
+        if (control) {
+          for (const inv of room.invites.values()) clearTimeout(inv.timer);
+          room.invites.clear();
+          room.inviteOnly = false;
+          // those in it without a device key go (they came in to watch)
           for (const v of [...room.viewers.values()]) {
             if (v.device) continue;
             leave(v);
@@ -463,6 +545,7 @@ export function createApp(config = loadConfig()) {
       dirty = true;
     }
     clearTimeout(room.awayTimer);
+    for (const inv of room.invites.values()) clearTimeout(inv.timer);
     rooms.delete(room.code);
     relay.removeWhere((s) => s.room === room.code);
     for (const v of room.viewers.values()) {
@@ -486,6 +569,7 @@ export function createApp(config = loadConfig()) {
       relay.removeWhere((s) => s.room === room.code && s.viewer === conn.id);
       if (room.host) send(room.host, { t: 'viewer-left', id: conn.id });
       broadcastCount(room);
+      if (conn.invite) sendInvites(room);
     } else if (conn.role === 'host' && room.host === conn) {
       room.host = null;
       for (const v of room.viewers.values()) send(v, { t: 'host-away' });
@@ -494,11 +578,42 @@ export function createApp(config = loadConfig()) {
     conn.mediaSession = null;
     conn.room = null;
     conn.role = null;
+    conn.invite = null;
   }
 
   function rejectProfile(host, viewer, session) {
     send(viewer, { t: 'signal', from: 'host', data: { type: 'unsupported', why: 'profile' } });
     send(host, { t: 'signal', from: viewer.id, data: { type: 'direct-fail', session, why: 'profile' } });
+  }
+
+  const viewerInfo = (v) => (v.invite ? { id: v.id, caps: v.caps, name: v.name, guest: true, invite: v.invite }
+    : { id: v.id, caps: v.caps, name: v.name });
+
+  // The invitation a join names, if it is good for one more guest (or for this guest again). Returns the
+  // invitation and the guest's token, or an error code.
+  function checkInvite(conn, room, msg) {
+    if (CONTROL_KINDS.has(room.kind)) return { error: 'invite' };
+    if (authLimiter.limited(conn.ip)) return { error: 'rate' };
+    const token = typeof msg.invite === 'string' && INVITE_TOKEN.test(msg.invite) ? msg.invite : null;
+    const hash = token && inviteHash(token);
+    let inv = null;
+    for (const i of room.invites.values()) if (hash && own.equal(Buffer.from(i.hash, 'base64'), Buffer.from(hash, 'base64'))) inv = i;
+    if (!inv || inv.expires <= Date.now()) {
+      authLimiter.hit(conn.ip);
+      return { error: 'invite' };
+    }
+    if (inv.access && !accessMatches(msg.inviteAccess, inv.access)) {
+      if (typeof msg.inviteAccess === 'string' && msg.inviteAccess) authLimiter.hit(conn.ip);
+      return { error: 'invite-access' };
+    }
+    // a guest who came in before (a reload, a lost connection) comes back without using the invitation up
+    const guest = typeof msg.guest === 'string' && GUEST_TOKEN.test(msg.guest) ? msg.guest : null;
+    const known = guest && inv.guests.has(inviteHash(guest));
+    if (!known && (inv.uses === 0 || inv.guests.size >= INVITE_LIMITS.guests)) return { error: 'invite' };
+    let watching = 0;
+    for (const v of room.viewers.values()) if (v.invite === inv.id && v !== conn) watching++;
+    if (watching >= inv.viewers) return { error: 'full' };
+    return { inv, guest: known ? guest : null };
   }
 
   function attachHost(conn, room) {
@@ -522,7 +637,9 @@ export function createApp(config = loadConfig()) {
       kind: room.kind,
       iceServers: iceServers(config),
       live: room.live,
-      viewers: [...room.viewers.values()].map((v) => ({ id: v.id, caps: v.caps, name: v.name })),
+      viewers: [...room.viewers.values()].map(viewerInfo),
+      invites: [...room.invites.values()].map((i) => inviteInfo(i, room)),
+      inviteOnly: room.inviteOnly,
       direct: true, // this server sets up the direct mode
       codecs: ['HEVC', 'SLP1', 'SLP2'], // the pictures it negotiates (a viewer lists the ones it plays: caps.profiles)
       name: conn.name,
@@ -561,7 +678,14 @@ export function createApp(config = loadConfig()) {
       const code = String(msg.code || '').toLowerCase().slice(0, 6);
       const room = rooms.get(code);
       if (!room || room.pending) return send(conn, { t: 'error', code: 'notfound' });
-      if (room.access) {
+      let invited = null;
+      if (msg.invite !== undefined) {
+        // an invitation stands in for the room's password; it is checked first, and alone
+        invited = checkInvite(conn, room, msg);
+        if (invited.error) return send(conn, { t: 'error', code: invited.error });
+      } else if (room.inviteOnly) {
+        return send(conn, { t: 'error', code: 'invite' });
+      } else if (room.access) {
         // its entry password (wrong ones count as the sharers' wrong passwords do)
         if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
         if (!accessMatches(msg.access, room.access)) {
@@ -572,9 +696,26 @@ export function createApp(config = loadConfig()) {
       const deviceKey = typeof msg.device === 'string' && DEVICE_KEY.test(msg.device) ? msg.device : null;
       // a control room: devices only (a guest's code or link opens nothing here)
       if (CONTROL_KINDS.has(room.kind) && !deviceKey) return send(conn, { t: 'error', code: 'device' });
-      if (room.viewers.size >= LIMITS.viewersPerRoom) return send(conn, { t: 'error', code: 'full' });
+      if (room.viewers.size >= LIMITS.viewersPerRoom && !(conn.room === room && conn.role === 'viewer'))
+        return send(conn, { t: 'error', code: 'full' });
+      let guestToken = null;
+      if (invited) {
+        const { inv } = invited;
+        guestToken = invited.guest;
+        if (!guestToken) {
+          // a new guest: one use of the invitation, kept on disk before the guest is let in
+          guestToken = crypto.randomBytes(16).toString('base64url');
+          const guests = new Set(inv.guests).add(inviteHash(guestToken));
+          const uses = inv.uses === null ? null : inv.uses - 1;
+          const invites = new Map(room.invites).set(inv.id, { ...inv, guests, uses });
+          if (!persistWith(room, { invites })) return send(conn, { t: 'error', code: 'storage' });
+          inv.guests = guests;
+          inv.uses = uses;
+        }
+      }
       if (conn.room) leave(conn);
       conn.device = CONTROL_KINDS.has(room.kind) ? deviceKey : null;
+      conn.invite = invited ? invited.inv.id : null;
       conn.role = 'viewer';
       conn.room = room;
       conn.caps = sanitizeCaps(msg.caps);
@@ -590,9 +731,67 @@ export function createApp(config = loadConfig()) {
         kind: room.kind,
         name: conn.name,
         chat: room.chat,
+        ...(invited ? { guest: guestToken, inviteExpires: invited.inv.expires } : {}),
       });
-      if (room.host) send(room.host, { t: 'viewer', id: conn.id, caps: conn.caps, name: conn.name });
+      if (room.host) send(room.host, { t: 'viewer', ...viewerInfo(conn) });
       broadcastCount(room);
+      if (invited) sendInvites(room);
+    },
+
+    // the sharer makes a temporary invitation: {ttl seconds, uses (0 = no limit), viewers, access?, label?}
+    invite(conn, msg) {
+      const room = conn.room;
+      if (!room || conn.role !== 'host' || room.host !== conn) return;
+      if (CONTROL_KINDS.has(room.kind)) return send(conn, { t: 'error', code: 'kind' });
+      if (room.invites.size >= INVITE_LIMITS.perRoom) return send(conn, { t: 'error', code: 'invite-limit' });
+      const int = (v, min, max, def) => (v === undefined ? def : Number.isSafeInteger(v) && v >= min && v <= max ? v : NaN);
+      const ttl = int(msg.ttl, LIMITS.inviteTtlMin, LIMITS.inviteTtlMax, LIMITS.inviteTtlDefault);
+      const uses = int(msg.uses, 0, INVITE_LIMITS.uses, 1);
+      const viewers = int(msg.viewers, 1, LIMITS.viewersPerRoom, 1);
+      if ([ttl, uses, viewers].some(Number.isNaN) || (msg.access !== undefined && typeof msg.access !== 'string'))
+        return send(conn, { t: 'error', code: 'invite-bad' });
+      const pw = typeof msg.access === 'string' ? msg.access.slice(0, 128) : '';
+      const token = crypto.randomBytes(16).toString('base64url');
+      let id;
+      do id = crypto.randomBytes(8).toString('hex'); while (room.invites.has(id));
+      const inv = {
+        id, hash: inviteHash(token), expires: Date.now() + ttl * 1000, uses: uses === 0 ? null : uses, viewers,
+        access: pw ? hashAccess(pw) : null, label: cleanText(msg.label, INVITE_LIMITS.label), guests: new Set(), timer: null,
+      };
+      const invites = new Map(room.invites).set(id, inv);
+      if (!persistWith(room, { invites })) return send(conn, { t: 'error', code: 'storage' });
+      room.invites.set(id, inv);
+      scheduleExpiry(room, inv);
+      // the token goes to the sharer once, here; the server cannot show it again
+      send(conn, { t: 'invite', ...inviteInfo(inv, room), token });
+      sendInvites(room);
+    },
+
+    revoke(conn, msg) {
+      const room = conn.room;
+      if (!room || conn.role !== 'host' || room.host !== conn) return;
+      const inv = room.invites.get(msg.id);
+      if (!inv) return sendInvites(room);
+      if (!dropInvite(room, inv, 'revoked')) send(conn, { t: 'error', code: 'storage' });
+    },
+
+    'invite-only'(conn, msg) {
+      const room = conn.room;
+      if (!room || conn.role !== 'host' || room.host !== conn || typeof msg.on !== 'boolean') return;
+      if (msg.on && CONTROL_KINDS.has(room.kind)) return send(conn, { t: 'error', code: 'kind' });
+      if (msg.on !== room.inviteOnly) {
+        if (!persistWith(room, { inviteOnly: msg.on })) return send(conn, { t: 'error', code: 'storage' });
+        room.inviteOnly = msg.on;
+        if (msg.on) {
+          // those who came in without an invitation go
+          for (const v of [...room.viewers.values()]) {
+            if (v.invite) continue;
+            leave(v);
+            send(v, { t: 'closed', reason: 'invite-only' });
+          }
+        }
+      }
+      sendInvites(room);
     },
 
     signal(conn, msg, size) {
@@ -702,6 +901,7 @@ export function createApp(config = loadConfig()) {
       lastRefill: Date.now(),
       chatTokens: LIMITS.chatBurst,
       chatRefill: Date.now(),
+      invite: null,
     };
 
     ws.isAlive = true;
@@ -762,7 +962,10 @@ export function createApp(config = loadConfig()) {
       clearInterval(heartbeat);
       relay.close();
       for (const ws of directWss.clients) ws.terminate();
-      for (const room of rooms.values()) clearTimeout(room.awayTimer);
+      for (const room of rooms.values()) {
+        clearTimeout(room.awayTimer);
+        for (const inv of room.invites.values()) clearTimeout(inv.timer);
+      }
       for (const ws of wss.clients) ws.terminate();
       wss.close();
       return new Promise((resolve) => server.close(() => resolve()));

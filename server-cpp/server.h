@@ -113,6 +113,16 @@ struct Client {
   std::string mediaTag{}, mediaProfile{};
   bool offered=false;
   std::string device{}; // a control room: the device key it came in with (see Rooms::join)
+  std::string invite{}; // a guest: the invitation it came in with (see Rooms::join)
+};
+// A temporary invitation to watch (server/server.js: invitations). Only the token's hash is kept.
+struct Invite {
+  std::string id, hash, label;
+  int64_t expires = 0; // milliseconds since 1970 (what the Node server keeps too)
+  int uses = -1; // left; -1: no limit
+  int viewers = 1; // at a time
+  json::value access = nullptr;
+  std::set<std::string> guests; // hashes of the guests' own tokens (they come back without using it up)
 };
 struct Room {
   std::string code;
@@ -126,6 +136,8 @@ struct Room {
   Array chat;
   uint64_t chatSeq = 0, viewerSeq = 0;
   Time expires = Time::max();
+  std::map<std::string, Invite> invites;
+  bool inviteOnly = false;
 };
 struct Window {
   unsigned max;
@@ -150,11 +162,16 @@ class Rooms {
   std::string tokenFor(const Room&) const;
   void close(Room&, const char* reason);
   bool save(const Room* omit = nullptr) const;
+  void invite(Client&, Room&, const Object&);
+  void dropInvite(Room&, const std::string& id, const char* reason);
+  void sendInvites(Room&);
+  Object inviteInfo(const Invite&, const Room&) const;
 public:
   Rooms(const Config&, Relay&);
   void connect(Wire&);
   void disconnect(Wire&);
   void message(Wire&, const Object&, size_t bytes);
   void sweep(Time);
+  void expireInvites(); // (every second)
 };
 }

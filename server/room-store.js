@@ -58,7 +58,38 @@ function validBase64(value, size) {
   return bytes.length === size && bytes.toString('base64') === value;
 }
 
-function decode(raw, limit) {
+// Temporary read-only invitations (see server.js): only the token's hash is kept, never the token.
+export const INVITE_LIMITS = { perRoom: 20, guests: 50, uses: 1000, label: 40 };
+
+function validAccess(access) {
+  return access === null || (validBase64(access?.salt, 16) && validBase64(access?.hash, 32));
+}
+
+function decodeInvites(list, viewersLimit) {
+  if (list === undefined) return [];
+  if (!Array.isArray(list) || list.length > INVITE_LIMITS.perRoom) throw new Error('Invalid persisted invitation');
+  const ids = new Set();
+  return list.map((inv) => {
+    const { id, hash, expires, uses, viewers, access, label, guests } = inv || {};
+    if (typeof id !== 'string' || !/^[0-9a-f]{16}$/.test(id) || ids.has(id) || !validBase64(hash, 32) ||
+        !Number.isSafeInteger(expires) || expires <= 0 ||
+        !(uses === null || (Number.isSafeInteger(uses) && uses >= 0 && uses <= INVITE_LIMITS.uses)) ||
+        !(Number.isSafeInteger(viewers) && viewers >= 1 && viewers <= viewersLimit) || !validAccess(access) ||
+        typeof label !== 'string' || [...label].length > INVITE_LIMITS.label ||
+        !Array.isArray(guests) || guests.length > INVITE_LIMITS.guests || !guests.every((g) => validBase64(g, 32)))
+      throw new Error('Invalid persisted invitation');
+    ids.add(id);
+    return { id, hash, expires, uses, viewers, access: access && { salt: access.salt, hash: access.hash }, label, guests: [...guests] };
+  });
+}
+
+function encodeInvites(invites) {
+  const list = invites instanceof Map ? [...invites.values()] : invites || [];
+  return list.map(({ id, hash, expires, uses, viewers, access, label, guests }) =>
+    ({ id, hash, expires, uses, viewers, access, label, guests: [...guests] }));
+}
+
+function decode(raw, limit, viewersLimit = 20) {
   const db = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
   const legacy = db?.version === undefined;
   if (!Array.isArray(db?.rooms) || (legacy ? db.temporary !== undefined : db.version !== 2 || !Array.isArray(db.temporary)))
@@ -72,21 +103,23 @@ function decode(raw, limit) {
       if (typeof code !== 'string' || !/^[a-z0-9]{4,12}$/.test(code) || records.has(code) || records.size >= limit ||
           (legacy && entry.nonce !== undefined) ||
           (nonce !== null && (typeof nonce !== 'string' || !/^[0-9a-f]{32}$/.test(nonce))) ||
-          (access !== null && !(validBase64(access?.salt, 16) && validBase64(access?.hash, 32))) ||
-          !['screen', 'cinema', 'remote', 'gaming'].includes(kind))
+          !validAccess(access) ||
+          !['screen', 'cinema', 'remote', 'gaming'].includes(kind) ||
+          (entry.inviteOnly !== undefined && typeof entry.inviteOnly !== 'boolean'))
         throw new Error('Invalid persisted room or access hash');
-      records.set(code, { code, nonce, permanent, access: access && { salt: access.salt, hash: access.hash }, kind });
+      records.set(code, { code, nonce, permanent, access: access && { salt: access.salt, hash: access.hash }, kind,
+        invites: decodeInvites(entry.invites, viewersLimit), inviteOnly: entry.inviteOnly === true });
     }
   }
   return records.values();
 }
 
-export function openRoomStore(config, limit) {
+export function openRoomStore(config, limit, viewersLimit = 20) {
   const dir = config.dataDir;
   if (dir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = dir && path.join(dir, 'rooms.json');
-  const raw = file && readOptional(file, 1 << 20);
-  const records = raw ? decode(raw, limit) : [];
+  const raw = file && readOptional(file, 8 << 20);
+  const records = raw ? decode(raw, limit, viewersLimit) : [];
   const key = signingKey(config, Boolean(raw));
   return {
     records,
@@ -97,8 +130,12 @@ export function openRoomStore(config, limit) {
     },
     save(rooms) {
       const db = { version: 2, rooms: [], temporary: [] };
-      for (const { code, nonce, access, permanent, kind } of rooms) {
-        (permanent ? db.rooms : db.temporary).push(kind && kind !== 'screen' ? { code, nonce, access, kind } : { code, nonce, access });
+      for (const { code, nonce, access, permanent, kind, invites, inviteOnly } of rooms) {
+        const entry = kind && kind !== 'screen' ? { code, nonce, access, kind } : { code, nonce, access };
+        const list = encodeInvites(invites);
+        if (list.length) entry.invites = list;
+        if (inviteOnly) entry.inviteOnly = true;
+        (permanent ? db.rooms : db.temporary).push(entry);
       }
       if (!file) {
         if (db.rooms.length) throw new Error('Permanent rooms require DATA_DIR');

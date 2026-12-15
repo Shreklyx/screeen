@@ -792,9 +792,159 @@ test('corrupt room records cannot silently remove password protection or downgra
     JSON.stringify({ version: 2, rooms: [{ code, access: null }], temporary: [] }),
     JSON.stringify({ version: 2, rooms: [entry], temporary: [entry] }),
     JSON.stringify({ version: 99, rooms: [], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ id: 'x', hash: 'bad' }] }], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [{ ...entry, invites: {} }], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [{ ...entry, inviteOnly: 'yes' }], temporary: [] }),
   ]) {
     fs.writeFileSync(store.file, data);
     await assert.rejects(store.start(), 'invalid room store must prevent startup');
     assert.equal(fs.readFileSync(store.file, 'utf8'), data, 'preserve the damaged file for recovery');
   }
+});
+
+test('temporary invitations: read-only guests, single use, own password and viewer limit, invite-only, revocation', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', password: 'titok123', access: 'szoba-jelszo' });
+  const hosted = await h.next(is('hosted'));
+  assert.deepEqual(hosted.invites, []);
+  assert.equal(hosted.inviteOnly, false);
+  const { code } = hosted;
+
+  // a single-use invitation for one viewer
+  h.send({ t: 'invite', ttl: 600, uses: 1, viewers: 1, label: 'Anna' });
+  const inv = await h.next(is('invite'));
+  assert.match(inv.token, /^[A-Za-z0-9_-]{22}$/);
+  assert.equal(inv.uses, 1);
+  assert.equal(inv.viewers, 1);
+  assert.equal(inv.label, 'Anna');
+  assert.equal(inv.access, false);
+  assert.ok(inv.expires > Date.now() + 590e3 && inv.expires <= Date.now() + 600e3);
+  assert.equal((await h.next(is('invites'))).list.length, 1);
+  assert.ok(!fs.readFileSync(store.file, 'utf8').includes(inv.token), 'only the token\'s hash is kept');
+
+  // the invitation stands in for the room's password; the guest only watches
+  const g = await store.connect();
+  g.send({ t: 'join', code, invite: inv.token });
+  const joined = await g.next(is('joined'));
+  assert.match(joined.guest, /^[A-Za-z0-9_-]{22}$/);
+  assert.equal(joined.inviteExpires, inv.expires);
+  const seen = await h.next(is('viewer'));
+  assert.equal(seen.guest, true);
+  assert.equal(seen.invite, inv.id);
+  const after = (await h.next(is('invites'))).list[0];
+  assert.equal(after.uses, 0);
+  assert.equal(after.watching, 1);
+  g.send({ t: 'signal', to: 'host', data: { type: 'pair-request', pub: crypto.randomBytes(32).toString('base64') } });
+  await h.nothing(is('signal'));
+  g.send({ t: 'invite', ttl: 600 }); // a viewer cannot make invitations
+  g.send({ t: 'invite-only', on: true });
+  await g.nothing(is('invite'));
+
+  // used up: nobody else comes in with it; a wrong or malformed token neither
+  const other = await store.connect();
+  await expectError(other, { t: 'join', code, invite: inv.token }, 'invite');
+  await expectError(other, { t: 'join', code, invite: 'A'.repeat(22) }, 'invite');
+  await expectError(other, { t: 'join', code, invite: 'nope' }, 'invite');
+  await expectError(other, { t: 'join', code, invite: inv.token, guest: 'B'.repeat(22) }, 'invite');
+
+  // the same guest comes back (a reload) without using it again
+  g.close();
+  await h.next(is('viewer-left'));
+  const g2 = await store.connect();
+  g2.send({ t: 'join', code, invite: inv.token, guest: joined.guest });
+  assert.equal((await g2.next(is('joined'))).guest, joined.guest);
+  // … but its one viewer is there now
+  const g3 = await store.connect();
+  await expectError(g3, { t: 'join', code, invite: inv.token, guest: joined.guest }, 'full');
+
+  // an invitation with its own password, any number of guests, two at a time
+  h.send({ t: 'invite', ttl: 3600, uses: 0, viewers: 2, access: 'meghivo' });
+  const open = await h.next(is('invite'));
+  assert.equal(open.uses, null);
+  assert.equal(open.access, true);
+  await expectError(other, { t: 'join', code, invite: open.token }, 'invite-access');
+  await expectError(other, { t: 'join', code, invite: open.token, inviteAccess: 'rossz' }, 'invite-access');
+  other.send({ t: 'join', code, invite: open.token, inviteAccess: 'meghivo' });
+  await other.next(is('joined'));
+  g3.send({ t: 'join', code, invite: open.token, inviteAccess: 'meghivo' });
+  await g3.next(is('joined'));
+  const fourth = await store.connect();
+  await expectError(fourth, { t: 'join', code, invite: open.token, inviteAccess: 'meghivo' }, 'full');
+
+  // invite-only: those who came in with the room's password go, and no one new comes in that way
+  const plain = await store.connect();
+  plain.send({ t: 'join', code, access: 'szoba-jelszo' });
+  await plain.next(is('joined'));
+  h.send({ t: 'invite-only', on: true });
+  assert.equal((await plain.next(is('closed'))).reason, 'invite-only');
+  await expectError(fourth, { t: 'join', code, access: 'szoba-jelszo' }, 'invite');
+  await g2.nothing(is('closed'));
+
+  // revoking closes its guests at once and the token stops working
+  h.send({ t: 'revoke', id: open.id });
+  assert.equal((await other.next(is('closed'))).reason, 'revoked');
+  assert.equal((await g3.next(is('closed'))).reason, 'revoked');
+  await g2.nothing(is('closed'));
+  await expectError(fourth, { t: 'join', code, invite: open.token, inviteAccess: 'meghivo' }, 'invite');
+  const left = await h.next((m) => m.t === 'invites' && m.only && m.list.length === 1);
+  assert.equal(left.list[0].id, inv.id);
+
+  // bad parameters
+  for (const bad of [{ ttl: 10 }, { ttl: 8 * 24 * 3600 }, { ttl: 'x' }, { uses: -1 }, { viewers: 0 }, { viewers: 21 }, { access: 5 }]) {
+    h.send({ t: 'invite', ...bad });
+    assert.deepEqual(await h.next((m) => m.t === 'error' || m.t === 'invite'), { t: 'error', code: 'invite-bad' }, JSON.stringify(bad));
+  }
+
+  // a control room has no invitations: it drops them, and its guests go
+  const h2 = await store.connect();
+  h2.send({ t: 'host', resume: { code, token: hosted.token }, kind: 'remote' });
+  const remote = await h2.next(is('hosted'));
+  assert.deepEqual(remote.invites, []);
+  assert.equal(remote.inviteOnly, false);
+  assert.equal((await g2.next(is('closed'))).reason, 'kind');
+  h2.send({ t: 'invite', ttl: 600 });
+  assert.deepEqual(await h2.next((m) => m.t === 'error' || m.t === 'invite'), { t: 'error', code: 'kind' });
+  await expectError(fourth, { t: 'join', code, invite: inv.token, guest: joined.guest, device: crypto.randomBytes(32).toString('base64') }, 'invite');
+});
+
+test('invitations are kept (hashed) across a restart and expire on time, closing their guests', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', password: 'titok123', permanent: true });
+  const hosted = await h.next(is('hosted'));
+  h.send({ t: 'invite', ttl: 3600, uses: 2 });
+  const inv = await h.next(is('invite'));
+  await store.start();
+  const g = await store.connect();
+  g.send({ t: 'join', code: hosted.code, invite: inv.token });
+  assert.equal((await g.next(is('joined'))).hostPresent, false);
+  const h2 = await store.connect();
+  h2.send({ t: 'host', resume: { code: hosted.code, token: hosted.token } });
+  const back = await h2.next(is('hosted'));
+  assert.equal(back.invites.length, 1);
+  assert.equal(back.invites[0].uses, 1);
+  assert.equal(back.viewers[0].guest, true);
+
+  // an invitation that runs out while its guest watches (written as the server would have kept it)
+  const db = JSON.parse(fs.readFileSync(store.file, 'utf8'));
+  const token = crypto.randomBytes(16).toString('base64url');
+  db.rooms[0].invites = [{ id: '0123456789abcdef', hash: crypto.createHash('sha256').update(`invite|${token}`).digest('base64'),
+    expires: Date.now() + 1500, uses: null, viewers: 3, access: null, label: '', guests: [] },
+  { id: 'fedcba9876543210', hash: crypto.randomBytes(32).toString('base64'), expires: Date.now() - 1000, uses: 1, viewers: 1, access: null, label: 'old', guests: [] }];
+  fs.writeFileSync(store.file, JSON.stringify(db));
+  await store.start();
+  const h3 = await store.connect();
+  h3.send({ t: 'host', resume: { code: hosted.code, token: hosted.token } });
+  assert.deepEqual((await h3.next(is('hosted'))).invites.map((i) => i.id), ['0123456789abcdef'], 'an expired one is gone');
+  const late = await store.connect();
+  late.send({ t: 'join', code: hosted.code, invite: token });
+  await late.next(is('joined'));
+  assert.equal((await late.next(is('closed'), 4000)).reason, 'expired');
+  await expectError(late, { t: 'join', code: hosted.code, invite: token }, 'invite');
+  assert.deepEqual((await h3.next((m) => m.t === 'invites' && m.list.length === 0)).list, []);
+  await store.start();
+  assert.ok(!JSON.parse(fs.readFileSync(store.file, 'utf8')).rooms[0].invites, 'nothing expired is kept');
 });
