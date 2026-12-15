@@ -180,11 +180,13 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
   DWORD agentSession = 0xFFFFFFFF;
   int failures = 0;
   ULONGLONG retryAt = 0;
+  bool first = true, toldNoConsole = false;
   for (;;) {
     HANDLE waits[3] = {quitEvent, wakeEvent, agent};
     DWORD n = agent ? 3 : 2;
     const ULONGLONG now = GetTickCount64();
-    DWORD timeout = retryAt > now ? DWORD(std::min<ULONGLONG>(retryAt - now, 5000)) : 5000;
+    DWORD timeout = first ? 0 : retryAt > now ? DWORD(std::min<ULONGLONG>(retryAt - now, 5000)) : 5000; // (at once when it starts)
+    first = false;
     DWORD w = WaitForMultipleObjects(n, waits, FALSE, timeout);
     if (w == WAIT_OBJECT_0) break;
     if (agent && w == WAIT_OBJECT_0 + 2) { // the agent ended
@@ -208,7 +210,10 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
       stopAgent(agent, stopEvent);
       failures = 0;
     }
-    if (!agent && console != 0xFFFFFFFF && console != 0 && console != idleSession && console != noUserSession && GetTickCount64() >= retryAt) {
+    const bool noConsole = console == 0xFFFFFFFF || console == 0;
+    if (noConsole && !toldNoConsole) log(L"most senki nincs bejelentkezve a képernyőnél: az ügynök a bejelentkezéskor indul");
+    toldNoConsole = noConsole;
+    if (!agent && !noConsole && console != idleSession && console != noUserSession && GetTickCount64() >= retryAt) {
       agent = startAgent(console, exe);
       if (agent) agentSession = console;
       else if (noUserSession != console) retryAt = GetTickCount64() + 10000;

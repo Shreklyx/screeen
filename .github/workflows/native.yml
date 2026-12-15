@@ -558,7 +558,14 @@ jobs:
           cat "C:/ProgramData/Screeen/service.log"
           [ "$(grep -c 'szolgáltatás elindult' "C:/ProgramData/Screeen/service.log")" -ge 2 ] || fail "the log does not show both starts"
           # the agent: started in the signed-in user's session, or the log says why not (no one signed in at the console)
-          grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|ügynök kilépett' "C:/ProgramData/Screeen/service.log" || fail "the log says nothing about the agent"
+          for i in $(seq 1 40); do grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|senki nincs bejelentkezve|ügynök nem indult' "C:/ProgramData/Screeen/service.log" && break; sleep 0.5; done
+          grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|senki nincs bejelentkezve|ügynök nem indult' "C:/ProgramData/Screeen/service.log" || fail "the log says nothing about the agent"
+          # started in the runner's session: it is not turned on for this user (Fiók tab), so it ends at once (0) and waits for the next logon
+          if grep -q 'ügynök elindítva' "C:/ProgramData/Screeen/service.log"; then
+            for i in $(seq 1 30); do grep -q 'ügynök kilépett (0)' "C:/ProgramData/Screeen/service.log" && break; sleep 0.5; done
+            grep -q 'ügynök kilépett (0)' "C:/ProgramData/Screeen/service.log" || fail "the agent, not turned on for this user, did not end by itself"
+          fi
+          tail -5 "C:/ProgramData/Screeen/service.log"
           "$app" --uninstall-service || fail "uninstall: exit $?"
           sleep 2
           if sc.exe query ScreeenHost > /dev/null 2>&1; then fail "the service is still there"; fi
@@ -610,7 +617,7 @@ jobs:
             if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
             console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
           '
-          grep -qF -- "$(cat pc.token)" agent.log && { echo "::error::the sign-in was written in the log"; exit 1; } || true
+          if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
       - name: "WebSocket round trips: WinHTTP and ours"
         shell: bash
         timeout-minutes: 6
@@ -1005,6 +1012,59 @@ jobs:
             console.log('fewest frames:', r.fewestReceived, 'slowest FPS:', r.slowestFps);
             if (!(r.viewers && r.viewers.length === 6 && r.fewestReceived > 100 && r.slowestFps > 10)) { console.error('not every viewer got and showed the picture'); process.exit(1); }
           "
+      - name: "Always available: the menu-bar agent hosts the account's Mac with no password and gets its room back; control is refused as not ready"
+        run: |
+          app="dist/Screen Share.app/Contents/MacOS/Screen Share"
+          cli=build-arm64/ss-cli
+          job="dist/Screen Share.app/Contents/Library/LaunchAgents/hu.mozizas.screenshare.agent.plist"
+          plutil -lint "$job"
+          [ "$(plutil -extract BundleProgram raw "$job")" = "Contents/MacOS/Screen Share" ] || { echo "::error::the login item's job does not start this app"; exit 1; }
+          [ "$(plutil -extract ProgramArguments.1 raw "$job")" = "--agent" ] || { echo "::error::the login item does not start the agent"; exit 1; }
+          "$app" --login-item status
+          srv=http://127.0.0.1:8098
+          data=$(mktemp -d)
+          PORT=8098 HOST_PASSWORD=ci DIRECT_PORT=3498 DATA_DIR=$data node server/server.js > ag-srv1.log 2>&1 &
+          s=$!
+          sleep 3
+          "$cli" account --server $srv --register "anna:jelszo-12345:ci" --token-file pc.token --seconds 2 > /dev/null
+          "$cli" account --server $srv --login "anna:jelszo-12345" --token-file phone.token --seconds 2 > /dev/null
+          "$app" --smoke-agent $srv pc.token 45 agent.log &
+          a=$!
+          for i in $(seq 1 80); do grep -q '^ROOM' agent.log 2>/dev/null && break; sleep 0.25; done
+          room=$(grep '^ROOM' agent.log | head -1 | awk '{print $2}')
+          dev=$(grep '^DEVICE' agent.log | head -1 | awk '{print $2}')
+          echo "room $room"
+          "$cli" account --server $srv --token-file phone.token --seconds 3 > phone-list.log
+          "$cli" view --server $srv --code "$room" --seconds 6 --kind remote --device-key phone.key --account-token-file phone.token --expect-host "$dev" --control 50 > phone-view.log
+          kill $s; wait $s 2>/dev/null || true
+          sleep 2
+          PORT=8098 HOST_PASSWORD=ci DIRECT_PORT=3498 DATA_DIR=$data node server/server.js > ag-srv2.log 2>&1 &
+          s=$!
+          for i in $(seq 1 120); do [ "$(grep -c '^ROOM' agent.log)" -ge 2 ] && break; sleep 0.25; done
+          wait $a || true
+          kill $s || true
+          cat agent.log
+          grep -E '"type":"(joined|control)"' phone-view.log | head -5 || true
+          node -e '
+            const fs = require("fs");
+            const log = fs.readFileSync("agent.log", "utf8").split(/\r?\n/);
+            const rooms = log.filter((l) => l.startsWith("ROOM ")).map((l) => l.slice(5));
+            const list = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).filter((l) => l.startsWith("COMPUTERS")).pop() || "";
+            const view = fs.readFileSync("phone-view.log", "utf8");
+            const problems = [];
+            if (!log.includes("STATUSITEM ok")) problems.push("no menu-bar item");
+            if (!log.some((l) => l === "ACCOUNT anna")) problems.push("the agent did not resume its sign-in");
+            if (log.some((l) => l.startsWith("HOST-ERROR"))) problems.push("the room was refused: " + log.filter((l) => l.startsWith("HOST-ERROR")).join(" "));
+            if (rooms.length < 2 || rooms[1] !== rooms[0]) problems.push("after the server started again the room did not come back with its code: " + rooms.join(" | "));
+            if (!(list.includes("\"online\":true") && list.includes("\"kind\":\"remote\"") && list.includes("\"os\":\"mac\"")))
+              problems.push("the phone did not see the Mac online: " + list);
+            if (!view.includes("\"type\":\"joined\"")) problems.push("the account'"'"'s phone did not get in");
+            if (!view.includes("\"why\":\"unsupported\"") || view.includes("\"state\":\"granted\"")) problems.push("control was not refused as not ready on the Mac");
+            if (!log.includes("END")) problems.push("the agent did not end cleanly");
+            if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
+            console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
+          '
+          if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
       - name: "WebSocket round trips: NSURLSession and ours"
         timeout-minutes: 3
         run: |

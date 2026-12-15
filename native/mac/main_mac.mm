@@ -9,6 +9,8 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
+#import <ServiceManagement/ServiceManagement.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <algorithm>
@@ -1008,25 +1010,84 @@ static Json gAccount;                 // signed in: {user, computers, computer, 
 static bool gAccountBusy = false, gAccountCodeNeeded = false;
 static NSString* gAccountError = @"";
 
-/** This Mac's own key: its id in Saját gépek (made once, kept in the keychain). */
-static std::string macComputerId() {
-  static std::string id;
-  if (!id.empty()) return id;
+/** This Mac's own key (made once, kept in the keychain): its id in Saját gépek, and what proves it to the account's
+ *  devices in its remote-desktop room. */
+static const X25519& macDeviceKey() {
+  static X25519 k;
+  static bool made = false;
+  if (made) return k;
   Bytes secret = base64Decode(U(loadPassword(@"device-key")));
-  X25519 k;
   if (secret.size() == 32) {
     k = X25519::fromSecret(secret.data());
   } else {
     k = X25519::generate();
     savePassword(S(base64Encode(k.secret.data(), 32)), nil, @"device-key");
   }
-  id = base64Encode(k.pub.data(), 32);
+  made = true;
+  return k;
+}
+
+static std::string macComputerId() {
+  static std::string id;
+  if (id.empty()) id = base64Encode(macDeviceKey().pub.data(), 32);
   return id;
 }
 
 static std::string macComputerName() {
   NSString* name = NSHost.currentHost.localizedName;
   return name.length ? U(name) : "Mac";
+}
+
+/* ---- always available: the login item (SMAppService, macOS 13+) and the permissions it needs ---- */
+
+// Contents/Library/LaunchAgents in the app: launchd starts the app with --agent at login (only once the owner
+// turned it on in the Fiók tab, and only for this user) and again if it crashes; quitting it ends it until the
+// next login. The owner can see and switch it off in Rendszerbeállítások › Általános › Bejelentkezési elemek.
+static NSString* const kAgentPlist = @"hu.mozizas.screenshare.agent.plist";
+
+enum class LoginItem { Off, On, NeedsApproval, Unavailable };
+
+static LoginItem loginItemState() {
+  if (@available(macOS 13.0, *)) {
+    switch ([SMAppService agentServiceWithPlistName:kAgentPlist].status) {
+      case SMAppServiceStatusEnabled: return LoginItem::On;
+      case SMAppServiceStatusRequiresApproval: return LoginItem::NeedsApproval;
+      case SMAppServiceStatusNotFound: return LoginItem::Unavailable; // (the plist is not in this build)
+      default: return LoginItem::Off;
+    }
+  }
+  return LoginItem::Unavailable;
+}
+
+/** on: registered (launchd starts it now and at every login); off: unregistered (launchd stops it). */
+static bool setLoginItem(bool on, NSString** why) {
+  if (@available(macOS 13.0, *)) {
+    SMAppService* s = [SMAppService agentServiceWithPlistName:kAgentPlist];
+    NSError* err = nil;
+    bool ok = on ? [s registerAndReturnError:&err] : [s unregisterAndReturnError:&err];
+    if (!ok && why) *why = err.localizedDescription ?: @"";
+    return ok;
+  }
+  if (why) *why = @"Ehhez macOS 13 vagy újabb kell.";
+  return false;
+}
+
+static NSString* loginItemText(LoginItem s) {
+  switch (s) {
+    case LoginItem::On: return @"bekapcsolva: bejelentkezéskor indul, a menüsorban látod";
+    case LoginItem::NeedsApproval: return @"jóváhagyásra vár: Rendszerbeállítások › Általános › Bejelentkezési elemek";
+    case LoginItem::Unavailable: return @"ezen a Macen nem érhető el (macOS 13 kell)";
+    default: return @"kikapcsolva";
+  }
+}
+
+/** Screen Recording: without it the room opens, but there is no picture. */
+static bool screenRecordingAllowed() { return CGPreflightScreenCaptureAccess(); }
+/** Accessibility: what controlling this Mac will need (remote control on the Mac is not ready yet). */
+static bool accessibilityAllowed() { return AXIsProcessTrusted(); }
+
+static void openPrivacyPane(NSString* which) { // "ScreenCapture" | "Accessibility"
+  [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?Privacy_" stringByAppendingString:which]]];
 }
 
 static void accountEvent(const Json& e) {
@@ -1124,6 +1185,7 @@ static NSString* computerState(const Json& c) {
   NSTextField *_accUser, *_accCode, *_accHint, *_accError;
   NSSecureTextField* _accPass;
   SSGroup *_accForm, *_accWho, *_computers;
+  SSGroup* _agentGroup; // always available: the login item, and the permissions it needs
   NSView *_accUserRow, *_accPassRow, *_accCodeRow;
   NSButton *_accButton;
   NSSecureTextField* _password;
@@ -1578,12 +1640,22 @@ static NSString* computerState(const Json& c) {
   _computers = [SSGroup new];
   NSTextField* pairing = label(@"A távoli asztalhoz és a játékhoz ezt az eszközt egyszer párosítani kell a géppel (a gépen: Párosítás).", 11,
                                NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
-  _accSignedIn = vstack(@[ _accWho, heading, _computers, pairing ], 8);
+  NSTextField* always = label(@"Állandó elérés", 13, NSFontWeightSemibold, NSColor.labelColor);
+  _agentGroup = [SSGroup new];
+  NSTextField* alwaysNote = label(@"Bekapcsolva ez a Mac bejelentkezés után, ablak nélkül is elérhető a fiókod eszközeinek. A menüsorban mutatja, hogy áll, és ott ki is kapcsolhatod. Macen a távoli vezérlés még nincs kész: ezt a gépet most csak nézni lehet.",
+                                  11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
+  _accSignedIn = vstack(@[ _accWho, heading, _computers, pairing, always, _agentGroup, alwaysNote ], 8);
   [_accSignedIn setCustomSpacing:14 afterView:_accWho];
+  [_accSignedIn setCustomSpacing:18 afterView:pairing];
   stretch(_accWho, _accSignedIn);
   stretch(heading, _accSignedIn, 12);
   stretch(_computers, _accSignedIn);
   stretch(pairing, _accSignedIn, 12);
+  stretch(always, _accSignedIn, 12);
+  stretch(_agentGroup, _accSignedIn);
+  stretch(alwaysNote, _accSignedIn, 12);
+  // (the permissions and the login item change in System Settings: shown again when we come back)
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshAgent) name:NSApplicationDidBecomeActiveNotification object:nil];
 
   _accError = label(@"", 12, NSFontWeightRegular, NSColor.systemRedColor, kHomeWidth);
   _accError.alignment = NSTextAlignmentCenter;
@@ -1635,8 +1707,66 @@ static NSString* computerState(const Json& c) {
     }
     if (!rows.count) [rows addObject:formRow(@"Még nincs géped a fiókban.", nil, [NSView new])];
     [_computers setRows:rows];
+    [self agentRows];
   }
   [self fitWindow:YES];
+}
+
+/** Állandó elérés: the login item (on, off, waiting for approval) and the permissions it needs. */
+- (void)agentRows {
+  const LoginItem state = loginItemState();
+  NSView* toggle = [NSView new];
+  sizeTo(toggle, 1, 1);
+  if (state != LoginItem::Unavailable)
+    toggle = button(state == LoginItem::On ? @"Kikapcsolás" : state == LoginItem::NeedsApproval ? @"Beállítások…" : @"Bekapcsolás", nil, self, @selector(agentToggle));
+  const bool screen = screenRecordingAllowed(), ax = accessibilityAllowed();
+  NSView* screenControl = [NSView new];
+  sizeTo(screenControl, 1, 1);
+  if (!screen) screenControl = button(@"Engedélyezés…", nil, self, @selector(agentScreenPermission));
+  NSView* axControl = [NSView new];
+  sizeTo(axControl, 1, 1);
+  if (!ax) axControl = button(@"Beállítások…", nil, self, @selector(agentAccessibility));
+  [_agentGroup setRows:@[
+    formRow(@"Bejelentkezéskor indul", loginItemText(state), toggle),
+    formRow(@"Képernyőfelvétel", screen ? @"engedélyezve" : @"nincs engedély: enélkül nincs kép", screenControl),
+    formRow(@"Kisegítő hozzáférés", ax ? @"engedélyezve" : @"nincs: a vezérléshez kell majd", axControl),
+  ]];
+}
+
+- (void)refreshAgent {
+  if (!gAccount.isObject()) return;
+  [self agentRows];
+  [self fitWindow:NO];
+}
+
+- (void)agentToggle {
+  const LoginItem state = loginItemState();
+  if (state == LoginItem::NeedsApproval) {
+    if (@available(macOS 13.0, *)) [SMAppService openSystemSettingsLoginItems];
+    return;
+  }
+  NSString* why = @"";
+  const bool on = state != LoginItem::On;
+  if (on && !screenRecordingAllowed()) CGRequestScreenCaptureAccess(); // (asked once; without it: no picture)
+  if (!setLoginItem(on, &why)) {
+    gAccountError = [(on ? @"Nem sikerült bekapcsolni: " : @"Nem sikerült kikapcsolni: ") stringByAppendingString:why];
+  } else {
+    gAccountError = @"";
+    if (@available(macOS 13.0, *))
+      if (on && loginItemState() == LoginItem::NeedsApproval) [SMAppService openSystemSettingsLoginItems];
+  }
+  [self accountChanged];
+}
+
+- (void)agentScreenPermission {
+  CGRequestScreenCaptureAccess();
+  openPrivacyPane(@"ScreenCapture");
+}
+
+- (void)agentAccessibility {
+  NSDictionary* o = @{(__bridge NSString*)kAXTrustedCheckOptionPrompt : @YES};
+  AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)o);
+  openPrivacyPane(@"Accessibility");
 }
 
 - (void)accountSignIn {
@@ -3422,12 +3552,332 @@ static Json tcpTo(int port) {
   return out;
 }
 
+/* ------------------------------------------------ always available (--agent): the menu-bar agent */
+
+// launchd starts it at login (the login item, turned on in the Fiók tab) – or CI with --smoke-agent. It keeps this
+// Mac in the account's Saját gépek as a permanent remote-desktop room that only the account's own devices may enter
+// (no sharing password: the account's sign-in is the credential; the server lets in no one else). The engine
+// reconnects by itself and takes the same room back. Watching only for now: this Mac cannot apply input yet, so a
+// device that asks for control is told so ("unsupported"). It is always shown in the menu bar, with how it stands.
+
+@interface SSAgent : NSObject <NSApplicationDelegate, NSMenuDelegate>
+- (instancetype)initSmoke:(NSArray<NSString*>*)args;
+@property(nonatomic) int exitCode;
+@end
+
+@implementation SSAgent {
+  bool _smoke;
+  std::string _server, _token, _smokeRoom, _code;
+  int _watching;
+  FILE* _log;
+  NSStatusItem* _item;
+  NSMenuItem *_stateItem, *_screenItem, *_axItem, *_loginItem;
+  std::unique_ptr<Engine> _engine;
+  std::unique_ptr<MacHost> _host;
+  int _session;
+  bool _locked, _signedOut, _connected;
+  NSString* _state;
+  NSTimer* _tokenTimer;
+}
+
+- (instancetype)initSmoke:(NSArray<NSString*>*)args {
+  if (!(self = [super init])) return nil;
+  _server = getenv("SS_SERVER") ? getenv("SS_SERVER") : kServer;
+  if (args) { // --smoke-agent <server> <token file> <seconds> <log>
+    _smoke = true;
+    _server = U(args[2]);
+    NSString* t = [NSString stringWithContentsOfFile:args[3] encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    _token = U([t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
+    _log = fopen(args[5].fileSystemRepresentation, "w");
+  }
+  _state = @"Indul…";
+  return self;
+}
+
+- (void)log:(const std::string&)s {
+  if (!_log) return;
+  fprintf(_log, "%s\n", s.c_str());
+  fflush(_log);
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification*)n {
+  _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+  NSImage* icon = symbol(@"display", 15);
+  [icon setTemplate:YES]; // (drawn as the menu bar draws its own)
+  _item.button.image = icon;
+  _item.button.toolTip = @"Screen Share – állandó elérés";
+  NSMenu* menu = [NSMenu new];
+  menu.delegate = self;
+  menu.autoenablesItems = NO;
+  _stateItem = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+  _stateItem.enabled = NO;
+  NSMenuItem* note = [menu addItemWithTitle:@"Macen a távoli vezérlés még nincs kész: ezt a gépet most csak nézni lehet." action:nil keyEquivalent:@""];
+  note.enabled = NO;
+  [menu addItem:NSMenuItem.separatorItem];
+  _screenItem = [menu addItemWithTitle:@"" action:@selector(openScreenPermission) keyEquivalent:@""];
+  _screenItem.target = self;
+  _axItem = [menu addItemWithTitle:@"" action:@selector(openAccessibility) keyEquivalent:@""];
+  _axItem.target = self;
+  [menu addItem:NSMenuItem.separatorItem];
+  NSMenuItem* open = [menu addItemWithTitle:@"Screen Share megnyitása" action:@selector(openApp) keyEquivalent:@""];
+  open.target = self;
+  _loginItem = [menu addItemWithTitle:@"Állandó elérés kikapcsolása" action:@selector(turnOff) keyEquivalent:@""];
+  _loginItem.target = self;
+  NSMenuItem* quit = [menu addItemWithTitle:@"Kilépés (a következő bejelentkezésig)" action:@selector(quit) keyEquivalent:@""];
+  quit.target = self;
+  _item.menu = menu;
+  [self log:std::string("STATUSITEM ") + (_item.button ? "ok" : "failed")];
+  [self log:"DEVICE " + macComputerId()];
+  [self log:std::string("PERMISSIONS screen=") + (screenRecordingAllowed() ? "yes" : "no") + " accessibility=" + (accessibilityAllowed() ? "yes" : "no")];
+  [self menuNeedsUpdate:menu];
+
+  // the screen locked, or another user at the screen: nobody controls this Mac meanwhile
+  NSDistributedNotificationCenter* dc = NSDistributedNotificationCenter.defaultCenter;
+  [dc addObserver:self selector:@selector(screenLocked) name:@"com.apple.screenIsLocked" object:nil];
+  [dc addObserver:self selector:@selector(screenUnlocked) name:@"com.apple.screenIsUnlocked" object:nil];
+  NSNotificationCenter* wc = NSWorkspace.sharedWorkspace.notificationCenter;
+  [wc addObserver:self selector:@selector(screenLocked) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+  [wc addObserver:self selector:@selector(screenUnlocked) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
+  [wc addObserver:self selector:@selector(goingToSleep) name:NSWorkspaceWillSleepNotification object:nil];
+  [wc addObserver:self selector:@selector(wokeUp) name:NSWorkspaceDidWakeNotification object:nil];
+  // the sign-in in the keychain: signed in again (or out) in the app – taken up within half a minute
+  _tokenTimer = [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(checkToken) userInfo:nil repeats:YES];
+  [self start];
+}
+
+- (void)setState:(NSString*)s {
+  _state = s;
+  [self log:"STATE " + U(s)];
+  _item.button.appearsDisabled = !_connected;
+  _stateItem.title = s;
+}
+
+- (NSString*)online {
+  if (_locked) return @"Elérhető, a képernyő zárolva";
+  if (_watching > 0) return [NSString stringWithFormat:@"Elérhető – most %d eszköz nézi", _watching];
+  return @"Elérhető a Saját gépeid között";
+}
+
+- (void)menuNeedsUpdate:(NSMenu*)menu {
+  _stateItem.title = _state;
+  const bool screen = screenRecordingAllowed(), ax = accessibilityAllowed();
+  _screenItem.title = screen ? @"Képernyőfelvétel: engedélyezve" : @"Képernyőfelvétel: nincs engedély – kép nélkül megy (Beállítások…)";
+  _screenItem.enabled = !screen;
+  _axItem.title = ax ? @"Kisegítő hozzáférés: engedélyezve" : @"Kisegítő hozzáférés: nincs (a vezérléshez kell majd – Beállítások…)";
+  _axItem.enabled = !ax;
+  _loginItem.hidden = _smoke;
+}
+
+- (void)stop {
+  _session++;
+  if (_host) _host->stop();
+  _engine.reset();
+  _host.reset();
+  _connected = false;
+  _watching = 0;
+}
+
+- (NSString*)keptRoom { return _smoke ? S(_smokeRoom) : loadPassword(@"agent-room"); }
+
+- (void)start {
+  [self stop];
+  if (!_smoke) _token = U(loadPassword(@"account-token"));
+  _signedOut = _token.empty();
+  if (_token.empty()) return [self setState:@"Szünetel: lépj be a Screen Share appban (Fiók fül)"];
+  std::vector<MacDisplay> displays = listDisplays();
+  int session = ++_session;
+  EngineConfig cfg;
+  cfg.server = _server;
+  cfg.webSocket = openMacWebSocket;
+  cfg.accountToken = _token;
+  cfg.computerId = macComputerId();
+  cfg.computerName = macComputerName();
+  cfg.computerOs = "mac";
+  cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+  cfg.opusDecode = true;
+  cfg.losslessVideo = false;
+  cfg.hardware = false;
+  cfg.encoderName = "VideoToolbox HEVC Main / NV12";
+  cfg.sessionType = SessionType::RemoteDesktop;
+  cfg.device = DeviceIdentity{macDeviceKey(), macComputerName()};
+  // (no input on the Mac yet: nobody is paired, and the engine refuses control as "unsupported")
+  cfg.pairedDevice = [](const std::string&) -> std::optional<std::string> { return std::nullopt; };
+  EngineCallbacks cb;
+  __weak SSAgent* weak = self;
+  cb.event = [weak, session](const Json& e) {
+    std::string text = e.dump();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weak event:text session:session];
+    });
+  };
+  auto host = std::make_shared<MacHost*>(nullptr);
+  cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
+  cb.keyframe = [host] { if (*host) (*host)->keyframe(); };
+  cb.bitrate = [host](double bps) { if (*host) (*host)->setBitrate(bps); };
+  _engine.reset(new Engine(cfg, cb));
+  _host.reset(new MacHost(*_engine));
+  *host = _host.get();
+  MacHost::Options o;
+  if (!displays.empty()) o.display = displays[0].id;
+  o.fps = 60;
+  o.audio = true;
+  _host->start(o);
+  NSArray<NSString*>* room = [[self keptRoom] componentsSeparatedByString:@";"];
+  _engine->setName(macComputerName());
+  _engine->setRoomOptions(true, "");
+  _engine->host("", room.count == 2 ? U(room[0]) : "", room.count == 2 ? U(room[1]) : "");
+  if (_locked) _engine->setControlLocked(true);
+  [self setState:@"Kapcsolódás a szerverhez…"];
+}
+
+- (void)event:(const std::string&)text session:(int)session {
+  if (session != _session) return;
+  Json e = Json::parse(text);
+  const std::string type = e["type"].str();
+  if (type == "hosted") {
+    _code = e["code"].str();
+    std::string room = _code + ";" + e["token"].str();
+    if (_smoke) _smokeRoom = room;
+    else if (![[self keptRoom] isEqualToString:S(room)]) savePassword(S(room), nil, @"agent-room");
+    _connected = true;
+    [self log:"ROOM " + _code];
+    [self setState:[self online]];
+  } else if (type == "host-error") {
+    const std::string c = e["code"].str();
+    [self log:"HOST-ERROR " + c];
+    if (c == "auth") return [self signedOut];
+    // (a room that cannot be taken back: a new one next time)
+    if (!_smoke) savePassword(@"", nil, @"agent-room");
+    _smokeRoom.clear();
+    [self stop];
+    [self setState:@"Nem érem el a szervert – újrapróbálom"];
+    [self performSelector:@selector(start) withObject:nil afterDelay:15];
+  } else if (type == "account") {
+    if (e["user"].isString()) [self log:"ACCOUNT " + e["user"].str()];
+    else {
+      [self log:"ACCOUNT - " + e["reason"].str("")];
+      [self signedOut];
+    }
+  } else if (type == "status") {
+    const std::string kind = e["kind"].str("");
+    _connected = kind == "ok";
+    [self setState:_connected ? [self online] : @"Nincs kapcsolat a szerverrel – újrakapcsolódom"];
+  } else if (type == "viewers") {
+    _watching = e["list"].isArray() ? int(e["list"].items().size()) : 0;
+    if (_connected) [self setState:[self online]];
+  } else if (type == "control") {
+    [self log:std::string("CONTROL ") + (e["on"].b() ? "on" : "off " + e["why"].str(""))];
+  } else if (type == "control-locked") {
+    [self log:std::string("LOCKED ") + (e["locked"].b() ? "on" : "off")];
+  }
+}
+
+- (void)signedOut {
+  [self stop];
+  if (!_smoke) savePassword(@"", nil, @"account-token");
+  _token.clear();
+  _signedOut = true;
+  [self setState:@"Szünetel: a belépésed lejárt – lépj be újra a Screen Share appban"];
+}
+
+- (void)checkToken {
+  if (_smoke) return;
+  std::string now = U(loadPassword(@"account-token"));
+  if (now != _token) [self start]; // (signed in again, or out, in the app)
+}
+
+- (void)screenLocked {
+  _locked = true;
+  if (_engine) _engine->setControlLocked(true);
+  if (_connected) [self setState:[self online]];
+}
+
+- (void)screenUnlocked {
+  _locked = false;
+  if (_engine) _engine->setControlLocked(false);
+  if (_connected) [self setState:[self online]];
+}
+
+- (void)goingToSleep { [self setState:@"Alvás: amíg a Mac alszik, nem érhető el"]; }
+- (void)wokeUp { if (_engine) [self setState:_connected ? [self online] : @"Kapcsolódás a szerverhez…"]; }
+
+- (void)openScreenPermission {
+  CGRequestScreenCaptureAccess();
+  openPrivacyPane(@"ScreenCapture");
+}
+
+- (void)openAccessibility {
+  NSDictionary* o = @{(__bridge NSString*)kAXTrustedCheckOptionPrompt : @YES};
+  AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)o);
+  openPrivacyPane(@"Accessibility");
+}
+
+- (void)openApp {
+  // another instance of this app (this one is the agent): its windows
+  NSWorkspaceOpenConfiguration* c = [NSWorkspaceOpenConfiguration configuration];
+  c.createsNewApplicationInstance = YES;
+  [NSWorkspace.sharedWorkspace openApplicationAtURL:NSBundle.mainBundle.bundleURL configuration:c completionHandler:nil];
+}
+
+- (void)turnOff {
+  NSString* why = @"";
+  [self stop];
+  if (!setLoginItem(false, &why)) NSLog(@"agent: %@", why);
+  self.exitCode = 0;
+  [NSApp terminate:nil];
+}
+
+- (void)quit {
+  [self stop];
+  self.exitCode = 0; // (launchd: a clean exit is not started again until the next login)
+  [NSApp terminate:nil];
+}
+
+- (void)applicationWillTerminate:(NSNotification*)n {
+  [self stop];
+  [self log:"END"];
+  if (_log) fclose(_log);
+  _log = nullptr;
+  exit(self.exitCode);
+}
+
+@end
+
+static int runAgent(NSArray<NSString*>* args) {
+  NSApplication* app = NSApplication.sharedApplication;
+  app.activationPolicy = NSApplicationActivationPolicyAccessory; // (the menu bar only: no Dock icon, no window)
+  SSAgent* agent = [[SSAgent alloc] initSmoke:args];
+  app.delegate = agent;
+  if (args) {
+    double seconds = args[4].doubleValue;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      [NSApp terminate:nil];
+    });
+  }
+  [app run];
+  return agent.exitCode;
+}
+
+/** CI: --login-item status|on|off – the login item's state, as the Fiók tab shows it. */
+static int loginItemCommand(NSString* what) {
+  NSString* why = @"";
+  if ([what isEqualToString:@"on"] || [what isEqualToString:@"off"]) {
+    if (!setLoginItem([what isEqualToString:@"on"], &why)) printf("ERROR %s\n", why.UTF8String);
+  }
+  LoginItem s = loginItemState();
+  printf("LOGIN-ITEM %s\n", s == LoginItem::On ? "on" : s == LoginItem::NeedsApproval ? "approval" : s == LoginItem::Unavailable ? "unavailable" : "off");
+  return 0;
+}
+
 int main(int argc, const char* argv[]) {
   @autoreleasepool {
     netInit();
     NSArray<NSString*>* args = NSProcessInfo.processInfo.arguments;
     if (args.count == 6 && [args[1] isEqualToString:@"--ui-chat"]) return uiChat(args);
     if (args.count == 4 && [args[1] isEqualToString:@"--ui-restore"]) return uiRestore(args);
+    if (args.count == 2 && [args[1] isEqualToString:@"--agent"]) return runAgent(nil);
+    if (args.count == 6 && [args[1] isEqualToString:@"--smoke-agent"]) return runAgent(args);
+    if (args.count == 3 && [args[1] isEqualToString:@"--login-item"]) return loginItemCommand(args[2]);
     if (args.count == 6 && ([args[1] isEqualToString:@"--smoke-host"] || [args[1] isEqualToString:@"--smoke-view"])) return smoke(args);
     if (args.count == 4 && [args[1] isEqualToString:@"--ws-bench"]) { // CI: round trips through this WebSocket
       FILE* log = fopen(args[3].fileSystemRepresentation, "w");

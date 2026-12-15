@@ -126,7 +126,8 @@ struct EngineCallbacks {
    *   remote control (control sessions, paired devices only; one viewer at a time):
    *   control-request {id, n, name}                        sharer: a viewer asks to control this computer
    *   control {id, on, why}                                sharer: who controls it now (on) or no longer
-   *   control {state: asked|granted|denied|off, why}       viewer: whether our input reaches the sharer
+   *   control {state: asked|granted|denied|off, why}       viewer: whether our input reaches the sharer (why
+   *                                                        "unsupported": that computer cannot be controlled yet)
    *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
    */
   std::function<void(const Json& event)> event;

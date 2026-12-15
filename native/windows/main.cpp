@@ -235,6 +235,7 @@ struct App {
   std::wstring controlBy;
   double pairingUntil = 0;
   std::string viewKind = "screen", viewControl = "off";
+  std::string controlNote; // why control was refused or ended (shown in the bar)
   bool capturing = false;  // this device's keyboard and mouse go to the computer watched
   bool ctrlHeld = false, altHeld = false;
 
@@ -2072,6 +2073,7 @@ void endSession() {
   g.inviteOnly = false;
   g.viewKind = "screen";
   g.viewControl = "off";
+  g.controlNote.clear();
   g.host.reset();
   g.player.reset();
   g.audioOut.reset();
@@ -2652,6 +2654,13 @@ void onEngineEvent(const Json& e) {
     } else {
       g.viewControl = e["state"].str("off");
       if (g.viewControl != "granted") stopCapture();
+      // why control was refused or ended, said on the picture
+      const std::string why = e["why"].str("");
+      g.controlNote = why == "unsupported"          ? "Ezt a gépet még nem lehet távolról vezérelni (Macen ez még nincs kész), csak nézni"
+                    : why == "locked"               ? "A gép képernyője zárolva: amíg fel nem oldják, senki nem vezérelheti"
+                    : g.viewControl == "denied"     ? "A gép tulajdonosa most nem engedte a vezérlést"
+                    : g.viewControl == "granted"    ? ""
+                                                    : g.controlNote;
     }
     relayout();
   } else if (type == "joined") {
@@ -2745,6 +2754,7 @@ void tick() {
     }
     if (g.capturing) s = "Irányítod a gépet · vissza: Ctrl+Alt · " + s;
     else if (g.viewControl == "granted") s = "Irányítás: kattints a képre · " + s;
+    else if (!g.controlNote.empty()) s = g.controlNote + " · " + s;
     g.viewInfo = toW(s);
     invalidate();
   }

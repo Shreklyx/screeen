@@ -19,6 +19,7 @@
 //         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
 //         [--lock-at S --unlock-at S (the screen locked: nobody controls it meanwhile)]
+//         [--no-input (this computer cannot apply input, as the Mac for now: control is refused, "unsupported")]
 //   both: [--chacha] (ChaCha20-Poly1305 first, as a browser – else AES-128-GCM between two apps)
 //   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
 //         [--verify-pattern [--bars] (every picture exactly the host's fixture)]
@@ -395,7 +396,8 @@ static int host(int argc, char** argv) {
     if (e["type"].str() == "paired") trusted.add(e["pub"].str(), e["name"].str());
     if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + logged(e));
   };
-  cb.input = [&applied](const input::Event& e) { applied.on(e); };
+  // --no-input: a sharer that cannot apply input (as the Mac is for now): control is refused ("unsupported")
+  if (!flag(argc, argv, "--no-input")) cb.input = [&applied](const input::Event& e) { applied.on(e); };
   cb.streaming = [&](bool on) {
     streaming = on;
     line(std::string("STREAMING ") + (on ? "on" : "off"));

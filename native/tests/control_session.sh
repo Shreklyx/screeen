@@ -126,6 +126,15 @@ grep -q '"why":"locked"' "$dir/l-asked.log" && ! grep -q '"state":"granted"' "$d
 grep -q '"state":"granted"' "$dir/l-after.log" && ok "unlocked: control again" || bad "after unlocking: $(grep '"type":"control"' "$dir/l-after.log" | head -3)"
 grep -q '"locked":true,"type":"control-locked"' "$dir/l-host.log" && grep -q '"locked":false,"type":"control-locked"' "$dir/l-host.log" && ok "the sharer is told it is locked and unlocked" || bad "no control-locked events"
 
+# 11. a computer that cannot apply input yet (the Mac's always-available host): it can be watched, control is refused
+#     with the reason, so the device says why
+"$cli" host --server $srv --password ci --pattern --seconds 6 --kind remote --device-key "$hostKey" --trust-file "$trust" --no-input > "$dir/n-host.log" &
+h=$!; c=$(code_of "$dir/n-host.log")
+"$cli" view --server $srv --code "$c" --seconds 3 --kind remote --device-key "$phoneKey" --expect-host "$hostDev" --control 50 > "$dir/n-view.log"
+wait $h
+grep -q '"why":"unsupported"' "$dir/n-view.log" && ! grep -q '"state":"granted"' "$dir/n-view.log" && grep -q '^RESULT' "$dir/n-view.log" \
+  && ok "no input on that computer: control refused as unsupported (watching goes on)" || bad "no input: $(grep '"type":"control"' "$dir/n-view.log" | head -3)"
+
 if [ $fail != 0 ]; then
   for f in "$dir"/*.log; do echo "== $f"; grep -v '^EVENT {"type":"view-stats"' "$f" | tail -25; done
 fi
