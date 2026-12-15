@@ -130,7 +130,9 @@ class DirectEndpoint {
   bool sendInput(const std::string& id, const uint8_t* data, size_t n);
   /** Both: a remote control ask / answer (small JSON). */
   bool sendControl(const std::string& id, const Json& message);
-  /** Host: one encoded frame (video) or sound packet (FLAC) to every connected viewer. */
+  /** Host: a viewer's sound format: Opus (true) or FLAC – it gets only that kind of sound packet. */
+  void setAudio(const std::string& id, bool opus);
+  /** Host: one encoded frame (video) or sound packet (FLAC / Opus – see setAudio) to every connected viewer. */
   void sendMedia(const MediaMeta& meta, const uint8_t* data, size_t n);
 
   /** Takes ownership of a complete independent frame. Slow UDP peers retain the active

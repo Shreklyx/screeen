@@ -27,8 +27,26 @@ First stage of the esport engine + permanent remote access program. Order: sessi
 - `common/hid_keys.h` + `keys_test` (129 keys; 123 on the Mac): HID usage ↔ Windows set-1 scancode (+E0) ↔ Mac kVK.
 - Checked here: mingw-w64 `-fsyntax-only` of `main.cpp` and `inject.cpp`. Not run on Windows yet (needs a Windows machine: a real pairing and control session).
 
+### Opus for gaming sessions (third commit; the user approved building in libopus, BSD, 2026-12-15)
+- `native/CMakeLists.txt`: libopus v1.5.2 (Xiph, commit ddbe4838…) via FetchContent; no DRED/OSCE, no programs/tests; static MSVC runtime. New static library `ssaudio` (audio_ring, lossless, spatial, opus_audio) linked by the apps, ss-cli and the tests.
+- `native/common/opus_audio.{h,cpp}`: `OpusSender` (OPUS_APPLICATION_RESTRICTED_LOWDELAY, 48 kHz stereo, 2.5 or 5 ms frames, 64–510 kbit/s, default 256, constrained VBR; >2 channels folded to stereo, LFE out; other capture rates resampled with an 8-tap Lanczos) and `OpusReceiver`. Packet: flags, u16 seq, u16 length, the frame, the previous frame. One lost packet is decoded exactly from the next packet's copy; more in a row are concealed (opus PLC); late/duplicate packets dropped; a sender that restarts resets the decoder.
+- `AudioRing`: Opus packets (sub `2<<4|4`, lossless bit clear) are decoded and played with the adaptive wait even in a strict ring; status says "Opus (veszteséges, alacsony késleltetés)" or "veszteségmentes (FLAC)", with recovered/concealed/late counts. Non-48 kHz output devices: silence + "nem támogatott" (no resampling on this path, as before).
+- Profile `hevc-opus-v1` (H.265 picture, Opus sound): Node and C++ servers know it (codec HEVC). Engine: `EngineConfig::audioCodec` auto|opus|flac (auto = Opus only in gaming sessions), `opusDecode` (viewer lists the profile). Each viewer gets one profile; a viewer that does not list Opus gets FLAC and the viewers' list says so (`audio`, `audioWhy`) – never silent. `DirectEndpoint::setAudio` routes Opus packets only to Opus sessions and FLAC only to the others; `Engine::audioWanted()` tells the capture which to encode. The lossless picture always keeps FLAC.
+- Windows `audio.cpp` / Mac `host_mac.mm`: FLAC and/or Opus from the same capture, each only while wanted and restarted when it was not (no stale previous frame). Viewers list Opus (`cfg.opusDecode = true`). The viewers' list shows "hang: Opus / FLAC".
+
+### Measured here (Linux x86_64, one thread; `build/audio_bench 10`)
+- Format delay (packet length + codec look-ahead, the look-ahead found with a click): PCM/FLAC 1.25 ms; Opus 2.5 ms frames 5.00 ms; 5 ms frames 7.50 ms. **FLAC has less format delay than Opus.**
+- On the wire incl. copies and 60 B/packet headers: PCM f32 6541 kbit/s; FLAC 4298 kbit/s (24-bit exact sound) – float capture that is not exact 24-bit falls back to raw f32, 6540 kbit/s; Opus 2.5 ms 192/256/320 kbit/s: 598/726/854; 5 ms: 491/619/747.
+- CPU per second of sound: FLAC enc 18.3 / dec 7.0 ms (raw 0.4/0.2); Opus 2.5 ms 256 kbit/s enc 16.8 / dec 4.8 ms. SNR on the bench signal (with noise) 22–23 dB; on the test tone 33–35 dB (SNR is not a perceptual measure).
+- Not chosen automatically by measurement: "auto" picks Opus for gaming (bandwidth ~6–9× smaller, loss concealment), FLAC elsewhere. A live switch by measured link quality is not implemented.
+
+### Verified here
+- CTest 12/12 (new `opus_test`: 2441 checks – packets, decoding, exact recovery from copies, concealment, late/duplicate, restart, bad packets, 5.1 downmix, 44.1 kHz resampling, the ring). `npm test` 78/78 (the H.265/profile test now covers `hevc-opus-v1`). C++ server tests 27/27.
+- `native/tests/audio_session.sh` 6/6 with the Node and with the C++ server: an Opus viewer and a FLAC viewer of the same sharer at once (Opus only / FLAC bit for bit), the sharer's list says which, every 7th Opus packet dropped → 285 recovered from copies, auto keeps FLAC in screen sharing, auto gives a paired gaming device Opus. `control_session.sh` still 18/18.
+- Windows `audio.cpp`, `host.cpp`, `main.cpp`: mingw-w64 `-fsyntax-only` only. Mac: not compiled here (CI builds it). No real device played Opus yet.
+
 ### Not done yet / needs the platform
-- Mac host injection (CGEvent, needs Accessibility permission) and Mac/browser capture; Opus low-delay audio, temporary invitations, accounts, service/agent, capture/encoder work: later stages.
+- Mac host injection (CGEvent, needs Accessibility permission) and Mac/browser capture; browser viewers stay on FLAC (no Opus in the web client yet); an Opus bitrate/frame setting in the apps' UI (fixed 256 kbit/s, 2.5 ms); temporary invitations, accounts, service/agent, capture/encoder work: later stages.
 
 ## 2026-12-11 — latency audit (Claude Code; branch `claude/latency-2026-12-11`, merged on the user's word 2026-12-11)
 

@@ -1,6 +1,7 @@
 #include "audio_ring.h"
 
 #include "flac_sender.h"
+#include "opus_audio.h"
 
 #include <algorithm>
 #include <climits>
@@ -20,12 +21,15 @@ size_t wrap(long long a) { return size_t(((a % kRing) + kRing) % kRing); }
 float soft(float x) { return x > 0.9f ? 0.9f + 0.1f * std::tanh((x - 0.9f) / 0.1f) : x < -0.9f ? -0.9f + 0.1f * std::tanh((x + 0.9f) / 0.1f) : x; }
 }  // namespace
 
-AudioRing::AudioRing(bool strict) : strict_(strict), read_(LLONG_MIN), end_(LLONG_MIN) {}
+AudioRing::AudioRing(bool strict) : strictWanted_(strict), strict_(strict), read_(LLONG_MIN), end_(LLONG_MIN) {}
 
 AudioRing::~AudioRing() = default;
 
-void AudioRing::configure(int ch, int rate) {
+void AudioRing::configure(int ch, int rate, bool opus) {
   rate_ = rate;
+  opus_ = opus;
+  strict_ = strictWanted_ && !opus;
+  if (!opus) opusRx_.reset();
   if (strict_) present_.assign(kRing, 0);
   channels_ = ch;
   ring_.assign(size_t(ch), std::vector<float>(kRing, 0.0f));
@@ -54,6 +58,14 @@ void AudioRing::restart(long long at) {
 }
 
 void AudioRing::push(int sub, const uint8_t* data, size_t n, double tsUs) {
+  if (opus_audio::isOpus(sub)) {
+    if (!data || !std::isfinite(tsUs) || std::abs(tsUs) > 1e15) return;
+    std::lock_guard<std::mutex> l(mu_);
+    if (!opus_ || channels_ != 2) configure(2, 48000, true);
+    if (!opusRx_) opusRx_.reset(new OpusReceiver());
+    opusRx_->push(data, n, tsUs, [&](const OpusReceiver::Frame& f) { place(0, 2, f.pcm, f.frames, f.tsUs); });
+    return;
+  }
   const int channels = sub >> 4;
   const int pair = sub & 3;
   if (!data || !std::isfinite(tsUs) || std::abs(tsUs) > 1e15 || n > FlacSender::kMaxPayload ||
@@ -89,7 +101,7 @@ void AudioRing::push(int sub, const uint8_t* data, size_t n, double tsUs) {
       frames = lossless::decode(d, bytes, pcm, lossless::kMaxFrames, &got);
       if (frames <= 0) return;
     }
-    if (channels != channels_ || rate != rate_) configure(channels, rate);
+    if (channels != channels_ || rate != rate_ || opus_) configure(channels, rate);
     place(pair, pc, pcm, frames, tsUs - (previous ? frames * 1e6 / rate : 0));
   };
   if (n > 2 + current) play(data + 2 + current, n - 2 - current, header & 0x4000, true);
@@ -101,7 +113,7 @@ void AudioRing::write(int sub, const float* pcm, int frames, double tsUs) {
   int pair = sub & 15;
   if (pair * 2 >= ch || frames <= 0) return;
   std::lock_guard<std::mutex> l(mu_);
-  if (ch != channels_) configure(ch);
+  if (ch != channels_ || opus_) configure(ch);
   place(pair, std::min(2, ch - pair * 2), pcm, frames, tsUs);
 }
 
@@ -185,6 +197,15 @@ std::string AudioRing::status() {
   std::lock_guard<std::mutex> l(mu_);
   if (!channels_) return {};
   std::string s = std::to_string(rate_) + " Hz, " + std::to_string(channels_) + " csatorna";
+  if (opus_) {
+    // (lossy: said so, never passed off as the lossless sound)
+    s = "Opus (veszteséges, alacsony késleltetés) · " + s + " · várakozás " + std::to_string(target_ * 1000 / std::max(1, rate_)) + " ms";
+    if (opusRx_ && opusRx_->recovered()) s += " · másolatból pótolt: " + std::to_string(opusRx_->recovered());
+    if (opusRx_ && opusRx_->concealed()) s += " · elfedett (elveszett): " + std::to_string(opusRx_->concealed());
+    if (opusRx_ && opusRx_->late()) s += " · késve érkezett: " + std::to_string(opusRx_->late());
+  } else {
+    s = "veszteségmentes (FLAC) · " + s;
+  }
   if (!deviceRate_ || deviceRate_ != rate_ || (deviceChannels_ < channels_ && !spatialOn_) ||
       (spatialOn_ && (rate_ != 48000 || deviceChannels_ < 2))) s += " · nem támogatott hangkimenet";
   if (unavailable_) s += " · hiányzó minta: " + std::to_string(unavailable_);
@@ -197,6 +218,9 @@ void AudioRing::pull(float* out, int outs, int n, int deviceRate) {
   std::lock_guard<std::mutex> l(mu_);
   if (read_ == LLONG_MIN || !channels_) return;
   if (strict_) return pullExact(out, outs, n, deviceRate);
+  deviceRate_ = deviceRate;
+  deviceChannels_ = outs;
+  if (opus_ && deviceRate != rate_) return; // (said in status: this path does not resample)
   // The least wait there can be: one period of the device and one packet (and a hair) – with less, the
   // device would ask for sound whose packet is not here yet, every time. No more than that is kept
   // unless the network makes it run dry: a 2.7 ms period (Mac, Windows' low-latency engine) and 2.5 ms

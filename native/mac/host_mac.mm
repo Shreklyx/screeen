@@ -10,6 +10,7 @@
 #include <mach/mach_time.h>
 
 #include "flac_sender.h"
+#include "opus_audio.h"
 #include "hevc_annexb.h"
 #include "pixel_lossless.h"
 
@@ -147,6 +148,8 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   double nextSourceTs = -1;
   double pendingTs = -1;
   std::unique_ptr<FlacSender> flac; // the sound: lossless (FLAC, our own encoder)
+  std::unique_ptr<OpusSender> opus; // … and/or Opus for gaming sessions' viewers (common/opus_audio.h)
+  bool flacOn = false, opusOn = false; // (made only while a viewer takes it; started afresh when it was not)
   mutable std::mutex mu;
   Info info;
 
@@ -330,7 +333,10 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:videoQueue error:&err]) return fail("capture-failed");
     if (audio) {
       if (@available(macOS 13.0, *)) audio = [stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audioQueue error:&err];
-      if (audio) flac.reset(new FlacSender(captureChannels, captureRate));
+      if (audio) {
+        flac.reset(new FlacSender(captureChannels, captureRate));
+        opus.reset(new OpusSender(captureChannels, 120, opus_audio::kDefaultKbps, captureRate));
+      }
     }
     setInfo([&](Info& i) {
       i.width = w;
@@ -483,6 +489,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       if (!pending.empty()) setInfo([&](Info& i) { i.audioNote = "Megszakadt a rögzítés, kihagyott minták: " + std::to_string(pending.size()); });
       pending.clear();
       flac.reset(new FlacSender(channels, captureRate));
+      opus.reset(new OpusSender(channels, 120, opus_audio::kDefaultKbps, captureRate));
       pendingTs = sourceTs;
     }
     nextSourceTs = sourceTs + frames * 1e6 / captureRate;
@@ -491,9 +498,15 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     const size_t blockSamples = FlacSender::kPacketFrames * channels;
     size_t at = 0;
     for (; pending.size() - at >= blockSamples; at += blockSamples) {
-      flac->send(pending.data() + at, FlacSender::kPacketFrames, [&](int pair, const uint8_t* d, size_t n) {
+      const int want = engine.audioWanted();
+      if ((want & kAudioFlac) && !flacOn) flac.reset(new FlacSender(channels, captureRate));
+      if ((want & kAudioOpus) && !opusOn && opus) opus->reset();
+      flacOn = (want & kAudioFlac) != 0;
+      opusOn = (want & kAudioOpus) != 0 && opus && opus->ok();
+      if (flacOn) flac->send(pending.data() + at, FlacSender::kPacketFrames, [&](int pair, const uint8_t* d, size_t n) {
         engine.sendAudio(pair, channels, d, n, pendingTs);
       });
+      if (opusOn) opus->send(pending.data() + at, FlacSender::kPacketFrames, pendingTs, [&](const uint8_t* d, size_t n, double ts) { engine.sendOpus(d, n, ts); });
       setInfo([](Info& i) { i.audioPackets++; });
       pendingTs += FlacSender::kPacketFrames * 1e6 / captureRate;
     }

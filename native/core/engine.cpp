@@ -19,6 +19,8 @@ namespace {
 // ones it plays; the sharer chooses one for each session – the one its picture is in, never another.
 constexpr char kLosslessProfile[] = "slp1-flac-f32-v1"; // lossless (SLP1; SLP2: tiles::profile)
 constexpr char kHevcProfile[] = "hevc-flac-f32-v1";     // H.265 (the default)
+constexpr char kHevcOpusProfile[] = "hevc-opus-v1";      // H.265 with Opus sound (gaming: see opusWanted)
+bool hevcFamily(const std::string& p) { return p == kHevcProfile || p == kHevcOpusProfile; }
 
 /** One H.265 access unit as the encoders give it and the decoders take it: Annex B – a start code, then a
  *  NAL unit header (forbidden bit 0, a temporal id). Not a proof that it decodes: what is not this format at
@@ -33,6 +35,9 @@ bool strictAudio(int sub) {
   const int channels = sub >> 4;
   return (sub & 8) && channels >= 1 && channels <= 8 && (sub & 3) < (channels + 1) / 2;
 }
+constexpr int kOpusSub = (2 << 4) | 4; // (common/opus_audio.h: stereo, no lossless bit)
+/** A sound packet's sub as the session's profile allows it: Opus in an Opus session, FLAC otherwise. */
+bool audioFits(const std::string& profile, int sub) { return profile == kHevcOpusProfile ? sub == kOpusSub : strictAudio(sub); }
 
 // why a viewer is not served, or why a connection is made again – the page's WHY_TEXT
 const std::map<std::string, std::string> kWhy = {
@@ -248,12 +253,13 @@ struct Engine::Impl {
   const char* losslessCodec() const { return cfg.tileFormat ? "SLP2" : "SLP1"; }
   /** A profile's codec name ("": not one of this app's). */
   std::string codecOf(const std::string& profile) const {
-    if (profile == kHevcProfile) return "HEVC";
+    if (hevcFamily(profile)) return "HEVC";
     if (!losslessProfile.empty() && profile == losslessProfile) return losslessCodec();
     return "";
   }
   /** Viewer: whether this app plays the profile. */
   bool playable(const std::string& profile) const {
+    if (profile == kHevcOpusProfile) return cfg.hevcDecode && cfg.opusDecode;
     return profile == kHevcProfile ? cfg.hevcDecode : !cfg.hevcOnly && !profile.empty() && profile == losslessProfile;
   }
   /** The offer / answer names exactly the session's profile and its codec. */
@@ -262,7 +268,7 @@ struct Engine::Impl {
     return !codec.empty() && data["codec"].str() == codec && data["profile"].str() == profile;
   }
   bool validVideo(const std::string& profile, const uint8_t* data, size_t len) const {
-    if (profile == kHevcProfile) return annexBHevc(data, len);
+    if (hevcFamily(profile)) return annexBHevc(data, len);
     if (profile.empty() || profile != losslessProfile) return false;
     if (cfg.tileFormat) return tiles::matches(*cfg.tileFormat, data, len);
     return data && len >= 13 && len <= (64u << 20) + 13 && std::memcmp(data, "SLP1", 4) == 0;
@@ -312,6 +318,17 @@ struct Engine::Impl {
   bool serverHevc = false; // the server negotiates H.265 (an older one: only the lossless format)
   bool lossless = cfg.losslessVideo; // the sharer's picture format (setLossless)
   std::string hostProfile() const { return lossless ? losslessProfile : std::string(kHevcProfile); }
+  /** Opus for this sharer's sessions: "opus" always, "flac" never, "auto" in gaming sessions. */
+  bool opusWanted() const {
+    return !lossless && (cfg.audioCodec == "opus" || (cfg.audioCodec == "auto" && cfg.sessionType == SessionType::EsportGaming));
+  }
+  /** The profile one viewer gets: the picture's; with Opus sound when wanted and the viewer plays it (else
+   *  FLAC – and the viewers' list says why: audioWhy). */
+  std::string profileFor(const Viewer& v) const {
+    if (opusWanted() && viewerPlays(v.caps, kHevcOpusProfile)) return kHevcOpusProfile;
+    return hostProfile();
+  }
+  std::atomic<int> audioMask{0}; // what the connected viewers take: kAudioFlac | kAudioOpus (Engine::audioWanted)
   int hostTimer = 0;
   std::map<std::string, Viewer> viewers;
   int seq = 0;
@@ -979,7 +996,7 @@ struct Engine::Impl {
     v.minRtt = INFINITY;
     v.capKbps = 0;
     v.report = Json();
-    v.profile = hostProfile();
+    v.profile = profileFor(v);
     send(Json::object().set("t", "direct").set("profile", v.profile).set("session", v.session).set("to", v.id));
     std::string id = v.id;
     // no direct picture in time: try again
@@ -1033,6 +1050,7 @@ struct Engine::Impl {
       if (vi == viewers.end() || vi->second.session != session || !vi->second.direct) return;
       if (!ok) return directFailed(vi->second, "unavailable");
       vi->second.state = "connecting";
+      ep->setAudio(id, vi->second.profile == kHevcOpusProfile); // (this viewer's sound: Opus or FLAC, never the other)
       Json data = offer.toJson();
       const std::string& profile = vi->second.profile;
       data.set("type", "direct-offer").set("session", session).set("udp", double(udp)).set("codec", codecOf(profile)).set("profile", profile);
@@ -1221,7 +1239,13 @@ struct Engine::Impl {
 
   void updateStreaming() {
     bool any = false;
-    for (auto& kv : viewers) if (kv.second.direct && kv.second.state == "connected") any = true;
+    int mask = 0;
+    for (auto& kv : viewers)
+      if (kv.second.direct && kv.second.state == "connected") {
+        any = true;
+        mask |= kv.second.profile == kHevcOpusProfile ? kAudioOpus : kAudioFlac;
+      }
+    audioMask = mode == "host" && live ? mask : 0;
     bool on = mode == "host" && live && any;
     if (on == streaming) return;
     streaming = on;
@@ -1252,6 +1276,12 @@ struct Engine::Impl {
       o.set("id", v.id).set("n", v.n).set("name", v.name);
       std::string state = v.unsupported ? "unsupported" : !v.direct ? "retrying" : v.state;
       o.set("state", state).set("path", v.path);
+      if (v.direct && !v.profile.empty()) {
+        // the sound it gets – shown, never switched silently: Opus (lossy, low delay) or lossless FLAC, and
+        // why not Opus when the sharer wanted it
+        o.set("audio", v.profile == kHevcOpusProfile ? "opus" : "flac");
+        if (opusWanted() && v.profile != kHevcOpusProfile) o.set("audioWhy", "A néző alkalmazása nem ismeri az Opus hangot (frissítés kell) – veszteségmentes FLAC-ot kap.");
+      }
       if (!v.aead.empty()) o.set("aead", v.aead);
       if (v.state == "connected") o.set("verified", v.verified); // (came with the link: the room's key checked)
       const Json& r = v.report;
@@ -1336,6 +1366,7 @@ struct Engine::Impl {
     // what this app plays: H.265 when it decodes it, and the lossless format (an older sharer reads only
     // "profile": the lossless one)
     Json profiles = Json::array();
+    if (cfg.hevcDecode && cfg.opusDecode) profiles.push(Json(kHevcOpusProfile));
     if (cfg.hevcDecode) profiles.push(Json(kHevcProfile));
     if (!cfg.hevcOnly) profiles.push(Json(losslessProfile));
     Json caps = Json::object();
@@ -1464,7 +1495,7 @@ struct Engine::Impl {
     if (!playable(profile) || !strictMedia(data, profile)) {
       viewSession = data["session"].str();
       closeView();
-      const char* why = profile == kHevcProfile ? "hevc" : "profile";
+      const char* why = hevcFamily(profile) && !cfg.hevcDecode ? "hevc" : "profile";
       sendToHost(Json::object().set("type", "direct-fail").set("why", why));
       viewState(viewerWhyText(why));
       return;
@@ -1573,7 +1604,7 @@ struct Engine::Impl {
   void onViewMedia(const MediaMeta& m, const uint8_t* d, size_t n) {
     if (!view || !view->negotiated) return;
     bool valid = m.stream == 0 ? validVideo(view->profile, d, n)
-                               : m.stream == 1 && strictAudio(m.sub);
+                               : m.stream == 1 && audioFits(view->profile, m.sub);
     if (!valid) {
       // Removing a peer inside its receive callback would invalidate the active dispatch.
       view->negotiated = false;
@@ -1595,7 +1626,7 @@ struct Engine::Impl {
     }
     if (!cb.media) return;
     MediaMeta meta = m;
-    meta.hevc = m.stream == 0 && view->profile == kHevcProfile;
+    meta.hevc = m.stream == 0 && hevcFamily(view->profile);
     cb.media(meta, d, n);
   }
 
@@ -1788,8 +1819,19 @@ void Engine::sendInput(const input::Event* events, size_t n) {
   impl->loop.post([impl, copy = std::move(copy)] { impl->sendInputNow(copy.data(), copy.size()); });
 }
 
+int Engine::audioWanted() const { return impl_->audioMask.load(); }
+
 void Engine::sendAudio(int pair, int channels, const uint8_t* data, size_t n, double tsUs) {
   if (!data || n < 2 || n > 1100 || pair < 0 || pair > 15 || channels < 1 || channels > 8 || !strictAudio((channels << 4) | pair)) return;
+  sendAudioPacket(pair | channels << 4, data, n, tsUs);
+}
+
+void Engine::sendOpus(const uint8_t* data, size_t n, double tsUs) {
+  if (!data || n < 6 || n > 1100) return;
+  sendAudioPacket(kOpusSub, data, n, tsUs);
+}
+
+void Engine::sendAudioPacket(int sub, const uint8_t* data, size_t n, double tsUs) {
   Impl* impl = impl_.get();
   if (impl->audioPending.fetch_add(1) >= 128) {
     --impl->audioPending;
@@ -1797,12 +1839,12 @@ void Engine::sendAudio(int pair, int channels, const uint8_t* data, size_t n, do
     return;
   }
   auto copy = std::make_shared<Bytes>(data, data + n);
-  impl->loop.post([impl, copy, pair, channels, tsUs] {
+  impl->loop.post([impl, copy, sub, tsUs] {
     --impl->audioPending;
     if (!impl->ep || impl->mode != "host") return;
     MediaMeta m;
     m.stream = 1;
-    m.sub = pair | channels << 4;
+    m.sub = sub;
     m.ts = tsUs;
     m.capture = nowMs();
     impl->ep->sendMedia(m, copy->data(), copy->size());

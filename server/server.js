@@ -44,10 +44,11 @@ const CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 // profiles – the picture's codec and the sound's format. A viewer lists the ones it can play (an older one
 // gives only one), the sharer picks one for each viewer's session, and the offer and the answer must say it.
 const HEVC_PROFILE = 'hevc-flac-f32-v1'; // H.265 (the default)
+const HEVC_OPUS_PROFILE = 'hevc-opus-v1'; // H.265 with Opus sound (lossy, low delay: the apps' gaming sessions)
 const SLP1_PROFILE = 'slp1-flac-f32-v1'; // lossless (the sharer's choice)
 const MAX_PROFILES = 4;
 function codecFor(profile) {
-  if (profile === HEVC_PROFILE) return 'HEVC';
+  if (profile === HEVC_PROFILE || profile === HEVC_OPUS_PROFILE) return 'HEVC';
   if (profile === SLP1_PROFILE) return 'SLP1';
   return typeof profile === 'string' && /^slp2-flac-f32-v1-[0-9a-f]{76}$/.test(profile) ? 'SLP2' : null;
 }

@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -15,6 +16,8 @@
 
 namespace ss {
 
+class OpusReceiver;
+
 class AudioRing {
  public:
   /** In a packet's sub (pair | channels << 4): the pair's sound is lossless (FLAC, see lossless.h), with
@@ -22,7 +25,9 @@ class AudioRing {
   static const int kLossless = 8;
   explicit AudioRing(bool strict = true);
   ~AudioRing();
-  /** One sound packet (FLAC, see kLossless): sub = pair | channels << 4 (as sent), ts in µs – any thread. */
+  /** One sound packet (FLAC, see kLossless – or Opus, see opus_audio.h): sub = pair | channels << 4 (as
+   *  sent), ts in µs – any thread. Opus is lossy and plays with the adaptive wait (see pull) even in a
+   *  strict ring: a lost packet is decoded from the next one's copy or concealed, never waited for. */
   void push(int sub, const uint8_t* data, size_t n, double tsUs);
   /** Sound already decoded (interleaved, the pair's channels) – what push does next; tests. */
   void write(int sub, const float* pcm, int frames, double tsUs);
@@ -44,12 +49,15 @@ class AudioRing {
   void reset();
 
  private:
-  void configure(int channels, int rate = 48000);
+  void configure(int channels, int rate = 48000, bool opus = false);
   void pullExact(float* out, int outs, int frames, int deviceRate);
   void place(int pair, int pc, const float* pcm, int frames, double tsUs);
   void restart(long long at);
   std::mutex mu_;
-  const bool strict_;
+  const bool strictWanted_; // (lossless sound plays exactly; Opus never does)
+  bool strict_;
+  bool opus_ = false;       // the sound now: Opus
+  std::unique_ptr<OpusReceiver> opusRx_;
   int channels_ = 0, rate_ = 48000;
   int deviceRate_ = 0, deviceChannels_ = 0;
   std::vector<uint8_t> present_;

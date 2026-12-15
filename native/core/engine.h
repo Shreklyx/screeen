@@ -31,6 +31,8 @@ namespace ss {
  *    mixed into the keys). A viewer without a paired device gets no picture, no sound and no input; a device
  *    the owner pairs (once, with their explicit yes at this computer) may control it. */
 enum class SessionType { ScreenShare, Cinema, RemoteDesktop, EsportGaming };
+// Engine::audioWanted: the sound formats the connected viewers take
+constexpr int kAudioFlac = 1, kAudioOpus = 2;
 const char* sessionTypeName(SessionType t); // "screen", "cinema", "remote", "gaming" (the server's names)
 inline bool controlSession(SessionType t) { return t == SessionType::RemoteDesktop || t == SessionType::EsportGaming; }
 
@@ -67,6 +69,13 @@ struct EngineConfig {
   // Viewer: this app decodes H.265 (it tells the sharer; without it the sharer's H.265 is refused with the
   // reason, and only the lossless format can be watched).
   bool hevcDecode = false;
+  // Viewer: this app plays Opus sound (it links libopus – common/opus_audio.h): it lists "hevc-opus-v1".
+  bool opusDecode = false;
+  // Sharer: the sound's format for H.265 sessions. "auto": Opus (lossy, 2.5 ms frames, ~0.6 Mbit/s with its
+  // copies) in gaming sessions, lossless FLAC in all others; "opus": always Opus; "flac": never. A viewer
+  // that does not play Opus gets FLAC, and the viewers' list says so ("audio", "audioWhy"). The lossless
+  // picture always has lossless sound.
+  std::string audioCodec = "auto";
   bool hevcOnly = false; // production HEVC-only clients; legacy fixtures retain their SLP profiles
   // The lossless format: opt in only with a matching tiled capture or receive surface.
   std::optional<tiles::Format> tileFormat;
@@ -148,8 +157,13 @@ class Engine {
   void sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs);
   /** Sharer, lossless: independent SLP1 frame or one tile of the negotiated SLP2 format. */
   void sendLosslessVideo(std::vector<uint8_t> data, double captureMs, double tsUs);
-  /** Sharer: one sound packet (FLAC) of channel pair `pair` (of `channels`) – any thread. */
+  /** Sharer: one sound packet (FLAC) of channel pair `pair` (of `channels`) – any thread. Only the viewers
+   *  whose session has FLAC sound get it. */
   void sendAudio(int pair, int channels, const uint8_t* data, size_t n, double tsUs);
+  /** Sharer: one Opus packet (common/opus_audio.h's OpusSender) – any thread; only Opus sessions get it. */
+  void sendOpus(const uint8_t* data, size_t n, double tsUs);
+  /** Sharer: which sound the connected viewers take (any thread): kAudioFlac | kAudioOpus – encode only those. */
+  int audioWanted() const;
   /** Sharer: what the encoder measured, for the viewers' statistics – and the picture's size and frame
    *  rate, which set its bitrate (0: 60 FPS). */
   void setEncoderStats(double encodeMs, int width, int height, int fps = 0);
@@ -191,6 +205,7 @@ class Engine {
   std::string siteUrl() const;
 
  private:
+  void sendAudioPacket(int sub, const uint8_t* data, size_t n, double tsUs);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

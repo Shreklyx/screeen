@@ -409,6 +409,28 @@ test('direct mode: the host gets a UDP session for an app viewer; it ends when t
     assert.equal((await v.next(is('signal'))).data.why, 'profile');
     assert.equal((await h.next(is('signal'))).data.why, 'profile');
     await v.nothing(is('direct'));
+    // Opus sound (the apps' gaming sessions): a viewer that lists it may get it; one that does not (v2) never
+    const opus = { profile: 'hevc-opus-v1', codec: 'HEVC', session: 'picture4' };
+    const v3 = await client();
+    v3.send({ t: 'join', code, caps: { direct: true, profile, profiles: ['hevc-opus-v1', 'hevc-flac-f32-v1', 'opus-x', profile] } });
+    const { id: id3 } = await v3.next(is('joined'));
+    assert.deepEqual((await h.next(is('viewer'))).caps, { direct: true, profile, profiles: ['hevc-opus-v1', 'hevc-flac-f32-v1', profile] });
+    h.send({ t: 'direct', to: id2, profile: opus.profile, session: 'picture5' });
+    assert.equal((await v2.next(is('signal'))).data.why, 'profile');
+    assert.equal((await h.next(is('signal'))).data.why, 'profile');
+    h.send({ t: 'direct', to: id3, profile: opus.profile, session: opus.session });
+    const opusSession = await h.next(is('direct'));
+    await v3.next(is('direct'));
+    const opusOffer = { type: 'direct-offer', pub: 'x', udp: opusSession.session, ...opus };
+    h.send({ t: 'signal', to: id3, data: { ...opusOffer, profile: 'hevc-flac-f32-v1' } }); // FLAC instead: not the session's
+    assert.equal((await v3.next(is('signal'))).data.type, 'unsupported');
+    assert.equal((await h.next(is('signal'))).data.why, 'profile');
+    h.send({ t: 'signal', to: id3, data: opusOffer });
+    assert.equal((await v3.next(is('signal'))).data.type, 'direct-offer');
+    v3.send({ t: 'signal', to: 'host', data: { type: 'direct-answer', pub: 'y', ...opus } });
+    assert.equal((await h.next(is('signal'))).data.type, 'direct-answer');
+    v3.close();
+    await h.next(is('viewer-left'));
     v2.close();
     await h.next(is('viewer-left'));
 

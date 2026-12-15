@@ -15,11 +15,14 @@
 //   the room's chat, both: [--name NAME] [--chat TEXT (once in the room)] [--chat-reply TEXT ({name}: who wrote)]
 //   host: [--resume CODE:TOKEN (take that room back)] [--keep (leave the room open at the end, as an app quitting)]
 //         [--kbps N (sets the raw fixture size for transport benchmarks)] [--relay] [--tcp] [--permanent] [--access PASSWORD (to enter)]
-//         [--tone (a 440/660 Hz stereo tone as the sound: lossless, FLAC)]
+//         [--tone (a 440/660 Hz stereo tone as the sound: lossless FLAC, and/or Opus to the viewers whose session has it)]
+//         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
 //   both: [--chacha] (ChaCha20-Poly1305 first, as a browser – else AES-128-GCM between two apps)
 //   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
 //         [--verify-pattern [--bars] (every picture exactly the host's fixture)]
+//         [--opus (plays Opus: lists "hevc-opus-v1")] [--verify-tone (FLAC: bit for bit; Opus: SNR ≥ 15 dB)]
+//         [--drop-opus N (every Nth Opus packet lost on its way: the copy / concealment)]
 //   ss-cli ws-bench --url ws://127.0.0.1:8095 [--count 240]   (round trips through an echo server; SS_NAGLE=1:
 //                                                             with Nagle's algorithm on, as a control)
 //   ss-cli ws-echo --port 8195 [--slow-acks]                   (that echo server, acknowledging late on Windows)
@@ -44,6 +47,7 @@
 #include "clock.h"
 #include "engine.h"
 #include "flac_sender.h"
+#include "opus_audio.h"
 #include "pixel_lossless.h"
 #include "crypto.h"
 
@@ -311,6 +315,7 @@ static int host(int argc, char** argv) {
   cfg.forceRelay = flag(argc, argv, "--relay");
   Chat chat(argc, argv);
   cfg.sessionType = kindArg(argc, argv);
+  cfg.audioCodec = arg(argc, argv, "--audio", "auto"); // (auto: Opus in gaming sessions, to the viewers that play it)
   cfg.device = deviceArg(argc, argv);
   Trusted trusted;
   trusted.path = arg(argc, argv, "--trust-file");
@@ -359,6 +364,8 @@ static int host(int argc, char** argv) {
   if (toneOn) {
     tone = std::thread([&] {
       FlacSender flac(2);
+      OpusSender opus(2, 120, std::atoi(arg(argc, argv, "--opus-kbps", "256").c_str()));
+      bool flacOn = false, opusOn = false;
       double at = nowMs(), ts = 0;
       long long sample = 0;
       std::vector<float> pcm(240);
@@ -370,7 +377,14 @@ static int host(int argc, char** argv) {
           pcm[size_t(i) * 2] = toneSample(sample, 0);
           pcm[size_t(i) * 2 + 1] = toneSample(sample, 1);
         }
-        if (streaming) flac.send(pcm.data(), 120, [&](int pair, const uint8_t* d, size_t n) { engine.sendAudio(pair, 2, d, n, ts); });
+        // what the viewers take: FLAC and/or Opus (each started afresh when it was not being sent)
+        const int want = streaming ? engine.audioWanted() : 0;
+        if ((want & kAudioFlac) && !flacOn) flac = FlacSender(2);
+        if ((want & kAudioOpus) && !opusOn) opus.reset();
+        flacOn = want & kAudioFlac;
+        opusOn = want & kAudioOpus;
+        if (flacOn) flac.send(pcm.data(), 120, [&](int pair, const uint8_t* d, size_t n) { engine.sendAudio(pair, 2, d, n, ts); });
+        if (opusOn) opus.send(pcm.data(), 120, ts, [&](const uint8_t* d, size_t n, double t) { engine.sendOpus(d, n, t); });
         ts += 2500;
       }
     });
@@ -438,6 +452,11 @@ static int view(int argc, char** argv) {
   std::string out = arg(argc, argv, "--out");
   std::mutex mu;
   uint64_t frames = 0, keys = 0, bytes = 0, audio = 0, lossless = 0, losslessBad = 0;
+  // Opus (gaming sessions, --opus): frames decoded, bad packets, the tone's signal against the error
+  OpusReceiver opusRx;
+  const int dropOpus = std::atoi(arg(argc, argv, "--drop-opus", "0").c_str());
+  uint64_t opusPackets = 0, opusBad = 0;
+  double opusSignal = 0, opusError = 0;
   const bool verifyPattern = flag(argc, argv, "--verify-pattern");
   const bool verifyBars = flag(argc, argv, "--bars");
   const bool verifyTone = flag(argc, argv, "--verify-tone");
@@ -477,11 +496,13 @@ static int view(int argc, char** argv) {
   EngineConfig cfg;
   if (tiled) cfg.tileFormat = pq8k();
   cfg.hevcDecode = flag(argc, argv, "--hevc") || !hevcUnits.empty();
+  cfg.opusDecode = flag(argc, argv, "--opus");
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
   cfg.forceTcp = flag(argc, argv, "--tcp");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
   cfg.noAcks = flag(argc, argv, "--no-acks");
   cfg.sessionType = kindArg(argc, argv);
+  cfg.audioCodec = arg(argc, argv, "--audio", "auto"); // (auto: Opus in gaming sessions, to the viewers that play it)
   cfg.device = deviceArg(argc, argv);
   cfg.expectHost = arg(argc, argv, "--expect-host");
   // --follow-kind: the room's kind decides (as the apps); --trust-file: the computers paired with (kept on pairing)
@@ -522,6 +543,22 @@ static int view(int argc, char** argv) {
       if (std::isfinite(off)) {
         latestAudioAt = nowMs(); latestAudioAge = latestAudioAt + off - m.capture;
         audioLat.push_back(latestAudioAge);
+      }
+      // Opus: decoded (lost ones from the next one's copy, or concealed); the tone compared, 2.5 ms of look-ahead later
+      if (opus_audio::isOpus(m.sub)) {
+        ++opusPackets;
+        if (dropOpus > 0 && opusPackets % uint64_t(dropOpus) == 0) return; // (--drop-opus N: every Nth lost on its way)
+        bool ok = opusRx.push(d, n, m.ts, [&](const OpusReceiver::Frame& f) {
+          if (f.concealed || !verifyTone) return;
+          const auto start = std::llround(f.tsUs * 48000.0 / 1e6) - 120;
+          for (int i = 0; i < f.frames * 2; ++i) {
+            const double want = start + i / 2 >= 0 ? toneSample(start + i / 2, i % 2) : 0;
+            opusSignal += want * want;
+            opusError += (f.pcm[i] - want) * (f.pcm[i] - want);
+          }
+        });
+        if (!ok) ++opusBad;
+        return;
       }
       // lossless (FLAC): this frame (after its length) decodes, whole, with its checksums
       if (m.sub & FlacSender::kLosslessPair) {
@@ -679,6 +716,9 @@ static int view(int argc, char** argv) {
   r.set("pixelErrors", double(pixelErrors)).set("notOpaque", double(notOpaque)).set("firstPixelSha256", firstHash);
   if (notOpaque) r.set("firstNotOpaque", firstNotOpaque);
   r.set("lossless", double(lossless)).set("losslessBad", double(losslessBad));
+  const double opusSnr = opusError > 0 ? 10 * std::log10(opusSignal / opusError) : (opusSignal > 0 ? 99 : 0);
+  r.set("opusPackets", double(opusPackets)).set("opusBad", double(opusBad)).set("opusDecoded", double(opusRx.decoded()));
+  r.set("opusRecovered", double(opusRx.recovered())).set("opusConcealed", double(opusRx.concealed())).set("opusSnr", std::round(opusSnr * 10) / 10);
   r.set("hevcFrames", double(hevcFrames)).set("hevcKeyframes", double(hevcKeys)).set("hevcFirstKey", hevcFirstKey).set("hevcBad", double(hevcBad));
   r.set("latMedian", lat.empty() ? Json() : Json(std::round(lat[lat.size() / 2] * 10) / 10));
   r.set("latP90", lat.empty() ? Json() : Json(std::round(lat[lat.size() * 9 / 10] * 10) / 10));
@@ -702,7 +742,8 @@ static int view(int argc, char** argv) {
   line("RESULT " + r.dump());
   enginePtr = nullptr;
   chat.engine = nullptr;
-  return pixelErrors || hevcBad || (verifyTone && (!lossless || losslessBad)) || ((tiled || verifyPattern) && !frames) ||
+  const bool toneBad = verifyTone && (opusPackets ? opusBad || opusSnr < 15 || lossless : !lossless || losslessBad);
+  return pixelErrors || hevcBad || toneBad || ((tiled || verifyPattern) && !frames) ||
                  (!hevcUnits.empty() && !hevcFrames)
              ? 1
              : 0;

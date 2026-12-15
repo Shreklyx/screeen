@@ -704,7 +704,10 @@ static NSColor* latencyColor(double ms) {
   setDotColor(_dot, connected ? NSColor.systemGreenColor : state == "unsupported" ? NSColor.systemRedColor : state == "retrying" ? NSColor.systemOrangeColor : NSColor.tertiaryLabelColor);
   std::string name = v["name"].str("");
   _name.stringValue = name.empty() ? [NSString stringWithFormat:@"Néző #%d", int(v["n"].num())] : S(name);
-  _sub.stringValue = connected                 ? [@"közvetlen mód · " stringByAppendingString:pathName(v["path"].str(""))]
+  // the sound it gets, said (never switched silently): Opus (lossy, low delay) or lossless FLAC
+  NSString* audio = v["audio"].str("") == "opus" ? @" · hang: Opus (veszteséges, gyors)" : v["audio"].str("") == "flac" ? @" · hang: FLAC (veszteségmentes)" : @"";
+  if (v["audioWhy"].isString()) audio = [audio stringByAppendingFormat:@" – %@", S(v["audioWhy"].str(""))];
+  _sub.stringValue = connected                 ? [[@"közvetlen mód · " stringByAppendingString:pathName(v["path"].str(""))] stringByAppendingString:audio]
                      : state == "unsupported" ? [@"nem tud nézni: " stringByAppendingString:S(v["whyText"].str(""))]
                      : state == "retrying"    ? [@"kapcsolat újra… " stringByAppendingString:S(v["whyText"].str(""))]
                                               : @"kapcsolódik…";
@@ -1875,6 +1878,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   cfg.webSocket = openMacWebSocket;
   const Quality& q = *[self chosenQuality];
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+  cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
   cfg.encoderName = q.lossless ? "SLP1 · BGRA8 sRGB SDR" : "VideoToolbox HEVC Main / NV12";
   cfg.hardware = false;
   cfg.losslessVideo = q.lossless;
@@ -1955,6 +1959,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, roo
   cfg.server = _server.empty() ? kServer : _server;
   cfg.webSocket = openMacWebSocket;
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+  cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
   _player.reset(new MacPlayer(_video.layer));
   _audioOut.reset(new MacAudioOut());
   _audioOut->setVolume(_muted ? 0.0f : float(_volume.doubleValue / 100));
@@ -2795,6 +2800,7 @@ static int smoke(NSArray<NSString*>* args) {
   cfg.server = server;
   cfg.webSocket = openMacWebSocket;
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+  cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
   cfg.forceTcp = getenv("SS_FORCE_TCP") != nullptr; // (CI: the WebSocket path, as to a browser)
   EngineCallbacks cb;
   cb.event = [&](const Json& e) {

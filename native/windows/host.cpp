@@ -164,7 +164,9 @@ void HostPipeline::start(const Options& options) {
   impl_->thread = std::thread([this] { impl_->run(); });
   if (options.audio) {
     Engine* engine = &impl_->engine;
-    impl_->audio.reset(new AudioCapture([engine](int pair, int channels, const uint8_t* d, size_t n, double ts) { engine->sendAudio(pair, channels, d, n, ts); }));
+    impl_->audio.reset(new AudioCapture([engine](int pair, int channels, const uint8_t* d, size_t n, double ts) { engine->sendAudio(pair, channels, d, n, ts); },
+                                        [engine](const uint8_t* d, size_t n, double ts) { engine->sendOpus(d, n, ts); },
+                                        [engine] { return engine->audioWanted(); }));
     std::string why = impl_->audio->start();
     std::string layout = why.empty() ? impl_->audio->layout() : "";
     impl_->setInfo([&](Info& i) {

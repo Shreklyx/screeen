@@ -889,7 +889,10 @@ void viewerRow(const Json& v, const Rect& r) {
       c.text(L" · ", {x, r.y, dw + 2, r.h}, 11.5f, Regular, cFaint);
     }
   }
-  std::wstring sub = connected ? L"közvetlen mód · " + pathName(v["path"].str(""))
+  // the sound it gets, said (never switched silently): Opus (lossy, low delay) or lossless FLAC
+  std::wstring audio = v["audio"].str("") == "opus" ? L" · hang: Opus (veszteséges, gyors)" : v["audio"].str("") == "flac" ? L" · hang: FLAC (veszteségmentes)" : L"";
+  if (v["audioWhy"].isString()) audio += L" – " + toW(v["audioWhy"].str(""));
+  std::wstring sub = connected ? L"közvetlen mód · " + pathName(v["path"].str("")) + audio
                      : state == "unsupported" ? L"nem tud nézni: " + toW(v["whyText"].str(""))
                      : state == "retrying"    ? L"kapcsolat újra… " + toW(v["whyText"].str(""))
                                               : L"kapcsolódik…";
@@ -1868,6 +1871,7 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   cfg.webSocket = openAppWebSocket;
   const Quality& q = currentQuality();
   cfg.hevcDecode = VideoPlayer::hevcSupported();
+  cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
   cfg.losslessVideo = q.lossless; cfg.hardware = false; cfg.encoderName = q.lossless ? "SLP1 RGB lossless" : "H.265 HEVC";
   EngineCallbacks cb = callbacks(session);
   // remote desktop / gaming: this computer's device key, the devices paired with it, their input pressed here
@@ -1948,6 +1952,7 @@ void startWatching(const std::string& code) {
   cfg.server = g.server;
   cfg.webSocket = openAppWebSocket;
   cfg.hevcDecode = VideoPlayer::hevcSupported();
+  cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
   g.player.reset(new VideoPlayer(g.video));
   g.audioOut.reset(new AudioPlayer());
   g.audioOut->setVolume(g.muted ? 0.0f : g.volume);
@@ -3345,6 +3350,7 @@ int smoke(int argc, wchar_t** argv) {
   cfg.server = server;
   cfg.webSocket = openAppWebSocket;
   cfg.hevcDecode = VideoPlayer::hevcSupported();
+  cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
   cfg.forceTcp = GetEnvironmentVariableA("SS_FORCE_TCP", nullptr, 0) > 0; // (CI: the WebSocket path, as to a browser)
   EngineCallbacks cb;
   cb.event = [&](const Json& e) {

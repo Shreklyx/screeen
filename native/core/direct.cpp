@@ -685,6 +685,7 @@ struct DirectEndpoint::Peer {
   double tailAt = 0;
   bool tailDue = false;
   uint64_t droppedVideo = 0, droppedAudio = 0;
+  bool opusAudio = false; // (host) its sound: Opus packets only (else FLAC only)
   std::deque<std::pair<uint8_t, std::shared_ptr<const Bytes>>> out; // (type, payload)
   double fecUntil = 0, fecLoss = 0; // parity for this viewer: while it loses packets (and a while after)
   size_t outBytes = 0;
@@ -1865,6 +1866,11 @@ void DirectEndpoint::adapt(Peer& p, const Json& r, double t) {
   }
 }
 
+void DirectEndpoint::setAudio(const std::string& id, bool opus) {
+  auto it = peers_.find(id);
+  if (it != peers_.end()) it->second->opusAudio = opus;
+}
+
 void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_t n) {
   if (role_ != Role::Host || n > kMaxFrame || (n && !data)) return;
   if (meta.independent && meta.stream == 0) {
@@ -1880,6 +1886,7 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
   for (auto& kv : peers_) {
     Peer& p = *kv.second;
     if (p.state != "connected" || !p.path) continue;
+    if (!video && p.opusAudio != (meta.sub == ((2 << 4) | 4))) continue; // (not this viewer's sound format: Opus / FLAC)
     if (p.path->kind == "tcp") sendWhole(p, meta, frameId, data, n);
     else if (!video && count > 1) p.droppedAudio++; // UDP audio has one packet per block
     else {

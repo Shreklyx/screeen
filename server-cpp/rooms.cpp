@@ -7,9 +7,10 @@ namespace sc {
 // The media profiles (the picture's codec and the sound's format; server/server.js: the same). A viewer lists
 // the ones it can play (an older one gives only one), the sharer picks one for each viewer's session.
 static const std::string hevcProfile = "hevc-flac-f32-v1", slp1Profile = "slp1-flac-f32-v1";
+static const std::string hevcOpusProfile = "hevc-opus-v1"; // H.265 with Opus sound (the apps' gaming sessions)
 static std::string codecFor(const std::string& value) {
   constexpr std::string_view prefix="slp2-flac-f32-v1-";
-  if (value==hevcProfile) return "HEVC";
+  if (value==hevcProfile || value==hevcOpusProfile) return "HEVC";
   if (value==slp1Profile) return "SLP1";
   if (value.starts_with(prefix) && value.size()==prefix.size()+76 &&
       value.find_first_not_of("0123456789abcdef",prefix.size())==value.npos) return "SLP2";
