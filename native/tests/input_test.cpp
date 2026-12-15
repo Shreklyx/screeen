@@ -1,0 +1,137 @@
+// Remote control's input packets: in order, once each, recovered from the next packet when one is lost, nothing
+// from a duplicate, a replay or a damaged packet, and everything held let go when it should be.
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "input.h"
+
+using namespace ss::input;
+
+static int failures = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+
+static Event key(int u, bool d) { Event e; e.type = kKey; e.a = u; e.b = d; return e; }
+static Event move(int dx, int dy) { Event e; e.type = kMoveRel; e.a = dx; e.b = dy; return e; }
+static Event button(int b, bool d) { Event e; e.type = kButton; e.a = b; e.b = d; return e; }
+
+struct Log {
+  std::vector<Receiver::Applied> got;
+  Receiver::Sink sink() { return [this](const Receiver::Applied& a) { got.push_back(a); }; }
+  int sumDx() const { int s = 0; for (auto& a : got) if (a.event.type == kMoveRel) s += a.event.a; return s; }
+};
+
+int main() {
+  {  // every event once, in order; a lost packet comes back with the next one
+    Sender s; Receiver r; Log log;
+    std::vector<std::vector<uint8_t>> pk;
+    for (int i = 1; i <= 10; ++i) { Event e = move(i, -i); pk.push_back(s.packet(&e, 1, i)); }
+    for (int i = 0; i < 10; ++i) if (i != 3 && i != 7) CHECK(r.onPacket(pk[i].data(), pk[i].size(), i, log.sink()));
+    CHECK(log.got.size() == 10);
+    for (size_t i = 0; i < log.got.size(); ++i) CHECK(log.got[i].event.a == int(i) + 1 && log.got[i].seq == i + 1);
+    CHECK(r.stats().recovered == 2 && r.stats().lostBlocks == 0);
+  }
+  {  // duplicates and replays do nothing; an older packet after a newer one does nothing
+    Sender s; Receiver r; Log log;
+    Event a = key(4, true), b = key(4, false);
+    auto p1 = s.packet(&a, 1, 0), p2 = s.packet(&b, 1, 1);
+    r.onPacket(p1.data(), p1.size(), 0, log.sink());
+    r.onPacket(p1.data(), p1.size(), 0, log.sink());
+    r.onPacket(p2.data(), p2.size(), 0, log.sink());
+    r.onPacket(p1.data(), p1.size(), 0, log.sink());
+    r.onPacket(p2.data(), p2.size(), 0, log.sink());
+    CHECK(log.got.size() == 2 && log.got[0].event.b == 1 && log.got[1].event.b == 0);
+    CHECK(r.stats().duplicates == 3);
+  }
+  {  // three lost in a row: the redundancy cannot fill it – the gap is let go, the state puts the keys right
+    Sender s; Receiver r; Log log;
+    Held held;
+    std::vector<std::vector<uint8_t>> pk;
+    Event down = key(26, true); held.note(down); pk.push_back(s.packet(&down, 1, 0));  // W down
+    for (int i = 0; i < 4; ++i) { Event m = move(1, 0); pk.push_back(s.packet(&m, 1, 0)); }
+    Event up = key(26, false); held.note(up); pk.push_back(s.packet(&up, 1, 0));      // W up (lost below)
+    for (int i = 0; i < 3; ++i) { Event m = move(1, 0); pk.push_back(s.packet(&m, 1, 0)); }
+    Event st = held.state(); pk.push_back(s.packet(&st, 1, 0));
+    for (size_t i = 0; i < pk.size(); ++i) if (i < 4 || i > 6 || i == pk.size() - 1) r.onPacket(pk[i].data(), pk[i].size(), 0, log.sink());
+    // (packets 4, 5, 6 lost: 5 = W up; packet 7 carries 6 and 5 again, so W up arrives – the state then agrees)
+    bool wUp = false; for (auto& a : log.got) if (a.event.type == kKey && a.event.a == 26 && !a.event.b) wUp = true;
+    CHECK(wUp);
+    CHECK(!r.holding());
+  }
+  {  // a key held when the packet with its release is lost for good: the next state lets it go
+    Sender s; Receiver r; Log log; Held held;
+    Event down = key(44, true); held.note(down);
+    auto p1 = s.packet(&down, 1, 0);
+    r.onPacket(p1.data(), p1.size(), 0, log.sink());
+    CHECK(r.holding());
+    Event up = key(44, false); held.note(up);
+    s.packet(&up, 1, 0); s.packet(nullptr, 0, 0); s.packet(nullptr, 0, 0); // three lost
+    Event st = held.state();
+    auto p5 = s.packet(&st, 1, 0);
+    r.onPacket(p5.data(), p5.size(), 0, log.sink());
+    CHECK(!r.holding());
+    CHECK(log.got.back().event.type == kKey && log.got.back().event.a == 44 && !log.got.back().event.b);
+    CHECK(r.stats().lostBlocks == 1); // (seq 2, the release: 3 and 4 came again with 5)
+  }
+  {  // quiet with something held: let go; releaseAll lets go of keys and buttons
+    Sender s; Receiver r; Log log;
+    Event ev[2] = {key(225, true), button(kLeft, true)};
+    auto p = s.packet(ev, 2, 0);
+    r.onPacket(p.data(), p.size(), 1000, log.sink());
+    r.tick(1000 + kQuietMs - 1, log.sink());
+    CHECK(r.holding());
+    r.tick(1000 + kQuietMs + 1, log.sink());
+    CHECK(!r.holding() && log.got.size() == 4);
+    Receiver r2; Log l2;
+    r2.onPacket(p.data(), p.size(), 0, l2.sink());
+    r2.releaseAll(l2.sink());
+    CHECK(!r2.holding() && l2.got.size() == 4 && r2.stats().released == 2);
+  }
+  {  // a repeated press is not sent again to the system (no auto-repeat from a duplicate)
+    Sender s; Receiver r; Log log;
+    Event ev[3] = {key(4, true), key(4, true), key(4, false)};
+    auto p = s.packet(ev, 3, 0);
+    r.onPacket(p.data(), p.size(), 0, log.sink());
+    CHECK(log.got.size() == 2);
+  }
+  {  // damaged or hostile packets: refused whole, nothing applied
+    Receiver r; Log log;
+    std::mt19937 rng(7);
+    for (int i = 0; i < 20000; ++i) {
+      std::vector<uint8_t> b(rng() % 200);
+      for (auto& x : b) x = uint8_t(rng());
+      r.onPacket(b.data(), b.size(), 0, log.sink());
+    }
+    for (auto& a : log.got) CHECK(a.event.type >= kMoveRel && a.event.type <= kState);
+    for (auto& a : log.got) if (a.event.type == kKey) CHECK(a.event.a >= 4 && a.event.a <= 255);
+    Sender s; Event e = key(4, true);
+    auto p = s.packet(&e, 1, 0);
+    p.pop_back(); // cut short
+    Receiver r2; Log l2;
+    CHECK(!r2.onPacket(p.data(), p.size(), 0, l2.sink()) && l2.got.empty());
+  }
+  {  // big bursts stay within one packet; a mouse at 8000 Hz: every delta arrives with random loss up to 30% (2 redundant)
+    Sender s; Receiver r; Log log;
+    std::vector<Event> many(200, move(1, 1));
+    auto p = s.packet(many.data(), many.size(), 0);
+    CHECK(p.size() <= kMaxPacket);
+    std::mt19937 rng(3);
+    Sender s2; Receiver r2; Log l2;
+    int sent = 0, lostRun = 0;
+    for (int i = 0; i < 8000; ++i) {
+      Event e = move(1, 0); ++sent;
+      auto pk = s2.packet(&e, 1, i * 0.125);
+      bool lose = (rng() % 100) < 30 && lostRun < 2;
+      lostRun = lose ? lostRun + 1 : 0;
+      if (!lose) r2.onPacket(pk.data(), pk.size(), i * 0.125, l2.sink());
+    }
+    CHECK(l2.sumDx() == sent);
+    std::printf("8000 events, 30%% loss (at most 2 in a row): %d of %d deltas applied, %llu recovered from redundancy\n",
+                l2.sumDx(), sent, (unsigned long long)r2.stats().recovered);
+  }
+  if (failures) { std::printf("%d failures\n", failures); return 1; }
+  std::printf("input_test: ok\n");
+  return 0;
+}

@@ -18,7 +18,9 @@ const uint8_t REG = 0x52;  // 'R': registration at the server
 const uint8_t REG_ACK = 0x41;
 // (FEC: parity for a group of a frame's packets – a type of its own, which older viewers ignore)
 // PART: the WebSocket path – part 1, 2, … of a frame sent in parts (part 0 is a MEDIA packet)
-enum T : uint8_t { PROBE = 1, PROBE_ACK = 2, MEDIA = 3, NACK = 4, PLI = 5, PING = 6, PONG = 7, REPORT = 8, BYE = 9, FEC = 10, ACK = 11, PART = 12 };
+// INPUT: remote control's events, viewer → sharer (common/input.h); CTRL: remote control's asks and answers (JSON),
+// both ways. Older apps ignore both (an unknown type).
+enum T : uint8_t { PROBE = 1, PROBE_ACK = 2, MEDIA = 3, NACK = 4, PLI = 5, PING = 6, PONG = 7, REPORT = 8, BYE = 9, FEC = 10, ACK = 11, PART = 12, INPUT = 13, CTRL = 14 };
 const uint8_t INDEPENDENT = 8;
 const uint8_t WHOLE = 4; // media flag: the whole frame in this one packet (the WebSocket path)
 const uint8_t PARTS = 16; // media flag (with WHOLE): one part of a frame sent in parts, in order, one after the other
@@ -1319,6 +1321,15 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
       if (ev_.report) ev_.report(p.id, r);
       break;
     }
+    case INPUT:
+      if (role_ == Role::Host && ev_.input) ev_.input(p.id, body.data(), body.size(), t);
+      break;
+    case CTRL:
+      if (ev_.control && body.size() <= 512) {
+        Json c = Json::parse(std::string(body.begin(), body.end()));
+        if (c.isObject()) ev_.control(p.id, c);
+      }
+      break;
     case BYE:
       p.path.reset();
       setState(p, "closed");
@@ -1698,6 +1709,23 @@ void DirectEndpoint::deliver(Peer& p, double t) {
 void DirectEndpoint::keyframe(const std::string& id) {
   auto it = peers_.find(id);
   if (it != peers_.end()) requestKeyframe(*it->second, nowMs());
+}
+
+bool DirectEndpoint::sendInput(const std::string& id, const uint8_t* data, size_t n) {
+  if (role_ != Role::Viewer || !data || !n || n > kMtu - kHeader - kTag) return false;
+  auto it = peers_.find(id);
+  if (it == peers_.end() || !it->second->path) return false;
+  send(*it->second, INPUT, data, n); // (at once: nothing of ours waits in front of it on this side)
+  return true;
+}
+
+bool DirectEndpoint::sendControl(const std::string& id, const Json& message) {
+  auto it = peers_.find(id);
+  if (it == peers_.end() || !it->second->path) return false;
+  const std::string text = message.dump();
+  if (text.size() > 512) return false;
+  send(*it->second, CTRL, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+  return true;
 }
 
 void DirectEndpoint::requestKeyframe(Peer& p, double t) {

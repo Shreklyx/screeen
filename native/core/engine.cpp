@@ -47,6 +47,7 @@ const std::map<std::string, std::string> kWhy = {
     {"unavailable", "a közvetlen átvitel nem indult el"},
     {"failed", "a közvetlen kapcsolat megszakadt"},
     {"insecure", "a kapcsolat nem igazolta a szoba kulcsát – valaki közbeállhatott"},
+    {"device", "ez a gép csak a párosított eszközeidet engedi be (távoli asztal / játék)"},
 };
 
 }  // namespace
@@ -113,6 +114,56 @@ std::string proof(const Bytes& key, const char* role, const std::string& session
 }
 
 }  // namespace roomkey
+
+const char* sessionTypeName(SessionType t) {
+  switch (t) {
+    case SessionType::Cinema: return "cinema";
+    case SessionType::RemoteDesktop: return "remote";
+    case SessionType::EsportGaming: return "gaming";
+    default: return "screen";
+  }
+}
+
+/* Device keys (remote desktop / gaming). Each app has a long-term X25519 key; pairing (once, with the owner's
+ * yes at the sharer, over the room's link – its key proves both sides) gives each side the other's public key.
+ * In every later connection the viewer proves its key (an HMAC with the two device keys' shared secret over the
+ * session and its fresh public key) and both mix that secret into the connection's keys (as the room's key):
+ * only the paired computer and the paired device can read or send anything in it – the server cannot stand in
+ * between, and a guest's code or link alone opens nothing. */
+namespace device {
+std::string pubOf(const X25519& k) { return base64Encode(k.pub.data(), 32); }
+bool shared(const X25519& mine, const std::string& otherPub, uint8_t out[32]) {
+  Bytes p = base64Decode(otherPub);
+  return p.size() == 32 && mine.shared(p.data(), out);
+}
+std::string proof(const uint8_t secret[32], const char* role, const std::string& session, const std::string& ephemeral) {
+  std::string msg = std::string("ss-device-v1|") + role + "|" + session + "|" + ephemeral;
+  uint8_t mac[32];
+  hmacSha256(secret, 32, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
+  return base64Encode(mac, 16);
+}
+/** The connection's extra key: both device keys, the room's key (when known), the session and both fresh keys. */
+Bytes psk(const uint8_t secret[32], const Bytes& roomKey, const std::string& session, const std::string& hostEph, const std::string& viewerEph) {
+  std::string info = "ss-device-psk-v1|" + session + "|" + hostEph + "|" + viewerEph;
+  return hkdfSha256(roomKey.data(), roomKey.size(), secret, 32, reinterpret_cast<const uint8_t*>(info.data()), info.size(), 16);
+}
+/** What both owners compare when pairing (6 digits, from both keys and the session). */
+std::string code(const std::string& hostPub, const std::string& viewerPub, const std::string& session) {
+  std::string msg = "ss-pair-code-v1|" + hostPub + "|" + viewerPub + "|" + session;
+  uint8_t h[32];
+  sha256(reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), h);
+  uint32_t v = (uint32_t(h[0]) << 24 | uint32_t(h[1]) << 16 | uint32_t(h[2]) << 8 | h[3]) % 1000000;
+  char buf[8];
+  std::snprintf(buf, sizeof buf, "%06u", v);
+  return buf;
+}
+bool equal(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  uint8_t d = 0;
+  for (size_t i = 0; i < a.size(); ++i) d |= uint8_t(a[i] ^ b[i]);
+  return d == 0;
+}
+}  // namespace device
 
 namespace {
 
@@ -241,7 +292,12 @@ struct Engine::Impl {
     std::string name;     // its chat name
     bool verified = false; // it proved it holds the room's key (came with the link)
     std::string profile;   // the session's picture format (the one the sharer's picture was in when it started)
+    std::string offerPub;  // our fresh public key in this session's offer
+    bool deviceAuth = false;  // control sessions: a paired device, proven in this connection (its key in the keys)
+    std::string devicePub, deviceName;
+    std::string pairPub, pairName; // a pair-request waiting for the owner
   };
+  double pairingUntil = 0; // (sharer) devices may ask to be paired until then
   std::string password, code, token;
   Json iceServers;
   bool serverDirect = false, live = true, hostPending = false;
@@ -269,6 +325,21 @@ struct Engine::Impl {
   int encW = 0, encH = 0, encFps = 0;
   int statsTimer = 0, hostTick = 0;
 
+  /* ---- remote control (sharer) */
+  std::string controller; // the viewer allowed to control this computer ("" = none)
+  input::Receiver inputRx;
+  int inputTimer = 0;
+  uint64_t inputRefused = 0; // INPUT packets from a viewer without control (dropped)
+  std::vector<double> inputLat; // the last ones' time on the way (estimated: the viewer's clock offset)
+
+  /* ---- remote control (viewer) */
+  bool wantControl = false;
+  std::string controlState = "off";
+  input::Sender inputTx;
+  input::Held held;
+  int heldTimer = 0;
+  int askTimer = 0; // the viewer asks again until the sharer answers (a control packet can be lost or come early)
+
   /* ---- viewer */
   std::string viewCode, viewSession;
   bool everJoined = false; // (a "notfound" after it: the server started again)
@@ -287,8 +358,12 @@ struct Engine::Impl {
     bool picture = false;
     bool negotiated = false;
     std::string profile; // the session's picture format (from the sharer's offer)
+    bool deviceAuth = false; // control sessions: our paired computer, both device keys in the keys
   };
   std::unique_ptr<View> view;
+  bool pairWanted = false;   // (viewer) requestPairing: ask when the computer's offer comes
+  std::string pairedHost;    // (viewer) the computer we were just paired with (until the app restarts us)
+  std::string pairNonce;
   Json pendingOffer;
   int pendingOfferTimer = 0;
   Json hostStats;
@@ -456,6 +531,254 @@ struct Engine::Impl {
     if (!name.empty() && wsOpen && !mode.empty()) send(Json::object().set("t", "name").set("name", name));
   }
 
+  /* ------------------------------------------------ remote control */
+
+  input::Receiver::Sink inputSink() {
+    return [this](const input::Receiver::Applied& a) {
+      if (cb.input) cb.input(a.event);
+      if (a.seq && std::isfinite(a.sentMs)) {
+        const double ms = nowMs() - a.sentMs;
+        if (ms > -50 && ms < 10000) {
+          inputLat.push_back(std::max(0.0, ms));
+          if (inputLat.size() > 2000) inputLat.erase(inputLat.begin(), inputLat.begin() + 1000);
+        }
+      }
+    };
+  }
+
+  // pairing (sharer)
+  void allowPairing(double seconds) { pairingUntil = seconds > 0 ? nowMs() + std::min(seconds, 3600.0) * 1000 : 0; }
+
+  void onPairRequest(Viewer& v, const Json& data) {
+    auto refuse = [&](const char* why) {
+      send(Json::object().set("t", "signal").set("to", v.id).set("data", Json::object().set("type", "pair-no").set("session", v.session).set("why", why)));
+    };
+    if (!controlSession(cfg.sessionType) || !cfg.device) return refuse("unsupported");
+    if (nowMs() > pairingUntil) return refuse("closed");
+    const std::string vpub = data["pub"].str(""), name = data["name"].str("").substr(0, 64), nonce = data["nonce"].str("");
+    // the room's key (the link) proves the device is the one the link was given to – and that no one between us
+    // (the server) put their own key in its place
+    const std::string msg = "ss-pair-v1|viewer|" + v.session + "|" + vpub + "|" + nonce + "|" + name;
+    uint8_t mac[32];
+    if (roomKey.size() != 16 || base64Decode(vpub).size() != 32 || nonce.size() < 16) return refuse("insecure");
+    hmacSha256(roomKey.data(), 16, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
+    if (!device::equal(base64Encode(mac, 16), data["mac"].str(""))) return refuse("insecure");
+    v.pairPub = vpub;
+    v.pairName = name;
+    pairNonce = nonce;
+    Json e = Json::object();
+    e.set("type", "pair-request").set("id", v.id).set("name", name).set("pub", vpub)
+        .set("code", device::code(device::pubOf(cfg.device->key), vpub, v.session));
+    emit(e);
+  }
+
+  void approvePairing(const std::string& id, bool approve) {
+    auto it = viewers.find(id);
+    if (it == viewers.end() || it->second.pairPub.empty() || !cfg.device) return;
+    Viewer& v = it->second;
+    const std::string vpub = v.pairPub, name = v.pairName;
+    v.pairPub.clear();
+    Json d = Json::object();
+    d.set("type", approve ? "pair-ok" : "pair-no").set("session", v.session);
+    if (approve) {
+      const std::string hpub = device::pubOf(cfg.device->key);
+      const std::string msg = "ss-pair-v1|host|" + v.session + "|" + hpub + "|" + vpub + "|" + pairNonce + "|" + cfg.device->name;
+      uint8_t mac[32];
+      hmacSha256(roomKey.data(), 16, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
+      d.set("pub", hpub).set("name", cfg.device->name).set("mac", base64Encode(mac, 16));
+      Json e = Json::object();
+      e.set("type", "paired").set("pub", vpub).set("name", name).set("code", device::code(hpub, vpub, v.session));
+      emit(e); // (the app keeps it: pairedDevice says yes from now on)
+    } else {
+      d.set("why", "denied");
+    }
+    send(Json::object().set("t", "signal").set("to", v.id).set("data", d));
+    if (approve) { // connect it again – now as the paired device
+      loop.cancel(v.retryTimer);
+      v.unsupported = false;
+      v.why.clear();
+      std::string vid = v.id;
+      v.retryTimer = loop.setTimer(300, [this, vid] {
+        auto vi = viewers.find(vid);
+        if (vi != viewers.end() && !vi->second.direct) startDirectViewer(vi->second);
+      });
+    }
+  }
+
+  // pairing (viewer)
+  void requestPairing() {
+    if (!cfg.device || !controlSession(cfg.sessionType)) return emit(Json::object().set("type", "pair-error").set("why", "unsupported"));
+    if (roomKey.size() != 16) return emit(Json::object().set("type", "pair-error").set("why", "insecure")); // (only with the link)
+    pairWanted = true;
+    if (wsOpen && mode == "viewer") send(Json::object().set("t", "signal").set("to", "host").set("data", Json::object().set("type", "recall")));
+  }
+
+  void sendPairRequest(const std::string& hostDev) {
+    uint8_t n[16];
+    randomBytes(n, 16);
+    pairNonce = base64Encode(n, 16);
+    pairHostDev = hostDev;
+    const std::string vpub = device::pubOf(cfg.device->key), name = cfg.device->name.substr(0, 64);
+    const std::string msg = "ss-pair-v1|viewer|" + viewSession + "|" + vpub + "|" + pairNonce + "|" + name;
+    uint8_t mac[32];
+    hmacSha256(roomKey.data(), 16, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
+    sendToHost(Json::object().set("type", "pair-request").set("pub", vpub).set("name", name).set("nonce", pairNonce).set("mac", base64Encode(mac, 16)));
+    viewState("Párosítás: a gép tulajdonosa engedélyezi a gépnél. Egyeztessétek a kódot: " + device::code(hostDev, vpub, viewSession));
+  }
+  std::string pairHostDev;
+
+  void onPairAnswer(const Json& data) {
+    if (!pairWanted || data["session"].str() != viewSession) return;
+    pairWanted = false;
+    if (data["type"].str() != "pair-ok") {
+      emit(Json::object().set("type", "pair-error").set("why", data["why"].str("denied") == "closed" ? "closed" : data["why"].str("denied")));
+      viewState("A párosítást a gép nem engedélyezte.");
+      return;
+    }
+    const std::string hpub = data["pub"].str(""), name = data["name"].str("").substr(0, 64);
+    const std::string vpub = device::pubOf(cfg.device->key);
+    const std::string msg = "ss-pair-v1|host|" + viewSession + "|" + hpub + "|" + vpub + "|" + pairNonce + "|" + name;
+    uint8_t mac[32];
+    hmacSha256(roomKey.data(), 16, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
+    if (!device::equal(hpub, pairHostDev) || !device::equal(base64Encode(mac, 16), data["mac"].str(""))) {
+      emit(Json::object().set("type", "pair-error").set("why", "insecure"));
+      return;
+    }
+    pairedHost = hpub;
+    emit(Json::object().set("type", "paired").set("pub", hpub).set("name", name).set("code", device::code(hpub, vpub, viewSession)));
+  }
+
+  // sharer
+  void onInput(const std::string& id, const uint8_t* b, size_t n, double t) {
+    // watching never gives control: only in a control session, only the paired device that has it
+    if (id.empty() || id != controller || !controlSession(cfg.sessionType)) { ++inputRefused; return; }
+    inputRx.onPacket(b, n, t, inputSink());
+  }
+
+  void onHostControl(const std::string& id, const Json& c) {
+    auto it = viewers.find(id);
+    if (it == viewers.end() || !it->second.direct) return;
+    if (c["want"].b(false)) {
+      if (!controlSession(cfg.sessionType) || !it->second.deviceAuth) { // a guest: never
+        ep->sendControl(id, Json::object().set("granted", false).set("why", "session"));
+        return;
+      }
+      if (controller == id) { ep->sendControl(id, Json::object().set("granted", true)); return; }
+      if (cfg.unattendedControl) return allowControl(id, true); // (the owner allowed it when pairing)
+      Json e = Json::object();
+      e.set("type", "control-request").set("id", id).set("n", it->second.n).set("name", it->second.name);
+      emit(e);
+    } else if (c.has("want") && controller == id) {
+      endControl("released", true);
+    }
+  }
+
+  void allowControl(const std::string& id, bool allow) {
+    auto it = viewers.find(id);
+    if (!allow) {
+      if (controller == id) endControl("taken", true);
+      else if (ep && it != viewers.end()) ep->sendControl(id, Json::object().set("granted", false).set("why", "denied"));
+      return;
+    }
+    if (it == viewers.end() || !it->second.direct || !ep) return;
+    if (!controlSession(cfg.sessionType) || !it->second.deviceAuth) return; // (watching sessions, guests: never)
+    if (!controller.empty() && controller != id) endControl("other", true);
+    controller = id;
+    inputRx.reset();
+    inputLat.clear();
+    inputRefused = 0;
+    ep->sendControl(id, Json::object().set("granted", true));
+    loop.cancel(inputTimer);
+    inputTimer = loop.setTimer(50, [this] { inputRx.tick(nowMs(), inputSink()); }, true);
+    emit(Json::object().set("type", "control").set("id", id).set("on", true));
+    emitViewers();
+  }
+
+  void endControl(const std::string& why, bool tell) {
+    if (controller.empty()) return;
+    const std::string id = controller;
+    inputRx.releaseAll(inputSink()); // nothing stays pressed on this computer
+    controller.clear();
+    loop.cancel(inputTimer);
+    inputTimer = 0;
+    if (tell && ep) ep->sendControl(id, Json::object().set("granted", false).set("why", why));
+    emit(Json::object().set("type", "control").set("id", id).set("on", false).set("why", why));
+  }
+
+  // viewer
+  void setControlState(const std::string& state, const std::string& why = "") {
+    if (state == controlState && why.empty()) return;
+    controlState = state;
+    Json e = Json::object();
+    e.set("type", "control").set("state", state);
+    if (!why.empty()) e.set("why", why);
+    emit(e);
+  }
+
+  void stopAsking() {
+    loop.cancel(askTimer);
+    askTimer = 0;
+  }
+  void askControl() {
+    if (!ep || !view || view->state != "connected" || !wantControl) return;
+    ep->sendControl("host", Json::object().set("want", true));
+    if (askTimer) return;
+    int tries = 0;
+    askTimer = loop.setTimer(400, [this, tries]() mutable {
+      if (controlState != "asked" || !wantControl || !ep || !view || view->state != "connected" || ++tries > 25) return stopAsking();
+      ep->sendControl("host", Json::object().set("want", true));
+    }, true);
+  }
+
+  void requestControl(bool want) {
+    wantControl = want;
+    if (!want) {
+      if (controlState == "granted" && held.any()) { // let go of what we hold, there first
+        held.clear();
+        input::Event st = held.state();
+        sendInputNow(&st, 1);
+      }
+      stopAsking();
+      if (ep && view) ep->sendControl("host", Json::object().set("want", false));
+      loop.cancel(heldTimer);
+      heldTimer = 0;
+      setControlState("off");
+      return;
+    }
+    if (!controlSession(cfg.sessionType)) { wantControl = false; return setControlState("denied", "session"); }
+    setControlState("asked");
+    askControl();
+  }
+
+  void onViewControl(const Json& c) {
+    if (!c.has("granted")) return;
+    stopAsking();
+    if (c["granted"].b(false)) {
+      if (!wantControl) { if (ep) ep->sendControl("host", Json::object().set("want", false)); return; }
+      inputTx.reset();
+      held.clear();
+      loop.cancel(heldTimer);
+      // what we hold, every kStateEveryMs: the sharer lets go of what we no longer hold (and knows we are here)
+      heldTimer = loop.setTimer(input::kStateEveryMs, [this] { input::Event st = held.state(); sendInputNow(&st, 1); }, true);
+      setControlState("granted");
+    } else {
+      loop.cancel(heldTimer);
+      heldTimer = 0;
+      held.clear();
+      wantControl = false;
+      setControlState(c["why"].str("") == "denied" ? "denied" : "off", c["why"].str(""));
+    }
+  }
+
+  void sendInputNow(const input::Event* e, size_t n) {
+    if (!ep || !view || (!cfg.testInputWithoutControl && (controlState != "granted" || !view->deviceAuth))) return;
+    for (size_t i = 0; i < n; ++i) held.note(e[i]);
+    const double off = offset.load();
+    // (the sharer's clock when known: its one-way estimate of the input's time on the way)
+    auto packet = inputTx.packet(e, n, std::isnan(off) ? NAN : nowMs() + off);
+    ep->sendInput("host", packet.data(), packet.size());
+  }
+
   /* ------------------------------------------------ sharer */
 
   void ensureEndpoint(DirectEndpoint::Role role) {
@@ -466,7 +789,10 @@ struct Engine::Impl {
       ev.state = [this](const std::string& id, const Json& info) { onHostDirectState(id, info); };
       ev.report = [this](const std::string& id, const Json& r) { onHostReport(id, r); };
       ev.keyframe = [this](const std::string&) { encoderKeyframe(); };
+      ev.input = [this](const std::string& id, const uint8_t* b, size_t n, double t) { onInput(id, b, n, t); };
+      ev.control = [this](const std::string& id, const Json& c) { onHostControl(id, c); };
     } else {
+      ev.control = [this](const std::string&, const Json& c) { onViewControl(c); };
       ev.state = [this](const std::string&, const Json& info) { onViewDirectState(info); };
       ev.clock = [this](const std::string&, double rtt, double off) {
         offset = off;
@@ -513,7 +839,7 @@ struct Engine::Impl {
 
   void sendHost() {
     Json m = Json::object();
-    m.set("t", "host").set("password", password);
+    m.set("t", "host").set("password", password).set("kind", sessionTypeName(cfg.sessionType));
     if (!myName.empty()) m.set("name", myName);
     if (!code.empty() && !token.empty()) m.set("resume", Json::object().set("code", code).set("token", token));
     if (roomOptions) m.set("permanent", permanent).set("access", access);
@@ -652,6 +978,7 @@ struct Engine::Impl {
 
   void stopDirectViewer(Viewer& v) {
     loop.cancel(v.directTimer);
+    if (controller == v.id) endControl("gone", false);
     if (!v.direct) return;
     v.direct = false;
     if (ep) ep->removePeer(v.id);
@@ -661,7 +988,7 @@ struct Engine::Impl {
   void directFailed(Viewer& v, const std::string& why) {
     stopDirectViewer(v);
     v.why = why;
-    if (why == "profile" || why == "hevc") {
+    if (why == "profile" || why == "hevc" || why == "device") {
       loop.cancel(v.retryTimer);
       v.unsupported = true;
       emitViewers();
@@ -697,6 +1024,9 @@ struct Engine::Impl {
       const std::string& profile = vi->second.profile;
       data.set("type", "direct-offer").set("session", session).set("udp", double(udp)).set("codec", codecOf(profile)).set("profile", profile);
       data.set("proof", roomkey::proof(roomKey, "host", session, offer.pub)); // (it holds the room's key)
+      vi->second.offerPub = offer.pub;
+      data.set("kind", sessionTypeName(cfg.sessionType));
+      if (cfg.device) data.set("device", device::pubOf(cfg.device->key)); // (which computer this is)
       send(Json::object().set("t", "signal").set("to", id).set("data", data));
       emitViewers();
     });
@@ -708,6 +1038,7 @@ struct Engine::Impl {
     Viewer& v = it->second;
     const std::string& type = data["type"].str();
     if (type == "recall") {
+      if (v.why == "device" && controlSession(cfg.sessionType)) { v.unsupported = false; v.why.clear(); loop.cancel(v.retryTimer); return startDirectViewer(v); }
       if (!v.unsupported && nowMs() - v.createdAt > 3000) startDirectViewer(v);
       return;
     }
@@ -722,7 +1053,25 @@ struct Engine::Impl {
         psk = roomKey;
       }
       v.verified = !psk.empty();
+      v.deviceAuth = false;
+      if (controlSession(cfg.sessionType)) {
+        // remote desktop / gaming: only a paired device, which proves its key now – and both put the two device
+        // keys' secret in this connection's keys. Anyone else (a guest's code or link) gets nothing at all.
+        const std::string dpub = data["device"].str("");
+        std::optional<std::string> name;
+        if (cfg.device && !dpub.empty() && cfg.pairedDevice) name = cfg.pairedDevice(dpub);
+        uint8_t secret[32];
+        if (!name || !device::shared(cfg.device->key, dpub, secret) ||
+            !device::equal(device::proof(secret, "viewer", v.session, data["pub"].str()), data["deviceProof"].str("")))
+          return directFailed(v, "device");
+        psk = device::psk(secret, psk, v.session, v.offerPub, data["pub"].str());
+        v.deviceAuth = true;
+        v.devicePub = dpub;
+        v.deviceName = *name;
+      }
       ep->connectPeer(v.id, Offer::fromJson(data), psk);
+    } else if (type == "pair-request") {
+      onPairRequest(v, data);
     } else if (type == "direct-fail") {
       std::string why = data["why"].str("failed");
       directFailed(v, kWhy.count(why) ? why : "failed");
@@ -905,6 +1254,17 @@ struct Engine::Impl {
       if (!std::isnan(v.rtt)) o.set("rtt", r["rtt"].isNumber() ? r["rtt"] : Json(v.rtt));
       if (v.remote["lat"].isNumber()) o.set("lat", v.remote["lat"]);
       if (!v.why.empty()) o.set("why", v.why).set("whyText", whyText(v.why));
+      if (controller == v.id) {
+        o.set("control", true);
+        if (!inputLat.empty()) {
+          std::vector<double> l = inputLat;
+          std::sort(l.begin(), l.end());
+          auto at = [&](double q) { return std::round(l[std::min(l.size() - 1, size_t(q * double(l.size())))] * 10) / 10; };
+          o.set("inputMs", Json::object().set("p50", at(0.5)).set("p95", at(0.95)).set("p99", at(0.99)).set("n", double(l.size())).set("estimated", true));
+        }
+        const auto& st = inputRx.stats();
+        o.set("inputStats", Json::object().set("events", double(st.events)).set("recovered", double(st.recovered)).set("lost", double(st.lostBlocks)).set("duplicates", double(st.duplicates)).set("refused", double(inputRefused)));
+      }
       list.push(o);
     }
     Json e = Json::object();
@@ -914,6 +1274,7 @@ struct Engine::Impl {
   }
 
   void clearHost() {
+    if (!controller.empty()) endControl("stopped", true);
     captureSkips = 0;
     audioQueueSkips = 0;
     std::vector<std::string> ids;
@@ -969,6 +1330,8 @@ struct Engine::Impl {
     else caps.set("profile", losslessProfile);
     Json m = Json::object();
     m.set("t", "join").set("code", viewCode).set("caps", caps);
+    // (remote desktop / gaming: which device this is – the server lets no one else in; the sharer checks its proof)
+    if (cfg.device && controlSession(cfg.sessionType)) m.set("device", device::pubOf(cfg.device->key));
     if (!access.empty()) m.set("access", access);
     if (!myName.empty()) m.set("name", myName);
     send(m);
@@ -1063,6 +1426,8 @@ struct Engine::Impl {
     const std::string& type = data["type"].str();
     if (type == "direct-offer") {
       onDirectOffer(data);
+    } else if (type == "pair-ok" || type == "pair-no") {
+      onPairAnswer(data);
     } else if (type == "unsupported") {
       closeView();
       viewState(viewerWhyText(data["why"].str("profile")));
@@ -1123,13 +1488,35 @@ struct Engine::Impl {
       }
       psk = roomKey;
     }
+    const bool proveRoom = !psk.empty();
+    view->deviceAuth = false;
+    std::string deviceProof;
+    if (controlSession(cfg.sessionType)) {
+      // remote desktop / gaming: only our paired computer (its device key) – then our device key goes in too
+      const std::string hostDev = data["device"].str("");
+      const std::string want = pairedHost.empty() ? cfg.expectHost : pairedHost;
+      uint8_t secret[32];
+      if (!cfg.device || want.empty() || !device::equal(hostDev, want) || !device::shared(cfg.device->key, hostDev, secret)) {
+        closeView();
+        if (pairWanted && cfg.device && roomKey.size() == 16 && !hostDev.empty()) { sendPairRequest(hostDev); return; }
+        sendToHost(Json::object().set("type", "direct-fail").set("why", "device"));
+        viewState(want.empty() ? "Ehhez a géphez előbb párosítani kell az eszközödet (a gép tulajdonosa engedélyezi)."
+                               : "Ez nem a párosított géped – nem csatlakozom.");
+        if (!want.empty() && !hostDev.empty() && !device::equal(hostDev, want)) emit(Json::object().set("type", "pair-error").set("why", "insecure"));
+        return;
+      }
+      deviceProof = device::proof(secret, "viewer", viewSession, view->mine.pub);
+      psk = device::psk(secret, psk, viewSession, data["pub"].str(), view->mine.pub);
+      view->deviceAuth = true;
+    }
     view->negotiated = true;
     view->profile = profile;
     view->state = "connecting";
     ep->connectPeer("host", Offer::fromJson(data), psk);
     Json answer = view->mine.toJson();
     answer.set("type", "direct-answer").set("codec", codecOf(profile)).set("profile", profile);
-    if (!psk.empty()) answer.set("proof", roomkey::proof(roomKey, "viewer", viewSession, view->mine.pub));
+    if (proveRoom) answer.set("proof", roomkey::proof(roomKey, "viewer", viewSession, view->mine.pub));
+    if (view->deviceAuth) answer.set("device", device::pubOf(cfg.device->key)).set("deviceProof", deviceProof);
     sendToHost(answer);
     if (!view->picture) viewState("Közvetlen kapcsolat…");
   }
@@ -1137,7 +1524,9 @@ struct Engine::Impl {
   void onViewDirectState(const Json& info) {
     if (!view) return;
     const std::string& state = info["state"].str();
+    const bool wasConnected = view->state == "connected";
     view->state = state;
+    if (state == "connected" && !wasConnected && wantControl) askControl();
     view->path = info["path"].str("");
     view->aead = info["aead"].str(view->aead);
     if (info["rtt"].isNumber()) view->rtt = info["rtt"].num();
@@ -1192,6 +1581,12 @@ struct Engine::Impl {
 
   void closeView() {
     loop.cancel(pendingOfferTimer);
+    loop.cancel(heldTimer);
+    heldTimer = 0;
+    stopAsking();
+    held.clear();
+    inputTx.reset();
+    if (controlState == "granted") setControlState(wantControl ? "asked" : "off");
     if (!view) return;
     view.reset();
     if (ep && ep->role() == DirectEndpoint::Role::Viewer) ep->removePeer("host");
@@ -1339,6 +1734,38 @@ void Engine::sendLosslessVideo(std::vector<uint8_t> data, double captureMs, doub
     }
     impl->losslessPending = false;
   });
+}
+
+void Engine::allowPairing(double seconds) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, seconds] { impl->allowPairing(seconds); });
+}
+
+void Engine::approvePairing(const std::string& viewerId, bool approve) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, viewerId, approve] { impl->approvePairing(viewerId, approve); });
+}
+
+void Engine::requestPairing() {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl] { impl->requestPairing(); });
+}
+
+void Engine::allowControl(const std::string& viewerId, bool allow) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, viewerId, allow] { impl->allowControl(viewerId, allow); });
+}
+
+void Engine::requestControl(bool want) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, want] { impl->requestControl(want); });
+}
+
+void Engine::sendInput(const input::Event* events, size_t n) {
+  if (!events || !n) return;
+  Impl* impl = impl_.get();
+  std::vector<input::Event> copy(events, events + std::min(n, size_t(input::kMaxEvents)));
+  impl->loop.post([impl, copy = std::move(copy)] { impl->sendInputNow(copy.data(), copy.size()); });
 }
 
 void Engine::sendAudio(int pair, int channels, const uint8_t* data, size_t n, double tsUs) {

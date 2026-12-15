@@ -42,6 +42,20 @@ static void broadcast(Room& room,const Object& msg,bool host=true) {
   for (auto& [id,viewer] : room.viewers) viewer->wire.message(msg);
 }
 static void count(Room& room) { broadcast(room,{{"t","count"},{"n",room.viewers.size()}}); }
+// What a room is for (the Node server's KINDS): in watching rooms anyone with the code or link watches and no
+// remote control exists; control rooms let in only devices that say which device they are (the sharer checks
+// each one's proof), and only there do the pairing messages pass.
+static bool validKind(const std::string& k) { return k=="screen" || k=="cinema" || k=="remote" || k=="gaming"; }
+static bool controlKind(const std::string& k) { return k=="remote" || k=="gaming"; }
+// an X25519 public key, base64 (43 characters and one "=")
+static bool validDeviceKey(const std::string& k) {
+  if (k.size()!=44 || k[43]!='=') return false;
+  for (size_t i=0;i<43;i++) {
+    char ch=k[i];
+    if (!((ch>='A'&&ch<='Z')||(ch>='a'&&ch<='z')||(ch>='0'&&ch<='9')||ch=='+'||ch=='/')) return false;
+  }
+  return true;
+}
 Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signKey(cfg)) {
   auto file=cfg.dataDir/"rooms.json";
   if (cfg.dataDir.empty() || !std::filesystem::exists(file)) return;
@@ -58,6 +72,8 @@ Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signK
       auto code=str(e,"code");
       const auto& access=field(e,"access");
       auto nonce=str(e,"nonce");
+      auto kind=e.contains("kind") ? str(e,"kind") : std::string("screen"); // (older stores: watching rooms)
+      if (!validKind(kind)) throw std::runtime_error("invalid room kind");
       if (!validCode(code) || rooms.size()>=100 || rooms.contains(code) || !e.contains("access") ||
           !(access.is_null() || (access.is_object() && validAccess(access.as_object()))))
         throw std::runtime_error("invalid persisted room or access hash");
@@ -69,6 +85,7 @@ Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signK
       room.nonce=nonce;
       room.access=access;
       room.permanent=permanent;
+      room.kind=kind;
       room.awaitingHost=!permanent;
       if (!permanent) room.expires=Clock::now()+10min;
     }
@@ -89,6 +106,7 @@ bool Rooms::save(const Room* omit) const {
       if (&r==omit) continue;
       Object entry={{"code",code},{"access",r.access},{"nonce",nullptr}};
       if (!r.nonce.empty()) entry["nonce"]=r.nonce;
+      if (r.kind!="screen") entry["kind"]=r.kind;
       (r.permanent ? permanent : temporary).emplace_back(std::move(entry));
     }
     atomicWrite(cfg.dataDir/"rooms.json",json::serialize(Object{
@@ -165,6 +183,7 @@ void Rooms::host(Client& c,const Object& m) {
   room.code=code;
   auto oldPermanent=room.permanent;
   auto oldAccess=room.access;
+  auto oldKind=room.kind;
   try {
     if (created) {
       auto bytes=randomBytes(16);
@@ -177,13 +196,24 @@ void Rooms::host(Client& c,const Object& m) {
       if (pw.empty()) room.access=nullptr;
       else if (room.access.is_null() || !checkPassword(room.access.as_object(),pw)) room.access=hashPassword(pw);
     }
-    if ((created || oldPermanent!=room.permanent || oldAccess!=room.access) && !save())
+    if (validKind(str(m,"kind"))) room.kind=str(m,"kind");
+    if ((created || oldPermanent!=room.permanent || oldAccess!=room.access || oldKind!=room.kind) && !save())
       throw std::runtime_error("room write failed");
   } catch (...) {
     room.permanent=oldPermanent;
     room.access=oldAccess;
+    room.kind=oldKind;
     if (created) rooms.erase(code);
     return error(c,"storage");
+  }
+  // a room that became a control room: those in it without a device key go (they came in to watch)
+  if (oldKind!=room.kind && controlKind(room.kind)) {
+    std::vector<Client*> out;
+    for (auto& [id,v]:room.viewers) if (v->device.empty()) out.push_back(v);
+    for (auto* v:out) {
+      leave(*v);
+      v->wire.message({{"t","closed"},{"reason","kind"}});
+    }
   }
   if (c.room!=code || !c.host) leave(c);
   c.name=clean(str(m,"name"),24);
@@ -204,7 +234,7 @@ void Rooms::host(Client& c,const Object& m) {
   c.wire.message({{"t","hosted"},{"code",code},{"token",tokenFor(room)},{"closeAck",true},
     {"permanent",room.permanent},{"access",!room.access.is_null()},{"iceServers",iceServers(cfg)},
     {"live",room.live},{"viewers",viewers},{"direct",true},{"codecs",Array{"HEVC","SLP1","SLP2"}},
-    {"name",c.name},{"chat",room.chat}});
+    {"name",c.name},{"chat",room.chat},{"kind",room.kind}});
   broadcast(room,{{"t","host-back"},{"live",room.live}},false);
   count(room);
 }
@@ -223,7 +253,12 @@ void Rooms::join(Client& c,const Object& m) {
     }
   }
   if (r.viewers.size()>=20) return error(c,"full");
+  auto device=str(m,"device");
+  if (!validDeviceKey(device)) device.clear();
+  // a control room: devices only (a guest's code or link opens nothing here)
+  if (controlKind(r.kind) && device.empty()) return error(c,"device");
   leave(c);
+  c.device=controlKind(r.kind) ? device : std::string();
   c.caps=nullptr;
   if (field(m,"caps").is_object()) {
     auto& caps=object(m,"caps");
@@ -246,7 +281,7 @@ void Rooms::join(Client& c,const Object& m) {
   if (c.name.empty()) c.name="Néző "+std::to_string(++r.viewerSeq);
   r.viewers[c.id]=&c;
   c.wire.message({{"t","joined"},{"id",c.id},{"code",code},{"iceServers",iceServers(cfg)},{"live",r.live},
-    {"hostPresent",bool(r.host)},{"name",c.name},{"chat",r.chat}});
+    {"hostPresent",bool(r.host)},{"name",c.name},{"chat",r.chat},{"kind",r.kind}});
   if (r.host) r.host->wire.message({{"t","viewer"},{"id",c.id},{"caps",c.caps},{"name",c.name}});
   count(r);
 }
@@ -271,15 +306,19 @@ void Rooms::signal(Client& c,Room& r,const Object& m) {
   Client* target=nullptr;
   if (c.host) {
     auto it=r.viewers.find(to);
-    if (it==r.viewers.end() || (type!="stats" && type!="direct-offer" && type!="unsupported")) return;
+    bool pair=controlKind(r.kind) && (type=="pair-ok" || type=="pair-no");
+    if (it==r.viewers.end() || (type!="stats" && type!="direct-offer" && type!="unsupported" && !pair)) return;
     target=it->second;
   } else {
-    if (to!="host" || !r.host || (type!="recall" && type!="stats" && type!="direct-answer" && type!="direct-fail")) return;
+    bool pair=controlKind(r.kind) && type=="pair-request";
+    if (to!="host" || !r.host || (type!="recall" && type!="stats" && type!="direct-answer" && type!="direct-fail" && !pair)) return;
     target=r.host;
   }
   if (type=="direct-offer" || type=="direct-answer") {
     auto& viewer=c.host?*target:c;
     if (!c.host && (!viewer.offered || viewer.mediaTag!=str(d,"session"))) return;
+    // a control room: the device that came in, with its proof (the sharer checks the proof itself)
+    if (!c.host && controlKind(r.kind) && (str(d,"device")!=c.device || !field(d,"deviceProof").is_string())) return;
     // (the profile the sharer chose for this session – see "direct")
     if (!viewer.mediaId || viewer.mediaTag!=str(d,"session")) return;
     if (c.host && field(d,"udp")!=viewer.mediaId) return;

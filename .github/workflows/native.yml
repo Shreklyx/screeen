@@ -34,6 +34,10 @@ jobs:
           build/lossless_test
           build/spatial_test
           build/audio_ring_test
+          build/input_test
+      # Remote control: who may send input, pairing with the link and the owner's yes, held keys let go
+      - name: "Remote control: only a paired device, never a guest"
+        run: native/tests/control_session.sh build 8120 3520
       # The lossless picture codec's speed on this machine: 4K encode / decode, p50/p95/p99 ms, per content
       - name: "Lossless picture: 4K speed"
         run: build/pixel_lossless_bench 3840 2160 15
@@ -378,6 +382,7 @@ jobs:
           build/pixel_lossless_test.exe
           build/pixel_tiles_test.exe
           build/crypto_test.exe --expect hardware
+          build/input_test.exe
           build/crypto_portable_test.exe --expect portable
           build/audio_ring_test.exe
           build/pixel_lossless_bench.exe 3840 2160 15
@@ -619,6 +624,7 @@ jobs:
           build-arm64/crypto_test --expect hardware
           build-arm64/crypto_portable_test --expect portable
           build-arm64/audio_ring_test
+          build-arm64/input_test
           build-arm64/pixel_lossless_bench 3840 2160 15
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different
       # builds must get the same designated requirement, so that macOS keeps the permissions it gave

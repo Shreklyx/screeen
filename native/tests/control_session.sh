@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Remote control and its permissions, end to end (the Node server, native sharer and viewers – ss-cli):
+#   a watching room never applies input; a control room lets in only devices, applies only a paired device's input;
+#   pairing needs the link and the owner's yes; what is held is let go when control ends or the device goes away.
+# Usage: [SCREEEN_SERVER_BINARY=server-cpp build] native/tests/control_session.sh BUILD_DIR [HTTP_PORT] [UDP_PORT]
+set -u
+B=${1:-build}
+PORT=${2:-8120}
+UDP=${3:-3520}
+cli="$B/ss-cli"
+srv="http://127.0.0.1:$PORT"
+dir=$(mktemp -d)
+fail=0
+ok() { echo "ok - $1"; }
+bad() { echo "not ok - $1"; fail=1; }
+json() { node -e "const l=require('fs').readFileSync(0,'utf8').split('\n').find(x=>x.startsWith('$2 '));if(!l)process.exit(3);const j=JSON.parse(l.slice('$2'.length+1));console.log(JSON.stringify(eval('j.'+process.argv[1])))" "$1"; }
+code_of() { for i in $(seq 1 60); do grep -q '^CODE' "$1" 2>/dev/null && break; sleep 0.1; done; grep '^CODE' "$1" | awk '{print $2}'; }
+room_of() { grep '^ROOM' "$1" | awk '{print $2}'; }
+dev_of() { grep '^DEVICE' "$1" | head -1 | awk '{print $2}'; }
+
+# the Node server, or the native one (SCREEEN_SERVER_BINARY)
+if [ -n "${SCREEEN_SERVER_BINARY:-}" ]; then
+  HOST=127.0.0.1 PORT=$PORT HOST_PASSWORD=ci DIRECT_PORT=$UDP "$SCREEEN_SERVER_BINARY" > "$dir/server.log" 2>&1 &
+else
+  PORT=$PORT HOST_PASSWORD=ci DIRECT_PORT=$UDP node server/server.js > "$dir/server.log" 2>&1 &
+fi
+server=$!
+trap 'kill $server 2>/dev/null; rm -rf "$dir"' EXIT
+sleep 1.5
+
+# 1. a watching room: a viewer that sends input anyway (and asks for control) changes nothing at the sharer
+"$cli" host --server $srv --password ci --pattern --seconds 9 > "$dir/s-host.log" &
+h=$!; c=$(code_of "$dir/s-host.log")
+"$cli" view --server $srv --code "$c" --seconds 6 --spoof-input > "$dir/s-spoof.log"
+"$cli" view --server $srv --code "$c" --seconds 3 --control 50 > "$dir/s-ask.log"
+wait $h
+[ "$(json events INPUT < "$dir/s-host.log")" = 0 ] && ok "screen room: input sent without control is not applied" || bad "screen room applied input"
+[ "$(json control RESULT < "$dir/s-ask.log")" = '"denied"' ] && ok "screen room: asking for control is refused" || bad "screen room: control $(json control RESULT < "$dir/s-ask.log")"
+[ "$(json frames RESULT < "$dir/s-spoof.log")" -gt 0 ] && ok "screen room: watching still works" || bad "screen room: no picture"
+
+# a control room (remote desktop), its own device key; the paired devices in a file
+hostKey="$dir/host.key"; phoneKey="$dir/viewer.key"; otherKey="$dir/other.key"; trust="$dir/trusted.txt"; : > "$trust"
+"$cli" host --server $srv --password ci --pattern --seconds 40 --kind remote --device-key "$hostKey" --device-name "Gamer PC" \
+  --trust-file "$trust" --allow-pairing 30 --approve-pairing > "$dir/r-host.log" &
+h=$!; c=$(code_of "$dir/r-host.log"); room=$(room_of "$dir/r-host.log"); hostDev=$(dev_of "$dir/r-host.log")
+
+# 2. a guest's code (no device): the server does not let it in
+"$cli" view --server $srv --code "$c" --seconds 2 > "$dir/r-guest.log"
+grep -q '"join-error".*"device"\|"code":"device"' "$dir/r-guest.log" && ok "remote room: a guest without a device is refused by the server" || bad "remote room: guest $(grep EVENT "$dir/r-guest.log" | head -3)"
+
+# 3. a device that is not paired, with only the code: no picture, no control
+"$cli" view --server $srv --code "$c" --seconds 4 --kind remote --device-key "$otherKey" --spoof-input > "$dir/r-unpaired.log"
+[ "$(json frames RESULT < "$dir/r-unpaired.log")" = 0 ] && ok "remote room: an unpaired device gets no picture" || bad "remote room: unpaired device got frames"
+
+# 4. pairing: the link (its key) and the owner's yes; the code both sides show is the same
+"$cli" view --server $srv --code "$room" --seconds 6 --kind remote --device-key "$phoneKey" --device-name "MacBook" --pair > "$dir/r-pair.log"
+paired=$(grep '^PAIRED' "$dir/r-pair.log" | awk '{print $2}')
+[ "$paired" = "$hostDev" ] && ok "pairing: the viewer has the computer's key" || bad "pairing: viewer got '$paired', host is '$hostDev'"
+grep -q "$(dev_of "$dir/r-pair.log")" "$trust" && ok "pairing: the computer keeps the device's key" || bad "pairing: not kept"
+hc=$(grep '"type":"paired"' "$dir/r-host.log" | sed 's/.*"code":"\([0-9]*\)".*/\1/'); vc=$(grep '"type":"paired"' "$dir/r-pair.log" | sed 's/.*"code":"\([0-9]*\)".*/\1/')
+[ -n "$hc" ] && [ "$hc" = "$vc" ] && ok "pairing: both show the same code ($hc)" || bad "pairing codes '$hc' / '$vc'"
+
+# 5. the paired device, by code only (no link): picture and control at once; its input applied exactly
+"$cli" view --server $srv --code "$c" --seconds 6 --kind remote --device-key "$phoneKey" --expect-host "$hostDev" --control 500 > "$dir/r-control.log"
+[ "$(json control RESULT < "$dir/r-control.log")" = '"off"' ] && grep -q '"state":"granted"' "$dir/r-control.log" && ok "paired device: control granted (and given back)" || bad "paired device: $(grep '"type":"control"' "$dir/r-control.log")"
+[ "$(json frames RESULT < "$dir/r-control.log")" -gt 0 ] && ok "paired device: picture" || bad "paired device: no picture"
+
+# 6. the paired device goes away holding a key: the computer lets go of it
+"$cli" view --server $srv --code "$c" --seconds 4 --kind remote --device-key "$phoneKey" --expect-host "$hostDev" --control 200 --hold-at-end --keep-control > "$dir/r-hold.log"
+
+# 7. someone else's key posing as the computer: the device does not connect (and sends nothing)
+"$cli" view --server $srv --code "$c" --seconds 3 --kind remote --device-key "$phoneKey" --expect-host "$(dev_of "$dir/r-unpaired.log")" --control 50 > "$dir/r-impostor.log"
+[ "$(json frames RESULT < "$dir/r-impostor.log")" = 0 ] && [ "$(json inputSent RESULT < "$dir/r-impostor.log")" = 0 ] && ok "a computer that is not the paired one: nothing sent, nothing shown" || bad "impostor: $(grep RESULT "$dir/r-impostor.log")"
+sleep 1
+kill -INT $h 2>/dev/null; wait $h 2>/dev/null
+# (the host's run ends early: its INPUT line comes when it stops – wait for it)
+for i in $(seq 1 50); do grep -q '^INPUT' "$dir/r-host.log" && break; sleep 0.2; done
+if grep -q '^INPUT' "$dir/r-host.log"; then
+  dx=$(json dx INPUT < "$dir/r-host.log"); held=$(json keysHeld INPUT < "$dir/r-host.log")
+  # 500 (step 5) + 200 (step 6): every relative step exactly once – nothing from the unpaired device or the impostor
+  [ "$dx" = 700 ] && ok "the computer applied exactly the paired device's 700 mouse steps" || bad "dx $dx (expected 700)"
+  [ "$held" = 0 ] && ok "nothing left held on the computer (a key held when the device left was let go)" || bad "keys still held: $held"
+  [ "$(json keyDown INPUT < "$dir/r-host.log")" = "$(json keyUp INPUT < "$dir/r-host.log")" ] && ok "every key press has its release" || bad "presses/releases differ"
+else
+  bad "the host's INPUT line is missing"
+fi
+
+# 8. pairing without the owner's yes: refused
+"$cli" host --server $srv --password ci --pattern --seconds 8 --kind gaming --device-key "$hostKey" --trust-file "$dir/none.txt" --allow-pairing 30 > "$dir/g-host.log" &
+h=$!; c=$(code_of "$dir/g-host.log"); room=$(room_of "$dir/g-host.log")
+"$cli" view --server $srv --code "$room" --seconds 4 --kind gaming --device-key "$otherKey" --pair > "$dir/g-pair.log"
+grep -q '"type":"pair-error","why":"denied"' "$dir/g-pair.log" && ! grep -q '^PAIRED' "$dir/g-pair.log" && ok "pairing: the owner says no – not paired" || bad "pairing without yes: $(grep -E 'pair|PAIRED' "$dir/g-pair.log" | head -3)"
+# 9. pairing with only the code (no link: the server could be in between): refused on the device
+"$cli" view --server $srv --code "$c" --seconds 2 --kind gaming --device-key "$otherKey" --pair > "$dir/g-nolink.log"
+grep -q '"type":"pair-error","why":"insecure"' "$dir/g-nolink.log" && ok "pairing needs the link" || bad "pairing with the code only: $(grep pair "$dir/g-nolink.log" | head -2)"
+wait $h
+
+if [ $fail != 0 ]; then
+  for f in "$dir"/*.log; do echo "== $f"; grep -v '^EVENT {"type":"view-stats"' "$f" | tail -25; done
+fi
+exit $fail

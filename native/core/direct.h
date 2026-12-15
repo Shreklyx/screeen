@@ -100,6 +100,10 @@ class DirectEndpoint {
     std::function<void(const std::string& id, const Json& stats)> stats; // viewer: its own report
     std::function<void(const MediaMeta& meta, const uint8_t* data, size_t n)> media;
     std::function<void(const std::string& line)> log;
+    // remote control: host – a viewer's INPUT packet (its body; the engine decides whether it is applied);
+    // both – the other side's CTRL message
+    std::function<void(const std::string& id, const uint8_t* body, size_t n, double t)> input;
+    std::function<void(const std::string& id, const Json& message)> control;
   };
 
   DirectEndpoint(Loop& loop, Role role, std::string serverHost, std::string tcpUrl, WebSocketFactory ws, Events events);
@@ -122,6 +126,10 @@ class DirectEndpoint {
   /** Viewer: ask the sharer for a keyframe (the decoder could not go on). */
   void keyframe(const std::string& id);
   void setBitrate(double bps);
+  /** Viewer: remote control's events to the sharer (one INPUT packet, sent at once). */
+  bool sendInput(const std::string& id, const uint8_t* data, size_t n);
+  /** Both: a remote control ask / answer (small JSON). */
+  bool sendControl(const std::string& id, const Json& message);
   /** Host: one encoded frame (video) or sound packet (FLAC) to every connected viewer. */
   void sendMedia(const MediaMeta& meta, const uint8_t* data, size_t n);
 

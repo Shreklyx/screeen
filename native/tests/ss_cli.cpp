@@ -36,6 +36,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -181,6 +182,83 @@ struct Chat {
   }
 };
 
+
+/* ---- remote control and device keys (control sessions) */
+
+static SessionType kindArg(int argc, char** argv) {
+  const std::string k = arg(argc, argv, "--kind", "screen");
+  return k == "remote" ? SessionType::RemoteDesktop : k == "gaming" ? SessionType::EsportGaming : k == "cinema" ? SessionType::Cinema : SessionType::ScreenShare;
+}
+
+/** --device-key FILE: this run's device key (made and kept there the first time). */
+static std::optional<DeviceIdentity> deviceArg(int argc, char** argv) {
+  const std::string path = arg(argc, argv, "--device-key");
+  if (path.empty()) return std::nullopt;
+  uint8_t secret[32];
+  std::ifstream in(path, std::ios::binary);
+  if (!(in && in.read(reinterpret_cast<char*>(secret), 32) && in.gcount() == 32)) {
+    X25519 k = X25519::generate();
+    std::memcpy(secret, k.secret.data(), 32);
+    std::ofstream o(path, std::ios::binary | std::ios::trunc);
+    o.write(reinterpret_cast<const char*>(secret), 32);
+  }
+  DeviceIdentity d;
+  d.key = X25519::fromSecret(secret);
+  d.name = arg(argc, argv, "--device-name", "ss-cli");
+  line("DEVICE " + base64Encode(d.key.pub.data(), 32));
+  return d;
+}
+
+/** --trust-file FILE: the paired devices' keys, one per line ("pub name"). */
+struct Trusted {
+  std::string path;
+  std::mutex mu;
+  std::vector<std::pair<std::string, std::string>> list;
+  void load() {
+    std::ifstream in(path);
+    std::string l;
+    while (std::getline(in, l)) {
+      size_t sp = l.find(' ');
+      if (sp != std::string::npos) list.emplace_back(l.substr(0, sp), l.substr(sp + 1));
+    }
+  }
+  std::optional<std::string> find(const std::string& pub) {
+    std::lock_guard<std::mutex> g(mu);
+    for (auto& [p, n] : list) if (p == pub) return n;
+    return std::nullopt;
+  }
+  void add(const std::string& pub, const std::string& name) {
+    std::lock_guard<std::mutex> g(mu);
+    list.emplace_back(pub, name);
+    if (!path.empty()) std::ofstream(path, std::ios::app) << pub << ' ' << name << '\n';
+  }
+};
+
+/** What the sharer applied (only the controlling, paired device's input). */
+struct Applied {
+  std::mutex mu;
+  long events = 0, dx = 0, dy = 0, keyDown = 0, keyUp = 0, buttonDown = 0, buttonUp = 0, wheel = 0, abs = 0;
+  std::vector<int> held = std::vector<int>(256, 0);
+  void on(const input::Event& e) {
+    std::lock_guard<std::mutex> g(mu);
+    ++events;
+    if (e.type == input::kMoveRel) { dx += e.a; dy += e.b; }
+    if (e.type == input::kMoveAbs) ++abs;
+    if (e.type == input::kWheel) wheel += e.a;
+    if (e.type == input::kKey) { (e.b ? keyDown : keyUp)++; held[size_t(e.a)] = e.b; }
+    if (e.type == input::kButton) (e.b ? buttonDown : buttonUp)++;
+  }
+  Json json() {
+    std::lock_guard<std::mutex> g(mu);
+    int still = 0;
+    for (int h : held) still += h;
+    Json j = Json::object();
+    j.set("events", double(events)).set("dx", double(dx)).set("dy", double(dy)).set("keyDown", double(keyDown)).set("keyUp", double(keyUp))
+        .set("buttonDown", double(buttonDown)).set("buttonUp", double(buttonUp)).set("wheel", double(wheel)).set("abs", double(abs)).set("keysHeld", double(still));
+    return j;
+  }
+};
+
 static int host(int argc, char** argv) {
   const std::string hevcFile = arg(argc, argv, "--hevc");
   const bool losslessSource = flag(argc, argv, "--pattern") || flag(argc, argv, "--8k-pq");
@@ -232,17 +310,30 @@ static int host(int argc, char** argv) {
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
   cfg.forceRelay = flag(argc, argv, "--relay");
   Chat chat(argc, argv);
+  cfg.sessionType = kindArg(argc, argv);
+  cfg.device = deviceArg(argc, argv);
+  Trusted trusted;
+  trusted.path = arg(argc, argv, "--trust-file");
+  trusted.load();
+  cfg.pairedDevice = [&trusted](const std::string& pub) { return trusted.find(pub); };
+  cfg.unattendedControl = !flag(argc, argv, "--ask-control");
+  const bool approvePairing = flag(argc, argv, "--approve-pairing");
+  Applied applied;
+  Engine* hostEngine = nullptr;
   const bool logViewers = flag(argc, argv, "--log-viewers"); // (the viewers' list as it changes: their lines)
   EngineCallbacks cb;
-  cb.event = [&chat, logViewers](const Json& e) {
+  cb.event = [&chat, logViewers, &hostEngine, approvePairing, &trusted](const Json& e) {
     if (e["type"].str() == "hosted") {
       line("CODE " + e["code"].str());
       line("TOKEN " + e["token"].str());
       const std::string& link = e["link"].str();
       line("ROOM " + link.substr(link.find('#') + 1)); // (code.key: what a viewer with the link joins)
     }
+    if (e["type"].str() == "pair-request" && hostEngine) hostEngine->approvePairing(e["id"].str(), approvePairing);
+    if (e["type"].str() == "paired") trusted.add(e["pub"].str(), e["name"].str());
     if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + e.dump());
   };
+  cb.input = [&applied](const input::Event& e) { applied.on(e); };
   cb.streaming = [&](bool on) {
     streaming = on;
     line(std::string("STREAMING ") + (on ? "on" : "off"));
@@ -253,9 +344,11 @@ static int host(int argc, char** argv) {
     asked = bps / 1000;
   };
   Engine engine(cfg, cb);
+  hostEngine = &engine;
   chat.engine = &engine;
   engine.setName(arg(argc, argv, "--name"));
   if (kbpsMax > 0) engine.setTargetKbps(kbpsMax);
+  if (!arg(argc, argv, "--allow-pairing").empty()) engine.allowPairing(std::stod(arg(argc, argv, "--allow-pairing")));
   std::string resume = arg(argc, argv, "--resume");
   size_t colon = resume.find(':');
   if (flag(argc, argv, "--permanent") || !arg(argc, argv, "--access").empty()) engine.setRoomOptions(flag(argc, argv, "--permanent"), arg(argc, argv, "--access"));
@@ -333,6 +426,8 @@ static int host(int argc, char** argv) {
   toneOn = false;
   if (tone.joinable()) tone.join();
   line("SENT " + std::to_string(n) + " hevc " + std::to_string(hevcSent) + " keyframe-requests " + std::to_string(keyframes.load()));
+  line("INPUT " + applied.json().dump());
+  hostEngine = nullptr;
   if (flag(argc, argv, "--keep")) engine.keepRoom();
   chat.engine = nullptr;
   return 0;
@@ -386,6 +481,14 @@ static int view(int argc, char** argv) {
   cfg.forceTcp = flag(argc, argv, "--tcp");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
   cfg.noAcks = flag(argc, argv, "--no-acks");
+  cfg.sessionType = kindArg(argc, argv);
+  cfg.device = deviceArg(argc, argv);
+  cfg.expectHost = arg(argc, argv, "--expect-host");
+  cfg.testInputWithoutControl = flag(argc, argv, "--spoof-input");
+  const int controlMoves = std::atoi(arg(argc, argv, "--control", "0").c_str());
+  const bool pair = flag(argc, argv, "--pair");
+  std::atomic<bool> granted{false};
+  std::string controlState = "off", pairedPub;
   Chat chat(argc, argv);
   EngineCallbacks cb;
   cb.event = [&](const Json& e) {
@@ -394,6 +497,12 @@ static int view(int argc, char** argv) {
       skips += e["skips"].num(0);
       aead = e["aead"].str(aead);
     }
+    if (e["type"].str() == "control") {
+      std::lock_guard<std::mutex> l(mu);
+      controlState = e["state"].str();
+      granted = controlState == "granted";
+    }
+    if (e["type"].str() == "paired") { std::lock_guard<std::mutex> l(mu); pairedPub = e["pub"].str(); line("PAIRED " + pairedPub); }
     if (!chat.on(e)) line("EVENT " + e.dump());
   };
   cb.media = [&](const MediaMeta& m, const uint8_t* d, size_t n) {
@@ -522,6 +631,36 @@ static int view(int argc, char** argv) {
   if (!arg(argc, argv, "--access").empty()) engine.setAccess(arg(argc, argv, "--access"));
   engine.join(arg(argc, argv, "--code"));
   double start = nowMs();
+  if (pair) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    engine.requestPairing();
+  }
+  long inputSent = 0, sentDx = 0;
+  if (controlMoves > 0 || cfg.testInputWithoutControl) {
+    // ask for control as soon as the picture's connection is there; then, with it: a key held while the mouse
+    // moves controlMoves steps at 1000 Hz (each its own packet), a click and a wheel notch – and let go of control
+    if (!cfg.testInputWithoutControl) engine.requestControl(true);
+    while (nowMs() - start < seconds * 1000 && !granted && !cfg.testInputWithoutControl) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (cfg.testInputWithoutControl) std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    if (granted || cfg.testInputWithoutControl) {
+      auto ev = [&](input::Type t, int a, int b) { input::Event e; e.type = t; e.a = a; e.b = b; engine.sendInput(&e, 1); ++inputSent; };
+      ev(input::kKey, 26, 1); // W down
+      double at = nowMs();
+      for (int i = 0; i < std::max(controlMoves, 200); ++i) {
+        at += 1.0;
+        while (nowMs() < at) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        ev(input::kMoveRel, 1, -1);
+        ++sentDx;
+      }
+      ev(input::kButton, input::kLeft, 1);
+      ev(input::kButton, input::kLeft, 0);
+      ev(input::kWheel, 120, 0);
+      ev(input::kKey, 26, 0); // W up
+      if (flag(argc, argv, "--hold-at-end")) ev(input::kKey, 44, 1); // (Space held when control ends: the sharer must let go)
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      if (!flag(argc, argv, "--keep-control")) engine.requestControl(false);
+    }
+  }
   while (nowMs() - start < seconds * 1000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   std::lock_guard<std::mutex> l(mu);
   std::sort(lat.begin(), lat.end());
@@ -549,6 +688,8 @@ static int view(int argc, char** argv) {
     r.set("lateMedian", std::round(late[late.size() / 2] * 10) / 10).set("lateP99", std::round(late[late.size() * 99 / 100] * 10) / 10);
   r.set("maxGap", std::round(maxGap)).set("lastGap", lastFrameAt ? Json(std::round(nowMs() - lastFrameAt)) : Json()).set("skips", skips);
   r.set("aead", aead);
+  r.set("control", controlState).set("inputSent", double(inputSent)).set("sentDx", double(sentDx));
+  if (!pairedPub.empty()) r.set("paired", pairedPub);
   line("RESULT " + r.dump());
   enginePtr = nullptr;
   chat.engine = nullptr;

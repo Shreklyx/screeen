@@ -56,6 +56,12 @@ jobs:
           cmake --build build-server -j4
       - name: The server tests against the native server
         run: SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js
+      # Remote control through the native server: only a paired device, never a guest
+      - name: "Remote control through the native server"
+        run: |
+          cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release > /dev/null
+          cmake --build build-native --target ss-cli -j4 > /dev/null
+          SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" native/tests/control_session.sh build-native 8278 3678
       # Real sessions through it: one native ss-cli shares (the picture and lossless sound), another watches –
       # straight over UDP, through its UDP relay, in its WebSocket (also as a browser would: ChaCha20-Poly1305);
       # every frame has to arrive exact, every FLAC frame whole

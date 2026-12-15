@@ -67,13 +67,15 @@ function decode(raw, limit) {
   for (const [permanent, entries] of [[true, db.rooms], [false, db.temporary || []]]) {
     for (const entry of entries) {
       const { code, access } = entry || {};
+      const kind = entry?.kind === undefined ? 'screen' : entry.kind; // (older stores: watching rooms)
       const nonce = legacy ? null : entry?.nonce;
       if (typeof code !== 'string' || !/^[a-z0-9]{4,12}$/.test(code) || records.has(code) || records.size >= limit ||
           (legacy && entry.nonce !== undefined) ||
           (nonce !== null && (typeof nonce !== 'string' || !/^[0-9a-f]{32}$/.test(nonce))) ||
-          (access !== null && !(validBase64(access?.salt, 16) && validBase64(access?.hash, 32))))
+          (access !== null && !(validBase64(access?.salt, 16) && validBase64(access?.hash, 32))) ||
+          !['screen', 'cinema', 'remote', 'gaming'].includes(kind))
         throw new Error('Invalid persisted room or access hash');
-      records.set(code, { code, nonce, permanent, access: access && { salt: access.salt, hash: access.hash } });
+      records.set(code, { code, nonce, permanent, access: access && { salt: access.salt, hash: access.hash }, kind });
     }
   }
   return records.values();
@@ -95,8 +97,8 @@ export function openRoomStore(config, limit) {
     },
     save(rooms) {
       const db = { version: 2, rooms: [], temporary: [] };
-      for (const { code, nonce, access, permanent } of rooms) {
-        (permanent ? db.rooms : db.temporary).push({ code, nonce, access });
+      for (const { code, nonce, access, permanent, kind } of rooms) {
+        (permanent ? db.rooms : db.temporary).push(kind && kind !== 'screen' ? { code, nonce, access, kind } : { code, nonce, access });
       }
       if (!file) {
         if (db.rooms.length) throw new Error('Permanent rooms require DATA_DIR');

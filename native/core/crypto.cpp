@@ -47,6 +47,16 @@ X25519 X25519::generate() {
   return k;
 }
 
+X25519 X25519::fromSecret(const uint8_t secret[32]) {
+  static const uint8_t base[32] = {9};
+  X25519 k;
+  std::memcpy(k.secret.data(), secret, 32);
+  k.secret[0] &= 248;
+  k.secret[31] = uint8_t((k.secret[31] & 127) | 64);
+  crypto::x25519(k.pub.data(), k.secret.data(), base);
+  return k;
+}
+
 bool X25519::shared(const uint8_t peer[32], uint8_t out[32]) const { return crypto::x25519(out, secret.data(), peer); }
 
 const char* cryptoEngine() { return crypto::engineName(); }

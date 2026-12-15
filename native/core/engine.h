@@ -12,9 +12,11 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include "../common/input.h"
 #include "../common/pixel_tiles.h"
 #include <string>
 
+#include "crypto.h"
 #include "direct.h"
 #include "json.h"
 #include "net.h"
@@ -22,7 +24,34 @@
 
 namespace ss {
 
+/** What a session is for – each with its own permissions (see Engine: remote control, pairing):
+ *  ScreenShare, Cinema: watching only. Anyone with the room's code or link may watch (the sharer's options
+ *    decide); input from a viewer is never applied, whatever it sends – there is no way to ask for it.
+ *  RemoteDesktop, EsportGaming: the owner's own paired devices only (a device key proven in every connection,
+ *    mixed into the keys). A viewer without a paired device gets no picture, no sound and no input; a device
+ *    the owner pairs (once, with their explicit yes at this computer) may control it. */
+enum class SessionType { ScreenShare, Cinema, RemoteDesktop, EsportGaming };
+const char* sessionTypeName(SessionType t); // "screen", "cinema", "remote", "gaming" (the server's names)
+inline bool controlSession(SessionType t) { return t == SessionType::RemoteDesktop || t == SessionType::EsportGaming; }
+
+/** This app's long-term device identity (the app keeps its secret in the system's credential store). */
+struct DeviceIdentity {
+  X25519 key;
+  std::string name; // the computer's name, shown to the other side when pairing
+};
+
 struct EngineConfig {
+  SessionType sessionType = SessionType::ScreenShare;
+  std::optional<DeviceIdentity> device; // required for RemoteDesktop / EsportGaming, both sides
+  // sharer, control sessions: the name of a paired device (its public key, base64) – nullopt: not paired.
+  // Called on the engine's thread.
+  std::function<std::optional<std::string>(const std::string& pub)> pairedDevice;
+  // sharer, control sessions: a paired device controls at once (the owner allowed it when pairing); false: the
+  // owner is asked each time (control-request)
+  bool unattendedControl = true;
+  // viewer, control sessions: the computer we connect to – its device public key (base64), from pairing.
+  // Empty: we can only pair (requestPairing), never control.
+  std::string expectHost;
   std::string server = "https://mozizas.hu"; // http(s)://host[:port]
   WebSocketFactory webSocket;                // wss:// (and ws://) connections
   std::string encoderName = "H.265";   // shown to the viewers ("NVENC", "VideoToolbox", "SLP1", …)
@@ -41,6 +70,8 @@ struct EngineConfig {
   // tests / troubleshooting (noAcks: a viewer that does not confirm its frames, as an older one)
   bool forceRelay = false, forceTurn = false, forceTcp = false, noAcks = false;
   bool preferChaCha = false; // (tests: ChaCha20-Poly1305 first – as a browser)
+  // tests only: this viewer sends INPUT packets without having control (a hostile viewer: the sharer must refuse them)
+  bool testInputWithoutControl = false;
 };
 
 struct EngineCallbacks {
@@ -60,6 +91,14 @@ struct EngineCallbacks {
    *                                                         supported: false – the server has no chat yet
    *   chat         {id, from, name, text, at, host, mine}  a message (ours too: then it was delivered)
    *   chat-limit {}  chat-offline {}                       too fast / not in a room right now: not sent
+   *   pairing (control sessions; the room's link proves both sides, the owner says yes at the sharer):
+   *   pair-request {id, name, pub, code}                    sharer: a device asks to be paired (code: compare)
+   *   paired {pub, name, code}                              both: done – keep the other side's key
+   *   pair-error {why: closed|denied|unsupported|insecure}  viewer: not paired
+   *   remote control (control sessions, paired devices only; one viewer at a time):
+   *   control-request {id, n, name}                        sharer: a viewer asks to control this computer
+   *   control {id, on, why}                                sharer: who controls it now (on) or no longer
+   *   control {state: asked|granted|denied|off, why}       viewer: whether our input reaches the sharer
    */
   std::function<void(const Json& event)> event;
   // sharer
@@ -70,6 +109,10 @@ struct EngineCallbacks {
   // video: meta.hevc – one H.265 access unit (Annex B, meta.key: with its VPS/SPS/PPS); else the lossless
   // format (SLP1 / SLP2). Audio: lossless FLAC.
   std::function<void(const MediaMeta& meta, const uint8_t* data, size_t n)> media;
+  // sharer, remote control: one event to apply on this computer – only ever the allowed viewer's, in order, once
+  // each; when control ends (taken back, the viewer left or fell silent) everything still held is released here
+  // too. Called on the engine's thread.
+  std::function<void(const input::Event& e)> input;
 };
 
 class Engine {
@@ -109,6 +152,20 @@ class Engine {
   void setEncoderStats(double encodeMs, int width, int height, int fps = 0);
   /** Sharer: which encoder works ("NVENC", "Intel Quick Sync", …) and whether it is the GPU. */
   void setEncoder(const std::string& name, bool hardware);
+
+  /** Sharer, control sessions: devices may ask to be paired for this many seconds from now (0: no more).
+   *  Pairing needs the room's link (its key proves both sides) and the owner's yes for each device. */
+  void allowPairing(double seconds);
+  /** Sharer: the owner's answer to a pair-request (the app then keeps the device's key: pairedDevice). */
+  void approvePairing(const std::string& viewerId, bool approve);
+  /** Viewer (joined with the link): asks this computer's owner to pair our device. */
+  void requestPairing();
+  /** Sharer: lets this viewer control the computer (one at a time: another one loses it) – or not, or no more. */
+  void allowControl(const std::string& viewerId, bool allow);
+  /** Viewer: asks the sharer for control (true) – or gives it back (false: what we hold is released there). */
+  void requestControl(bool want);
+  /** Viewer: input events for the sharer's computer – any thread; nothing is sent without control. */
+  void sendInput(const input::Event* events, size_t n);
 
   /** Both: the name shown with our chat messages ("" = the server's: Megosztó / Néző N). */
   void setName(const std::string& name);

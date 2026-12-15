@@ -112,6 +112,7 @@ struct Client {
   uint32_t mediaId = 0;
   std::string mediaTag{}, mediaProfile{};
   bool offered=false;
+  std::string device{}; // a control room: the device key it came in with (see Rooms::join)
 };
 struct Room {
   std::string code;
@@ -120,6 +121,7 @@ struct Room {
   Client* host = nullptr;
   bool live = false, permanent = false;
   json::value access = nullptr;
+  std::string kind = "screen"; // screen, cinema (watching) / remote, gaming (control: paired devices only)
   std::map<std::string, Client*> viewers;
   Array chat;
   uint64_t chatSeq = 0, viewerSeq = 0;

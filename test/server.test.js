@@ -211,6 +211,57 @@ test('full host/viewer flow with relay, state and close', async () => {
   v.close();
 });
 
+test('session types: a watching room has no pairing or control path; a control room lets in only devices', async () => {
+  const dev = () => crypto.randomBytes(32).toString('base64');
+  // a watching room (the default): guests watch; pairing messages go nowhere
+  const h = await client();
+  h.send({ t: 'host', password: 'titok123' });
+  const hosted = await h.next(is('hosted'));
+  assert.equal(hosted.kind, 'screen');
+  const guest = await client();
+  guest.send({ t: 'join', code: hosted.code, device: dev() });
+  const g = await guest.next(is('joined'));
+  assert.equal(g.kind, 'screen');
+  await h.next(is('viewer'));
+  guest.send({ t: 'signal', to: 'host', data: { type: 'pair-request', pub: dev() } });
+  await h.nothing(is('signal'));
+  h.send({ t: 'signal', to: g.id, data: { type: 'pair-ok' } });
+  await guest.nothing(is('signal'));
+
+  // the sharer makes it a remote desktop room: those in it without a device go
+  const plain = await client();
+  plain.send({ t: 'join', code: hosted.code });
+  await plain.next(is('joined'));
+  await h.next(is('viewer'));
+  const h2 = await client();
+  h2.send({ t: 'host', resume: { code: hosted.code, token: hosted.token }, kind: 'remote' });
+  assert.equal((await h2.next(is('hosted'))).kind, 'remote');
+  assert.equal((await plain.next(is('closed'))).reason, 'kind');
+
+  // a guest's code without a device, or with a malformed one: refused
+  const late = await client();
+  late.send({ t: 'join', code: hosted.code });
+  assert.deepEqual(await late.next(is('error')), { t: 'error', code: 'device' });
+  late.send({ t: 'join', code: hosted.code, device: 'not-a-key' });
+  assert.deepEqual(await late.next(is('error')), { t: 'error', code: 'device' });
+
+  // a device comes in; pairing messages pass both ways, only here
+  const phoneKey = dev();
+  const phone = await client();
+  phone.send({ t: 'join', code: hosted.code, device: phoneKey });
+  const p = await phone.next(is('joined'));
+  assert.equal(p.kind, 'remote');
+  await h2.next((m) => m.t === 'viewer' && m.id === p.id);
+  phone.send({ t: 'signal', to: 'host', data: { type: 'pair-request', pub: phoneKey } });
+  assert.equal((await h2.next(is('signal'))).data.type, 'pair-request');
+  h2.send({ t: 'signal', to: p.id, data: { type: 'pair-no' } });
+  assert.equal((await phone.next(is('signal'))).data.type, 'pair-no');
+  // a viewer cannot send the sharer's answer
+  phone.send({ t: 'signal', to: 'host', data: { type: 'pair-ok' } });
+  await h2.nothing(is('signal'));
+  for (const c of [h, h2, guest, plain, late, phone]) c.close();
+});
+
 test('host can resume the room with its token after a reconnect', async () => {
   const h = await client();
   h.send({ t: 'host', password: 'titok123' });

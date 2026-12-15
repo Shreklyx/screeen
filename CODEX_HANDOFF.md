@@ -4,6 +4,25 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
+## 2026-12-15 — session types, device pairing, remote control (Claude Code; branch `claude/esport-2026-12-15`, not merged)
+
+First stage of the esport engine + permanent remote access program. Order: session types and permissions first, so input is never reachable with a guest's code or link.
+
+### Added
+- Session types (`EngineConfig::sessionType`, server `kind`): `screen`, `cinema` (watching: anyone with the code/link watches, no input path at all) and `remote`, `gaming` (control). Node and C++ servers: a control room admits only joins that carry a device key (`error device` otherwise), closes device-less viewers when a room becomes a control room (`closed kind`), passes `pair-request` / `pair-ok` / `pair-no` only in control rooms, and in control rooms requires `direct-answer` to carry the joined device and a `deviceProof`. `kind` is persisted (older stores read as `screen`).
+- Device identity (`native/core/engine.cpp` namespace `device`): long-term X25519 keys; per connection proof = HMAC-SHA256(static-static DH, "ss-device-v1|viewer|session|viewerEph") (16 bytes); the connection PSK is HKDF(room key if proven, DH, "ss-device-psk-v1|session|hostEph|viewerEph") mixed into the existing handshake's psk. Existing ciphers and test vectors unchanged. The viewer checks the host's static key (`expectHost` / paired host): a different computer gets nothing.
+- Pairing: only with the link (room key; a code alone is refused on the device, `insecure`), only while the owner allows pairing, and only on the owner's yes; both sides show the same 6-digit code. Paired devices are the host's list (`pairedDevice` callback).
+- Remote input (`native/common/input.h`): new packet types INPUT=13 (viewer→host) and CTRL=14 (JSON ≤512 B). Blocks carry seq + 2 redundant older blocks; duplicates/replays ignored; a key-state event every 100 ms reconciles held keys; everything held is let go on 600 ms silence, on revoke and on disconnect. The host applies input only from the one controller, only in a control session, only from a device proven on this connection. The viewer re-asks for control every 400 ms (25× at most) until answered.
+- Input latency (`inputMs` p50/p95/p99 in viewer stats) is an estimate from the clock offset (`estimated: true`).
+
+### Verified here (Linux x86_64)
+- `npm test` 78/78 (new: session types / device-only control room). C++ server: `test/server.test.js` + `test/server-relay.test.js` 27/27.
+- Native CTest 10/10; `input_test` (ASan/UBSan too): loss, duplicates, replay, a 3-packet gap fixed by state, quiet release, 20000-packet fuzz, truncated packets, 8000 Hz with 30% loss (8000/8000 deltas, 2220 recovered).
+- `native/tests/control_session.sh` 16/16 with the Node server and 16/16 with the C++ server (twice each): screen room ignores spoofed input and refuses control; remote room refuses a guest, shows nothing to an unpaired device; pairing with link + yes (same code both sides), refused without yes or without the link; a paired device gets picture and control, exactly 700/700 mouse steps applied, 0 keys left held after a device leaves holding one; an impostor host key gets nothing.
+
+### Not done yet / needs the platform
+- No OS input injection yet (Windows SendInput next), no client capture (Windows raw input, Mac, browser), no owner UI for pairing/control. Opus low-delay audio, temporary invitations, accounts, service/agent, capture/encoder work: later stages.
+
 ## 2026-12-11 — latency audit (Claude Code; branch `claude/latency-2026-12-11`, merged on the user's word 2026-12-11)
 
 Read through every path for added waiting: capture (ScreenCaptureKit, Desktop Duplication), encode (VideoToolbox, NVENC, Media Foundation, WebCodecs), the engine's pacing and queues (UDP, relay, WebSocket parts and 50 ms queue limit), the server (TCP_NODELAY on the C++ server, `ws` defaults on Node), decode and display (Metal with display sync off and 2 drawables; DXGI flip-discard, tearing, frame latency 1; the browser's desynchronized canvas with only the newest frame kept) and sound (Mac 64-frame device buffer; WASAPI short periods). No deliberate buffer was found that could go without a quality or stability cost. Media Foundation's and NVENC's 4-frame VBV is a recorded quality choice and was left as is.

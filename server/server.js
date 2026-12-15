@@ -60,6 +60,15 @@ function plays(caps, profile) {
 }
 const HOST_SIGNALS = new Set(['stats', 'direct-offer', 'unsupported']);
 const VIEWER_SIGNALS = new Set(['recall', 'stats', 'direct-answer', 'direct-fail']);
+// What a room is for (the sharer says when it opens or takes it back). Watching rooms (screen, cinema): anyone
+// with the code or link watches, and no remote control exists there. Control rooms (remote, gaming): only devices
+// that say which device they are come in at all (the sharer then checks each one's proof – paired devices only),
+// and only there do the pairing messages pass.
+const KINDS = new Set(['screen', 'cinema', 'remote', 'gaming']);
+const CONTROL_KINDS = new Set(['remote', 'gaming']);
+const HOST_PAIR_SIGNALS = new Set(['pair-ok', 'pair-no']);
+const VIEWER_PAIR_SIGNALS = new Set(['pair-request']);
+const DEVICE_KEY = /^[A-Za-z0-9+/]{43}=$/; // an X25519 public key, base64
 
 const LIMITS = {
   rooms: 100,
@@ -329,6 +338,7 @@ export function createApp(config = loadConfig()) {
     viewerSeq: 0, // for the names of those who give none: Néző 1, Néző 2, …
     permanent: false, // kept on disk: it is there after a restart too, it does not close when its sharer is away
     access: null, // the entry password's hash (see hashAccess): viewers come in only with it
+    kind: 'screen', // see KINDS
   });
 
   for (const record of store.records) {
@@ -358,12 +368,24 @@ export function createApp(config = loadConfig()) {
       if (!pw) access = null;
       else if (!access || !accessMatches(pw, access)) access = hashAccess(pw);
     }
-    if (!rooms.has(room.code) || permanent !== room.permanent || access !== room.access) {
+    const kind = KINDS.has(msg.kind) ? msg.kind : room.kind || 'screen';
+    if (!rooms.has(room.code) || permanent !== room.permanent || access !== room.access || kind !== room.kind) {
       const next = new Map(rooms);
-      next.set(room.code, { code: room.code, nonce: room.nonce, permanent, access });
+      next.set(room.code, { code: room.code, nonce: room.nonce, permanent, access, kind });
       if (!persist(next.values())) return send(conn, { t: 'error', code: 'storage' });
       room.permanent = permanent;
       room.access = access;
+      if (kind !== room.kind) {
+        room.kind = kind;
+        // a room that became a control room: those in it without a device key go (they came in to watch)
+        if (CONTROL_KINDS.has(kind)) {
+          for (const v of [...room.viewers.values()]) {
+            if (v.device) continue;
+            leave(v);
+            send(v, { t: 'closed', reason: 'kind' });
+          }
+        }
+      }
       rooms.set(room.code, room);
     }
     if (conn.room && (conn.room !== room || conn.role !== 'host')) leave(conn);
@@ -496,6 +518,7 @@ export function createApp(config = loadConfig()) {
       closeAck: true,
       permanent: room.permanent,
       access: Boolean(room.access),
+      kind: room.kind,
       iceServers: iceServers(config),
       live: room.live,
       viewers: [...room.viewers.values()].map((v) => ({ id: v.id, caps: v.caps, name: v.name })),
@@ -545,8 +568,12 @@ export function createApp(config = loadConfig()) {
           return send(conn, { t: 'error', code: 'access' });
         }
       }
+      const deviceKey = typeof msg.device === 'string' && DEVICE_KEY.test(msg.device) ? msg.device : null;
+      // a control room: devices only (a guest's code or link opens nothing here)
+      if (CONTROL_KINDS.has(room.kind) && !deviceKey) return send(conn, { t: 'error', code: 'device' });
       if (room.viewers.size >= LIMITS.viewersPerRoom) return send(conn, { t: 'error', code: 'full' });
       if (conn.room) leave(conn);
+      conn.device = CONTROL_KINDS.has(room.kind) ? deviceKey : null;
       conn.role = 'viewer';
       conn.room = room;
       conn.caps = sanitizeCaps(msg.caps);
@@ -559,6 +586,7 @@ export function createApp(config = loadConfig()) {
         iceServers: iceServers(config),
         live: room.live,
         hostPresent: Boolean(room.host),
+        kind: room.kind,
         name: conn.name,
         chat: room.chat,
       });
@@ -572,7 +600,8 @@ export function createApp(config = loadConfig()) {
       if (!room || !data || typeof data !== 'object' || size > LIMITS.maxSignal) return;
       if (conn.role === 'host' && room.host === conn) {
         const target = room.viewers.get(msg.to);
-        if (!target || !HOST_SIGNALS.has(data.type)) return;
+        const control = CONTROL_KINDS.has(room.kind);
+        if (!target || !(HOST_SIGNALS.has(data.type) || (control && HOST_PAIR_SIGNALS.has(data.type)))) return;
         if (data.type === 'direct-offer') {
           if (!target.mediaSession || target.mediaSession.id !== data.udp || target.mediaSession.tag !== data.session) return;
           // (the profile the sharer chose for this session – see direct)
@@ -580,9 +609,12 @@ export function createApp(config = loadConfig()) {
           target.mediaSession.offered = true;
         }
         send(target, { t: 'signal', from: 'host', data });
-      } else if (conn.role === 'viewer' && msg.to === 'host' && room.host && VIEWER_SIGNALS.has(data.type)) {
+      } else if (conn.role === 'viewer' && msg.to === 'host' && room.host &&
+                 (VIEWER_SIGNALS.has(data.type) || (CONTROL_KINDS.has(room.kind) && VIEWER_PAIR_SIGNALS.has(data.type)))) {
         if (data.type === 'direct-answer') {
           if (!conn.mediaSession?.offered || conn.mediaSession.tag !== data.session) return;
+          // a control room: the device that came in, with its proof (the sharer checks the proof itself)
+          if (CONTROL_KINDS.has(room.kind) && (data.device !== conn.device || typeof data.deviceProof !== 'string')) return;
           if (!strictMedia(data, conn.mediaSession.profile)) return rejectProfile(room.host, conn, data.session);
           conn.mediaSession.offered = false;
         }
