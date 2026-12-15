@@ -1029,3 +1029,146 @@ test('invitation lifetimes: 5 minutes to 24 hours and custom, or until the share
   const s3 = await store.connect();
   await expectError(s3, { t: 'join', code, invite: again.token }, 'invite');
 });
+
+test('authenticator codes follow RFC 6238 (SHA-1, 6 digits)', async () => {
+  const { totpCode } = await import('../server/server.js');
+  const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'; // "12345678901234567890"
+  assert.equal(totpCode(secret, Math.floor(59 / 30)), '287082');
+  assert.equal(totpCode(secret, Math.floor(1111111109 / 30)), '081804');
+  assert.equal(totpCode(secret, Math.floor(1234567890 / 30)), '005924');
+  assert.equal(totpCode(secret, Math.floor(2000000000 / 30)), '279037');
+});
+
+test('accounts: register with the server password, sign in, resume, authenticator codes, sign out', async (t) => {
+  const { totpCode } = await import('../server/server.js');
+  const store = roomStore(t);
+  await store.start();
+  const a = await store.connect();
+  await expectAccountError(a, { t: 'account-register', user: 'anna', password: 'hosszu-jelszo-1' }, 'auth');
+  await expectAccountError(a, { t: 'account-register', user: 'An', password: 'hosszu-jelszo-1', hostPassword: 'titok123' }, 'account-bad');
+  await expectAccountError(a, { t: 'account-register', user: 'anna', password: 'rovid', hostPassword: 'titok123' }, 'account-bad');
+  a.send({ t: 'account-register', user: 'Anna', password: 'hosszu-jelszo-1', hostPassword: 'titok123', label: 'laptop' });
+  const made = await a.next(is('account'));
+  assert.equal(made.user, 'anna');
+  assert.match(made.token, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(made.totp, false);
+  assert.deepEqual(made.computers, []);
+  const file = path.join(store.dir, 'accounts.json');
+  const saved = fs.readFileSync(file, 'utf8');
+  assert.ok(!saved.includes(made.token) && !saved.includes('hosszu-jelszo-1'), 'only hashes are kept');
+  await expectAccountError(await store.connect(), { t: 'account-register', user: 'anna', password: 'hosszu-jelszo-2', hostPassword: 'titok123' }, 'account-exists');
+
+  // sign in elsewhere: a wrong password, an unknown user, the right one
+  const b = await store.connect();
+  await expectAccountError(b, { t: 'account-login', user: 'anna', password: 'nem-ez-a-jelszo' }, 'account-auth');
+  await expectAccountError(b, { t: 'account-login', user: 'senki', password: 'hosszu-jelszo-1' }, 'account-auth');
+  b.send({ t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1' });
+  const second = await b.next(is('account'));
+  assert.notEqual(second.token, made.token);
+
+  // an authenticator app: the secret now, on once one of its codes checks out
+  a.send({ t: 'account-totp' });
+  const setup = await a.next(is('account-totp'));
+  assert.match(setup.secret, /^[A-Z2-7]{32}$/);
+  assert.ok(setup.uri.startsWith('otpauth://totp/'));
+  const step = Math.floor(Date.now() / 30000);
+  await expectAccountError(a, { t: 'account-totp-on', code: totpCode(setup.secret, step + 5) }, 'account-code', true);
+  a.send({ t: 'account-totp-on', code: totpCode(setup.secret, step) });
+  assert.equal((await a.next(is('account'))).totp, true);
+  assert.ok(!fs.readFileSync(file, 'utf8').includes(`"totp":null`));
+
+  // now signing in takes a code too; a code works once
+  const c = await store.connect();
+  await expectAccountError(c, { t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1' }, 'account-code');
+  await expectAccountError(c, { t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1', code: '000000' === totpCode(setup.secret, step + 1) ? '111111' : '000000' }, 'account-code', true);
+  await expectAccountError(c, { t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1', code: totpCode(setup.secret, step) }, 'account-code', true);
+  c.send({ t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1', code: totpCode(setup.secret, step + 1) });
+  const third = await c.next(is('account'));
+  assert.equal(third.totp, true);
+
+  // a device comes back with its token (after a restart too); signing out ends that token only
+  await store.start();
+  const d = await store.connect();
+  d.send({ t: 'account-resume', token: second.token });
+  assert.equal((await d.next(is('account'))).user, 'anna');
+  d.send({ t: 'account-logout' });
+  assert.equal((await d.next(is('account'))).user, null);
+  await expectAccountError(await store.connect(), { t: 'account-resume', token: second.token }, 'account-auth');
+  const e = await store.connect();
+  e.send({ t: 'account-resume', token: made.token });
+  assert.equal((await e.next(is('account'))).user, 'anna');
+
+  // a new password ends every other sign-in
+  const f = await store.connect();
+  f.send({ t: 'account-resume', token: third.token });
+  await f.next(is('account'));
+  e.send({ t: 'account-password', password: 'hosszu-jelszo-1', newPassword: 'masik-hosszu-jelszo' });
+  const changed = await e.next((m) => m.t === 'account' && m.token);
+  assert.equal((await f.next(is('account'))).user, null);
+  await expectAccountError(await store.connect(), { t: 'account-resume', token: third.token }, 'account-auth');
+  const g = await store.connect();
+  g.send({ t: 'account-resume', token: changed.token });
+  assert.equal((await g.next(is('account'))).user, 'anna');
+});
+
+test('My Computers: an account\'s computer is listed online with its room; its control room lets in only the account\'s devices', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const phone = await store.connect();
+  phone.send({ t: 'account-register', user: 'bela', password: 'hosszu-jelszo-1', hostPassword: 'titok123' });
+  const acc = await phone.next(is('account'));
+  const pc = await store.connect();
+  pc.send({ t: 'account-resume', token: acc.token });
+  await pc.next(is('account'));
+  const pcKey = crypto.randomBytes(32).toString('base64');
+  await expectAccountError(pc, { t: 'computer', id: 'nope', name: 'Iroda', os: 'windows' }, 'account-bad');
+  pc.send({ t: 'computer', id: pcKey, name: 'Irodai gép', os: 'windows' });
+  const me = await pc.next(is('account'));
+  assert.equal(me.computer, pcKey);
+  const listed = await phone.next(is('computers'));
+  assert.deepEqual(listed.list.map(({ name, online, room }) => ({ name, online, room })), [{ name: 'Irodai gép', online: true, room: null }]);
+
+  // the computer shares for remote control: the room is its account's
+  pc.send({ t: 'host', password: 'titok123', kind: 'remote', permanent: true });
+  const hosted = await pc.next(is('hosted'));
+  assert.equal(hosted.owner, 'bela');
+  const withRoom = await phone.next((m) => m.t === 'computers' && m.list[0].room);
+  assert.equal(withRoom.list[0].room, hosted.code);
+  assert.equal(withRoom.list[0].kind, 'remote');
+
+  const device = () => crypto.randomBytes(32).toString('base64');
+  const stranger = await store.connect();
+  await expectError(stranger, { t: 'join', code: hosted.code, device: device() }, 'owner');
+  const other = await store.connect();
+  other.send({ t: 'account-register', user: 'cili', password: 'hosszu-jelszo-1', hostPassword: 'titok123' });
+  await other.next(is('account'));
+  await expectError(other, { t: 'join', code: hosted.code, device: device() }, 'owner');
+  phone.send({ t: 'join', code: hosted.code, device: device() });
+  await phone.next(is('joined'));
+
+  // the owner is kept with the room (a restart, the computer back with the room's token)
+  await store.start();
+  const pc2 = await store.connect();
+  pc2.send({ t: 'host', resume: { code: hosted.code, token: hosted.token } });
+  assert.equal((await pc2.next(is('hosted'))).owner, 'bela');
+  await expectError(await store.connect(), { t: 'join', code: hosted.code, device: device() }, 'owner');
+
+  // offline once its connection goes; removed from the list
+  const phone2 = await store.connect();
+  phone2.send({ t: 'account-resume', token: acc.token });
+  const back = await phone2.next(is('account'));
+  assert.deepEqual(back.computers.map((c) => c.online), [false]);
+  phone2.send({ t: 'computer-remove', id: pcKey });
+  assert.deepEqual((await phone2.next(is('computers'))).list, []);
+
+  // deleting the account signs it out everywhere
+  phone2.send({ t: 'account-delete', password: 'hosszu-jelszo-1' });
+  assert.equal((await phone2.next(is('account'))).user, null);
+  await expectAccountError(await store.connect(), { t: 'account-resume', token: acc.token }, 'account-auth');
+});
+
+async function expectAccountError(c, msg, code, wrong) {
+  c.send(msg);
+  const got = await c.next((m) => ['error', 'account', 'account-totp'].includes(m.t));
+  assert.deepEqual(got, wrong ? { t: 'error', code, wrong: true } : { t: 'error', code }, JSON.stringify(msg));
+}

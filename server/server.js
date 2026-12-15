@@ -14,6 +14,7 @@ import { WebSocketServer } from 'ws';
 import { createRelay, TCP_MESSAGE_MAX } from './direct-relay.js';
 import * as own from './own-crypto.js';
 import { openRoomStore, INVITE_LIMITS } from './room-store.js';
+import { openAccountStore, ACCOUNT_LIMITS } from './account-store.js';
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const STATIC_FILES = {
@@ -344,6 +345,64 @@ function inviteInfo(inv, room) {
     access: Boolean(inv.access), numeric: Boolean(inv.numeric), label: inv.label, watching: guests, admitted: inv.guests.size };
 }
 
+/* ------------------------------------------------------------ accounts: helpers */
+
+// An account's sign-in token: 32 random bytes; the server keeps only its SHA-256.
+const sessionHash = (token) => own.sha256(`account|${token}`).toString('base64');
+const SESSION_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function base32(bytes) {
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const b of bytes) {
+    value = ((value << 8) | b) & 0xffff;
+    bits += 8;
+    while (bits >= 5) {
+      out += B32[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function unbase32(text) {
+  const out = [];
+  let bits = 0;
+  let value = 0;
+  for (const ch of text) {
+    value = ((value << 5) | B32.indexOf(ch)) & 0xffff;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+/** An authenticator app's code (RFC 6238: HMAC-SHA1, 30-second steps, 6 digits) for one step. */
+export function totpCode(secret, step) {
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(step));
+  const h = own.hmacSha1(unbase32(secret), msg);
+  const o = h[19] & 15;
+  return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, '0');
+}
+
+/** The step a code is good for (the one before, now or the next: clocks drift), above `last` (a code
+ *  works once); 0 when it is none. */
+function totpCheck(secret, code, last) {
+  if (typeof code !== 'string' || !/^[0-9]{6}$/.test(code)) return 0;
+  const now = Math.floor(Date.now() / 30000);
+  let good = 0;
+  for (const step of [now - 1, now, now + 1])
+    if (step > last && own.equal(Buffer.from(totpCode(secret, step)), Buffer.from(code))) good = step;
+  return good;
+}
+
 /* ------------------------------------------------------------ signaling */
 
 export function createApp(config = loadConfig()) {
@@ -366,6 +425,7 @@ export function createApp(config = loadConfig()) {
     kind: 'screen', // see KINDS
     invites: new Map(), // id → temporary invitation (see invitations)
     inviteOnly: false, // only invited guests come in (the code alone, or the code and password, do not)
+    owner: null, // the account whose computer shares it: in a control room only its signed-in devices come in
   });
 
   for (const record of store.records) {
@@ -386,7 +446,7 @@ export function createApp(config = loadConfig()) {
 
   const roomRecord = (room, changes = {}) => ({
     code: room.code, nonce: room.nonce, permanent: room.permanent, access: room.access, kind: room.kind,
-    invites: room.invites, inviteOnly: room.inviteOnly, ...changes,
+    invites: room.invites, inviteOnly: room.inviteOnly, owner: room.owner, ...changes,
   });
 
   // Save the rooms as they would be with `room` changed (nothing changes in memory unless that worked).
@@ -451,22 +511,25 @@ export function createApp(config = loadConfig()) {
       else if (!access || !accessMatches(pw, access)) access = hashAccess(pw);
     }
     const kind = KINDS.has(msg.kind) ? msg.kind : room.kind || 'screen';
-    if (!rooms.has(room.code) || permanent !== room.permanent || access !== room.access || kind !== room.kind) {
+    // a computer of an account shares for that account (a room keeps the owner it has: its token was given back)
+    const owner = room.owner || (conn.account && conn.computer ? conn.account : null);
+    if (!rooms.has(room.code) || permanent !== room.permanent || access !== room.access || kind !== room.kind || owner !== room.owner) {
       // a room that becomes a control room gives up its invitations (guests only ever watch)
       const control = CONTROL_KINDS.has(kind);
-      const changes = { permanent, access, kind, ...(control ? { invites: new Map(), inviteOnly: false } : {}) };
+      const changes = { permanent, access, kind, owner, ...(control ? { invites: new Map(), inviteOnly: false } : {}) };
       if (!persistWith(room, changes)) return send(conn, { t: 'error', code: 'storage' });
       room.permanent = permanent;
       room.access = access;
+      room.owner = owner;
       if (kind !== room.kind) {
         room.kind = kind;
         if (control) {
           for (const inv of room.invites.values()) clearTimeout(inv.timer);
           room.invites.clear();
           room.inviteOnly = false;
-          // those in it without a device key go (they came in to watch)
+          // those in it without a device key go (they came in to watch), and those not of its account
           for (const v of [...room.viewers.values()]) {
-            if (v.device) continue;
+            if (v.device && (!room.owner || v.account === room.owner)) continue;
             leave(v);
             send(v, { t: 'closed', reason: 'kind' });
           }
@@ -489,6 +552,285 @@ export function createApp(config = loadConfig()) {
   const authLimiter = new RateLimiter(LIMITS.authFailures, LIMITS.authWindowMs);
   const joinLimiter = new RateLimiter(LIMITS.joins, LIMITS.joinWindowMs);
   let nextId = 1;
+
+  /* ---------------------------------------------------------- accounts and their computers */
+  // An account signs in on any connection (account-register, account-login, account-resume) before it hosts or
+  // joins. A computer of the account (its own X25519 key: the same key it pairs with) says so with `computer`;
+  // a room it then hosts belongs to the account (`owner`): a control room of an account lets in only that
+  // account's signed-in devices (that are paired with the computer too – the sharer checks that). The account's
+  // devices see its computers in `computers`: online or not, and the room each is in.
+  const accountStore = openAccountStore(config);
+  const accounts = new Map(accountStore.accounts.map((a) => [a.user, a]));
+  const accountConns = new Map(); // user → Set of connections signed in to it
+  if (!accountStore.persistent) console.warn('[screenshare] DATA_DIR nincs beállítva – a fiókok csak a szerver futásáig élnek.');
+
+  // Change one account: the whole set is written first; memory changes only when that worked.
+  function commitAccount(user, account) {
+    const next = new Map(accounts);
+    if (account) next.set(user, account);
+    else next.delete(user);
+    try {
+      accountStore.save(next.values());
+    } catch (err) {
+      console.warn('[screenshare] A fiókok mentése sikertelen.', err.code || err.message);
+      return false;
+    }
+    if (account) accounts.set(user, account);
+    else accounts.delete(user);
+    return true;
+  }
+
+  function computerList(a) {
+    const conns = [...(accountConns.get(a.user) || [])];
+    return a.computers.map((c) => {
+      const agent = conns.find((x) => x.computer === c.id);
+      const room = agent && agent.role === 'host' && agent.room?.host === agent ? agent.room : null;
+      return { id: c.id, name: c.name, os: c.os, added: c.added, online: Boolean(agent), room: room?.code || null, kind: room?.kind || null };
+    });
+  }
+
+  function sendComputers(user) {
+    const a = user && accounts.get(user);
+    if (!a) return;
+    const list = computerList(a);
+    for (const c of accountConns.get(user) || []) send(c, { t: 'computers', list });
+  }
+
+  function accountInfo(a, conn, token) {
+    return { t: 'account', user: a.user, totp: Boolean(a.totp), computers: computerList(a), computer: conn.computer,
+      ...(token ? { token } : {}) };
+  }
+
+  // A new sign-in: its token (once, to this device), its hash kept; old and expired ones go.
+  function newSession(a, label) {
+    const token = crypto.randomBytes(32).toString('base64url');
+    const now = Date.now();
+    const sessions = a.sessions.filter((x) => x.expires > now).sort((x, y) => x.expires - y.expires);
+    while (sessions.length >= ACCOUNT_LIMITS.sessions) sessions.shift();
+    const hash = sessionHash(token);
+    sessions.push({ hash, expires: now + ACCOUNT_LIMITS.sessionMs, label: cleanText(label, ACCOUNT_LIMITS.computerName) });
+    return { account: { ...a, sessions }, token, hash };
+  }
+
+  function signIn(conn, user, hash) {
+    if (conn.account && conn.account !== user) signOut(conn);
+    conn.account = user;
+    conn.sessionHash = hash;
+    if (!accountConns.has(user)) accountConns.set(user, new Set());
+    accountConns.get(user).add(conn);
+  }
+
+  function signOut(conn) {
+    const user = conn.account;
+    if (!user) return;
+    accountConns.get(user)?.delete(conn);
+    if (!accountConns.get(user)?.size) accountConns.delete(user);
+    conn.account = null;
+    conn.sessionHash = null;
+    const wasComputer = conn.computer;
+    conn.computer = null;
+    conn.totpPending = null;
+    if (wasComputer) sendComputers(user);
+  }
+
+  // (the account's sessions on this connection and others go when it is deleted or its password changes)
+  function signOutAll(user, except = null) {
+    for (const c of [...(accountConns.get(user) || [])]) {
+      if (c === except) continue;
+      signOut(c);
+      send(c, { t: 'account', user: null, reason: 'signed-out' });
+    }
+  }
+
+  const validUser = (u) => typeof u === 'string' && ACCOUNT_LIMITS.user.test(u);
+  const validPassword = (p) => typeof p === 'string' && p.length >= ACCOUNT_LIMITS.passwordMin && p.length <= ACCOUNT_LIMITS.passwordMax;
+  // (a wrong user name costs the same scrypt as a wrong password: no telling which accounts exist)
+  const DUMMY_PASSWORD = hashAccess(crypto.randomBytes(16).toString('hex'));
+
+  const accountHandlers = {
+    // a new account: only with the server's sharing password (this is the owner's server, not a public one)
+    'account-register'(conn, msg) {
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
+      if (config.hostPassword && !passwordMatches(msg.hostPassword ?? '', config.hostPassword)) {
+        authLimiter.hit(conn.ip);
+        return send(conn, { t: 'error', code: 'auth' });
+      }
+      const user = typeof msg.user === 'string' ? msg.user.trim().toLowerCase() : '';
+      if (!validUser(user) || !validPassword(msg.password)) return send(conn, { t: 'error', code: 'account-bad' });
+      if (accounts.has(user)) return send(conn, { t: 'error', code: 'account-exists' });
+      if (accounts.size >= ACCOUNT_LIMITS.accounts) return send(conn, { t: 'error', code: 'account-full' });
+      const { account, token, hash } = newSession({ user, password: hashAccess(msg.password), totp: null, totpLast: 0, sessions: [], computers: [], passkeys: [] }, msg.label);
+      if (!commitAccount(user, account)) return send(conn, { t: 'error', code: 'storage' });
+      signIn(conn, user, hash);
+      send(conn, accountInfo(account, conn, token));
+    },
+
+    'account-login'(conn, msg) {
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
+      const user = typeof msg.user === 'string' ? msg.user.trim().toLowerCase() : '';
+      const a = validUser(user) ? accounts.get(user) : null;
+      const okPassword = accessMatches(msg.password, a ? a.password : DUMMY_PASSWORD);
+      if (!a || !okPassword) {
+        authLimiter.hit(conn.ip);
+        return send(conn, { t: 'error', code: 'account-auth' });
+      }
+      let current = a;
+      if (a.totp) {
+        if (msg.code === undefined) return send(conn, { t: 'error', code: 'account-code' }); // (the password was right: now the code)
+        const step = totpCheck(a.totp, msg.code, a.totpLast);
+        if (!step) {
+          authLimiter.hit(conn.ip);
+          return send(conn, { t: 'error', code: 'account-code', wrong: true });
+        }
+        current = { ...a, totpLast: step };
+      }
+      const { account, token, hash } = newSession(current, msg.label);
+      if (!commitAccount(user, account)) return send(conn, { t: 'error', code: 'storage' });
+      signIn(conn, user, hash);
+      send(conn, accountInfo(account, conn, token));
+      sendComputers(user);
+    },
+
+    // a device signed in before (its token kept, encrypted where the platform can)
+    'account-resume'(conn, msg) {
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
+      const token = typeof msg.token === 'string' && SESSION_TOKEN.test(msg.token) ? msg.token : null;
+      const hash = token && Buffer.from(sessionHash(token), 'base64');
+      const now = Date.now();
+      let found = null;
+      let foundHash = null;
+      for (const a of accounts.values())
+        for (const x of a.sessions) if (hash && x.expires > now && own.equal(Buffer.from(x.hash, 'base64'), hash)) {
+          found = a;
+          foundHash = x.hash;
+        }
+      if (!found) {
+        authLimiter.hit(conn.ip);
+        return send(conn, { t: 'error', code: 'account-auth' });
+      }
+      signIn(conn, found.user, foundHash);
+      send(conn, accountInfo(found, conn));
+    },
+
+    'account-logout'(conn) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'account', user: null });
+      // this device's own sign-in goes (its token is no good any more)
+      const sessions = a.sessions.filter((x) => x.hash !== conn.sessionHash);
+      if (sessions.length !== a.sessions.length && !commitAccount(a.user, { ...a, sessions })) return send(conn, { t: 'error', code: 'storage' });
+      signOut(conn);
+      send(conn, { t: 'account', user: null });
+    },
+
+    // the account's sign-ins everywhere end (a lost device): this one signs in again with the password
+    'account-revoke-sessions'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (!accessMatches(msg.password, a.password)) {
+        authLimiter.hit(conn.ip);
+        return send(conn, { t: 'error', code: 'account-auth' });
+      }
+      if (!commitAccount(a.user, { ...a, sessions: [] })) return send(conn, { t: 'error', code: 'storage' });
+      signOutAll(a.user);
+    },
+
+    'account-password'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
+      if (!accessMatches(msg.password, a.password)) {
+        authLimiter.hit(conn.ip);
+        return send(conn, { t: 'error', code: 'account-auth' });
+      }
+      if (!validPassword(msg.newPassword)) return send(conn, { t: 'error', code: 'account-bad' });
+      // every other sign-in ends; this device gets a new one
+      const { account, token, hash } = newSession({ ...a, password: hashAccess(msg.newPassword), sessions: [] }, msg.label);
+      if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
+      signOutAll(a.user, conn);
+      conn.sessionHash = hash;
+      send(conn, accountInfo(account, conn, token));
+    },
+
+    'account-delete'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (!accessMatches(msg.password, a.password)) {
+        authLimiter.hit(conn.ip);
+        return send(conn, { t: 'error', code: 'account-auth' });
+      }
+      if (!commitAccount(a.user, null)) return send(conn, { t: 'error', code: 'storage' });
+      signOutAll(a.user);
+    },
+
+    // two-step sign-in with an authenticator app: a secret now (shown once), on once a code from it checks out
+    'account-totp'(conn) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (a.totp) return send(conn, { t: 'error', code: 'account-bad' });
+      conn.totpPending = base32(crypto.randomBytes(20));
+      const label = encodeURIComponent(`Screen Share:${a.user}`);
+      send(conn, { t: 'account-totp', secret: conn.totpPending, uri: `otpauth://totp/${label}?secret=${conn.totpPending}&issuer=Screen%20Share&digits=6&period=30` });
+    },
+
+    'account-totp-on'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a || !conn.totpPending) return send(conn, { t: 'error', code: 'account' });
+      const step = totpCheck(conn.totpPending, msg.code, 0);
+      if (!step) return send(conn, { t: 'error', code: 'account-code', wrong: true });
+      const account = { ...a, totp: conn.totpPending, totpLast: step };
+      if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
+      conn.totpPending = null;
+      send(conn, accountInfo(account, conn));
+    },
+
+    'account-totp-off'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a || !a.totp) return send(conn, { t: 'error', code: 'account' });
+      if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
+      const step = totpCheck(a.totp, msg.code, a.totpLast);
+      if (!step || !accessMatches(msg.password, a.password)) {
+        authLimiter.hit(conn.ip);
+        return send(conn, { t: 'error', code: step ? 'account-auth' : 'account-code', wrong: true });
+      }
+      const account = { ...a, totp: null, totpLast: 0 };
+      if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
+      send(conn, accountInfo(account, conn));
+    },
+
+    // this connection is one of the account's computers (its own key; added the first time it says so)
+    computer(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      const id = typeof msg.id === 'string' && DEVICE_KEY.test(msg.id) ? msg.id : null;
+      const os = typeof msg.os === 'string' && ACCOUNT_LIMITS.os.test(msg.os) ? msg.os : null;
+      const name = cleanText(msg.name, ACCOUNT_LIMITS.computerName) || 'Számítógép';
+      if (!id || !os) return send(conn, { t: 'error', code: 'account-bad' });
+      const known = a.computers.find((c) => c.id === id);
+      if (!known || known.name !== name || known.os !== os) {
+        if (!known && a.computers.length >= ACCOUNT_LIMITS.computers) return send(conn, { t: 'error', code: 'account-full' });
+        const computers = known ? a.computers.map((c) => (c.id === id ? { ...c, name, os } : c))
+          : [...a.computers, { id, name, os, added: Date.now() }];
+        if (!commitAccount(a.user, { ...a, computers })) return send(conn, { t: 'error', code: 'storage' });
+      }
+      // (another connection that said it is this computer is not any more: the newest one is)
+      for (const c of accountConns.get(a.user) || []) if (c !== conn && c.computer === id) c.computer = null;
+      conn.computer = id;
+      send(conn, accountInfo(accounts.get(a.user), conn));
+      sendComputers(a.user);
+    },
+
+    'computer-remove'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (!a.computers.some((c) => c.id === msg.id)) return sendComputers(a.user);
+      if (!commitAccount(a.user, { ...a, computers: a.computers.filter((c) => c.id !== msg.id) })) return send(conn, { t: 'error', code: 'storage' });
+      for (const c of accountConns.get(a.user) || []) if (c.computer === msg.id) {
+        c.computer = null;
+        send(c, accountInfo(accounts.get(a.user), c));
+      }
+      sendComputers(a.user);
+    },
+  };
 
   if (!config.hostPassword) console.warn('[screenshare] HOST_PASSWORD nincs beállítva – bárki indíthat megosztást.');
   if (!config.turnSecret) console.warn('[screenshare] TURN_SECRET nincs beállítva – TURN relé nélkül fut.');
@@ -580,10 +922,12 @@ export function createApp(config = loadConfig()) {
       for (const v of room.viewers.values()) send(v, { t: 'host-away' });
       if (!closing && !room.permanent) waitForHost(room);
     }
+    const wasHost = conn.role === 'host';
     conn.mediaSession = null;
     conn.room = null;
     conn.role = null;
     conn.invite = null;
+    if (wasHost && conn.computer) sendComputers(conn.account);
   }
 
   function rejectProfile(host, viewer, session) {
@@ -652,6 +996,7 @@ export function createApp(config = loadConfig()) {
       viewers: [...room.viewers.values()].map(viewerInfo),
       invites: [...room.invites.values()].map((i) => inviteInfo(i, room)),
       inviteOnly: room.inviteOnly,
+      owner: room.owner,
       direct: true, // this server sets up the direct mode
       codecs: ['HEVC', 'SLP1', 'SLP2'], // the pictures it negotiates (a viewer lists the ones it plays: caps.profiles)
       name: conn.name,
@@ -659,9 +1004,13 @@ export function createApp(config = loadConfig()) {
     });
     for (const v of room.viewers.values()) send(v, { t: 'host-back', live: room.live });
     broadcastCount(room);
+    // (the account's devices see the room its computer is in)
+    if (conn.account) sendComputers(conn.account);
+    if (previous && previous !== conn && previous.account && previous.account !== conn.account) sendComputers(previous.account);
   }
 
   const handlers = {
+    ...accountHandlers,
     host(conn, msg) {
       const resume = msg.resume;
       if (typeof resume?.code === 'string' && typeof resume.token === 'string') {
@@ -708,6 +1057,8 @@ export function createApp(config = loadConfig()) {
       const deviceKey = typeof msg.device === 'string' && DEVICE_KEY.test(msg.device) ? msg.device : null;
       // a control room: devices only (a guest's code or link opens nothing here)
       if (CONTROL_KINDS.has(room.kind) && !deviceKey) return send(conn, { t: 'error', code: 'device' });
+      // an account's computer: only the account's own signed-in devices control it
+      if (CONTROL_KINDS.has(room.kind) && room.owner && conn.account !== room.owner) return send(conn, { t: 'error', code: 'owner' });
       if (room.viewers.size >= LIMITS.viewersPerRoom && !(conn.room === room && conn.role === 'viewer'))
         return send(conn, { t: 'error', code: 'full' });
       let guestToken = null;
@@ -919,6 +1270,10 @@ export function createApp(config = loadConfig()) {
       chatTokens: LIMITS.chatBurst,
       chatRefill: Date.now(),
       invite: null,
+      account: null, // the account signed in on this connection (its user name)
+      sessionHash: null,
+      computer: null, // this connection is that computer of the account (its key)
+      totpPending: null,
     };
 
     ws.isAlive = true;
@@ -948,7 +1303,10 @@ export function createApp(config = loadConfig()) {
       }
     });
 
-    ws.on('close', () => leave(conn));
+    ws.on('close', () => {
+      leave(conn);
+      signOut(conn);
+    });
     ws.on('error', () => {});
   });
 

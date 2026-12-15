@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import * as own from './own-crypto.js';
 
-function readOptional(file, limit) {
+export function readOptional(file, limit) {
   try {
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.size > limit) throw new Error('Invalid room storage file');
@@ -16,7 +16,7 @@ function readOptional(file, limit) {
   }
 }
 
-function syncDirectory(dir) {
+export function syncDirectory(dir) {
   // The rename is already committed. Keep memory consistent with the visible file.
   try {
     const fd = fs.openSync(dir, 'r');
@@ -26,7 +26,7 @@ function syncDirectory(dir) {
   }
 }
 
-function writeExclusive(file, data) {
+export function writeExclusive(file, data) {
   const fd = fs.openSync(file, 'wx', 0o600);
   try {
     try {
@@ -52,7 +52,7 @@ function signingKey(config, hasStore) {
   return fresh;
 }
 
-function validBase64(value, size) {
+export function validBase64(value, size) {
   if (typeof value !== 'string') return false;
   const bytes = Buffer.from(value, 'base64');
   return bytes.length === size && bytes.toString('base64') === value;
@@ -109,10 +109,11 @@ function decode(raw, limit, viewersLimit = 20) {
           (nonce !== null && (typeof nonce !== 'string' || !/^[0-9a-f]{32}$/.test(nonce))) ||
           !validAccess(access) ||
           !['screen', 'cinema', 'remote', 'gaming'].includes(kind) ||
-          (entry.inviteOnly !== undefined && typeof entry.inviteOnly !== 'boolean'))
+          (entry.inviteOnly !== undefined && typeof entry.inviteOnly !== 'boolean') ||
+          (entry.owner !== undefined && (typeof entry.owner !== 'string' || !/^[a-z0-9._-]{3,32}$/.test(entry.owner))))
         throw new Error('Invalid persisted room or access hash');
       records.set(code, { code, nonce, permanent, access: access && { salt: access.salt, hash: access.hash }, kind,
-        invites: decodeInvites(entry.invites, viewersLimit), inviteOnly: entry.inviteOnly === true });
+        invites: decodeInvites(entry.invites, viewersLimit), inviteOnly: entry.inviteOnly === true, owner: entry.owner || null });
     }
   }
   return records.values();
@@ -134,8 +135,9 @@ export function openRoomStore(config, limit, viewersLimit = 20) {
     },
     save(rooms) {
       const db = { version: 2, rooms: [], temporary: [] };
-      for (const { code, nonce, access, permanent, kind, invites, inviteOnly } of rooms) {
+      for (const { code, nonce, access, permanent, kind, invites, inviteOnly, owner } of rooms) {
         const entry = kind && kind !== 'screen' ? { code, nonce, access, kind } : { code, nonce, access };
+        if (owner) entry.owner = owner; // (the account whose computer shares it)
         const list = encodeInvites(invites);
         if (list.length) entry.invites = list;
         if (inviteOnly) entry.inviteOnly = true;
