@@ -1145,6 +1145,15 @@ test('My Computers: an account\'s computer is listed online with its room; its c
   await expectError(other, { t: 'join', code: hosted.code, device: device() }, 'owner');
   phone.send({ t: 'join', code: hosted.code, device: device() });
   await phone.next(is('joined'));
+  // signing out on a device ends its control of the computer
+  const tablet = await store.connect();
+  tablet.send({ t: 'account-login', user: 'bela', password: 'hosszu-jelszo-1' });
+  await tablet.next(is('account'));
+  tablet.send({ t: 'join', code: hosted.code, device: device() });
+  await tablet.next(is('joined'));
+  tablet.send({ t: 'account-logout' });
+  assert.equal((await tablet.next(is('closed'))).reason, 'owner');
+  assert.equal((await tablet.next(is('account'))).user, null);
 
   // the owner is kept with the room (a restart, the computer back with the room's token)
   await store.start();

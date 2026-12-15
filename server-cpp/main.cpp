@@ -221,6 +221,7 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
       co_await httpReply(req,path,true);
       co_return;
     }
+    this->origin=origin; // (a page's: passkeys are made for it – accounts.cpp)
     if (server.cfg.trustProxy) {
       auto xff=std::string(req["X-Forwarded-For"]);
       auto candidate=trim(xff.substr(xff.rfind(',')+1));

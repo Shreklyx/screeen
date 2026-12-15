@@ -217,6 +217,7 @@ void Rooms::invite(Client& c,Room& r,const Object& m) {
   sendInvites(r);
 }
 Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signKey(cfg)) {
+  loadAccounts();
   auto file=cfg.dataDir/"rooms.json";
   if (cfg.dataDir.empty() || !std::filesystem::exists(file)) return;
   auto db=parse(readFile(file,8<<20));
@@ -235,6 +236,10 @@ Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signK
       auto kind=e.contains("kind") ? str(e,"kind") : std::string("screen"); // (older stores: watching rooms)
       if (!validKind(kind)) throw std::runtime_error("invalid room kind");
       if (e.contains("inviteOnly") && !field(e,"inviteOnly").is_bool()) throw std::runtime_error("invalid room entry");
+      auto owner=str(e,"owner");
+      if (e.contains("owner") && (!field(e,"owner").is_string() || owner.size()<3 || owner.size()>32 ||
+          owner.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-")!=owner.npos))
+        throw std::runtime_error("invalid room entry");
       if (e.contains("invites") && (!field(e,"invites").is_array() || field(e,"invites").as_array().size()>size_t(kInvitesPerRoom)))
         throw std::runtime_error("invalid persisted invitation");
       if (!validCode(code) || rooms.size()>=100 || rooms.contains(code) || !e.contains("access") ||
@@ -250,6 +255,7 @@ Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signK
       room.permanent=permanent;
       room.kind=kind;
       room.inviteOnly=yes(e,"inviteOnly");
+      room.owner=owner;
       if (e.contains("invites")) {
         auto now=nowMs();
         for (const auto& v:field(e,"invites").as_array()) {
@@ -288,6 +294,7 @@ bool Rooms::save(const Room* omit) const {
         entry["invites"]=std::move(list);
       }
       if (r.inviteOnly) entry["inviteOnly"]=true;
+      if (!r.owner.empty()) entry["owner"]=r.owner; // (the account whose computer shares it)
       (r.permanent ? permanent : temporary).emplace_back(std::move(entry));
     }
     atomicWrite(cfg.dataDir/"rooms.json",json::serialize(Object{
@@ -305,6 +312,7 @@ void Rooms::disconnect(Wire& w) {
   auto it=clients.find(&w);
   if (it==clients.end()) return;
   leave(it->second);
+  signOut(it->second);
   clients.erase(it);
 }
 void Rooms::close(Room& r,const char* why) {
@@ -336,11 +344,13 @@ void Rooms::leave(Client& c) {
     count(room);
     if (!c.invite.empty()) sendInvites(room);
   }
+  bool wasHost=c.host;
   c.invite.clear();
   c.room.clear();
   c.host=false;
   c.mediaId=0;
   c.offered=false;
+  if (wasHost && !c.computer.empty()) sendComputers(c.account);
 }
 void Rooms::host(Client& c,const Object& m) {
   auto& resume=object(m,"resume");
@@ -373,6 +383,7 @@ void Rooms::host(Client& c,const Object& m) {
   auto oldKind=room.kind;
   auto oldInvites=room.invites;
   auto oldInviteOnly=room.inviteOnly;
+  auto oldOwner=room.owner;
   try {
     if (created) {
       auto bytes=randomBytes(16);
@@ -386,9 +397,11 @@ void Rooms::host(Client& c,const Object& m) {
       else if (room.access.is_null() || !checkPassword(room.access.as_object(),pw)) room.access=hashPassword(pw);
     }
     if (validKind(str(m,"kind"))) room.kind=str(m,"kind");
+    // a computer of an account shares for that account (a room keeps the owner it has: its token was given back)
+    if (room.owner.empty() && !c.account.empty() && !c.computer.empty()) room.owner=c.account;
     // a room that becomes a control room gives up its invitations (guests only ever watch)
     if (controlKind(room.kind)) { room.invites.clear(); room.inviteOnly=false; }
-    if ((created || oldPermanent!=room.permanent || oldAccess!=room.access || oldKind!=room.kind) && !save())
+    if ((created || oldPermanent!=room.permanent || oldAccess!=room.access || oldKind!=room.kind || oldOwner!=room.owner) && !save())
       throw std::runtime_error("room write failed");
   } catch (...) {
     room.permanent=oldPermanent;
@@ -396,13 +409,15 @@ void Rooms::host(Client& c,const Object& m) {
     room.kind=oldKind;
     room.invites=std::move(oldInvites);
     room.inviteOnly=oldInviteOnly;
+    room.owner=oldOwner;
     if (created) rooms.erase(code);
     return error(c,"storage");
   }
   // a room that became a control room: those in it without a device key go (they came in to watch)
   if (oldKind!=room.kind && controlKind(room.kind)) {
     std::vector<Client*> out;
-    for (auto& [id,v]:room.viewers) if (v->device.empty()) out.push_back(v);
+    // (and those not of its account)
+    for (auto& [id,v]:room.viewers) if (v->device.empty() || (!room.owner.empty() && v->account!=room.owner)) out.push_back(v);
     for (auto* v:out) {
       leave(*v);
       v->wire.message({{"t","closed"},{"reason","kind"}});
@@ -411,11 +426,13 @@ void Rooms::host(Client& c,const Object& m) {
   if (c.room!=code || !c.host) leave(c);
   c.name=clean(str(m,"name"),24);
   if (c.name.empty()) c.name=room.host && !room.host->name.empty()?room.host->name:"Megosztó";
+  std::string previousAccount;
   if (auto previous=room.host; previous && previous!=&c) {
     relay.remove(code);
     previous->wire.message({{"t","replaced"}});
     previous->room.clear();
     previous->host=false;
+    previousAccount=previous->account;
   }
   room.host=&c;
   room.awaitingHost=false;
@@ -429,9 +446,13 @@ void Rooms::host(Client& c,const Object& m) {
   c.wire.message({{"t","hosted"},{"code",code},{"token",tokenFor(room)},{"closeAck",true},
     {"permanent",room.permanent},{"access",!room.access.is_null()},{"iceServers",iceServers(cfg)},
     {"live",room.live},{"viewers",viewers},{"direct",true},{"codecs",Array{"HEVC","SLP1","SLP2"}},
-    {"name",c.name},{"chat",room.chat},{"kind",room.kind},{"invites",invites},{"inviteOnly",room.inviteOnly}});
+    {"name",c.name},{"chat",room.chat},{"kind",room.kind},{"invites",invites},{"inviteOnly",room.inviteOnly},
+    {"owner",room.owner.empty() ? json::value(nullptr) : json::value(room.owner)}});
   broadcast(room,{{"t","host-back"},{"live",room.live}},false);
   count(room);
+  // (the account's devices see the room its computer is in)
+  if (!c.account.empty()) sendComputers(c.account);
+  if (!previousAccount.empty() && previousAccount!=c.account) sendComputers(previousAccount);
 }
 void Rooms::join(Client& c,const Object& m) {
   if (joins.limited(c.wire.ip,true)) return error(c,"rate");
@@ -490,6 +511,8 @@ void Rooms::join(Client& c,const Object& m) {
   if (!validDeviceKey(device)) device.clear();
   // a control room: devices only (a guest's code or link opens nothing here)
   if (controlKind(r.kind) && device.empty()) return error(c,"device");
+  // an account's computer: only the account's own signed-in devices control it
+  if (controlKind(r.kind) && !r.owner.empty() && c.account!=r.owner) return error(c,"owner");
   if (inv && guest.empty()) {
     // a new guest: one use of the invitation, kept on disk before the guest is let in
     guest=b64(randomBytes(16),true);
@@ -586,6 +609,7 @@ void Rooms::message(Wire& w,const Object& m,size_t bytes) {
   auto& c=clients.at(&w);
   if (!c.control.take(c.host?600:100,c.host?120:20)) return;
   auto t=str(m,"t");
+  if (accountMessage(c,t,m)) return;
   if (t=="host") return host(c,m);
   if (t=="join") return join(c,m);
   if (c.room.empty()) return;

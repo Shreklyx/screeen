@@ -2054,6 +2054,7 @@ const CLOSED_TEXT = {
   attempts: 'Túl sok hibás belépőkód miatt a meghívó megszűnt.',
   'invite-only': 'A szobába ezentúl csak meghívóval lehet belépni.',
   kind: 'A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be.',
+  owner: 'Kijelentkeztél a fiókból, ezért a gép vezérlése is véget ért.',
 };
 
 function sendToHost(data) {

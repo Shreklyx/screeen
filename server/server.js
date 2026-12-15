@@ -624,6 +624,11 @@ export function createApp(config = loadConfig()) {
   function signOut(conn) {
     const user = conn.account;
     if (!user) return;
+    // a device in a control room of this account leaves it: it came in as the account's own
+    if (conn.role === 'viewer' && conn.room && CONTROL_KINDS.has(conn.room.kind) && conn.room.owner === user) {
+      leave(conn);
+      send(conn, { t: 'closed', reason: 'owner' });
+    }
     accountConns.get(user)?.delete(conn);
     if (!accountConns.get(user)?.size) accountConns.delete(user);
     conn.account = null;
