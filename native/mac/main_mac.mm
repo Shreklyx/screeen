@@ -998,6 +998,117 @@ static const InviteLifetime kInviteLifetimes[] = {
 };
 static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 4100;
 
+/* ------------------------------------------------ the account (the Fiók tab): the app's own sign-in */
+
+// One for the app (every window shows it): its token in the keychain (as the passwords), resumed on every
+// connection; this Mac is then in the account's "Saját gépek", the rooms it shares are the account's.
+static NSString* const kAccountChanged = @"SSAccountChanged";
+static std::unique_ptr<Engine> gAccountEngine;
+static Json gAccount;                 // signed in: {user, computers, computer, totp}; null: signed out
+static bool gAccountBusy = false, gAccountCodeNeeded = false;
+static NSString* gAccountError = @"";
+
+/** This Mac's own key: its id in Saját gépek (made once, kept in the keychain). */
+static std::string macComputerId() {
+  static std::string id;
+  if (!id.empty()) return id;
+  Bytes secret = base64Decode(U(loadPassword(@"device-key")));
+  X25519 k;
+  if (secret.size() == 32) {
+    k = X25519::fromSecret(secret.data());
+  } else {
+    k = X25519::generate();
+    savePassword(S(base64Encode(k.secret.data(), 32)), nil, @"device-key");
+  }
+  id = base64Encode(k.pub.data(), 32);
+  return id;
+}
+
+static std::string macComputerName() {
+  NSString* name = NSHost.currentHost.localizedName;
+  return name.length ? U(name) : "Mac";
+}
+
+static void accountEvent(const Json& e) {
+  const std::string type = e["type"].str();
+  if (type == "account") {
+    gAccountBusy = false;
+    if (e["user"].isString()) {
+      if (e["token"].isString()) savePassword(S(e["token"].str()), nil, @"account-token");
+      Json kept = Json::object(); // (the token only in the keychain)
+      kept.set("user", e["user"]).set("computers", e["computers"]).set("computer", e["computer"]).set("totp", e["totp"]);
+      gAccount = kept;
+      gAccountCodeNeeded = false;
+      gAccountError = @"";
+    } else {
+      gAccount = Json();
+      savePassword(@"", nil, @"account-token");
+      gAccountCodeNeeded = false;
+      const std::string why = e["reason"].str("");
+      gAccountError = why == "expired" ? @"A belépésed lejárt vagy visszavonták. Lépj be újra."
+                      : why == "signed-out" ? @"A fiókodból mindenhol kijelentkeztél."
+                                            : @"";
+    }
+  } else if (type == "computers") {
+    if (gAccount.isObject()) gAccount.set("computers", e["list"]);
+  } else if (type == "account-error") {
+    gAccountBusy = false;
+    const std::string c = e["code"].str("");
+    const bool wrong = e["wrong"].b(false);
+    if (c == "account-code" && !wrong) {
+      gAccountCodeNeeded = true;
+      gAccountError = @"";
+    } else {
+      gAccountError = c == "account-auth"   ? @"Hibás fióknév vagy jelszó."
+                      : c == "account-code" ? @"Hibás kód – nézd meg újra a hitelesítő alkalmazásban."
+                      : c == "rate"         ? @"Túl sok próbálkozás. Várj egy kicsit, és próbáld újra."
+                      : c == "offline"      ? @"Nem érem el a szervert. Nézd meg az internetkapcsolatot."
+                      : c == "timeout"      ? @"A szerver nem válaszolt. Lehet, hogy még nem tud fiókokat kezelni (frissíteni kell)."
+                      : c == "storage"      ? @"A szerver nem tudta elmenteni. Próbáld újra később."
+                      : c == "account-full" ? @"A fiókban nincs több hely (túl sok gép vagy belépés)."
+                                            : S("Nem sikerült (" + c + ").");
+    }
+  }
+  [NSNotificationCenter.defaultCenter postNotificationName:kAccountChanged object:nil];
+}
+
+static void startAccount(const std::string& server) {
+  if (gAccountEngine) return;
+  EngineConfig cfg;
+  cfg.server = server;
+  cfg.webSocket = openMacWebSocket;
+  cfg.computerId = macComputerId();
+  cfg.computerName = macComputerName();
+  cfg.computerOs = "mac";
+  EngineCallbacks cb;
+  cb.event = [](const Json& e) {
+    std::string text = e.dump();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      accountEvent(Json::parse(text));
+    });
+  };
+  gAccountEngine.reset(new Engine(cfg, cb));
+}
+
+/** At the start: the sign-in kept. */
+static void resumeAccount(const std::string& server) {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  std::string token = U(loadPassword(@"account-token"));
+  if (token.empty()) return;
+  startAccount(server);
+  gAccountEngine->account(Json::object().set("t", "account-resume").set("token", token));
+}
+
+/** What a computer of the account is doing, in words. */
+static NSString* computerState(const Json& c) {
+  if (!c["online"].b(false)) return @"nincs bekapcsolva (vagy nem fut rajta az app)";
+  if (!c["room"].isString()) return @"elérhető, most nem oszt meg";
+  const std::string k = c["kind"].str("screen");
+  return k == "remote" ? @"távoli asztalt oszt meg" : k == "gaming" ? @"játékot oszt meg" : k == "cinema" ? @"mozit vetít" : @"képernyőt oszt meg";
+}
+
 @implementation SSWin {
   NSWindow* _window;
   NSView *_stage, *_current;
@@ -1007,7 +1118,14 @@ static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 
   bool _anchored, _homeAfterFullScreen;
   // home
   NSSegmentedControl* _tabs;
-  NSStackView *_sharePane, *_watchPane;
+  NSStackView *_sharePane, *_watchPane, *_accountPane;
+  // the account (Fiók): signed out – name, password, the code if asked; signed in – who, Saját gépek
+  NSStackView *_accSignedOut, *_accSignedIn;
+  NSTextField *_accUser, *_accCode, *_accHint, *_accError;
+  NSSecureTextField* _accPass;
+  SSGroup *_accForm, *_accWho, *_computers;
+  NSView *_accUserRow, *_accPassRow, *_accCodeRow;
+  NSButton *_accButton;
   NSSecureTextField* _password;
   NSTextField* _code;
   NSSwitch *_remember, *_audio;
@@ -1123,6 +1241,7 @@ static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 
 }
 
 - (void)dealloc {
+  [NSNotificationCenter.defaultCenter removeObserver:self];
   _window.delegate = nil;
 }
 
@@ -1291,10 +1410,10 @@ static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 
   sizeTo(icon, 84, 84);
   NSTextField* title = label(@"Screen Share", 22, NSFontWeightBold, NSColor.labelColor);
   NSTextField* sub = label(@"Képernyőmegosztás hanggal, a lehető legkisebb késéssel.", 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
-  _tabs = [NSSegmentedControl segmentedControlWithLabels:@[ @"Megosztás", @"Nézés" ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(tabChanged)];
+  _tabs = [NSSegmentedControl segmentedControlWithLabels:@[ @"Megosztás", @"Nézés", @"Fiók" ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(tabChanged)];
   _tabs.translatesAutoresizingMaskIntoConstraints = NO;
   _tabs.controlSize = NSControlSizeLarge;
-  for (NSInteger i = 0; i < 2; i++) [_tabs setWidth:132 forSegment:i];
+  for (NSInteger i = 0; i < 3; i++) [_tabs setWidth:110 forSegment:i];
 
   // sharing
   _password = [NSSecureTextField new];
@@ -1382,19 +1501,23 @@ static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 
   stretch(room, _watchPane);
   stretch(hint, _watchPane, 12);
 
+  [self makeAccountPane];
+
   _updateButton = button(@"", @"arrow.down.circle", self, @selector(installUpdateClicked));
   _updateButton.controlSize = NSControlSizeSmall;
   _updateButton.hidden = YES;
-  _homeContent = vstack(@[ icon, title, sub, _tabs, _sharePane, _watchPane, _updateButton ], 4);
+  _homeContent = vstack(@[ icon, title, sub, _tabs, _sharePane, _watchPane, _accountPane, _updateButton ], 4);
   [_homeContent setCustomSpacing:12 afterView:icon];
   [_homeContent setCustomSpacing:24 afterView:sub];
   [_homeContent setCustomSpacing:22 afterView:_tabs];
   [_homeContent setCustomSpacing:20 afterView:_sharePane];
   [_homeContent setCustomSpacing:20 afterView:_watchPane];
+  [_homeContent setCustomSpacing:20 afterView:_accountPane];
   stretch(_sharePane, _homeContent);
   stretch(_watchPane, _homeContent);
+  stretch(_accountPane, _homeContent);
   _home = [self screenWith:_homeContent width:kHomeWidth];
-  _tabs.selectedSegment = [ud integerForKey:@"tab"] == 1 ? 1 : 0;
+  _tabs.selectedSegment = std::clamp<NSInteger>([ud integerForKey:@"tab"], 0, 2);
   [self qualityChanged];
   [self applyTab];
 }
@@ -1411,21 +1534,162 @@ static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 
 }
 
 - (void)applyTab {
-  bool watch = _tabs.selectedSegment == 1;
-  _sharePane.hidden = watch;
-  _watchPane.hidden = !watch;
-  _shareButton.keyEquivalent = watch ? @"" : @"\r"; // Return: the button of the pane shown
-  _joinButton.keyEquivalent = watch ? @"\r" : @"";
+  const NSInteger tab = _tabs.selectedSegment;
+  _sharePane.hidden = tab != 0;
+  _watchPane.hidden = tab != 1;
+  _accountPane.hidden = tab != 2;
+  _shareButton.keyEquivalent = tab == 0 ? @"\r" : @""; // Return: the button of the pane shown
+  _joinButton.keyEquivalent = tab == 1 ? @"\r" : @"";
+  _accButton.keyEquivalent = tab == 2 ? @"\r" : @"";
+}
+
+/* ---- the account (Fiók) */
+
+- (void)makeAccountPane {
+  _accUser = [NSTextField new];
+  _accUser.placeholderString = @"fiók neve";
+  _accUser.bezelStyle = NSTextFieldRoundedBezel;
+  _accUser.stringValue = [NSUserDefaults.standardUserDefaults stringForKey:@"accountUser"] ?: @"";
+  sizeTo(_accUser, 220, 0);
+  _accPass = [NSSecureTextField new];
+  _accPass.placeholderString = @"jelszó";
+  _accPass.bezelStyle = NSTextFieldRoundedBezel;
+  sizeTo(_accPass, 220, 0);
+  _accCode = [NSTextField new];
+  _accCode.placeholderString = @"6 számjegy";
+  _accCode.bezelStyle = NSTextFieldRoundedBezel;
+  sizeTo(_accCode, 220, 0);
+  _accUserRow = formRow(@"Felhasználónév", nil, _accUser);
+  _accPassRow = formRow(@"Jelszó", nil, _accPass);
+  _accCodeRow = formRow(@"Hitelesítő kód", nil, _accCode);
+  _accForm = [SSGroup new];
+  _accHint = label(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
+  _accButton = button(@"Belépés", nil, self, @selector(accountSignIn));
+  _accButton.controlSize = NSControlSizeLarge;
+  [_accButton.widthAnchor constraintGreaterThanOrEqualToConstant:230].active = YES;
+  _accSignedOut = vstack(@[ _accForm, _accHint, _accButton ], 14);
+  [_accSignedOut setCustomSpacing:6 afterView:_accForm];
+  [_accSignedOut setCustomSpacing:22 afterView:_accHint];
+  stretch(_accForm, _accSignedOut);
+  stretch(_accHint, _accSignedOut, 12);
+
+  _accWho = [SSGroup new];
+  NSTextField* heading = label(@"Saját gépek", 13, NSFontWeightSemibold, NSColor.labelColor);
+  _computers = [SSGroup new];
+  NSTextField* pairing = label(@"A távoli asztalhoz és a játékhoz ezt az eszközt egyszer párosítani kell a géppel (a gépen: Párosítás).", 11,
+                               NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
+  _accSignedIn = vstack(@[ _accWho, heading, _computers, pairing ], 8);
+  [_accSignedIn setCustomSpacing:14 afterView:_accWho];
+  stretch(_accWho, _accSignedIn);
+  stretch(heading, _accSignedIn, 12);
+  stretch(_computers, _accSignedIn);
+  stretch(pairing, _accSignedIn, 12);
+
+  _accError = label(@"", 12, NSFontWeightRegular, NSColor.systemRedColor, kHomeWidth);
+  _accError.alignment = NSTextAlignmentCenter;
+  _accountPane = vstack(@[ _accSignedOut, _accSignedIn, _accError ], 12);
+  stretch(_accSignedOut, _accountPane);
+  stretch(_accSignedIn, _accountPane);
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountChanged) name:kAccountChanged object:nil];
+  resumeAccount(_server.empty() ? kServer : _server);
+  [self accountChanged];
+}
+
+- (void)accountChanged {
+  const bool signedIn = gAccount.isObject();
+  _accSignedOut.hidden = signedIn;
+  _accSignedIn.hidden = !signedIn;
+  _accError.stringValue = gAccountError;
+  _accError.hidden = !gAccountError.length;
+  _accButton.enabled = !gAccountBusy;
+  _accButton.title = gAccountBusy ? @"Belépés…" : @"Belépés";
+  if (!signedIn) {
+    [_accForm setRows:gAccountCodeNeeded ? @[ _accUserRow, _accPassRow, _accCodeRow ] : @[ _accUserRow, _accPassRow ]];
+    _accHint.stringValue = gAccountCodeNeeded ? @"Írd be a kódot a hitelesítő alkalmazásból."
+                                              : @"Belépve ez a Mac a Saját gépeid közé kerül: a fiókodból látod, mit csinál, és a távoli vezérlését csak a fiókod eszközei kérhetik. Fiókot és passkey-t a weboldalon is beállíthatsz.";
+    if (gAccountCodeNeeded && _tabs.selectedSegment == 2 && _current == _home) [_window makeFirstResponder:_accCode];
+  } else {
+    _accPass.stringValue = @"";
+    _accCode.stringValue = @"";
+    NSButton* logout = button(@"Kijelentkezés", nil, self, @selector(accountLogout));
+    [_accWho setRows:@[ formRow(S(gAccount["user"].str()), gAccount["totp"].b(false) ? @"belépés kóddal is védve" : @"bejelentkezve", logout) ]];
+    NSMutableArray<NSView*>* rows = [NSMutableArray array];
+    const Json& list = gAccount["computers"];
+    if (list.isArray()) {
+      NSInteger i = 0;
+      for (const Json& c : list.items()) {
+        const bool self_ = c["id"].str() == gAccount["computer"].str("");
+        const std::string kind = c["kind"].str("");
+        NSView* control = [NSView new];
+        sizeTo(control, 1, 1);
+        if (!self_ && c["room"].isString()) {
+          NSButton* b = button(kind == "remote" || kind == "gaming" ? @"Csatlakozás" : @"Megnézem", nil, self, @selector(watchComputer:));
+          b.tag = i;
+          control = b;
+        }
+        NSString* name = [S(c["name"].str()) stringByAppendingString:self_ ? @" (ez a gép)" : @""];
+        NSString* state = [(c["online"].b(false) ? @"● " : @"○ ") stringByAppendingString:computerState(c)];
+        [rows addObject:formRow(name, state, control)];
+        if (++i >= 20) break;
+      }
+    }
+    if (!rows.count) [rows addObject:formRow(@"Még nincs géped a fiókban.", nil, [NSView new])];
+    [_computers setRows:rows];
+  }
+  [self fitWindow:YES];
+}
+
+- (void)accountSignIn {
+  if (gAccountBusy) return;
+  NSString* user = [_accUser.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+  if (!user.length || !_accPass.stringValue.length) {
+    gAccountError = @"Add meg a fiók nevét és a jelszavát.";
+    [self accountChanged];
+    return;
+  }
+  if (gAccountCodeNeeded && _accCode.stringValue.length != 6) {
+    gAccountError = @"A kód 6 számjegy a hitelesítő alkalmazásból.";
+    [self accountChanged];
+    return;
+  }
+  [NSUserDefaults.standardUserDefaults setObject:user forKey:@"accountUser"];
+  Json m = Json::object();
+  m.set("t", "account-login").set("user", U(user)).set("password", U(_accPass.stringValue)).set("label", "Mac – " + macComputerName());
+  if (gAccountCodeNeeded) m.set("code", U(_accCode.stringValue));
+  startAccount(_server.empty() ? kServer : _server);
+  gAccountBusy = true;
+  gAccountError = @"";
+  gAccountEngine->account(m);
+  [NSNotificationCenter.defaultCenter postNotificationName:kAccountChanged object:nil];
+}
+
+- (void)accountLogout {
+  [self ask:@"Kijelentkezel a fiókból?" text:@"Ez a Mac lekerül a fiókod elérhető gépei közül, amíg újra be nem lépsz." ok:@"Kijelentkezés" cancel:@"Mégse"
+      danger:NO
+      action:^{
+        if (gAccountEngine) gAccountEngine->account(Json::object().set("t", "account-logout"));
+      }];
+}
+
+- (void)watchComputer:(NSButton*)sender {
+  const Json& list = gAccount["computers"];
+  if (!list.isArray() || sender.tag < 0 || size_t(sender.tag) >= list.items().size()) return;
+  const Json& c = list.items()[size_t(sender.tag)];
+  if (!c["room"].isString()) return;
+  _code.stringValue = S(c["room"].str());
+  _joinAccess.stringValue = @"";
+  [self join];
 }
 
 - (void)tabChanged {
   fade(_home, 0.2);
   [self applyTab];
-  bool watch = _tabs.selectedSegment == 1;
-  springIn(watch ? _watchPane : _sharePane, watch ? 28 : -28, 0, 0.45, 0.86); // (in from its side)
-  [NSUserDefaults.standardUserDefaults setInteger:_tabs.selectedSegment forKey:@"tab"];
+  const NSInteger tab = _tabs.selectedSegment;
+  springIn(tab == 0 ? _sharePane : tab == 1 ? _watchPane : _accountPane, tab == 0 ? -28 : 28, 0, 0.45, 0.86); // (in from its side)
+  [NSUserDefaults.standardUserDefaults setInteger:tab forKey:@"tab"];
   [self fitWindow:YES];
-  if (_tabs.selectedSegment == 1) [_window makeFirstResponder:_code];
+  if (tab == 1) [_window makeFirstResponder:_code];
+  else if (tab == 2) [_window makeFirstResponder:gAccount.isObject() ? nil : !_accUser.stringValue.length ? _accUser : _accPass];
   else if (!_password.stringValue.length) [_window makeFirstResponder:_password];
 }
 
@@ -1902,6 +2166,13 @@ static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 
   EngineConfig cfg;
   cfg.server = _server.empty() ? kServer : _server;
   cfg.webSocket = openMacWebSocket;
+  // signed in: the room is the account's – this Mac's, listed in Saját gépek with it
+  cfg.accountToken = U(loadPassword(@"account-token"));
+  if (!cfg.accountToken.empty()) {
+    cfg.computerId = macComputerId();
+    cfg.computerName = macComputerName();
+    cfg.computerOs = "mac";
+  }
   const Quality& q = *[self chosenQuality];
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
   cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
@@ -1995,6 +2266,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   EngineConfig cfg;
   cfg.server = _server.empty() ? kServer : _server;
   cfg.webSocket = openMacWebSocket;
+  cfg.accountToken = U(loadPassword(@"account-token")); // (an account's control room lets in its own devices)
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
   cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
   _player.reset(new MacPlayer(_video.layer));

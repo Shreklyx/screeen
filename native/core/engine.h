@@ -62,9 +62,9 @@ struct EngineConfig {
   // Keychain). Every connection to the server resumes it first, before the room: a computer's room is then its
   // account's, and a control room of an account lets in only that account's devices. Empty: no account.
   std::string accountToken;
-  // This computer in the account's "Saját gépek" (with `device`'s key): its name and system ("windows", "mac").
-  // Empty: the app does not list itself (a viewer only).
-  std::string computerName, computerOs;
+  // This computer in the account's "Saját gépek": its id (the device key's public half, base64 – computerId, or
+  // `device`'s), name and system ("windows", "mac"). computerOs empty: the app does not list itself (a viewer).
+  std::string computerId, computerName, computerOs;
   WebSocketFactory webSocket;                // wss:// (and ws://) connections
   std::string encoderName = "H.265";   // shown to the viewers ("NVENC", "VideoToolbox", "SLP1", …)
   bool hardware = false;

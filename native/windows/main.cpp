@@ -82,6 +82,7 @@ const UINT WM_ENGINE = WM_APP + 1; // wParam: session, lParam: std::string* (an 
 const UINT WM_UPDATE = WM_APP + 2; // wParam: 1 asked for; lParam: UpdateInfo* (nullptr: no newer version)
 const UINT WM_UPDATE_PROGRESS = WM_APP + 3;
 const UINT WM_UPDATE_DONE = WM_APP + 4; // wParam: ok
+const UINT WM_ACCOUNT = WM_APP + 7; // lParam: std::string* (the account's event as JSON)
 const UINT WM_CLOSE_FOR_UPDATE = WM_APP + 6; // from another window or the installer: end, an update replaces the app
 
 const UINT_PTR TIMER_TICK = 1, TIMER_ANIM = 3;
@@ -108,11 +109,13 @@ enum class Screen { Home, Hosting, Viewing };
 // what can be clicked (and the text boxes)
 enum Id {
   ID_NONE = 0,
-  ID_PASSWORD = 100, ID_CODE, ID_CHAT, ID_NAME, ID_ACCESS, ID_JOIN_ACCESS, ID_MODAL_EDIT,
+  ID_PASSWORD = 100, ID_CODE, ID_CHAT, ID_NAME, ID_ACCESS, ID_JOIN_ACCESS, ID_MODAL_EDIT, ID_ACC_USER, ID_ACC_PASS, ID_ACC_CODE,
   B_SHARE = 200, B_JOIN, B_REMEMBER, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
   B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
-  B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW, B_INVITE,
+  B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW, B_INVITE, B_TAB2, B_ACC_LOGIN, B_ACC_LOGOUT,
+  B_COMPUTER0 = 300, // (… + kMaxComputers: a computer's "Megnézem")
 };
+const int kMaxComputers = 20;
 const UINT kMenuMonitor0 = 1000, kMenuQuality0 = 2000, kMenuKind0 = 3000; // the pop-up menus' items
 const UINT kMenuInvite0 = 4000, kMenuInviteOnly = 4090, kMenuRevoke0 = 4100; // (temporary invitations)
 // Temporary read-only invitations: who (how many guests, how many at a time, a numeric access code) and how
@@ -244,6 +247,15 @@ struct App {
   // the room's chat (sharing and watching): what was said, the box to write in and the name under it
   std::vector<ChatLine> chat;
   HWND chatEdit = nullptr, nameEdit = nullptr;
+
+  // the account (the Fiók tab): the app's own sign-in – its token kept encrypted (DPAPI), resumed on every
+  // connection; this computer is then in the account's "Saját gépek", its rooms the account's
+  HWND accUser = nullptr, accPass = nullptr, accCode = nullptr;
+  std::unique_ptr<Engine> accountEngine;
+  Json account;                // signed in: {user, computers, computer, totp}; null: signed out
+  bool accCodeNeeded = false;  // the password was right: the authenticator code now
+  bool accBusy = false;
+  std::wstring accErr;
   std::wstring chatPending, chatNote; // what was sent and not delivered yet; a note under the box
   double chatNoteAt = -1e9;
   bool chatOpen = true; // the viewer's panel (kept)
@@ -644,6 +656,9 @@ HWND editFor(int id) {
     case ID_CHAT: return g.chatEdit;
     case ID_NAME: return g.nameEdit;
     case ID_MODAL_EDIT: return g.modalEdit;
+    case ID_ACC_USER: return g.accUser;
+    case ID_ACC_PASS: return g.accPass;
+    case ID_ACC_CODE: return g.accCode;
     default: return nullptr;
   }
 }
@@ -661,7 +676,7 @@ void field(int id, const Rect& r) {
   HWND h = editFor(id);
   if (g.transitioning && h) {
     std::wstring t = getText(h);
-    if (id == ID_PASSWORD || id == ID_ACCESS || id == ID_JOIN_ACCESS) t = std::wstring(t.size(), L'\x25CF');
+    if (id == ID_PASSWORD || id == ID_ACCESS || id == ID_JOIN_ACCESS || id == ID_ACC_PASS) t = std::wstring(t.size(), L'\x25CF');
     c.text(t, {r.x + 8, r.y, r.w - 16, r.h}, 13, Regular, cText);
   }
 }
@@ -697,8 +712,8 @@ void popup(int id, const Rect& r, const std::wstring& label, bool enabled = true
 void segmented(const Rect& r, int selected) {
   if (g.measuring) return;
   Canvas& c = C();
-  const wchar_t* labels[2] = {L"Megosztás", L"Nézés"};
-  float sw = r.w / 2;
+  const wchar_t* labels[3] = {L"Megosztás", L"Nézés", L"Fiók"};
+  float sw = r.w / 3;
   // the pill slides on a spring and stretches while it moves (liquid glass)
   float pos = A().spring("tabpos", float(selected), 420, 0.72f);
   float stretch = std::min(22.0f, std::fabs(A().velocity("tabpos")) * 7.0f);
@@ -706,9 +721,9 @@ void segmented(const Rect& r, int selected) {
   Rect pill{r.x + 2 + pos * sw - stretch / 2, r.y + 2, sw - 4 + stretch, r.h - 4};
   pill.x = std::clamp(pill.x, r.x + 2, r.right() - 2 - pill.w);
   c.fillRound(pill, pill.h / 2, cAccent);
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < 3; i++) {
     Rect seg{r.x + float(i) * sw, r.y, sw, r.h};
-    int id = B_TAB0 + i;
+    int id = i == 2 ? B_TAB2 : B_TAB0 + i;
     if (i != selected) hit(id, seg);
     float hov = A().to(key("h", id), g.hover == id ? 1.0f : 0.0f, 120);
     if (hov > 0.01f) c.fillRound(seg.inset(2, 2), (r.h - 4) / 2, rgb(0xFFFFFF, 0.07f * hov));
@@ -810,6 +825,71 @@ float watchPane(float x0, float y, float cw) {
   return errorText(g.joinErr, "joinErr", x0, y, cw);
 }
 
+/** What a computer of the account is doing, in words. */
+std::wstring computerState(const Json& c) {
+  if (!c["online"].b(false)) return L"nincs bekapcsolva (vagy nem fut rajta az app)";
+  if (!c["room"].isString()) return L"elérhető, most nem oszt meg";
+  const std::string k = c["kind"].str("screen");
+  return k == "remote" ? L"távoli asztalt oszt meg" : k == "gaming" ? L"játékot oszt meg" : k == "cinema" ? L"mozit vetít" : L"képernyőt oszt meg";
+}
+
+float accountPane(float x0, float y, float cw) {
+  if (!g.account.isObject()) {
+    // signed out: the account's name and password (and then the code, if the account has one)
+    float rows = g.accCodeNeeded ? 3.0f : 2.0f;
+    group({x0, y, cw, 40 * rows}, g.accCodeNeeded ? std::initializer_list<float>{y + 40, y + 80} : std::initializer_list<float>{y + 40});
+    rowTitle({x0, y, cw, 40}, L"Felhasználónév");
+    field(ID_ACC_USER, {x0 + cw - 12 - 220, y + 8, 220, 24});
+    rowTitle({x0, y + 40, cw, 40}, L"Jelszó");
+    field(ID_ACC_PASS, {x0 + cw - 12 - 220, y + 48, 220, 24});
+    if (g.accCodeNeeded) {
+      rowTitle({x0, y + 80, cw, 40}, L"Hitelesítő kód");
+      field(ID_ACC_CODE, {x0 + cw - 12 - 220, y + 88, 220, 24});
+    }
+    y += 40 * rows + 6;
+    y += note(g.accCodeNeeded ? L"Írd be a kódot a hitelesítő alkalmazásból."
+                              : L"Belépve ez a gép a Saját gépeid közé kerül: a fiókodból látod, mit csinál, és a távoli vezérlését csak a fiókod eszközei kérhetik. Fiókot és passkey-t a weboldalon is beállíthatsz.",
+              x0 + 12, y, cw - 24, 11, cMuted) + 22;
+    button(B_ACC_LOGIN, {std::floor(x0 + cw / 2 - 115), y, 230, 28}, g.accBusy ? L"Belépés…" : L"Belépés", Style::Primary, false, Icon::Play, !g.accBusy);
+    y += 28;
+    return errorText(g.accErr, "accErr", x0, y, cw);
+  }
+  // signed in: who, and the account's computers
+  group({x0, y, cw, 46});
+  rowTitle({x0, y, cw, 46}, toW(g.account["user"].str()), g.account["totp"].b(false) ? L"belépés kóddal is védve" : L"bejelentkezve");
+  button(B_ACC_LOGOUT, {x0 + cw - 12 - 120, y + 11, 120, 24}, L"Kijelentkezés", Style::Secondary);
+  y += 46 + 14;
+  if (!g.measuring) C().text(L"Saját gépek", {x0 + 12, y, cw - 24, 18}, 13, Semibold, cText);
+  y += 18 + 6;
+  const auto& list = g.account["computers"].isArray() ? g.account["computers"].items() : Json::Array{};
+  if (list.empty()) {
+    y += note(L"Még nincs géped a fiókban.", x0 + 12, y, cw - 24, 11, cMuted);
+    return y;
+  }
+  const float rowH = 46;
+  size_t n = std::min(list.size(), size_t(kMaxComputers));
+  group({x0, y, cw, rowH * float(n)}, {});
+  for (size_t i = 0; i < n; i++) {
+    const Json& c = list[i];
+    Rect row{x0, y + rowH * float(i), cw, rowH};
+    if (i > 0 && !g.measuring) C().fillRect({x0 + 12, row.y, cw - 24, 1}, rgb(0xFFFFFF, 0.08f));
+    const bool self = c["id"].str() == g.account["computer"].str("");
+    std::wstring name = toW(c["name"].str()) + (self ? L" (ez a gép)" : L"");
+    if (!g.measuring) {
+      dot(x0 + 18, row.cy(), c["online"].b(false) ? cOk : cMuted);
+      C().text(name, {x0 + 30, row.cy() - 17, cw - 160, 18}, 13, Regular, cText);
+      C().text(computerState(c), {x0 + 30, row.cy() + 1, cw - 160, 15}, 11, Regular, cMuted);
+    }
+    // a room to watch: in with its code (a control room needs this device paired with that computer)
+    const std::string kind = c["kind"].str("");
+    if (!self && c["room"].isString() && (kind == "screen" || kind == "cinema" || kind == "remote" || kind == "gaming"))
+      button(B_COMPUTER0 + int(i), {x0 + cw - 12 - 100, row.y + 11, 100, 24}, kind == "remote" || kind == "gaming" ? L"Csatlakozás" : L"Megnézem", Style::Secondary);
+  }
+  y += rowH * float(n) + 6;
+  y += note(L"A távoli asztalhoz és a játékhoz ezt az eszközt egyszer párosítani kell a géppel (a gépen: Párosítás).", x0 + 12, y, cw - 24, 11, cMuted);
+  return errorText(g.accErr, "accErr", x0, y, cw);
+}
+
 float drawHome(float W, float) {
   Canvas& c = C();
   float cw = kHomeW, x0 = std::floor((W - cw) / 2), y = kTopPad;
@@ -824,7 +904,7 @@ float drawHome(float W, float) {
   y += 28 + 4;
   if (!g.measuring) c.text(L"Képernyőmegosztás hanggal, a lehető legkisebb késéssel.", {x0 - kSide, y, cw + 2 * kSide, 18}, 13, Regular, cMuted, Center);
   y += 18 + 24;
-  segmented({std::floor(W / 2 - 132), y, 264, 28}, g.tab);
+  segmented({std::floor(W / 2 - 165), y, 330, 28}, g.tab);
   y += 28 + 22;
   // a new tab comes in from its side on a spring; a wrong password shakes the pane (as the Mac's login)
   if (!g.measuring && g.shakeAt > 0) {
@@ -837,10 +917,10 @@ float drawHome(float W, float) {
   }
   float pane = g.measuring ? 1.0f : A().spring("pane", 1, 440, 0.86f);
   float shake = g.measuring ? 0.0f : A().spring("shake", 0, 120, 0.2f);
-  g.paneDx = std::round((1 - pane) * (g.tab == 1 ? 26.0f : -26.0f) + shake);
+  g.paneDx = std::round((1 - pane) * (g.tab >= 1 ? 26.0f : -26.0f) + shake);
   c.pushAlpha(std::clamp(pane, 0.0f, 1.0f));
   if (!g.measuring) c.pushTranslate(g.paneDx, 0); // (measuring: no drawing, no target to move)
-  y = g.tab == 0 ? sharePane(x0, y, cw) : watchPane(x0, y, cw);
+  y = g.tab == 0 ? sharePane(x0, y, cw) : g.tab == 1 ? watchPane(x0, y, cw) : accountPane(x0, y, cw);
   if (!g.measuring) c.popTranslate();
   c.popAlpha();
   g.paneDx = 0;
@@ -1490,6 +1570,10 @@ void updateChildren() {
   placeChild(ID_ACCESS, g.access, home && g.tab == 0);
   placeChild(ID_CODE, g.code, home && g.tab == 1);
   placeChild(ID_JOIN_ACCESS, g.joinAccess, home && g.tab == 1);
+  const bool signIn = home && g.tab == 2 && !g.account.isObject();
+  placeChild(ID_ACC_USER, g.accUser, signIn);
+  placeChild(ID_ACC_PASS, g.accPass, signIn);
+  placeChild(ID_ACC_CODE, g.accCode, signIn && g.accCodeNeeded);
   bool chat = !g.transitioning && !g.modal.open && (g.screen == Screen::Hosting || (g.screen == Screen::Viewing && g.chatOpen));
   placeChild(ID_CHAT, g.chatEdit, chat);
   placeChild(ID_NAME, g.nameEdit, chat);
@@ -1607,6 +1691,7 @@ void setTab(int tab) {
   relayout();
   updateChildren();
   if (tab == 1) SetFocus(g.code);
+  else if (tab == 2) SetFocus(g.account.isObject() ? g.wnd : GetWindowTextLengthW(g.accUser) == 0 ? g.accUser : g.accPass);
   else if (GetWindowTextLengthW(g.pass) == 0) SetFocus(g.pass);
   else SetFocus(g.wnd);
 }
@@ -1960,6 +2045,104 @@ void setError(std::wstring& where, const std::wstring& text, const char* animKey
 
 /** Sharing; `resumeCode` / `resumeToken`: going back into that room (kept by the server for its sharer:
  *  the same code and link – the token does, no password needed). */
+/* ------------------------------------------------ the account (Fiók) */
+
+/** The app's own connection for the account (its sign-in, Saját gépek): this computer is one of them. */
+void startAccount() {
+  if (g.accountEngine) return;
+  EngineConfig cfg;
+  cfg.server = g.server;
+  cfg.webSocket = openAppWebSocket;
+  DeviceIdentity d = deviceIdentity();
+  cfg.computerId = base64Encode(d.key.pub.data(), 32);
+  cfg.computerName = d.name;
+  cfg.computerOs = "windows";
+  EngineCallbacks cb;
+  HWND wnd = g.wnd;
+  cb.event = [wnd](const Json& e) { PostMessageW(wnd, WM_ACCOUNT, 0, LPARAM(new std::string(e.dump()))); };
+  g.accountEngine.reset(new Engine(cfg, cb));
+}
+
+/** At the start: the sign-in kept (encrypted for this Windows user). */
+void resumeAccount() {
+  std::string token = narrow(loadSecret(L"AccountToken").c_str());
+  if (token.empty()) return;
+  startAccount();
+  g.accountEngine->account(Json::object().set("t", "account-resume").set("token", token));
+  SecureZeroMemory(token.data(), token.size());
+}
+
+void accountSignIn() {
+  if (g.accBusy) return;
+  std::string user = narrow(getText(g.accUser).c_str()), password = narrow(getText(g.accPass).c_str());
+  if (user.empty() || password.empty()) return setError(g.accErr, L"Add meg a fiók nevét és a jelszavát.", "accErr");
+  if (g.accCodeNeeded && GetWindowTextLengthW(g.accCode) != 6) return setError(g.accErr, L"A kód 6 számjegy a hitelesítő alkalmazásból.", "accErr");
+  Json m = Json::object();
+  m.set("t", "account-login").set("user", user).set("password", password).set("label", "Windows – " + deviceIdentity().name);
+  if (g.accCodeNeeded) m.set("code", narrow(getText(g.accCode).c_str()));
+  SecureZeroMemory(password.data(), password.size());
+  saveString(L"AccountUser", getText(g.accUser));
+  startAccount();
+  g.accBusy = true;
+  g.accErr.clear();
+  g.accountEngine->account(m);
+  relayout();
+}
+
+std::wstring accountErrorText(const std::string& code, bool wrong) {
+  if (code == "account-auth") return L"Hibás fióknév vagy jelszó.";
+  if (code == "account-code") return wrong ? L"Hibás kód – nézd meg újra a hitelesítő alkalmazásban." : L"Írd be a kódot a hitelesítő alkalmazásból.";
+  if (code == "rate") return L"Túl sok próbálkozás. Várj egy kicsit, és próbáld újra.";
+  if (code == "offline") return L"Nem érem el a szervert. Nézd meg az internetkapcsolatot.";
+  if (code == "timeout") return L"A szerver nem válaszolt. Lehet, hogy még nem tud fiókokat kezelni (frissíteni kell).";
+  if (code == "storage") return L"A szerver nem tudta elmenteni. Próbáld újra később.";
+  if (code == "account-full") return L"A fiókban nincs több hely (túl sok gép vagy belépés).";
+  return L"Nem sikerült (" + toW(code) + L").";
+}
+
+void onAccountEvent(const Json& e) {
+  const std::string type = e["type"].str();
+  if (type == "account") {
+    g.accBusy = false;
+    if (e["user"].isString()) {
+      if (e["token"].isString()) saveSecret(L"AccountToken", widen(e["token"].str()));
+      Json kept = Json::object();
+      kept.set("user", e["user"]).set("computers", e["computers"]).set("computer", e["computer"]).set("totp", e["totp"]);
+      g.account = kept; // (the token is not kept here: only encrypted)
+      g.accCodeNeeded = false;
+      g.accErr.clear();
+      SetWindowTextW(g.accPass, L"");
+      SetWindowTextW(g.accCode, L"");
+    } else {
+      g.account = Json();
+      saveSecret(L"AccountToken", L"");
+      g.accCodeNeeded = false;
+      const std::string why = e["reason"].str("");
+      g.accErr = why == "expired" ? L"A belépésed lejárt vagy visszavonták. Lépj be újra."
+                 : why == "signed-out" ? L"A fiókodból mindenhol kijelentkeztél."
+                                       : L"";
+      A().set("accErr", 0);
+    }
+  } else if (type == "computers") {
+    if (g.account.isObject()) g.account.set("computers", e["list"]);
+  } else if (type == "account-error") {
+    g.accBusy = false;
+    const std::string code = e["code"].str("");
+    if (code == "account-code" && !e["wrong"].b(false)) {
+      g.accCodeNeeded = true;
+      g.accErr.clear();
+      relayout();
+      updateChildren();
+      SetFocus(g.accCode);
+      return;
+    }
+    setError(g.accErr, accountErrorText(code, e["wrong"].b(false)), "accErr");
+  }
+  relayout();
+  updateChildren();
+  animate();
+}
+
 void startSharing(const std::string& resumeCode = "", const std::string& resumeToken = "") {
   std::wstring pw = getText(g.pass);
   if (pw.empty() && resumeCode.empty()) {
@@ -1995,6 +2178,14 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   EngineConfig cfg;
   cfg.server = g.server;
   cfg.webSocket = openAppWebSocket;
+  // signed in: the room is the account's – this computer's, listed in Saját gépek with it
+  cfg.accountToken = narrow(loadSecret(L"AccountToken").c_str());
+  if (!cfg.accountToken.empty()) {
+    DeviceIdentity d = deviceIdentity();
+    cfg.computerId = base64Encode(d.key.pub.data(), 32);
+    cfg.computerName = d.name;
+    cfg.computerOs = "windows";
+  }
   const Quality& q = currentQuality();
   cfg.hevcDecode = VideoPlayer::hevcSupported();
   cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
@@ -2085,6 +2276,7 @@ void startWatching(const std::string& code) {
   EngineConfig cfg;
   cfg.server = g.server;
   cfg.webSocket = openAppWebSocket;
+  cfg.accountToken = narrow(loadSecret(L"AccountToken").c_str()); // (an account's control room lets in its own devices)
   cfg.hevcDecode = VideoPlayer::hevcSupported();
   cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
   g.player.reset(new VideoPlayer(g.video));
@@ -2796,6 +2988,12 @@ void onClick(int id) {
     case B_CHAT_CLOSE: setChatOpen(false); break;
     case B_CHAT_SEND: sendChat(); break;
     case B_TAB1: setTab(1); break;
+    case B_TAB2: setTab(2); break;
+    case B_ACC_LOGIN: accountSignIn(); break;
+    case B_ACC_LOGOUT:
+      ask(L"Kijelentkezel a fiókból?", L"Ez a gép lekerül a fiókod elérhető gépei közül, amíg újra be nem lépsz.", L"Kijelentkezés", L"Mégse", false,
+          [] { if (g.accountEngine) g.accountEngine->account(Json::object().set("t", "account-logout")); });
+      break;
     case B_SHARE: startSharing(); break;
     case B_JOIN: startWatching(parseCode(getText(g.code))); break;
     case B_REMEMBER: g.remember = !g.remember; break;
@@ -2842,7 +3040,13 @@ void onClick(int id) {
     case B_UPDATE: installUpdate(); break;
     case B_CHECK: checkUpdatesNow(); break;
     case B_SITE: ShellExecuteW(g.wnd, L"open", kSite, nullptr, nullptr, SW_SHOWNORMAL); break;
-    default: break;
+    default:
+      if (id >= B_COMPUTER0 && id < B_COMPUTER0 + kMaxComputers && g.account.isObject()) {
+        const Json& list = g.account["computers"];
+        const size_t i = size_t(id - B_COMPUTER0);
+        if (list.isArray() && i < list.items().size() && list.items()[i]["room"].isString()) startWatching(list.items()[i]["room"].str());
+      }
+      break;
   }
   animate();
 }
@@ -2875,6 +3079,8 @@ LRESULT CALLBACK editProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, D
     else if (int(id) == ID_CHAT) sendChat();
     else if (int(id) == ID_NAME) SetFocus(g.chatEdit); // (keeps the name: it loses the focus)
     else if (int(id) == ID_MODAL_EDIT) closeModal(true);
+    else if (int(id) == ID_ACC_USER) SetFocus(g.accPass);
+    else if (int(id) == ID_ACC_PASS || int(id) == ID_ACC_CODE) accountSignIn();
     return 0;
   }
   if (msg == WM_KEYDOWN && wp == VK_ESCAPE && int(id) == ID_MODAL_EDIT) {
@@ -2931,6 +3137,12 @@ void createControls() {
   SendMessageW(g.chatEdit, EM_LIMITTEXT, 500, 0);
   g.nameEdit = makeEdit(ID_NAME, 0, loadString(L"ChatName"), L"a neved a chatben");
   SendMessageW(g.nameEdit, EM_LIMITTEXT, 24, 0);
+  g.accUser = makeEdit(ID_ACC_USER, 0, loadString(L"AccountUser"), L"fiók neve");
+  SendMessageW(g.accUser, EM_LIMITTEXT, 32, 0);
+  g.accPass = makeEdit(ID_ACC_PASS, ES_PASSWORD, L"", L"jelszó");
+  SendMessageW(g.accPass, EM_LIMITTEXT, 128, 0);
+  g.accCode = makeEdit(ID_ACC_CODE, ES_NUMBER, L"", L"6 számjegy");
+  SendMessageW(g.accCode, EM_LIMITTEXT, 6, 0);
   g.modalEdit = makeEdit(ID_MODAL_EDIT, ES_NUMBER, L"", nullptr);
   SendMessageW(g.modalEdit, EM_LIMITTEXT, 5, 0);
   g.chatOpen = loadDword(L"ChatOpen", 1) != 0;
@@ -2951,7 +3163,7 @@ void createControls() {
   g.monitors = listMonitors();
   g.monitor = int(std::min<DWORD>(loadDword(L"Monitor", 0), DWORD(g.monitors.empty() ? 0 : g.monitors.size() - 1)));
   g.volume = float(std::min<DWORD>(loadDword(L"Volume", 100), 100)) / 100.0f;
-  g.tab = loadDword(L"Tab", 0) == 1 ? 1 : 0;
+  g.tab = int(std::min<DWORD>(loadDword(L"Tab", 0), 2));
 }
 
 /** The bubble over the picture: in quickly, six seconds, out over half a second; a click opens the chat. */
@@ -2991,6 +3203,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       g.wnd = h;
       g.dpi = GetDpiForWindow(h);
       createControls();
+      resumeAccount();
       if (HMENU sys = GetSystemMenu(h, FALSE)) {
         AppendMenuW(sys, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sys, MF_STRING, kSysNew, L"Új ablak\tCtrl+N");
@@ -3135,6 +3348,12 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == TIMER_TICK) tick();
       if (wp == TIMER_ANIM) invalidate();
       return 0;
+    case WM_ACCOUNT: {
+      std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
+      onAccountEvent(Json::parse(*text));
+      SecureZeroMemory(text->data(), text->size()); // (a new sign-in's token was in it)
+      return 0;
+    }
     case WM_ENGINE: {
       std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
       if (int(wp) == g.session) onEngineEvent(Json::parse(*text));
@@ -3349,6 +3568,24 @@ int uiShots(const std::wstring& dir) {
   g.lossless = wasLossless;
   setTab(1);
   snap(L"2-home-watch", g.wnd);
+  // the account: signed out (with the code asked), then signed in with its computers
+  setTab(2);
+  SetWindowTextW(g.accUser, L"anna");
+  SetWindowTextW(g.accPass, L"jelszo-12345");
+  g.accCodeNeeded = true;
+  relayout();
+  updateChildren();
+  snap(L"2b-home-account-code", g.wnd);
+  g.accCodeNeeded = false;
+  SetWindowTextW(g.accPass, L"");
+  g.account = Json::parse(R"({"user":"anna","totp":true,"computer":"me","computers":[)"
+                          R"({"id":"me","name":"DESKTOP-ANNA","os":"windows","online":true,"room":null,"kind":null},)"
+                          R"({"id":"pc","name":"Irodai gép","os":"windows","online":true,"room":"x7k2pd","kind":"screen"},)"
+                          R"({"id":"mac","name":"MacBook","os":"mac","online":false,"room":null,"kind":null}]})");
+  relayout();
+  updateChildren();
+  snap(L"2c-home-account", g.wnd);
+  g.account = Json();
   setTab(0);
   setError(g.shareErr, L"Hibás megosztási jelszó.", "shareErr");
   snap(L"3-home-error", g.wnd);

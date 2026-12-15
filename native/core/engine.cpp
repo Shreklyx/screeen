@@ -664,10 +664,11 @@ struct Engine::Impl {
       if (msg["token"].isString()) accountToken = msg["token"].str();
       accountEvent("account", msg);
       // this computer in the account's list (its own key; once a connection)
-      if (cfg.device && !cfg.computerOs.empty() && !computerSent) {
+      const std::string id = !cfg.computerId.empty() ? cfg.computerId : cfg.device ? device::pubOf(cfg.device->key) : std::string();
+      if (!id.empty() && !cfg.computerOs.empty() && !computerSent) {
         computerSent = true;
         Json m = Json::object();
-        m.set("t", "computer").set("id", device::pubOf(cfg.device->key)).set("name", cfg.computerName).set("os", cfg.computerOs);
+        m.set("t", "computer").set("id", id).set("name", cfg.computerName).set("os", cfg.computerOs);
         sendAccount(m, false);
         return;
       }
@@ -1677,6 +1678,11 @@ struct Engine::Impl {
       }
       if (c == "invite") { // final: no retrying with an invitation that is not good (any more)
         viewState(inviteToken.empty() ? "Ebbe a szobába csak meghívóval lehet belépni." : "Ez a meghívó lejárt, elfogyott vagy visszavonták. Kérj újat a megosztótól.");
+        return;
+      }
+      if (c == "owner") { // final: a computer's control room lets in only its account's own devices
+        viewState(accountOn ? "Ez a gép egy másik fiókhoz tartozik: csak annak a fióknak az eszközei csatlakozhatnak."
+                            : "Ez a gép egy fiókhoz tartozik: csak a fiók saját eszközei csatlakozhatnak. Lépj be a fiókba.");
         return;
       }
       // a room that was there and is not now: its server started again – the sharer brings it back
