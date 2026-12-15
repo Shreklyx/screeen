@@ -161,6 +161,48 @@
           <p id="signalStatus" class="hint">Kapcsolódás a szerverhez…</p>
         </section>
 
+        <section class="box invites-box" aria-labelledby="invitesTitle">
+          <h3 id="invitesTitle">Ideiglenes meghívó</h3>
+          <p class="hint">Csak nézésre szól: a vendég nem irányíthat, és nem kap fájlt vagy vágólapot. Lejár, és bármikor visszavonhatod.</p>
+          <form id="inviteForm" class="invite-form" autocomplete="off">
+            <div class="field">
+              <label for="inviteTtl">Érvényes</label>
+              <select id="inviteTtl">
+                <option value="600">10 percig</option>
+                <option value="3600" selected>1 óráig</option>
+                <option value="86400">1 napig</option>
+                <option value="604800">7 napig</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="inviteUses">Hány vendég léphet be vele</label>
+              <select id="inviteUses">
+                <option value="1" selected>1 (egyszer használható)</option>
+                <option value="5">5</option>
+                <option value="0">Korlátlan</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="inviteViewers">Egyszerre legfeljebb</label>
+              <select id="inviteViewers">
+                <option value="1" selected>1 néző</option>
+                <option value="5">5 néző</option>
+                <option value="20">20 néző</option>
+              </select>
+            </div>
+            <input id="inviteLabel" type="text" maxlength="40" placeholder="Kinek szól (nem kötelező)" aria-label="Kinek szól a meghívó">
+            <input id="inviteAccess" type="password" autocomplete="new-password" placeholder="Jelszó a meghívóhoz (nem kötelező)" aria-label="Jelszó a meghívóhoz">
+            <button id="btnInvite" class="btn btn-primary" type="submit" disabled>Meghívó készítése</button>
+          </form>
+          <div id="inviteNew" class="link-row" hidden>
+            <input id="inviteLink" type="text" readonly aria-label="Az új meghívó linkje">
+            <button id="btnInviteCopy" class="btn" type="button">Másolás</button>
+          </div>
+          <p id="inviteNewHint" class="hint" hidden>Ezt a linket csak most látod: a szerver nem őrzi meg, csak az ujjlenyomatát.</p>
+          <ul id="inviteList" class="invite-list"></ul>
+          <label class="check"><input id="inviteOnly" type="checkbox" disabled> Csak meghívóval lehet belépni</label>
+        </section>
+
         <section class="box chat-box" aria-labelledby="hostChatTitle">
           <h3 id="hostChatTitle">Chat</h3>
           <ol id="hostChatList" class="chat-list" aria-live="polite"></ol>

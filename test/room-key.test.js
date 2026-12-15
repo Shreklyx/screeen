@@ -13,7 +13,7 @@ vm.runInNewContext(fs.readFileSync(new URL('../public/ss-web.js', import.meta.ur
 const ourWasm = context.ScreenShareWasm.wrap(new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(new URL('../public/ss-web.wasm', import.meta.url))), {}).exports);
 context.ScreenShareWasm.load = async () => ourWasm;
 vm.runInNewContext(fs.readFileSync(new URL('../public/room-key.js', import.meta.url), 'utf8'), context);
-const { base32, unbase32, parseRoomKey, e2eProof, e2eProofOk } = context.RoomKey;
+const { base32, unbase32, parseRoomKey, parseInvite, e2eProof, e2eProofOk } = context.RoomKey;
 
 const key = Uint8Array.from({ length: 16 }, (_, i) => i);
 const pub = 'QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=';
@@ -25,6 +25,15 @@ test('the key in a link: base32 both ways, from the link or code.key', () => {
   assert.deepEqual(parseRoomKey('abc123.AAAQEAYEAUDAOCAJBIFQYDIOB4'), key, '(typed in capitals)');
   assert.equal(parseRoomKey('https://mozizas.hu/#abc123'), null);
   assert.equal(parseRoomKey('abc123.aaaq'), null);
+});
+
+test('a temporary invitation in a link: code.key~token (the key is still found; the token only when well formed)', () => {
+  const token = 'AbCdEfGhIjKlMnOpQrSt-_';
+  assert.deepEqual(parseRoomKey(`https://mozizas.hu/#abc123.aaaqeayeaudaocajbifqydiob4~${token}`), key);
+  assert.equal(parseInvite(`https://mozizas.hu/#abc123.aaaqeayeaudaocajbifqydiob4~${token}`), token);
+  assert.equal(parseInvite('https://mozizas.hu/#abc123.aaaqeayeaudaocajbifqydiob4'), null);
+  assert.equal(parseInvite('abc123.aaaq~short'), null);
+  assert.equal(parseInvite(`abc123~${token}!`), null);
 });
 
 test('the proofs: the same as the apps', async () => {

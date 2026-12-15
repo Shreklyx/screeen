@@ -65,6 +65,8 @@ const ERROR_TEXT = {
   full: 'A szerver vagy a szoba megtelt. Próbáld újra később.',
   notfound: 'Ez a szoba nem létezik, vagy már bezárult.',
   access: 'Ebbe a szobába jelszóval lehet belépni.',
+  invite: 'Ez a meghívó lejárt, elfogyott vagy visszavonták. Kérj újat a megosztótól.',
+  'invite-access': 'Ehhez a meghívóhoz jelszó tartozik.',
   offline: 'Nem sikerült elérni a szervert.',
   timeout: 'A szerver nem válaszolt időben.',
 };
@@ -111,12 +113,14 @@ function parseCode(input) {
   let s = String(input || '').trim();
   const hash = s.indexOf('#');
   if (hash >= 0) s = s.slice(hash + 1);
+  const tilde = s.indexOf('~');
+  if (tilde >= 0) s = s.slice(0, tilde); // (a temporary invitation's token)
   const dot = s.indexOf('.');
   if (dot >= 0) s = s.slice(0, dot); // (what follows is the room's key)
   return s.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-const { base32, unbase32, parseRoomKey, e2eProof, e2eProofOk } = window.RoomKey; // (room-key.js)
+const { base32, unbase32, parseRoomKey, parseInvite, e2eProof, e2eProofOk } = window.RoomKey; // (room-key.js)
 
 const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -501,8 +505,63 @@ function applyHosted(res) {
   host.signal.send({ t: 'state', live: isLive() });
   const present = new Set((res.viewers || []).map((v) => v.id));
   for (const id of [...host.viewers.keys()]) if (!present.has(id)) dropViewer(id);
-  for (const v of res.viewers || []) ensureViewer(v.id, v.caps, v.name);
+  for (const v of res.viewers || []) { ensureViewer(v.id, v.caps, v.name); markGuest(v); }
   hostChat().joined(res, 'host');
+  $('#btnInvite').disabled = false;
+  $('#inviteOnly').disabled = false;
+  renderInvites(res.invites, res.inviteOnly);
+}
+
+/* ------------------------------------------------------------ temporary invitations (sharer) */
+
+// A guest came in with a temporary invitation: it only watches (the list says so).
+function markGuest(msg) {
+  const v = host.viewers.get(msg.id);
+  if (!v || msg.guest !== true) return;
+  v.guest = true;
+  renderViewers();
+}
+
+function createInvite(e) {
+  e.preventDefault();
+  if (!host.signal || !host.code) return;
+  const access = $('#inviteAccess').value;
+  host.signal.send({
+    t: 'invite', ttl: Number($('#inviteTtl').value), uses: Number($('#inviteUses').value), viewers: Number($('#inviteViewers').value),
+    label: $('#inviteLabel').value, ...(access ? { access } : {}),
+  });
+  $('#inviteAccess').value = '';
+}
+
+function showNewInvite(msg) {
+  if (typeof msg.token !== 'string') return;
+  $('#inviteLink').value = `${SITE_URL}#${host.code}.${base32(host.key)}~${msg.token}`;
+  $('#inviteNew').hidden = false;
+  $('#inviteNewHint').hidden = false;
+  $('#inviteLabel').value = '';
+  toast('Kész a meghívó – másold ki, és küldd el.', 'info', 3000);
+}
+
+const fmtUntil = (ms) => new Date(ms).toLocaleString('hu-HU', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+function renderInvites(list = [], only = false) {
+  $('#inviteOnly').checked = Boolean(only);
+  const rows = (Array.isArray(list) ? list : []).map((inv) => {
+    const li = document.createElement('li');
+    const text = document.createElement('span');
+    const who = document.createElement('strong');
+    who.textContent = inv.label || 'Meghívó';
+    const left = inv.uses == null ? 'korlátlan' : `még ${inv.uses} belépés`;
+    text.append(who, ` · ${fmtUntil(inv.expires)}-ig · ${left} · ${inv.watching || 0}/${inv.viewers} néz${inv.access ? ' · jelszóval' : ''}`);
+    const revoke = document.createElement('button');
+    revoke.type = 'button';
+    revoke.className = 'btn btn-sm';
+    revoke.textContent = 'Visszavonás';
+    revoke.addEventListener('click', () => host.signal?.send({ t: 'revoke', id: inv.id }));
+    li.append(text, revoke);
+    return li;
+  });
+  $('#inviteList').replaceChildren(...rows);
 }
 
 async function startHosting(e) {
@@ -575,7 +634,15 @@ function setSignalStatus(text, kind = '') {
 
 function onHostMessage(msg) {
   switch (msg.t) {
-    case 'viewer': ensureViewer(msg.id, msg.caps, msg.name); break;
+    case 'viewer': ensureViewer(msg.id, msg.caps, msg.name); markGuest(msg); break;
+    case 'invite': showNewInvite(msg); break;
+    case 'invites': renderInvites(msg.list, msg.only); break;
+    case 'error':
+      if (msg.code === 'invite-limit') toast('Egy szobához legfeljebb 20 meghívó lehet. Vonj vissza egyet.', 'warn', 5000);
+      else if (msg.code === 'invite-bad') toast('A meghívó beállításai érvénytelenek.', 'warn', 4000);
+      else if (msg.code === 'kind') toast('Távoli vezérlés módban nincs meghívó: oda csak párosított eszközök léphetnek be.', 'warn', 5000);
+      else if (msg.code === 'storage') toast(ERROR_TEXT.storage, 'warn', 8000);
+      break;
     case 'viewer-name': {
       const v = host.viewers.get(msg.id);
       if (v && typeof msg.name === 'string') { v.name = msg.name; renderViewers(); }
@@ -894,6 +961,12 @@ function renderViewers() {
     head.className = 'viewer-head';
     const name = document.createElement('span');
     name.textContent = v.name || `Néző #${v.n}`;
+    if (v.guest) {
+      const tag = document.createElement('span');
+      tag.className = 'viewer-guest';
+      tag.textContent = 'vendég, csak néz';
+      name.append(tag);
+    }
     const state = document.createElement('span');
     if (!isLive()) { state.textContent = 'vár (szünet)'; state.className = 'viewer-state'; }
     else if (v.direct?.state === 'connected') { state.textContent = `néz · ${PATH_LABEL[v.direct.path] || ''}`; state.className = 'viewer-state ok'; }
@@ -1000,6 +1073,13 @@ async function initHostUi() {
   $('#btnClose').addEventListener('click', closeRoom);
   $('#btnCopy').addEventListener('click', copyLink);
   $('#roomLink').addEventListener('focus', (e) => e.target.select());
+  $('#inviteForm').addEventListener('submit', createInvite);
+  $('#inviteOnly').addEventListener('change', (e) => host.signal?.send({ t: 'invite-only', on: e.target.checked }));
+  $('#inviteLink').addEventListener('focus', (e) => e.target.select());
+  $('#btnInviteCopy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText($('#inviteLink').value); } catch { $('#inviteLink').select(); document.execCommand('copy'); }
+    toast('Meghívó kimásolva.', 'info', 2000);
+  });
 
   await showShareProblem();
   $('#shareFormat').addEventListener('change', showShareProblem);
@@ -1764,15 +1844,20 @@ const roomAccess = {
   set: (code, pw) => (pw ? store.set(`ss-access-${code}`, pw) : store.remove(`ss-access-${code}`)),
 };
 
-/** `access`: the password typed on the home page (else the one kept for the room). */
-async function startViewing(code, key = null, access = '') {
+/** `access`: the password typed on the home page (else the one kept for the room). `invite`: a temporary
+ *  invitation's token (from the link): it stands in for the room's password; a guest only watches. */
+async function startViewing(code, key = null, access = '', invite = null) {
   showView('view-viewer');
   $('#viewerRoom').textContent = code;
-  const room = key ? `${code}.${base32(key)}` : code; // (the key stays in the address: a reload keeps it)
+  // (the key – and an invitation – stay in the address: a reload keeps them)
+  const room = (key ? `${code}.${base32(key)}` : code) + (invite ? `~${invite}` : '');
   if (location.hash.slice(1) !== room) history.replaceState(null, '', `#${room}`);
   viewer.code = code;
   viewer.key = key;
-  viewer.access = access || roomAccess.get(code);
+  viewer.invite = invite;
+  // a guest's own token (the server's, for this tab): coming back after a reload uses no more of the invitation
+  viewer.guest = invite ? store.get(`ss-guest-${invite}`, '', 'session') : '';
+  viewer.access = invite ? access : access || roomAccess.get(code);
   setOverlay('Csatlakozás a szobához…');
   await directReady;
   if (!canDirect.ok) {
@@ -1805,8 +1890,15 @@ async function joinRoom() {
   clearTimeout(viewer.retryTimer);
   if (viewer.closed) return;
   try {
-    const res = await viewer.signal.request({ t: 'join', code: viewer.code, caps: viewer.caps, name: chatName(), ...(viewer.access ? { access: viewer.access } : {}) }, ['joined']);
-    if (viewer.access) roomAccess.set(viewer.code, viewer.access); // (it let us in: kept for this room)
+    const pass = viewer.invite
+      ? { invite: viewer.invite, ...(viewer.guest ? { guest: viewer.guest } : {}), ...(viewer.access ? { inviteAccess: viewer.access } : {}) }
+      : (viewer.access ? { access: viewer.access } : {});
+    const res = await viewer.signal.request({ t: 'join', code: viewer.code, caps: viewer.caps, name: chatName(), ...pass }, ['joined']);
+    if (viewer.access && !viewer.invite) roomAccess.set(viewer.code, viewer.access); // (it let us in: kept for this room)
+    if (viewer.invite && typeof res.guest === 'string') {
+      viewer.guest = res.guest;
+      store.set(`ss-guest-${viewer.invite}`, res.guest, 'session');
+    }
     viewer.id = res.id;
     viewerChat().joined(res, res.id);
     viewer.iceServers = res.iceServers || [];
@@ -1818,8 +1910,14 @@ async function joinRoom() {
     watchForOffer();
   } catch (err) {
     if (err.code === 'offline') return; // reconnect will call joinRoom again
-    if (err.code === 'access') {
+    if (err.code === 'access' || err.code === 'invite-access') {
       askAccess();
+      return;
+    }
+    if (err.code === 'invite') { // final: an invitation that is not good (any more) is not tried again
+      setOverlay(viewer.invite ? ERROR_TEXT.invite : 'Ebbe a szobába csak meghívóval lehet belépni.', {
+        spinner: false, actions: [{ label: 'Vissza a főoldalra', onClick: goHome, primary: true }],
+      });
       return;
     }
     // a room it was in and is not there now: the server started again – its sharer brings it back
@@ -1837,8 +1935,8 @@ async function joinRoom() {
 /** The room asks for its entry password: a field for it in the overlay (kept for this tab's reloads). */
 function askAccess() {
   const wrong = Boolean(viewer.access);
-  if (wrong && roomAccess.get(viewer.code) === viewer.access) roomAccess.set(viewer.code, ''); // (the room's password changed)
-  setOverlay(wrong ? 'Hibás jelszó. Próbáld újra:' : 'Ebbe a szobába jelszóval lehet belépni:', { spinner: false });
+  if (wrong && !viewer.invite && roomAccess.get(viewer.code) === viewer.access) roomAccess.set(viewer.code, ''); // (the room's password changed)
+  setOverlay(wrong ? 'Hibás jelszó. Próbáld újra:' : viewer.invite ? 'Ehhez a meghívóhoz jelszó tartozik:' : 'Ebbe a szobába jelszóval lehet belépni:', { spinner: false });
   const form = document.createElement('form');
   form.className = 'access-form';
   const input = document.createElement('input');
@@ -1861,7 +1959,7 @@ function askAccess() {
     e.preventDefault();
     if (!input.value) return;
     viewer.access = input.value;
-    store.set('ss-join-access', input.value); // (the home page's field shows it too, next time)
+    if (!viewer.invite) store.set('ss-join-access', input.value); // (the home page's field shows it too, next time)
     setOverlay('Belépés…');
     joinRoom();
   });
@@ -1919,7 +2017,7 @@ function onViewerMessage(msg) {
       clearTimeout(viewer.offerTimer);
       closeDirectView();
       setLive(false);
-      setOverlay(msg.reason === 'timeout' ? 'A megosztó nem tért vissza, a szoba bezárult.' : 'A megosztó befejezte a megosztást. Köszi, hogy néztél!', {
+      setOverlay(CLOSED_TEXT[msg.reason] || 'A megosztó befejezte a megosztást. Köszi, hogy néztél!', {
         spinner: false,
         actions: [{ label: 'Vissza a főoldalra', onClick: goHome, primary: true }],
       });
@@ -1928,6 +2026,14 @@ function onViewerMessage(msg) {
     default: break;
   }
 }
+
+const CLOSED_TEXT = {
+  timeout: 'A megosztó nem tért vissza, a szoba bezárult.',
+  revoked: 'A megosztó visszavonta a meghívódat.',
+  expired: 'A meghívód lejárt.',
+  'invite-only': 'A szobába ezentúl csak meghívóval lehet belépni.',
+  kind: 'A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be.',
+};
 
 function sendToHost(data) {
   viewer.signal?.send({ t: 'signal', to: 'host', data: { ...data, session: viewer.session } });
@@ -2814,13 +2920,13 @@ function init() {
     e.preventDefault();
     const code = parseCode($('#joinCode').value);
     if (code.length < 4) { toast('Érvénytelen szobakód.', 'warn'); shake($('#joinCode')); return; }
-    startViewing(code, parseRoomKey($('#joinCode').value), $('#joinAccess').value);
+    startViewing(code, parseRoomKey($('#joinCode').value), $('#joinAccess').value, parseInvite($('#joinCode').value));
   });
 
   window.addEventListener('hashchange', () => { if (!host.active) location.reload(); });
 
   const code = parseCode(location.hash);
-  if (code) startViewing(code, parseRoomKey(location.hash));
+  if (code) startViewing(code, parseRoomKey(location.hash), '', parseInvite(location.hash));
   else showView('view-home');
 }
 
