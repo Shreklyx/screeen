@@ -91,5 +91,6 @@ void Injector::apply(const Event& e) {
       break;
     }
     case ss::input::kState: break; // (the receiver turns these into presses and releases)
+    case ss::input::kPad: break;   // (no virtual game controller here yet: inputPads says 0, so none are sent)
   }
 }

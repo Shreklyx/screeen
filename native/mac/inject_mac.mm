@@ -221,6 +221,7 @@ void MacInjector::apply(const input::Event& e) {
       break;
     }
     case input::kState: break; // (the receiver turns these into presses and releases)
+    case input::kPad: break;   // (macOS has no virtual game controller for apps: inputPads says 0, so none are sent)
   }
 }
 

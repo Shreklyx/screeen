@@ -126,7 +126,7 @@ struct EngineCallbacks {
    *   remote control (control sessions, paired devices only; one viewer at a time):
    *   control-request {id, n, name}                        sharer: a viewer asks to control this computer
    *   control {id, on, why}                                sharer: who controls it now (on) or no longer
-   *   control {state: asked|granted|denied|off, why}       viewer: whether our input reaches the sharer (why
+   *   control {state: asked|granted|denied|off, why, pads} viewer: whether our input reaches the sharer (why
    *                                                        "unsupported": that computer cannot be controlled;
    *                                                        "permission": its owner has not allowed it there yet)
    *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
@@ -147,6 +147,9 @@ struct EngineCallbacks {
   // sharer, remote control: why input cannot be applied right now (e.g. "permission": the Mac's Accessibility
   // permission is not given), or "" – asked each time control is asked for; the viewer is told that why
   std::function<std::string()> inputBlocked;
+  // sharer: how many virtual game controllers this computer can present now (kPad events, 0…4); unset or 0: none –
+  // the viewer then does not send its controllers (control's "pads")
+  std::function<int()> inputPads;
 };
 
 class Engine {
