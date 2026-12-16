@@ -1124,3 +1124,8 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
 .viewer-guest { color: var(--text-muted); font-size: 12px; margin-left: 6px; }
 .invite-code { margin: 8px 0 0; font-size: 14px; }
 .invite-code strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; letter-spacing: 0.15em; }
+
+/* remote control: asking the computer (until it answers) */
+.controls .control-btn.asking { animation: control-ask 1s ease-in-out infinite alternate; }
+@keyframes control-ask { from { opacity: 1; } to { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .controls .control-btn.asking { animation: none; opacity: 0.6; } }

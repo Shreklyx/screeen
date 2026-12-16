@@ -83,6 +83,31 @@ First stage of the esport engine + permanent remote access program. Order: sessi
 - Test build for the user: mingw-w64 cross build of 23c5f65 with SS_VERSION 2.0.99999 (so the release feed never offers the older build), not run on Windows. Both apps take `SS_SERVER` to use a test server instead of mozizas.hu.
 - Not tested on a real Mac or PC by a person: the UAC prompt, the tray/menu-bar UI, SMAppService approval, sleep/wake, fast user switching.
 
+### Remote control from the browser (2026-12-16, this commit)
+- `public/remote-control.js` (new): the apps' paired-device protocol in the page – the device key (WebCrypto X25519,
+  non-extractable, kept in IndexedDB; where the browser has no X25519 in WebCrypto: our own wasm X25519 with the
+  scalar in localStorage – XSS on the origin could read that one), proofs, the connection's extra key, pairing
+  (only with the room's key: the link) and the 6-digit code; `input.h`'s INPUT packets byte for byte (two older
+  blocks again, a block never over 1100 bytes), kState every 100 ms, KeyboardEvent.code → HID usage, the Gamepad
+  API's standard layout as kPad, pointerrawupdate (pointermove before the first), pointer lock with
+  unadjustedMovement in gaming rooms (absolute moves in remote-desktop rooms), Keyboard Lock in full screen.
+  Everything held is let go when control ends, the page loses focus or is hidden.
+- `direct-web.js`: INPUT (13) and CTRL (14) – sendInput / sendControl, the sharer's answers as a 'control' event.
+- `app.js`: a control room joins with the device key (server error `device`), an account's computer signs this
+  connection in first (`owner`); the offer is accepted only from a paired computer (its key proved, mixed into
+  the keys); otherwise "Párosítás kérése" (with the link) – the page sends direct-fail first, so the computer
+  offers again once its owner says yes. The control button asks, the sharer decides (guests and watching rooms:
+  never). `account.js`: an account's control computer gets an "Irányítás" button.
+- Servers (Node and server-cpp) serve `/remote-control.js`.
+- Verified here: `npm test` – 95 passed, 0 failed (6 new in test/remote-control.test.js: the protocol against
+  OpenSSL's HMAC/HKDF/SHA-256/X25519, packets byte for byte, keys, controllers).
+- `test/browser/control_native.py` (new, in web.yml): Chromium against the real ss-cli sharer – pairing (same code
+  both sides), the device key kept, control granted, moves/clicks/wheel/keys/controller applied and released,
+  back with no pairing, an unpaired browser refused. Runs in CI only (no Chromium here); its result is recorded
+  below when the run has finished.
+- Not possible in a browser: keys the OS keeps (Ctrl+Alt+Del, Win+L) and, outside full screen, the browser's own
+  shortcuts; raw mouse at more than the browser's event rate; non-standard controller layouts are not sent.
+
 ### Game controllers and the Windows virtual input driver (2026-12-16, 5c838fa … this commit)
 
 - **Controllers on the wire (kPad):** a whole XInput-layout state per pad (14 bytes), sent only to a sharer whose

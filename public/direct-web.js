@@ -19,7 +19,7 @@
 
 (() => {
   const PEER = 0x53;
-  const T = { PROBE: 1, PROBE_ACK: 2, MEDIA: 3, NACK: 4, PLI: 5, PING: 6, PONG: 7, REPORT: 8, BYE: 9, ACK: 11, PART: 12 };
+  const T = { PROBE: 1, PROBE_ACK: 2, MEDIA: 3, NACK: 4, PLI: 5, PING: 6, PONG: 7, REPORT: 8, BYE: 9, ACK: 11, PART: 12, INPUT: 13, CTRL: 14 };
   const ROLE = { host: 1, viewer: 2 };
   const HEADER = 14;
   const MEDIA_HEADER = 32;
@@ -358,6 +358,16 @@
             // ignore
           }
           break;
+        case T.CTRL: // remote control's answers (JSON, small): only the sharer's to a viewer
+          if (this.role === 'viewer' && body.length <= 512) {
+            try {
+              const c = JSON.parse(new TextDecoder().decode(body));
+              if (c && typeof c === 'object' && !Array.isArray(c)) this.emit('control', peer.id, c);
+            } catch {
+              // not ours
+            }
+          }
+          break;
         case T.BYE:
           peer.path = null;
           this.setState(peer, 'closed');
@@ -592,6 +602,21 @@
       remove: (id) => ep?.removePeer(String(id)),
       send: (meta, data) => ep?.sendMedia(meta, data),
       keyframe: () => ep?.requestKeyframe(ep.peers.get('host')),
+      // remote control (viewer → sharer): the input packet's body (remote-control.js), sent at once – nothing
+      // of ours waits in front of it; and the asks (JSON, 512 bytes at most)
+      sendInput: (body) => {
+        const peer = ep?.role === 'viewer' ? ep.peers.get('host') : null;
+        if (!peer || peer.state !== 'connected' || !(body instanceof Uint8Array) || body.length > 1100) return false;
+        peer.send(T.INPUT, body);
+        return true;
+      },
+      sendControl: (msg) => {
+        const peer = ep?.role === 'viewer' ? ep.peers.get('host') : null;
+        const body = new TextEncoder().encode(JSON.stringify(msg));
+        if (!peer || peer.state !== 'connected' || body.length > 512) return false;
+        peer.send(T.CTRL, body);
+        return true;
+      },
       bitrate: (bps) => { if (ep) ep.bps = Number.isFinite(Number(bps)) ? Math.max(0, Math.min(3e9, Number(bps))) : 0; },
       stop: () => {
         ep?.close();

@@ -94,19 +94,16 @@
       st.append(dot, `${OS[c.os] || c.os} · ${c.online ? (c.room ? `bekapcsolva, ${KIND[c.kind] || 'megoszt'}` : 'bekapcsolva') : 'kikapcsolva'}`);
       left.append(name, st);
       li.append(left);
-      // a watching room opens here; a control room (remote desktop, gaming) only from a paired app
-      if (c.online && c.room && (c.kind === 'screen' || c.kind === 'cinema')) {
+      // a watching room opens here to watch; a control room (remote desktop, gaming) to control – from a paired
+      // device only (this browser paired with the computer once, over its full link: the computer checks)
+      if (c.online && c.room) {
+        const control = !(c.kind === 'screen' || c.kind === 'cinema');
         const open = document.createElement('button');
         open.className = 'btn';
         open.type = 'button';
-        open.textContent = 'Megnézem';
+        open.textContent = control ? 'Irányítás' : 'Megnézem';
         open.addEventListener('click', () => startViewing(c.room, null, '', null));
         li.append(open);
-      } else if (c.online && c.room) {
-        const hint = document.createElement('span');
-        hint.className = 'computer-state';
-        hint.textContent = 'vezérlés a párosított asztali alkalmazásból';
-        li.append(hint);
       }
       const remove = document.createElement('button');
       remove.className = 'btn btn-ghost';
