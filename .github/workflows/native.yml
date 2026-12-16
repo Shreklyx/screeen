@@ -40,6 +40,8 @@ jobs:
       # Remote control: who may send input, pairing with the link and the owner's yes, held keys let go
       - name: "Remote control: only a paired device, never a guest"
         run: native/tests/control_session.sh build 8120 3520
+      - name: "Input latency: this computer's part and the whole way, measured under three loads"
+        run: native/tests/input_bench.sh build 8124 3524
       # Gaming sound: Opus to the viewers whose session has it, FLAC (bit for bit) to the others of the same sharer
       - name: "Gaming sound: Opus and FLAC side by side, lost packets from the copies"
         run: native/tests/audio_session.sh build 8121 3521
@@ -401,6 +403,9 @@ jobs:
           build/crypto_portable_test.exe --expect portable
           build/audio_ring_test.exe
           build/pixel_lossless_bench.exe 3840 2160 15
+      - name: "Input latency: this computer's part and the whole way, measured under three loads"
+        shell: bash
+        run: native/tests/input_bench.sh build 8124 3524
       - name: "Smoke: the app shares the screen, a native viewer receives it; the app watches a native sharer"
         shell: bash
         run: |
@@ -737,6 +742,8 @@ jobs:
           build-arm64/opus_test
           build-arm64/audio_bench 5
           build-arm64/pixel_lossless_bench 3840 2160 15
+      - name: "Input latency: this computer's part and the whole way, measured under three loads"
+        run: native/tests/input_bench.sh build-arm64 8124 3524
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different
       # builds must get the same designated requirement, so that macOS keeps the permissions it gave
       - name: "Own signature: another build, the same identity"
@@ -1089,7 +1096,7 @@ jobs:
             const posted = Number((log.filter((l) => l.startsWith("INPUT ")).pop() || "INPUT 0").slice(6));
             if (perm.includes("post=yes")) {
               if (!view.includes("\"state\":\"granted\"")) problems.push("the paired phone did not get control of the Mac");
-              if (!(posted >= 205)) problems.push("the Mac did not press the phone's input: " + posted + " events");
+              if (!(posted >= 205)) problems.push("the Mac did not press the input of the phone: " + posted + " events");
             } else if (!view.includes("\"why\":\"permission\"") || view.includes("\"state\":\"granted\"")) problems.push("control was not refused for the missing permission");
             console.log("control:", perm.includes("post=yes") ? "granted, " + posted + " events pressed on the Mac" : "refused: no permission to post events");
             const pic = result("phone-view.log");

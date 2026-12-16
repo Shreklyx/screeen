@@ -387,6 +387,10 @@ struct Engine::Impl {
   int inputTimer = 0;
   uint64_t inputRefused = 0; // INPUT packets from a viewer without control (dropped)
   std::vector<double> inputLat; // the last ones' time on the way (estimated: the viewer's clock offset)
+  // this computer's own part, measured (one clock): from the packet's arrival (read from the socket, before it is
+  // decrypted) until the event was pressed here (cb.input returned) – the last ones, in microseconds
+  std::vector<double> inputProcUs;
+  double inputArrival = NAN; // (the packet being applied now: when it arrived)
 
   /* ---- remote control (viewer) */
   bool wantControl = false;
@@ -737,6 +741,10 @@ struct Engine::Impl {
   input::Receiver::Sink inputSink() {
     return [this](const input::Receiver::Applied& a) {
       if (cb.input) cb.input(a.event);
+      if (std::isfinite(inputArrival)) {
+        inputProcUs.push_back(std::max(0.0, (nowMs() - inputArrival) * 1000.0));
+        if (inputProcUs.size() > 4000) inputProcUs.erase(inputProcUs.begin(), inputProcUs.begin() + 2000);
+      }
       if (a.seq && std::isfinite(a.sentMs)) {
         const double ms = nowMs() - a.sentMs;
         if (ms > -50 && ms < 10000) {
@@ -853,7 +861,9 @@ struct Engine::Impl {
   void onInput(const std::string& id, const uint8_t* b, size_t n, double t) {
     // watching never gives control: only in a control session, only the paired device that has it
     if (id.empty() || id != controller || !controlSession(cfg.sessionType)) { ++inputRefused; return; }
+    inputArrival = t;
     inputRx.onPacket(b, n, t, inputSink());
+    inputArrival = NAN; // (releases from the timer: not a packet's)
   }
 
   /** Why this computer cannot apply input now (the app says: a permission not given), or "". Only short words. */
@@ -901,6 +911,7 @@ struct Engine::Impl {
     controller = id;
     inputRx.reset();
     inputLat.clear();
+    inputProcUs.clear();
     inputRefused = 0;
     ep->sendControl(id, Json::object().set("granted", true));
     loop.cancel(inputTimer);
@@ -918,6 +929,14 @@ struct Engine::Impl {
     emit(Json::object().set("type", "control-locked").set("locked", locked));
   }
 
+  /** This computer's own part of the way of the input (arrival at the socket → applied), in microseconds. */
+  Json inputProcSummary() const {
+    std::vector<double> l = inputProcUs;
+    std::sort(l.begin(), l.end());
+    auto at = [&](double q) { return std::round(l[std::min(l.size() - 1, size_t(q * double(l.size())))] * 10) / 10; };
+    return Json::object().set("p50", at(0.5)).set("p99", at(0.99)).set("max", std::round(l.back() * 10) / 10).set("n", double(l.size()));
+  }
+
   void endControl(const std::string& why, bool tell) {
     if (controller.empty()) return;
     const std::string id = controller;
@@ -926,7 +945,10 @@ struct Engine::Impl {
     loop.cancel(inputTimer);
     inputTimer = 0;
     if (tell && ep) ep->sendControl(id, Json::object().set("granted", false).set("why", why));
-    emit(Json::object().set("type", "control").set("id", id).set("on", false).set("why", why));
+    Json e = Json::object();
+    e.set("type", "control").set("id", id).set("on", false).set("why", why);
+    if (!inputProcUs.empty()) e.set("inputProcUs", inputProcSummary()); // (what that control measured here)
+    emit(e);
   }
 
   // viewer
@@ -1567,6 +1589,7 @@ struct Engine::Impl {
           auto at = [&](double q) { return std::round(l[std::min(l.size() - 1, size_t(q * double(l.size())))] * 10) / 10; };
           o.set("inputMs", Json::object().set("p50", at(0.5)).set("p95", at(0.95)).set("p99", at(0.99)).set("n", double(l.size())).set("estimated", true));
         }
+        if (!inputProcUs.empty()) o.set("inputProcUs", inputProcSummary());
         const auto& st = inputRx.stats();
         o.set("inputStats", Json::object().set("events", double(st.events)).set("recovered", double(st.recovered)).set("lost", double(st.lostBlocks)).set("duplicates", double(st.duplicates)).set("refused", double(inputRefused)));
       }
