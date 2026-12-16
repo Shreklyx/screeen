@@ -158,8 +158,9 @@ def main():
                 expect(other.locator('#btnControl')).to_be_hidden()
                 assert other.evaluate('() => viewer.direct === null'), 'an unpaired device gets no connection'
                 # … and with the code only (no key): it cannot even ask to pair
+                other.close()
+                other = browser.new_context().new_page()
                 other.goto(f'{url}/#{code}')
-                other.reload()
                 expect(other.locator('#overlayText')).to_contain_text('teljes linkjét', timeout=20000)
                 ok('a browser that is not paired: no picture, no control (and no pairing without the link)')
                 browser.close()
