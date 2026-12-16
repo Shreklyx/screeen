@@ -2656,7 +2656,8 @@ void onEngineEvent(const Json& e) {
       if (g.viewControl != "granted") stopCapture();
       // why control was refused or ended, said on the picture
       const std::string why = e["why"].str("");
-      g.controlNote = why == "unsupported"          ? "Ezt a gépet még nem lehet távolról vezérelni (Macen ez még nincs kész), csak nézni"
+      g.controlNote = why == "unsupported"          ? "Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
+                    : why == "permission"           ? "A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek (Rendszerbeállítások > Adatvédelem és biztonság), addig nem lehet vezérelni"
                     : why == "locked"               ? "A gép képernyője zárolva: amíg fel nem oldják, senki nem vezérelheti"
                     : g.viewControl == "denied"     ? "A gép tulajdonosa most nem engedte a vezérlést"
                     : g.viewControl == "granted"    ? ""

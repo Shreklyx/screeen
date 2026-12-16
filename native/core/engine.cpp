@@ -856,6 +856,14 @@ struct Engine::Impl {
     inputRx.onPacket(b, n, t, inputSink());
   }
 
+  /** Why this computer cannot apply input now (the app says: a permission not given), or "". Only short words. */
+  std::string inputBlockedWhy() const {
+    if (!cb.inputBlocked) return "";
+    std::string why = cb.inputBlocked();
+    if (why.size() > 32) why = "unsupported";
+    return why;
+  }
+
   void onHostControl(const std::string& id, const Json& c) {
     auto it = viewers.find(id);
     if (it == viewers.end() || !it->second.direct) return;
@@ -864,7 +872,8 @@ struct Engine::Impl {
         ep->sendControl(id, Json::object().set("granted", false).set("why", "session"));
         return;
       }
-      if (!cb.input) { ep->sendControl(id, Json::object().set("granted", false).set("why", "unsupported")); return; } // (this computer cannot apply input: Mac for now)
+      if (!cb.input) { ep->sendControl(id, Json::object().set("granted", false).set("why", "unsupported")); return; } // (this computer cannot apply input)
+      if (const std::string why = inputBlockedWhy(); !why.empty()) { ep->sendControl(id, Json::object().set("granted", false).set("why", why)); return; }
       if (controlLocked) { ep->sendControl(id, Json::object().set("granted", false).set("why", "locked")); return; }
       if (controller == id) { ep->sendControl(id, Json::object().set("granted", true)); return; }
       if (cfg.unattendedControl) return allowControl(id, true); // (the owner allowed it when pairing)
@@ -886,6 +895,7 @@ struct Engine::Impl {
     if (it == viewers.end() || !it->second.direct || !ep) return;
     if (!controlSession(cfg.sessionType) || !it->second.deviceAuth || it->second.guest) return; // (watching sessions, guests: never)
     if (!cb.input) { ep->sendControl(id, Json::object().set("granted", false).set("why", "unsupported")); return; }
+    if (const std::string why = inputBlockedWhy(); !why.empty()) { ep->sendControl(id, Json::object().set("granted", false).set("why", why)); return; }
     if (controlLocked) { ep->sendControl(id, Json::object().set("granted", false).set("why", "locked")); return; }
     if (!controller.empty() && controller != id) endControl("other", true);
     controller = id;

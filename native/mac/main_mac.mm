@@ -37,6 +37,7 @@
 #include "clock.h"
 #include "engine.h"
 #include "host_mac.h"
+#include "inject_mac.h"
 #include "player_mac.h"
 #include "ws_bench.h"
 
@@ -1643,7 +1644,7 @@ static NSString* computerState(const Json& c) {
                                NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
   NSTextField* always = label(@"Állandó elérés", 13, NSFontWeightSemibold, NSColor.labelColor);
   _agentGroup = [SSGroup new];
-  NSTextField* alwaysNote = label(@"Bekapcsolva ez a Mac bejelentkezés után, ablak nélkül is elérhető: a menüsorban mutatja, hogy áll, ott párosíthatod hozzá az eszközeidet, és ott ki is kapcsolhatod. Csak a párosított eszközeid nézhetik. Macen a távoli vezérlés még nincs kész: ezt a gépet most csak nézni lehet.",
+  NSTextField* alwaysNote = label(@"Bekapcsolva ez a Mac bejelentkezés után, ablak nélkül is elérhető: a menüsorban mutatja, hogy áll, ott párosíthatod hozzá az eszközeidet, és ott ki is kapcsolhatod. Csak a párosított eszközeid nézhetik és irányíthatják. A vezérléshez a Kisegítő hozzáférés engedélye kell; zárolt képernyőn senki nem vezérelheti.",
                                   11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
   _accSignedIn = vstack(@[ _accWho, heading, _computers, pairing, always, _agentGroup, alwaysNote ], 8);
   [_accSignedIn setCustomSpacing:14 afterView:_accWho];
@@ -3577,8 +3578,12 @@ static std::mutex gAgentPairedMu;
   std::shared_ptr<std::map<std::string, std::string>> _smokePaired; // (CI: the paired devices, in memory only)
   FILE* _log;
   NSStatusItem* _item;
-  NSMenuItem *_stateItem, *_screenItem, *_axItem, *_loginItem;
+  NSMenuItem *_stateItem, *_screenItem, *_axItem, *_loginItem, *_unattendedItem, *_takeBackItem;
   std::unique_ptr<Engine> _engine;
+  std::shared_ptr<MacInjector> _injector; // (the engine's thread applies the controlling device's input with it)
+  std::string _controller;                // who controls this Mac now (the viewer's id), "" if nobody
+  Json _viewers;                          // (their names)
+  NSString* _controllerName;
   std::unique_ptr<MacHost> _host;
   int _session;
   bool _locked, _signedOut, _connected;
@@ -3618,8 +3623,9 @@ static std::mutex gAgentPairedMu;
   menu.autoenablesItems = NO;
   _stateItem = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
   _stateItem.enabled = NO;
-  NSMenuItem* note = [menu addItemWithTitle:@"Macen a távoli vezérlés még nincs kész: ezt a gépet most csak nézni lehet." action:nil keyEquivalent:@""];
-  note.enabled = NO;
+  _takeBackItem = [menu addItemWithTitle:@"Irányítás visszavétele" action:@selector(takeBack) keyEquivalent:@""];
+  _takeBackItem.target = self;
+  _takeBackItem.hidden = YES;
   [menu addItem:NSMenuItem.separatorItem];
   _screenItem = [menu addItemWithTitle:@"" action:@selector(openScreenPermission) keyEquivalent:@""];
   _screenItem.target = self;
@@ -3630,6 +3636,8 @@ static std::mutex gAgentPairedMu;
   pair.target = self;
   NSMenuItem* forget = [menu addItemWithTitle:@"Párosított eszközök törlése…" action:@selector(forgetDevices) keyEquivalent:@""];
   forget.target = self;
+  _unattendedItem = [menu addItemWithTitle:@"Kérés nélküli vezérlés (a párosított eszközeimnek)" action:@selector(toggleUnattended) keyEquivalent:@""];
+  _unattendedItem.target = self;
   [menu addItem:NSMenuItem.separatorItem];
   NSMenuItem* open = [menu addItemWithTitle:@"Screen Share megnyitása" action:@selector(openApp) keyEquivalent:@""];
   open.target = self;
@@ -3640,7 +3648,7 @@ static std::mutex gAgentPairedMu;
   _item.menu = menu;
   [self log:std::string("STATUSITEM ") + (_item.button ? "ok" : "failed")];
   [self log:"DEVICE " + macComputerId()];
-  [self log:std::string("PERMISSIONS screen=") + (screenRecordingAllowed() ? "yes" : "no") + " accessibility=" + (accessibilityAllowed() ? "yes" : "no")];
+  [self log:std::string("PERMISSIONS screen=") + (screenRecordingAllowed() ? "yes" : "no") + " accessibility=" + (accessibilityAllowed() ? "yes" : "no") + " post=" + (MacInjector::blocked().empty() ? "yes" : "no")];
   [self menuNeedsUpdate:menu];
 
   // the screen locked, or another user at the screen: nobody controls this Mac meanwhile
@@ -3666,16 +3674,19 @@ static std::mutex gAgentPairedMu;
 
 - (NSString*)online {
   if (_locked) return @"Elérhető, a képernyő zárolva";
+  if (!_controller.empty()) return [NSString stringWithFormat:@"%@ irányítja ezt a Macet", _controllerName ?: @"Egy eszköz"];
   if (_watching > 0) return [NSString stringWithFormat:@"Elérhető – most %d eszköz nézi", _watching];
   return @"Elérhető a Saját gépeid között";
 }
 
 - (void)menuNeedsUpdate:(NSMenu*)menu {
   _stateItem.title = _state;
+  _unattendedItem.state = [self unattended] ? NSControlStateValueOn : NSControlStateValueOff;
+  _takeBackItem.hidden = _controller.empty();
   const bool screen = screenRecordingAllowed(), ax = accessibilityAllowed();
   _screenItem.title = screen ? @"Képernyőfelvétel: engedélyezve" : @"Képernyőfelvétel: nincs engedély – kép nélkül megy (Beállítások…)";
   _screenItem.enabled = !screen;
-  _axItem.title = ax ? @"Kisegítő hozzáférés: engedélyezve" : @"Kisegítő hozzáférés: nincs (a vezérléshez kell majd – Beállítások…)";
+  _axItem.title = ax ? @"Kisegítő hozzáférés: engedélyezve" : @"Kisegítő hozzáférés: nincs – enélkül nem lehet távolról vezérelni (Beállítások…)";
   _axItem.enabled = !ax;
   _loginItem.hidden = _smoke;
 }
@@ -3683,8 +3694,10 @@ static std::mutex gAgentPairedMu;
 - (void)stop {
   _session++;
   if (_host) _host->stop();
-  _engine.reset();
+  _engine.reset(); // (it lets go of anything the controlling device held first)
   _host.reset();
+  _injector.reset();
+  _controller.clear();
   _connected = false;
   _watching = 0;
 }
@@ -3712,8 +3725,9 @@ static std::mutex gAgentPairedMu;
   cfg.encoderName = "VideoToolbox HEVC Main / NV12";
   cfg.sessionType = SessionType::RemoteDesktop;
   cfg.device = DeviceIdentity{macDeviceKey(), macComputerName()};
-  // the devices the owner paired from the menu (the engine's thread asks; no input on the Mac yet: a paired
-  // device watches, and the engine refuses its control as "unsupported")
+  // a paired device controls this Mac without asking each time, if the owner chose so (the default, as on Windows)
+  cfg.unattendedControl = _smoke || [self unattended];
+  // the devices the owner paired from the menu (the engine's thread asks)
   auto smokePaired = _smokePaired;
   cfg.pairedDevice = [smokePaired](const std::string& pub) -> std::optional<std::string> {
     if (smokePaired) {
@@ -3740,11 +3754,17 @@ static std::mutex gAgentPairedMu;
   cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
   cb.keyframe = [host] { if (*host) (*host)->keyframe(); };
   cb.bitrate = [host](double bps) { if (*host) (*host)->setBitrate(bps); };
+  // remote control: Quartz events, only with the Accessibility permission (without it: refused as "permission")
+  _injector = std::make_shared<MacInjector>();
+  auto injector = _injector;
+  cb.input = [injector](const input::Event& e) { injector->apply(e); };
+  cb.inputBlocked = [] { return MacInjector::blocked(); };
   _engine.reset(new Engine(cfg, cb));
   _host.reset(new MacHost(*_engine));
   *host = _host.get();
   MacHost::Options o;
   if (!displays.empty()) o.display = displays[0].id;
+  _injector->setDisplay(o.display);
   o.fps = 60;
   o.audio = true;
   _host->start(o);
@@ -3793,9 +3813,23 @@ static std::mutex gAgentPairedMu;
     [self setState:_connected ? [self online] : @"Nincs kapcsolat a szerverrel – újrakapcsolódom"];
   } else if (type == "viewers") {
     _watching = e["list"].isArray() ? int(e["list"].items().size()) : 0;
+    _viewers = e["list"];
     if (_connected) [self setState:[self online]];
   } else if (type == "control") {
     [self log:std::string("CONTROL ") + (e["on"].b() ? "on" : "off " + e["why"].str(""))];
+    if (e["on"].b()) {
+      _controller = e["id"].str();
+      _controllerName = @"Egy eszköz";
+      for (const Json& v : _viewers.items())
+        if (v["id"].str() == _controller) _controllerName = S(v["name"].str("Egy eszköz"));
+    } else if (e["id"].str() == _controller) {
+      _controller.clear();
+      [self log:"INPUT " + std::to_string(_injector ? _injector->posted() : 0)];
+    }
+    if (_connected) [self setState:[self online]];
+  } else if (type == "control-request") {
+    // the owner wants to be asked: whoever is at this Mac says yes or no
+    [self controlRequest:e];
   } else if (type == "pair-request") {
     [self log:"PAIR-REQUEST " + e["name"].str("")];
     [self pairRequest:e];
@@ -3813,6 +3847,37 @@ static std::mutex gAgentPairedMu;
   } else if (type == "control-locked") {
     [self log:std::string("LOCKED ") + (e["locked"].b() ? "on" : "off")];
   }
+}
+
+/** Paired devices control this Mac without asking each time (the owner's choice; on by default, as on Windows). */
+- (bool)unattended {
+  NSNumber* v = [NSUserDefaults.standardUserDefaults objectForKey:@"agentUnattended"];
+  return v ? v.boolValue : true;
+}
+
+- (void)toggleUnattended {
+  [NSUserDefaults.standardUserDefaults setBool:![self unattended] forKey:@"agentUnattended"];
+  [self log:std::string("UNATTENDED ") + ([self unattended] ? "on" : "off")];
+  [self stop];
+  [self start]; // (the engine takes the choice when it starts: the same room again, at once)
+}
+
+/** A paired device asks to control this Mac, and the owner wants to be asked. */
+- (void)controlRequest:(const Json&)e {
+  const std::string id = e["id"].str();
+  NSAlert* a = [NSAlert new];
+  a.messageText = [NSString stringWithFormat:@"%@ szeretné irányítani ezt a Macet", S(e["name"].str("Egy eszköz"))];
+  a.informativeText = @"Ha engeded, az egerét és a billentyűzetét ez a Mac úgy kapja, mintha itt nyomnák. A menüsorból bármikor visszaveheted az irányítást.";
+  [a addButtonWithTitle:@"Engedem"];
+  [a addButtonWithTitle:@"Nem"];
+  [NSApp activateIgnoringOtherApps:YES];
+  const bool yes = [a runModal] == NSAlertFirstButtonReturn;
+  if (_engine) _engine->allowControl(id, yes);
+}
+
+/** The owner takes control back from the device that has it. */
+- (void)takeBack {
+  if (_engine && !_controller.empty()) _engine->allowControl(_controller, false);
 }
 
 /** The owner pairs a device: the room's link on the clipboard, requests taken for two minutes, each one asked here. */

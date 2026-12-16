@@ -127,7 +127,8 @@ struct EngineCallbacks {
    *   control-request {id, n, name}                        sharer: a viewer asks to control this computer
    *   control {id, on, why}                                sharer: who controls it now (on) or no longer
    *   control {state: asked|granted|denied|off, why}       viewer: whether our input reaches the sharer (why
-   *                                                        "unsupported": that computer cannot be controlled yet)
+   *                                                        "unsupported": that computer cannot be controlled;
+   *                                                        "permission": its owner has not allowed it there yet)
    *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
    */
   std::function<void(const Json& event)> event;
@@ -143,6 +144,9 @@ struct EngineCallbacks {
   // each; when control ends (taken back, the viewer left or fell silent) everything still held is released here
   // too. Called on the engine's thread.
   std::function<void(const input::Event& e)> input;
+  // sharer, remote control: why input cannot be applied right now (e.g. "permission": the Mac's Accessibility
+  // permission is not given), or "" – asked each time control is asked for; the viewer is told that why
+  std::function<std::string()> inputBlocked;
 };
 
 class Engine {

@@ -1018,7 +1018,7 @@ jobs:
             console.log('fewest frames:', r.fewestReceived, 'slowest FPS:', r.slowestFps);
             if (!(r.viewers && r.viewers.length === 6 && r.fewestReceived > 100 && r.slowestFps > 10)) { console.error('not every viewer got and showed the picture'); process.exit(1); }
           "
-      - name: "Always available: the menu-bar agent hosts the account's Mac with no password and gets its room back; control is refused as not ready"
+      - name: "Always available: the menu-bar agent hosts the account's Mac with no password and gets its room back; the paired phone controls it"
         run: |
           app="dist/Screen Share.app/Contents/MacOS/Screen Share"
           cli=build-arm64/ss-cli
@@ -1083,9 +1083,16 @@ jobs:
             const dev = (log.find((l) => l.startsWith("DEVICE ")) || "").slice(7);
             if (!paired || paired !== dev || !log.some((l) => l.startsWith("PAIRED "))) problems.push("pairing with the link did not work: " + paired + " / " + dev);
             if (!view.includes("\"type\":\"joined\"")) problems.push("the account'"'"'s phone did not get in");
-            if (!view.includes("\"why\":\"unsupported\"") || view.includes("\"state\":\"granted\"")) problems.push("control was not refused as not ready on the Mac");
-            const pic = result("phone-view.log");
             const perm = log.find((l) => l.startsWith("PERMISSIONS ")) || "";
+            // control: with the permission to post events the paired phone gets it and its input is pressed on the Mac
+            // (a key, 200 moves, a click, a wheel notch: 205 events); without it, refused as "permission"
+            const posted = Number((log.filter((l) => l.startsWith("INPUT ")).pop() || "INPUT 0").slice(6));
+            if (perm.includes("post=yes")) {
+              if (!view.includes("\"state\":\"granted\"")) problems.push("the paired phone did not get control of the Mac");
+              if (!(posted >= 205)) problems.push("the Mac did not press the phone's input: " + posted + " events");
+            } else if (!view.includes("\"why\":\"permission\"") || view.includes("\"state\":\"granted\"")) problems.push("control was not refused for the missing permission");
+            console.log("control:", perm.includes("post=yes") ? "granted, " + posted + " events pressed on the Mac" : "refused: no permission to post events");
+            const pic = result("phone-view.log");
             if (perm.includes("screen=yes") && !(pictures(pic) > 0)) problems.push("the paired phone got no picture: " + JSON.stringify(pic));
             console.log("paired phone:", pictures(pic), "pictures (H.265:", pic.hevcFrames, "with", pic.hevcKeyframes, "keyframes);", perm);
             if (!log.includes("END")) problems.push("the agent did not end cleanly");
