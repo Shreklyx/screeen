@@ -54,6 +54,7 @@
 #include "gpu.h"
 #include "host.h"
 #include "inject.h"
+#include "pads_win.h"
 #include "player.h"
 #include "service.h"
 #include "ui.h"
@@ -237,6 +238,8 @@ struct App {
   std::string viewKind = "screen", viewControl = "off";
   std::string controlNote; // why control was refused or ended (shown in the bar)
   bool capturing = false;  // this device's keyboard and mouse go to the computer watched
+  int viewPads = 0;        // the computer watched: its virtual game controllers (0: ours are not sent)
+  std::unique_ptr<PadReader> pads; // this PC's game controllers while capturing (XInput)
   bool ctrlHeld = false, altHeld = false;
 
   std::unique_ptr<Engine> engine;
@@ -2073,6 +2076,7 @@ void endSession() {
   g.inviteOnly = false;
   g.viewKind = "screen";
   g.viewControl = "off";
+  g.viewPads = 0;
   g.controlNote.clear();
   g.host.reset();
   g.player.reset();
@@ -2436,6 +2440,11 @@ void startCapture() {
   RAWINPUTDEVICE rid[2] = {{0x01, 0x02, 0, g.wnd}, {0x01, 0x06, 0, g.wnd}}; // the mouse, the keyboard (while we have the focus)
   if (!RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE))) return;
   g.capturing = true;
+  if (g.viewPads > 0) { // its game controllers too, where that computer has virtual ones
+    Engine* engine = g.engine.get(); // (stopCapture comes before the engine goes: endSession)
+    g.pads = std::make_unique<PadReader>([engine](const input::Event& e) { if (engine) engine->sendInput(&e, 1); });
+    if (!g.pads->start()) g.pads.reset();
+  }
   g.ctrlHeld = g.altHeld = false;
   if (g.viewKind == "gaming") {
     RECT pr = pictureRect();
@@ -2449,6 +2458,8 @@ void startCapture() {
 void stopCapture() {
   if (!g.capturing) return;
   g.capturing = false;
+  if (g.pads) g.pads->stop(); // (before the release below: nothing from them after it)
+  g.pads.reset();
   RAWINPUTDEVICE rid[2] = {{0x01, 0x02, RIDEV_REMOVE, nullptr}, {0x01, 0x06, RIDEV_REMOVE, nullptr}};
   RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE));
   ClipCursor(nullptr);
@@ -2653,6 +2664,7 @@ void onEngineEvent(const Json& e) {
       if (!g.controlId.empty() && g.controlBy.empty()) g.controlBy = L"Egy eszköz";
     } else {
       g.viewControl = e["state"].str("off");
+      if (g.viewControl == "granted") g.viewPads = int(e["pads"].num(0));
       if (g.viewControl != "granted") stopCapture();
       // why control was refused or ended, said on the picture
       const std::string why = e["why"].str("");
@@ -2753,7 +2765,8 @@ void tick() {
     } else {
       s = "Várakozás a képre…";
     }
-    if (g.capturing) s = "Irányítod a gépet · vissza: Ctrl+Alt · " + s;
+    if (g.capturing) s = std::string("Irányítod a gépet · vissza: Ctrl+Alt · ") +
+                         (g.pads && g.pads->connected() ? "kontroller is · " : g.viewPads == 0 ? "kontroller nem megy át (a gépen nincs virtuális kontroller) · " : "") + s;
     else if (g.viewControl == "granted") s = "Irányítás: kattints a képre · " + s;
     else if (!g.controlNote.empty()) s = g.controlNote + " · " + s;
     g.viewInfo = toW(s);

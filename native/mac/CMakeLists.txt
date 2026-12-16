@@ -23,7 +23,7 @@ target_link_libraries(ScreenShareMac PRIVATE sscore ssaudio
   "-framework CoreGraphics" "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
   "-framework VideoToolbox" "-framework ScreenCaptureKit" "-framework AudioToolbox" "-framework CoreAudio"
   "-framework QuartzCore" "-framework IOSurface" "-framework Metal" "-framework Security" "-framework CoreMotion"
-  "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit")
+  "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit" "-framework GameController")
 
 # the icon (app.icns) when one was made beside the sources (CI: sips + iconutil from native/mac/icon.png)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/app.icns)

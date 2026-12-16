@@ -1,6 +1,8 @@
 #include "capture_mac.h"
 
 #import <CoreFoundation/CoreFoundation.h>
+#import <Foundation/Foundation.h>
+#import <GameController/GameController.h>
 #import <IOKit/hid/IOHIDLib.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 
@@ -10,7 +12,9 @@
 #include <atomic>
 #include <bitset>
 #include <chrono>
+#include <cmath>
 #include <future>
+#include <mutex>
 #include <thread>
 
 namespace ss {
@@ -240,5 +244,142 @@ void MacInputCapture::stop() {
   d->thread.join();
   d->loop = nullptr;
 }
+
+/* ------------------------------------------------ game controllers */
+
+namespace {
+
+int16_t axis(float v) { return int16_t(std::lround(std::clamp(v, -1.0f, 1.0f) * (v < 0 ? 32768.0f : 32767.0f))); }
+uint8_t trigger(float v) { return uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255)); }
+
+input::Pad padState(GCExtendedGamepad* g) {
+  input::Pad p;
+  auto bit = [&](GCControllerButtonInput* b, uint16_t m) { if (b && b.pressed) p.buttons |= m; };
+  bit(g.dpad.up, input::kPadUp);
+  bit(g.dpad.down, input::kPadDown);
+  bit(g.dpad.left, input::kPadLeft);
+  bit(g.dpad.right, input::kPadRight);
+  bit(g.buttonA, input::kPadA);
+  bit(g.buttonB, input::kPadB);
+  bit(g.buttonX, input::kPadX);
+  bit(g.buttonY, input::kPadY);
+  bit(g.leftShoulder, input::kPadLeftShoulder);
+  bit(g.rightShoulder, input::kPadRightShoulder);
+  bit(g.leftThumbstickButton, input::kPadLeftThumb);
+  bit(g.rightThumbstickButton, input::kPadRightThumb);
+  bit(g.buttonMenu, input::kPadStart);
+  bit(g.buttonOptions, input::kPadBack);
+  if (@available(macOS 11.0, *)) bit(g.buttonHome, input::kPadGuide);
+  p.lt = trigger(g.leftTrigger.value);
+  p.rt = trigger(g.rightTrigger.value);
+  p.lx = axis(g.leftThumbstick.xAxis.value);
+  p.ly = axis(g.leftThumbstick.yAxis.value); // (up positive, as XInput)
+  p.rx = axis(g.rightThumbstick.xAxis.value);
+  p.ry = axis(g.rightThumbstick.yAxis.value);
+  return p;
+}
+
+} // namespace
+
+struct MacPadReader::Impl {
+  std::function<void(const input::Event&)> send;
+  dispatch_queue_t queue = nil;
+  id connectObserver = nil, disconnectObserver = nil;
+  std::mutex mu;
+  NSMutableArray<GCController*>* slots = nil; // (index: the pad's number; NSNull: free)
+  input::Pad last[input::kMaxPads];
+  std::atomic<long long> count{0};
+  std::atomic<bool> on{false};
+
+  void out(int i, const input::Pad& p) {
+    if (!on) return;
+    if (last[i] == p) return;
+    last[i] = p;
+    input::Event e;
+    e.type = input::kPad;
+    e.a = i;
+    e.pad = p;
+    ++count;
+    send(e);
+  }
+
+  void attach(GCController* c) {
+    if (!c.extendedGamepad) return;
+    int index = -1;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      for (NSUInteger i = 0; i < slots.count; ++i) if (slots[i] == (id)c) return;
+      for (NSUInteger i = 0; i < slots.count; ++i)
+        if (slots[i] == (id)NSNull.null) { slots[i] = c; index = int(i); break; }
+    }
+    if (index < 0) return; // (four already)
+    c.handlerQueue = queue;
+    Impl* d = this;
+    const int i = index;
+    c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad* g, GCControllerElement*) { d->out(i, padState(g)); };
+    dispatch_async(queue, ^{ d->out(i, padState(c.extendedGamepad)); });
+  }
+
+  void detach(GCController* c) {
+    int index = -1;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      for (NSUInteger i = 0; i < slots.count; ++i)
+        if (slots[i] == (id)c) { slots[i] = (id)NSNull.null; index = int(i); }
+    }
+    if (index < 0) return;
+    c.extendedGamepad.valueChangedHandler = nil;
+    Impl* d = this;
+    const int i = index;
+    dispatch_async(queue, ^{ d->out(i, input::Pad()); }); // (gone: neutral there)
+  }
+};
+
+MacPadReader::MacPadReader(std::function<void(const input::Event&)> send) : impl_(new Impl) { impl_->send = std::move(send); }
+MacPadReader::~MacPadReader() { stop(); }
+
+void MacPadReader::start() {
+  Impl* d = impl_.get();
+  if (d->on) return;
+  d->on = true;
+  d->count = 0;
+  for (auto& p : d->last) p = input::Pad();
+  dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+  d->queue = dispatch_queue_create("ss.pads", attr);
+  d->slots = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
+  for (GCController* c in GCController.controllers) d->attach(c);
+  d->connectObserver = [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidConnectNotification object:nil queue:nil
+                                                                   usingBlock:^(NSNotification* n) { d->attach(n.object); }];
+  d->disconnectObserver = [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidDisconnectNotification object:nil queue:nil
+                                                                      usingBlock:^(NSNotification* n) { d->detach(n.object); }];
+}
+
+void MacPadReader::stop() {
+  Impl* d = impl_.get();
+  if (!d->on) return;
+  if (d->connectObserver) [NSNotificationCenter.defaultCenter removeObserver:d->connectObserver];
+  if (d->disconnectObserver) [NSNotificationCenter.defaultCenter removeObserver:d->disconnectObserver];
+  d->connectObserver = d->disconnectObserver = nil;
+  NSArray* slots;
+  {
+    std::lock_guard<std::mutex> l(d->mu);
+    slots = [d->slots copy];
+  }
+  for (id c in slots)
+    if (c != (id)NSNull.null) ((GCController*)c).extendedGamepad.valueChangedHandler = nil;
+  d->on = false;
+  dispatch_sync(d->queue, ^{}); // (a handler under way has finished: nothing is sent after this)
+  d->slots = nil;
+  d->queue = nil;
+}
+
+int MacPadReader::connected() const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  int n = 0;
+  for (id c in impl_->slots) if (c != (id)NSNull.null) ++n;
+  return n;
+}
+
+long long MacPadReader::sent() const { return impl_->count.load(); }
 
 } // namespace ss
