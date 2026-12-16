@@ -38,6 +38,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -295,6 +296,10 @@ struct Applied {
   }
 };
 
+/** Ctrl+C / SIGTERM ends a host run early, cleanly: its SENT and INPUT lines still printed. */
+static volatile std::sig_atomic_t gStop = 0;
+static void onStopSignal(int) { gStop = 1; }
+
 static int host(int argc, char** argv) {
   const std::string hevcFile = arg(argc, argv, "--hevc");
   const bool losslessSource = flag(argc, argv, "--pattern") || flag(argc, argv, "--8k-pq");
@@ -463,7 +468,9 @@ static int host(int argc, char** argv) {
   // --lock-at S / --unlock-at S: the screen locked (as the always-available host does on the system's lock)
   const double lockAt = std::stod(arg(argc, argv, "--lock-at", "0")), unlockAt = std::stod(arg(argc, argv, "--unlock-at", "0"));
   bool locked = false, unlocked = false;
-  while (nowMs() - start < seconds * 1000) {
+  std::signal(SIGINT, onStopSignal);
+  std::signal(SIGTERM, onStopSignal);
+  while (nowMs() - start < seconds * 1000 && !gStop) {
     if (lockAt > 0 && !locked && nowMs() - start >= lockAt * 1000) {
       locked = true;
       engine.setControlLocked(true);
