@@ -1,0 +1,71 @@
+;
+; Screeen Virtual Input – clearly identified virtual HID devices (keyboard, mouse, game controllers) for the
+; Screeen app's remote control. Root-enumerated; Microsoft's VHF (vhf.sys) is its lower filter.
+;
+; Test-signed builds only load with Windows' test signing on; a release needs Microsoft's signature.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = screeen_vinput.cat
+DriverVer   = 12/16/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+screeen_vinput.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Screeen, NT$ARCH$.10.0...10240
+
+[Screeen.NT$ARCH$.10.0...10240]
+%DeviceName% = ScreeenVinput_Install, Root\ScreeenVirtualInput
+
+[ScreeenVinput_Install.NT]
+CopyFiles = ScreeenVinput_CopyFiles
+
+[ScreeenVinput_CopyFiles]
+screeen_vinput.sys
+
+[ScreeenVinput_Install.NT.HW]
+AddReg = ScreeenVinput_HW_AddReg
+
+[ScreeenVinput_HW_AddReg]
+; VHF below us
+HKR,,"LowerFilters",0x00010000,"vhf"
+; SYSTEM and administrators: all; the signed-in (interactive) user: read and write. The driver itself lets only an
+; administrator's or the system's handle use the keyboard and mouse.
+HKR,,"Security",,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+; FILE_DEVICE_SECURE_OPEN
+HKR,,"DeviceCharacteristics",0x10001,0x100
+
+[ScreeenVinput_Install.NT.Services]
+AddService = ScreeenVinput,0x00000002,ScreeenVinput_Service
+
+[ScreeenVinput_Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\screeen_vinput.sys
+
+[ScreeenVinput_Install.NT.Wdf]
+KmdfService = ScreeenVinput,ScreeenVinput_WdfSection
+
+[ScreeenVinput_WdfSection]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+ProviderName     = "Screeen"
+ManufacturerName = "Screeen"
+DeviceName       = "Screeen Virtual Input"
+ServiceName      = "Screeen Virtual Input"
+DiskName         = "Screeen Virtual Input"

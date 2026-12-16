@@ -1,0 +1,58 @@
+name: Windows virtual input driver
+
+# Screeen Virtual Input (native/windows/vinput): built with the Windows Driver Kit, checked with InfVerif and
+# signed with a TEST certificate made in this run. A test signature loads only with Windows' test signing on;
+# nothing here is a release signature (that needs the owner's EV certificate and Microsoft's attestation).
+on:
+  push:
+    branches: [claude/esport-2026-12-15]
+    paths: ['native/windows/vinput/**', '.github/workflows/vinput.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  driver:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: What this runner has for drivers
+        shell: pwsh
+        run: |
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          Write-Host "Include:"; Get-ChildItem "$kits\Include" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
+          Write-Host "km headers:"; Get-ChildItem "$kits\Include\*\km\ntddk.h" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.FullName)" }
+          Write-Host "KMDF:"; Get-ChildItem "$kits\Include\wdf\kmdf" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
+          Write-Host "vhfkm.lib:"; Get-ChildItem "$kits\Lib\*\km\x64\vhfkm.lib" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.FullName)" }
+      - name: Build, check the INF, test-sign
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          pwsh -NoProfile -File native\windows\vinput\build.ps1 -Out build\vinput -Version 1.0.0.${{ github.run_number }} -TestSign || exit /b 1
+          dir build\vinput
+      - name: "The signatures check out against the test certificate (trusted on this runner only)"
+        shell: pwsh
+        run: |
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $signtool = (Get-ChildItem "$kits\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending)[0].FullName
+          Import-Certificate -FilePath build\vinput\screeen_vinput_test.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          Import-Certificate -FilePath build\vinput\screeen_vinput_test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+          & $signtool verify /pa /v build\vinput\screeen_vinput.sys
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $signtool verify /pa /v /c build\vinput\screeen_vinput.cat build\vinput\screeen_vinput.sys
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # what the driver imports: only the kernel, KMDF's loader and VHF
+          $dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue)
+          if ($dumpbin) { & dumpbin /dependents build\vinput\screeen_vinput.sys }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screeen-vinput-test-signed
+          path: |
+            build/vinput/screeen_vinput.sys
+            build/vinput/screeen_vinput.inf
+            build/vinput/screeen_vinput.cat
+            build/vinput/screeen_vinput_test.cer
+            build/vinput/screeen_vinput.pdb
