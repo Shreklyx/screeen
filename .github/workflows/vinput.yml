@@ -3,10 +3,10 @@ name: Windows virtual input driver
 # Screeen Virtual Input (native/windows/vinput): built with the Windows Driver Kit, checked with InfVerif and
 # signed with a TEST certificate made in this run. A test signature loads only with Windows' test signing on;
 # nothing here is a release signature (that needs the owner's EV certificate and Microsoft's attestation).
+#
+# Run by hand only: GitHub's Windows runners have no WDK (checked 2026-12-16), and downloading Microsoft's WDK
+# package means accepting its licence – the owner said no to that for now. So the driver is source only, unbuilt.
 on:
-  push:
-    branches: [claude/esport-2026-12-15]
-    paths: ['native/windows/vinput/**', '.github/workflows/vinput.yml']
   workflow_dispatch:
 
 permissions:

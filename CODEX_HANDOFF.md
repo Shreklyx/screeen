@@ -83,6 +83,28 @@ First stage of the esport engine + permanent remote access program. Order: sessi
 - Test build for the user: mingw-w64 cross build of 23c5f65 with SS_VERSION 2.0.99999 (so the release feed never offers the older build), not run on Windows. Both apps take `SS_SERVER` to use a test server instead of mozizas.hu.
 - Not tested on a real Mac or PC by a person: the UAC prompt, the tray/menu-bar UI, SMAppService approval, sleep/wake, fast user switching.
 
+### Game controllers and the Windows virtual input driver (2026-12-16, 5c838fa … this commit)
+
+- **Controllers on the wire (kPad):** a whole XInput-layout state per pad (14 bytes), sent only to a sharer whose
+  grant says it presents virtual controllers (`pads`); neutral when control ends. control_session.sh steps 12–13:
+  every state applied (301), and none sent where there are none. Linux 26/26; CI core, Windows, Mac green (9f39df0).
+- **Viewers read their controllers:** Windows XInput polled every 1 ms (change by packet number); Mac
+  GameController framework. Built in CI on both; not tried with a physical controller.
+- **Screeen Virtual Input (native/windows/vinput):** our own KMDF driver on Microsoft's VHF – keyboard (N-key
+  rollover), mouse (16-bit relative, 5 buttons, wheels), up to 4 controllers; vendor/product id 0, visible in
+  Device Manager under its own name; devices plugged in only while used, released and unplugged when the handle
+  closes; exclusive; keyboard/mouse only for an administrator's or the system's handle (no typing into UAC), and the
+  app sends them only while the input desktop is the normal one. `vinput_test` checks the descriptors and reports
+  (Linux: all passed).
+  **Not built:** GitHub's Windows runner has no WDK (km headers, KMDF, vhfkm.lib absent – run 49802521369), and the
+  owner declined downloading Microsoft's WDK package (its licence) for now. So: not compiled, not signed, never
+  loaded. A real install needs the owner's EV certificate + Microsoft attestation, or test signing (Secure Boot off,
+  which anti-cheat refuses). `vinput.yml` (by hand) + `build.ps1 -TestSign` do the build and a TEST signature once a
+  WDK is there.
+- **The app's side (vinput_client.cpp, Injector):** opens the driver if installed; controllers through it,
+  keyboard/relative mouse too where allowed, SendInput otherwise and for absolute moves. Compiles (MinGW syntax
+  check); without the driver it changes nothing.
+
 ### Mac remote control and the input path measured (2026-12-16; 657097b and the next commit)
 - Mac: `native/mac/inject_mac.{h,mm}` presses a paired device's input with CGEventPost (HID event tap), marked with its own user-data value; relative/absolute moves clamped to the shared display, drags, double-click counts, wheel in 1/120 notches, keys from the HID usage table, modifiers as flags-changed. Without the Accessibility/post-event permission control is refused with why "permission" (engine `inputBlocked` callback; Windows viewer shows it in Hungarian). The agent menu: take control back, unattended control for one's own paired devices (default on), an "allow?" prompt otherwise.
 - The first real-device test (the user, 2026-12-16): remote control worked between their own machines (which way not recorded).

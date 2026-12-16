@@ -2248,6 +2248,7 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
     g.injector.reset(new Injector(g.monitors[size_t(g.monitor)].rect));
     Injector* injector = g.injector.get();
     cb.input = [injector](const input::Event& e) { injector->apply(e); };
+    cb.inputPads = [injector] { return injector->prepare(); }; // (the virtual devices, where installed)
   }
   // the pipeline exists before the engine can call it
   auto host = std::make_shared<HostPipeline*>(nullptr);
@@ -4004,6 +4005,7 @@ void agentStart() {
   agent.injector.reset(new Injector(screen));
   Injector* injector = agent.injector.get();
   cb.input = [injector](const input::Event& e) { injector->apply(e); };
+  cb.inputPads = [injector] { return injector->prepare(); }; // (the virtual devices, where installed)
   auto host = std::make_shared<HostPipeline*>(nullptr);
   cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
   cb.keyframe = [host] { if (*host) (*host)->keyframe(); };
