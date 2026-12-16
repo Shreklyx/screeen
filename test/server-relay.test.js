@@ -10,6 +10,28 @@ import { signalingBackend } from './signaling-backend.js';
 
 const wire = ref._test;
 const profile = 'slp1-flac-f32-v1';
+
+test('Node relay retires small ACKs even when no video travels in that direction', async () => {
+  const { passes, queuedFor, TCP_MAX_WAIT_MS } = await import('../server/direct-relay.js');
+  const from = {}, q = { sent: 0, marks: [] };
+  const to = { bufferedAmount: 0, ssQueue: q };
+  const ack = Buffer.alloc(34);
+  // Model a moving backlog of two 36-byte WebSocket messages.
+  for (let i = 1; i <= 10000; i++) {
+    assert.ok(passes(from, to, ack, i));
+    q.sent += 36;
+    q.marks.push({ end: q.sent, at: i });
+    to.bufferedAmount = Math.min(q.sent, 72);
+    assert.ok(q.marks.length < 100);
+  }
+  assert.equal(queuedFor(to, 10001), 2);
+  assert.ok(!passes(from, to, Buffer.alloc(2048), 10001 + TCP_MAX_WAIT_MS));
+  to.bufferedAmount = 0;
+  assert.ok(passes(from, to, ack, 11000));
+  assert.equal(q.marks.length, 0);
+  assert.ok(passes(from, to, Buffer.alloc(2048), 11000));
+});
+
 // Every signaling message kept from the moment the socket exists: messages arriving together (one
 // read, emitted back to back) must not slip past while a waiter is being set up again.
 const inboxes = new WeakMap();

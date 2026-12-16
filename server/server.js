@@ -344,7 +344,8 @@ function inviteInfo(inv, room) {
   let guests = 0;
   for (const v of room.viewers.values()) if (v.invite === inv.id) guests++;
   return { id: inv.id, expires: inv.expires, session: inv.expires === null, uses: inv.uses, viewers: inv.viewers,
-    access: Boolean(inv.access), numeric: Boolean(inv.numeric), label: inv.label, watching: guests, admitted: inv.guests.size };
+    access: Boolean(inv.access), numeric: Boolean(inv.numeric), label: inv.label, watching: guests,
+    admitted: inv.uses === null ? null : inv.guests.size };
 }
 
 /* ------------------------------------------------------------ accounts: helpers */
@@ -638,6 +639,7 @@ export function createApp(config = loadConfig()) {
     const wasComputer = conn.computer;
     conn.computer = null;
     conn.totpPending = null;
+    conn.passkeyChallenge = null;
     if (wasComputer) sendComputers(user);
   }
 
@@ -723,11 +725,15 @@ export function createApp(config = loadConfig()) {
     'account-logout'(conn) {
       const a = conn.account && accounts.get(conn.account);
       if (!a) return send(conn, { t: 'account', user: null });
-      // this device's own sign-in goes (its token is no good any more)
-      const sessions = a.sessions.filter((x) => x.hash !== conn.sessionHash);
+      // Multiple tabs can share this sign-in. Snapshot its hash before signOut clears it.
+      const hash = conn.sessionHash;
+      const sessions = a.sessions.filter((x) => x.hash !== hash);
       if (sessions.length !== a.sessions.length && !commitAccount(a.user, { ...a, sessions })) return send(conn, { t: 'error', code: 'storage' });
-      signOut(conn);
-      send(conn, { t: 'account', user: null });
+      for (const c of [...accountConns.get(a.user)]) {
+        if (c.sessionHash !== hash) continue;
+        signOut(c);
+        send(c, { t: 'account', user: null });
+      }
     },
 
     // the account's sign-ins everywhere end (a lost device): this one signs in again with the password
@@ -1052,10 +1058,10 @@ export function createApp(config = loadConfig()) {
       }
       return { error: 'invite-access' };
     }
-    // a guest who came in before (a reload, a lost connection) comes back without using the invitation up
+    // Only limited invitations need a return token to avoid consuming another use.
     const guest = typeof msg.guest === 'string' && GUEST_TOKEN.test(msg.guest) ? msg.guest : null;
-    const known = guest && inv.guests.has(inviteHash(guest));
-    if (!known && (inv.uses === 0 || inv.guests.size >= INVITE_LIMITS.guests)) return { error: 'invite' };
+    const known = guest && (inv.uses === null || inv.guests.has(inviteHash(guest)));
+    if (!known && inv.uses === 0) return { error: 'invite' };
     let watching = 0;
     for (const v of room.viewers.values()) if (v.invite === inv.id && v !== conn) watching++;
     if (watching >= inv.viewers) return { error: 'full' };
@@ -1158,11 +1164,12 @@ export function createApp(config = loadConfig()) {
       if (invited) {
         const { inv } = invited;
         guestToken = invited.guest;
-        if (!guestToken) {
-          // a new guest: one use of the invitation, kept on disk before the guest is let in
-          guestToken = crypto.randomBytes(16).toString('base64url');
+        // Keep the wire format for unlimited invitations, without tracking guests or rewriting the store.
+        if (!guestToken) guestToken = crypto.randomBytes(16).toString('base64url');
+        if (!invited.guest && inv.uses !== null) {
+          // A new guest consumes one use, saved before the guest is let in.
           const guests = new Set(inv.guests).add(inviteHash(guestToken));
-          const uses = inv.uses === null ? null : inv.uses - 1;
+          const uses = inv.uses - 1;
           const invites = new Map(room.invites).set(inv.id, { ...inv, guests, uses });
           if (!persistWith(room, { invites })) return send(conn, { t: 'error', code: 'storage' });
           inv.guests = guests;

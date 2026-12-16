@@ -24,6 +24,31 @@ struct Log {
 };
 
 int main() {
+  // The first move precedes clock sync. Its timestamp also travels in the
+  // next two packets, including when a lost first move is recovered.
+  for (bool legacy : {false, true}) for (bool loseFirst : {false, true}) {
+    Sender s; Receiver r; Log log;
+    Event e = move(1, 0);
+    for (int i = 0; i < 4; ++i) {
+      auto p = s.packet(&e, 1, i == 0 ? NAN : 1000.0 + i);
+      if (i <= kRedundant) {
+        // The oldest block is last. Its timestamp follows the sequence number.
+        auto* stamp = p.data() + p.size() - (13 + eventSize(e.type)) + 4;
+        for (int j = 0; j < 8; ++j) CHECK(stamp[j] == 0);
+        if (legacy) { stamp[0] = 0x7f; stamp[1] = 0xf8; } // quiet NaN in big-endian f64
+      }
+      if (i || !loseFirst) CHECK(r.onPacket(p.data(), p.size(), 1005 + i, log.sink()));
+    }
+    CHECK(log.sumDx() == 4 && log.got.size() == 4 && r.stats().malformed == 0);
+    CHECK(log.got.size() == 4 && std::isnan(log.got[0].sentMs) && log.got[1].sentMs == 1001);
+    CHECK(r.stats().recovered == (loseFirst ? 1u : 0u));
+  }
+  for (double bad : {-1.0, double(INFINITY), -double(INFINITY)}) {
+    Sender s; Receiver r; Log log;
+    Event e = move(1, 0);
+    auto p = s.packet(&e, 1, bad);
+    CHECK(!r.onPacket(p.data(), p.size(), 10, log.sink()) && log.got.empty());
+  }
   {  // every event once, in order; a lost packet comes back with the next one
     Sender s; Receiver r; Log log;
     std::vector<std::vector<uint8_t>> pk;
@@ -75,6 +100,27 @@ int main() {
     CHECK(log.got.back().event.type == kKey && log.got.back().event.a == 44 && !log.got.back().event.b);
     CHECK(r.stats().lostBlocks == 1); // (seq 2, the release: 3 and 4 came again with 5)
   }
+  {  // Focus loss: the empty snapshot must survive the next periodic snapshots.
+    Sender s; Receiver r; Log log; Held held;
+    auto send = [&](Event e, double now) {
+      held.note(e);
+      auto p = s.packet(&e, 1, now);
+      CHECK(r.onPacket(p.data(), p.size(), now, log.sink()));
+    };
+    send(key(0xE0, true), 1);
+    send(button(kLeft, true), 2);
+    CHECK(held.any() && r.holding());
+    Event empty; empty.type = kState;
+    send(empty, 3);
+    for (int i = 1; i <= 3; ++i) send(held.state(), 3 + i * kStateEveryMs);
+    CHECK(!held.any() && !r.holding() && log.got.size() == 4);
+    // A nonempty snapshot also replaces (rather than merges with) the previous state.
+    held.note(key(0xE0, true)); held.note(button(kLeft, true));
+    Event other = empty;
+    other.keys[0] = 1u << 4; other.keys[31] = 1u << 7; other.buttons = 1u << kRight;
+    held.note(other);
+    CHECK(held.state().keys == other.keys && held.state().buttons == other.buttons);
+  }
   {  // quiet with something held: let go; releaseAll lets go of keys and buttons
     Sender s; Receiver r; Log log;
     Event ev[2] = {key(225, true), button(kLeft, true)};
@@ -113,7 +159,7 @@ int main() {
     CHECK(!r2.onPacket(p.data(), p.size(), 0, l2.sink()) && l2.got.empty());
   }
   {  // big bursts stay within one packet; a mouse at 8000 Hz: every delta arrives with random loss up to 30% (2 redundant)
-    Sender s; Receiver r; Log log;
+    Sender s;
     std::vector<Event> many(200, move(1, 1));
     auto p = s.packet(many.data(), many.size(), 0);
     CHECK(p.size() <= kMaxPacket);

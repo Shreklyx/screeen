@@ -30,3 +30,17 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/app.icns)
   target_sources(ScreenShareMac PRIVATE app.icns)
   set_source_files_properties(app.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 endif()
+
+if(SS_TESTS)
+  add_executable(mac_capture_devices_test capture_devices_test.mm)
+  set_source_files_properties(capture_devices_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+  target_link_libraries(mac_capture_devices_test PRIVATE "-framework Foundation" "-framework IOKit")
+  add_test(NAME mac_capture_devices_test COMMAND mac_capture_devices_test)
+
+  add_executable(mac_capture_stop_test host_stop_test.mm ../common/pixel_lossless.cpp)
+  set_source_files_properties(host_stop_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+  target_link_libraries(mac_capture_stop_test PRIVATE sscore ssaudio
+    "-framework Foundation" "-framework CoreGraphics" "-framework CoreAudio"
+    "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox" "-framework ScreenCaptureKit")
+  add_test(NAME mac_capture_stop_test COMMAND mac_capture_stop_test)
+endif()

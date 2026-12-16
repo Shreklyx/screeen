@@ -8,8 +8,8 @@
 //
 // macOS lets a program read the keyboard this way only with the Input Monitoring permission (System Settings >
 // Privacy & Security). Without it the keyboard comes from the window's own key events instead (the app says so);
-// the mouse's raw motion needs no permission. Nothing is seized or hidden: the devices stay the Mac's own; the
-// window swallows what it captures only while it is the key window and the capture is on.
+// the window also handles the pointer if no usable relative mouse is attached. Nothing is seized or hidden.
+// The window swallows what it captures only while it is the key window and the capture is on.
 #pragma once
 
 #include <functional>
@@ -26,8 +26,8 @@ class MacInputCapture {
     bool keyboard = true;  // the keyboard's usages
     bool mouse = false;    // the mouse's raw motion, buttons and wheel (gaming); false: the window gives the pointer
   };
-  // send: every event, on the capture's thread (Engine::sendInput is safe there). release: both left Ctrl and left
-  // Option are down – give the keyboard and mouse back (called on the capture's thread; the event is not sent).
+  // Both callbacks run on the capture thread. On left Ctrl + left Option or device loss,
+  // an empty snapshot goes out, then release asks the UI to stop capture asynchronously.
   MacInputCapture(std::function<void(const input::Event&)> send, std::function<void()> release);
   ~MacInputCapture();
   MacInputCapture(const MacInputCapture&) = delete;
@@ -47,6 +47,7 @@ class MacInputCapture {
   long long sent() const;
 
  private:
+  friend struct MacInputCaptureTest;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

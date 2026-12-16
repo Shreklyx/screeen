@@ -25,16 +25,17 @@
 namespace ss {
 
 /** What a session is for – each with its own permissions (see Engine: remote control, pairing):
- *  ScreenShare, Cinema: watching only. Anyone with the room's code or link may watch (the sharer's options
+ *  ScreenShare, Cinema, LocalGaming: watching only. Anyone with the room's code or link may watch (the sharer's options
  *    decide); input from a viewer is never applied, whatever it sends – there is no way to ask for it.
  *  RemoteDesktop, EsportGaming: the owner's own paired devices only (a device key proven in every connection,
  *    mixed into the keys). A viewer without a paired device gets no picture, no sound and no input; a device
  *    the owner pairs (once, with their explicit yes at this computer) may control it. */
-enum class SessionType { ScreenShare, Cinema, RemoteDesktop, EsportGaming };
+enum class SessionType { ScreenShare, Cinema, RemoteDesktop, EsportGaming, LocalGaming };
 // Engine::audioWanted: the sound formats the connected viewers take
 constexpr int kAudioFlac = 1, kAudioOpus = 2;
 const char* sessionTypeName(SessionType t); // "screen", "cinema", "remote", "gaming" (the server's names)
-inline bool controlSession(SessionType t) { return t == SessionType::RemoteDesktop || t == SessionType::EsportGaming; }
+inline constexpr bool controlSession(SessionType t) { return t == SessionType::RemoteDesktop || t == SessionType::EsportGaming; }
+inline constexpr bool gamingSession(SessionType t) { return t == SessionType::EsportGaming || t == SessionType::LocalGaming; }
 
 /** This app's long-term device identity (the app keeps its secret in the system's credential store). */
 struct DeviceIdentity {
@@ -124,7 +125,7 @@ struct EngineCallbacks {
    *                                                         needed; wrong: it was not right), rate, account-bad,
    *                                                         account-exists, account-full, storage, offline, timeout
    *   remote control (control sessions, paired devices only; one viewer at a time):
-   *   control-request {id, n, name}                        sharer: a viewer asks to control this computer
+   *   control-request {id, n, name, prompt}                sharer: a viewer asks to control this computer
    *   control {id, on, why}                                sharer: who controls it now (on) or no longer
    *   control {state: asked|granted|denied|off, why}       viewer: whether our input reaches the sharer (why
    *                                                        "unsupported": that computer cannot be controlled;
@@ -199,8 +200,9 @@ class Engine {
   void approvePairing(const std::string& viewerId, bool approve);
   /** Viewer (joined with the link): asks this computer's owner to pair our device. */
   void requestPairing();
-  /** Sharer: lets this viewer control the computer (one at a time: another one loses it) – or not, or no more. */
-  void allowControl(const std::string& viewerId, bool allow);
+  /** Sharer: answer the matching control-request with its prompt token. To take back
+   *  already granted control, pass false without a prompt. */
+  void allowControl(const std::string& viewerId, bool allow, const std::string& prompt = "");
   /** The computer's screen is locked (or its user is away from it): nobody controls it meanwhile – who did
    *  loses control ("locked") and a request is refused ("locked") until it is unlocked. The picture goes on
    *  (what the system shows of a locked screen). Input never reaches a locked or protected desktop from here. */

@@ -2363,6 +2363,7 @@ static NSString* computerState(const Json& c) {
   [self setStatus:@"Kapcsolódás a szerverhez…" kind:""];
   [self updateBadge];
   [self updateViewers:Json::array()];
+  _pauseButton.enabled = YES;
   _pauseButton.title = @"Szünet";
   _pauseButton.image = symbol(@"pause.fill", 13);
   _window.title = @"Megosztás";
@@ -2545,6 +2546,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (void)togglePause {
+  if (!_hostPipe || _hostPipe->info().ended) return;
   _live = !_live;
   if (_engine) _engine->setLive(_live);
   _pauseButton.title = _live ? @"Szünet" : @"Folytatás";
@@ -2833,6 +2835,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
                  : why == "permission"           ? @"A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek, addig nem lehet vezérelni"
                  : why == "locked"               ? @"A gép képernyője zárolva: amíg fel nem oldják, senki nem vezérelheti"
+                 : why == "timeout"              ? @"Az irányítási kérés lejárt. Próbáld újra."
+                 : why == "busy"                 ? @"Erről az eszközről már van függőben lévő irányítási kérés."
                  : _viewControl == "denied"      ? @"A gép tulajdonosa most nem engedte a vezérlést"
                  : _viewControl == "granted"     ? nil
                                                  : _controlNote;
@@ -2918,10 +2922,18 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   if (!_savedCode.empty() && nowMs() - _savedAt > 20000) [self rememberRoom:_savedCode host:_savedHost token:_savedToken];
   if (_current == _host && _hostPipe) {
     MacHost::Info i = _hostPipe->info();
+    if (i.ended && _pauseButton.enabled) {
+      _live = false;
+      _pauseButton.enabled = NO;
+      _pauseButton.title = @"Leállítva";
+      _pauseButton.image = nil;
+      [self updateBadge];
+    }
     std::string s;
     char b[200];
     if (!i.error.empty()) {
       s = i.error == "permission" ? "A macOS nem engedi a képernyőfelvételt: Rendszerbeállítások → Adatvédelem és biztonság → Képernyő- és rendszerhangfelvétel → Screen Share, majd indítsd újra."
+          : i.error == "capture-stopped" ? "A képernyőrögzítés leállt. A folytatáshoz válaszd a Megosztás vége gombot, majd indíts új megosztást."
           : i.error == "lossless-frame-too-large" ? "A képernyő túl nagy a veszteségmentes képhez (legfeljebb kb. 16 millió pixel). Válassz egy H.265-ös minőséget (pl. 4K · 60 FPS)."
           : i.error == "hevc-hardware-encoder-unavailable" ? "Ezen a Macen nem indul a H.265 kódoló. Válaszd a veszteségmentes minőséget (Eredeti RGB)."
                                   : "A kép nem indult el: " + i.error;
@@ -2975,12 +2987,17 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     if (st.dropped) s += " · kihagyott kép: " + std::to_string(st.dropped);
     if (st.rejected) s += " · elutasított kép: " + std::to_string(st.rejected);
     if (_capturing) {
-      std::string c = "Irányítod · vissza: bal Control + bal Option";
+      std::string c = "Irányítod · bal Control + bal Option a kilépéshez";
+      if (_rawMouse && _rawKeys) c += " · HID-egér és billentyűzet";
+      else if (_rawMouse) c += " · HID-egér";
+      else if (_rawKeys) c += " · HID-billentyűzet";
       if (!_rawKeys) c += " · billentyűzet az ablakon át (a nyers olvasáshoz: Bemenetfigyelés engedély)";
       if (_viewKind == "gaming" && !_rawMouse) c += " · egér gyorsítással (nincs nyers egér)";
       s = c + " · " + s;
     } else if (_viewControl == "granted") {
       s = "Irányítás: kattints a képre · " + s;
+    } else if (_picture && _viewStats["localGaming"].b(false)) {
+      s = "Helyi játék · csak nézés · " + s;
     } else if (_controlNote.length) {
       s = U(_controlNote) + " · " + s;
     }
@@ -3979,6 +3996,7 @@ static std::mutex gAgentPairedMu;
 }
 
 - (NSString*)online {
+  if (_host && _host->info().ended) return @"A képernyőrögzítés leállt";
   if (_locked) return @"Elérhető, a képernyő zárolva";
   if (!_controller.empty()) return [NSString stringWithFormat:@"%@ irányítja ezt a Macet", _controllerName ?: @"Egy eszköz"];
   if (_watching > 0) return [NSString stringWithFormat:@"Elérhető – most %d eszköz nézi", _watching];
@@ -3986,6 +4004,7 @@ static std::mutex gAgentPairedMu;
 }
 
 - (void)menuNeedsUpdate:(NSMenu*)menu {
+  if (_connected && _host && _host->info().ended) [self setState:[self online]];
   _stateItem.title = _state;
   _unattendedItem.state = [self unattended] ? NSControlStateValueOn : NSControlStateValueOff;
   _takeBackItem.hidden = _controller.empty();
@@ -4171,6 +4190,7 @@ static std::mutex gAgentPairedMu;
 /** A paired device asks to control this Mac, and the owner wants to be asked. */
 - (void)controlRequest:(const Json&)e {
   const std::string id = e["id"].str();
+  const std::string prompt = e["prompt"].str();
   NSAlert* a = [NSAlert new];
   a.messageText = [NSString stringWithFormat:@"%@ szeretné irányítani ezt a Macet", S(e["name"].str("Egy eszköz"))];
   a.informativeText = @"Ha engeded, az egerét és a billentyűzetét ez a Mac úgy kapja, mintha itt nyomnák. A menüsorból bármikor visszaveheted az irányítást.";
@@ -4178,7 +4198,7 @@ static std::mutex gAgentPairedMu;
   [a addButtonWithTitle:@"Nem"];
   [NSApp activateIgnoringOtherApps:YES];
   const bool yes = [a runModal] == NSAlertFirstButtonReturn;
-  if (_engine) _engine->allowControl(id, yes);
+  if (_engine) _engine->allowControl(id, yes, prompt);
 }
 
 /** The owner takes control back from the device that has it. */

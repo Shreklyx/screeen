@@ -44,33 +44,53 @@ const PART = 12; // a frame's later parts (the sealed packet's type: in its head
 
 /** Sends a packet and notes when it was queued (what queuedFor reads). */
 function sendTimed(ws, packet) {
-  const q = (ws.ssQueue ||= { sent: 0, marks: [] });
+  ws.send(packet, { binary: true });
+  const q = (ws.ssQueue ||= { sent: 0, marks: [], head: 0 });
+  if (!ws.bufferedAmount) {
+    q.sent = q.head = q.marks.length = 0;
+    return;
+  }
   // (bufferedAmount counts the frame header too: 2, 4 or 10 bytes from the server)
   q.sent += packet.length + (packet.length < 126 ? 2 : packet.length < 65536 ? 4 : 10);
-  q.marks.push({ end: q.sent, at: Date.now() });
-  ws.send(packet, { binary: true });
+  const at = Date.now(), last = q.marks.at(-1);
+  if (last?.at === at) last.end = q.sent;
+  else q.marks.push({ end: q.sent, at });
 }
 
 /** How long the oldest packet still in the queue towards `ws` has waited (ms; 0: none waits). */
-export function queuedFor(ws, now) {
+export function queuedFor(ws, now, buffered = ws.bufferedAmount) {
   const q = ws.ssQueue;
-  if (!q) return 0;
-  const left = q.sent - ws.bufferedAmount; // what has gone out of the queue
-  while (q.marks.length && q.marks[0].end <= left) q.marks.shift();
-  return q.marks.length ? now - q.marks[0].at : 0;
+  if (!q || !q.marks.length) return 0;
+  const left = q.sent - buffered;
+  let head = q.head || 0;
+  while (head < q.marks.length && q.marks[head].end <= left) head++;
+  if (head === q.marks.length) {
+    q.sent = q.head = q.marks.length = 0;
+    return 0;
+  }
+  // Amortize compaction when the peer is slow but the queue keeps moving.
+  if (head >= 64 && head * 2 >= q.marks.length) {
+    q.marks.splice(0, head);
+    head = 0;
+  }
+  q.head = head;
+  return now - q.marks[head].at;
 }
 
 /** Whether a packet from `from` goes on to `to` (see the limits above). Late frames are worth nothing: a frame
  *  that would wait behind too much is dropped whole (the viewer asks for a keyframe, the sharer sends less). */
 export function passes(from, to, packet, now = Date.now()) {
   const queued = to.bufferedAmount;
+  // The return path can consist entirely of small ACKs. Retire completed
+  // writes for every packet, even when the time limit does not apply.
+  const wait = queuedFor(to, now, queued);
   if (packet.length >= 2 && packet[0] === PEER && packet[1] === PART) {
     // a later part: as its frame went (and a frame cut short is not finished)
     if (from.ssFramePassing && queued > TCP_HARD_MAX) from.ssFramePassing = false;
     return from.ssFramePassing === true;
   }
   if (packet.length <= TCP_SMALL) return queued <= TCP_HARD_MAX;
-  const pass = queued <= TCP_QUEUE_MAX && queuedFor(to, now) <= TCP_MAX_WAIT_MS;
+  const pass = queued <= TCP_QUEUE_MAX && wait <= TCP_MAX_WAIT_MS;
   if (packet.length >= TCP_FIRST_PART) from.ssFramePassing = pass;
   return pass;
 }

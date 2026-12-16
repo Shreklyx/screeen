@@ -610,6 +610,7 @@ function roomStore(t) {
   return {
     dir,
     file: path.join(dir, 'rooms.json'),
+    stop,
     async start() { await stop(); server = await startServer(dir); },
     async connect() {
       const c = await client({}, server.at);
@@ -785,6 +786,8 @@ test('corrupt room records cannot silently remove password protection or downgra
   const code = 'abc234';
   fs.writeFileSync(path.join(store.dir, 'room-secret'), crypto.randomBytes(32), { mode: 0o600 });
   const entry = { code, access: null, nonce: 'a'.repeat(32) };
+  const invite = { id: '0123456789abcdef', hash: crypto.randomBytes(32).toString('base64'),
+    expires: Date.now() + 60e3, viewers: 1, access: null, label: '', guests: [] };
   for (const data of [
     '{',
     JSON.stringify({ rooms: [{ code }] }),
@@ -795,6 +798,9 @@ test('corrupt room records cannot silently remove password protection or downgra
     JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ id: 'x', hash: 'bad' }] }], temporary: [] }),
     JSON.stringify({ version: 2, rooms: [{ ...entry, invites: {} }], temporary: [] }),
     JSON.stringify({ version: 2, rooms: [{ ...entry, inviteOnly: 'yes' }], temporary: [] }),
+    // Missing uses cannot mean unlimited. Remaining uses plus already admitted guests must fit the limit.
+    JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [invite] }], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ ...invite, uses: 1000, guests: [invite.hash] }] }], temporary: [] }),
     // a numeric invitation must keep its code's hash; it cannot lose it
     JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ id: '0123456789abcdef', hash: crypto.randomBytes(32).toString('base64'),
       expires: Date.now() + 60e3, uses: 1, viewers: 1, access: null, label: '', guests: [], numeric: true }] }], temporary: [] }),
@@ -911,6 +917,54 @@ test('temporary invitations: read-only guests, single use, own password and view
   h2.send({ t: 'invite', ttl: 600 });
   assert.deepEqual(await h2.next((m) => m.t === 'error' || m.t === 'invite'), { t: 'error', code: 'kind' });
   await expectError(fourth, { t: 'join', code, invite: inv.token, guest: joined.guest, device: crypto.randomBytes(32).toString('base64') }, 'invite');
+});
+
+test('invitations beyond 50 guests: unlimited history stays empty, limited returns survive a restart', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', password: 'titok123', permanent: true });
+  const { code, token } = await h.next(is('hosted'));
+  h.send({ t: 'invite', uses: 0, viewers: 1 });
+  const unlimited = await h.next(is('invite'));
+  h.send({ t: 'invite', uses: 51, viewers: 1 });
+  const limited = await h.next(is('invite'));
+  await store.stop();
+
+  // A v2 store as written by the old server after 50 guests have come and gone.
+  const db = JSON.parse(fs.readFileSync(store.file, 'utf8'));
+  for (const inv of db.rooms[0].invites) {
+    inv.guests = Array.from({ length: 50 }, () => crypto.randomBytes(32).toString('base64'));
+    if (inv.id === limited.id) inv.uses = 1;
+  }
+  fs.writeFileSync(store.file, JSON.stringify(db));
+  await store.start();
+  const host = await store.connect();
+  host.send({ t: 'host', resume: { code, token } });
+  await host.next(is('hosted'));
+  const a = await store.connect(), b = await store.connect();
+  const open = { t: 'join', code, invite: unlimited.token };
+  a.send(open);
+  assert.match((await a.next(is('joined'))).guest, /^[A-Za-z0-9_-]{22}$/);
+  await expectError(b, open, 'full');
+  a.send({ t: 'leave' });
+  await host.next(is('viewer-left'));
+  b.send(open);
+  await b.next(is('joined'));
+
+  const last = { t: 'join', code, invite: limited.token };
+  a.send(last);
+  const { guest } = await a.next(is('joined'));
+  const saved = JSON.parse(fs.readFileSync(store.file, 'utf8')).rooms[0].invites;
+  assert.deepEqual(saved.find(i => i.id === unlimited.id).guests, []);
+  const exhausted = saved.find(i => i.id === limited.id);
+  assert.equal(exhausted.uses, 0);
+  assert.equal(exhausted.guests.length, 51);
+  await store.start();
+  const returning = await store.connect();
+  await expectError(returning, last, 'invite');
+  returning.send({ ...last, guest });
+  assert.equal((await returning.next(is('joined'))).guest, guest);
 });
 
 test('invitations are kept (hashed) across a restart and expire on time, closing their guests', async (t) => {
@@ -1037,6 +1091,45 @@ test('authenticator codes follow RFC 6238 (SHA-1, 6 digits)', async () => {
   assert.equal(totpCode(secret, Math.floor(1111111109 / 30)), '081804');
   assert.equal(totpCode(secret, Math.floor(1234567890 / 30)), '005924');
   assert.equal(totpCode(secret, Math.floor(2000000000 / 30)), '279037');
+});
+
+test('logout ends every connection sharing a sign-in, only after saving, and preserves independent sign-ins', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const a = await store.connect(), tab = await store.connect(), other = await store.connect();
+  const credentials = { user: 'anna', password: 'hosszu-jelszo-1' };
+  a.send({ t: 'account-register', ...credentials, hostPassword: 'titok123' });
+  const { token } = await a.next(is('account'));
+  tab.send({ t: 'account-resume', token });
+  assert.equal((await tab.next(is('account'))).user, credentials.user);
+  other.send({ t: 'account-login', ...credentials });
+  const independent = await other.next(is('account'));
+  assert.notEqual(independent.token, token);
+
+  const backup = store.dir + '.saved';
+  fs.renameSync(store.dir, backup);
+  fs.writeFileSync(store.dir, '');
+  try {
+    await expectAccountError(a, { t: 'account-logout' }, 'storage');
+    tab.send({ t: 'account-totp' });
+    assert.equal((await tab.next(m => ['account', 'account-totp', 'error'].includes(m.t))).t, 'account-totp');
+  } finally {
+    fs.unlinkSync(store.dir);
+    fs.renameSync(backup, store.dir);
+  }
+
+  a.send({ t: 'account-logout' });
+  for (const c of [a, tab]) {
+    assert.deepEqual(await c.next(is('account')), { t: 'account', user: null });
+    await expectAccountError(c, { t: 'account-totp' }, 'account');
+  }
+  other.send({ t: 'account-totp' });
+  assert.equal((await other.next(m => ['account', 'account-totp', 'error'].includes(m.t))).t, 'account-totp');
+  await store.start();
+  const fresh = await store.connect();
+  await expectAccountError(fresh, { t: 'account-resume', token }, 'account-auth');
+  fresh.send({ t: 'account-resume', token: independent.token });
+  assert.equal((await fresh.next(is('account'))).user, credentials.user);
 });
 
 test('accounts: register with the server password, sign in, resume, authenticator codes, sign out', async (t) => {

@@ -6,7 +6,7 @@
 //
 // One INPUT packet: one or more blocks, the newest first, then up to kRedundant older ones again (a lost packet
 // is rebuilt from the next one at once – no waiting for a resend; input is never worth waiting for).
-//   block: seq (u32, big-endian), sent (f64, the viewer's clock, ms), count (u8), the events
+//   block: seq (u32, big-endian), sent (f64, estimated sharer clock in ms, 0 before sync), count (u8), the events
 //   event: type (u8), then its fields (big-endian):
 //     kMoveRel  dx i16, dy i16          raw relative motion (no acceleration added here or by the sharer)
 //     kMoveAbs  x u16, y u16            on the shared picture, 0…65535 each way
@@ -24,6 +24,7 @@
 #include <bitset>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <deque>
 #include <functional>
 #include <vector>
@@ -99,6 +100,8 @@ class Sender {
     const uint32_t seq = ++seq_;
     block.reserve(13 + n * 5);
     block.push_back(uint8_t(seq >> 24)); block.push_back(uint8_t(seq >> 16)); block.push_back(uint8_t(seq >> 8)); block.push_back(uint8_t(seq));
+    // Keep unsynchronised blocks readable by peers that require finite timestamps.
+    if (std::isnan(nowMs)) nowMs = 0;
     uint64_t bits; std::memcpy(&bits, &nowMs, 8);
     for (int i = 7; i >= 0; --i) block.push_back(uint8_t(bits >> (i * 8)));
     const size_t countAt = block.size();
@@ -133,7 +136,7 @@ class Receiver {
   struct Applied {
     Event event;
     uint32_t seq = 0;
-    double sentMs = 0; // the viewer's clock
+    double sentMs = 0; // estimated sharer clock, NaN excludes this event from latency stats
   };
   using Sink = std::function<void(const Applied&)>;
 
@@ -144,6 +147,7 @@ class Receiver {
   /** One packet's body. Calls sink for every event to apply now (in order). false: malformed (nothing applied). */
   bool onPacket(const uint8_t* p, size_t n, double nowMs, const Sink& sink) {
     struct Block { uint32_t seq; double sent; std::vector<Event> events; };
+    if (!p || n == 0 || n > kMaxPacket) { ++stats_.malformed; return false; }
     std::vector<Block> blocks;
     size_t at = 0;
     while (at < n) {
@@ -153,6 +157,10 @@ class Receiver {
       uint64_t bits = 0;
       for (int i = 0; i < 8; ++i) bits = bits << 8 | p[at + 4 + i];
       std::memcpy(&b.sent, &bits, 8);
+      // Older senders use NaN before clock sync. These events and the newer
+      // blocks that carry them again still have a valid sequence number.
+      if (std::isnan(b.sent) || b.sent == 0) b.sent = NAN;
+      else if (!std::isfinite(b.sent) || b.sent < 0) { ++stats_.malformed; return false; }
       const int count = p[at + 12];
       at += 13;
       if (count > kMaxEvents) { ++stats_.malformed; return false; }
@@ -234,6 +242,13 @@ class Receiver {
 class Held {
  public:
   void note(const Event& e) {
+    // Focus loss sends an explicit empty snapshot. It also replaces our local state,
+    // otherwise the periodic snapshot would press the released keys again.
+    if (e.type == kState) {
+      buttons_ = e.buttons;
+      for (size_t u = 0; u < keys_.size(); ++u) keys_[u] = (e.keys[u / 8] >> (u % 8)) & 1;
+      return;
+    }
     if (e.type == kKey && e.a >= 0 && e.a < 256) keys_[size_t(e.a)] = e.b != 0;
     if (e.type == kButton && e.a >= kLeft && e.a <= kForward) buttons_ = e.b ? uint8_t(buttons_ | (1u << e.a)) : uint8_t(buttons_ & ~(1u << e.a));
   }

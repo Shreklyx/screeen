@@ -59,7 +59,8 @@ export function validBase64(value, size) {
 }
 
 // Temporary read-only invitations (see server.js): only the token's hash is kept, never the token.
-export const INVITE_LIMITS = { perRoom: 20, guests: 50, uses: 1000, label: 40, attempts: 5, codeDigits: 6 };
+export const INVITE_LIMITS = { perRoom: 20, uses: 1000, label: 40, attempts: 5, codeDigits: 6 };
+const ROOM_STORE_BYTES = 8 << 20;
 
 function validAccess(access) {
   return access === null || (validBase64(access?.salt, 16) && validBase64(access?.hash, 32));
@@ -76,12 +77,14 @@ function decodeInvites(list, viewersLimit) {
         !(uses === null || (Number.isSafeInteger(uses) && uses >= 0 && uses <= INVITE_LIMITS.uses)) ||
         !(Number.isSafeInteger(viewers) && viewers >= 1 && viewers <= viewersLimit) || !validAccess(access) ||
         typeof label !== 'string' || [...label].length > INVITE_LIMITS.label ||
-        !Array.isArray(guests) || guests.length > INVITE_LIMITS.guests || !guests.every((g) => validBase64(g, 32)) ||
+        !Array.isArray(guests) || guests.length > INVITE_LIMITS.uses - (uses ?? 0) ||
+        !guests.every((g) => validBase64(g, 32)) || new Set(guests).size !== guests.length ||
         !(numeric === undefined || (numeric === true && access !== null)))
       throw new Error('Invalid persisted invitation');
     ids.add(id);
     return { id, hash, expires, uses, viewers, access: access && { salt: access.salt, hash: access.hash }, label,
-      guests: [...guests], numeric: numeric === true };
+      // Old stores kept hashes for unlimited invitations. They no longer need a history.
+      guests: uses === null ? [] : guests, numeric: numeric === true };
   });
 }
 
@@ -123,7 +126,7 @@ export function openRoomStore(config, limit, viewersLimit = 20) {
   const dir = config.dataDir;
   if (dir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = dir && path.join(dir, 'rooms.json');
-  const raw = file && readOptional(file, 8 << 20);
+  const raw = file && readOptional(file, ROOM_STORE_BYTES);
   const records = raw ? decode(raw, limit, viewersLimit) : [];
   const key = signingKey(config, Boolean(raw));
   return {
@@ -147,8 +150,11 @@ export function openRoomStore(config, limit, viewersLimit = 20) {
         if (db.rooms.length) throw new Error('Permanent rooms require DATA_DIR');
         return;
       }
+      // Never commit a store that could not be loaded on the next restart.
+      const data = JSON.stringify(db);
+      if (Buffer.byteLength(data) > ROOM_STORE_BYTES) throw new Error('Room store too large');
       const tmp = `${file}.${crypto.randomBytes(12).toString('hex')}`;
-      writeExclusive(tmp, JSON.stringify(db));
+      writeExclusive(tmp, data);
       try { fs.renameSync(tmp, file); } catch (err) {
         fs.unlinkSync(tmp);
         throw err;

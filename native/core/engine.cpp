@@ -21,6 +21,7 @@ namespace {
 constexpr char kLosslessProfile[] = "slp1-flac-f32-v1"; // lossless (SLP1; SLP2: tiles::profile)
 constexpr char kHevcProfile[] = "hevc-flac-f32-v1";     // H.265 (the default)
 constexpr char kHevcOpusProfile[] = "hevc-opus-v1";      // H.265 with Opus sound (gaming: see opusWanted)
+constexpr double kControlAnswerMs = 60000; // time for a person to answer an acknowledged request
 bool hevcFamily(const std::string& p) { return p == kHevcProfile || p == kHevcOpusProfile; }
 
 /** One H.265 access unit as the encoders give it and the decoders take it: Annex B – a start code, then a
@@ -143,6 +144,9 @@ std::optional<SessionType> sessionTypeFrom(const std::string& k) {
 
 const char* sessionTypeName(SessionType t) {
   switch (t) {
+    // The local player's controls stay on the host. Existing servers and
+    // viewers already enforce view-only access for a screen room.
+    case SessionType::LocalGaming: return "screen";
     case SessionType::Cinema: return "cinema";
     case SessionType::RemoteDesktop: return "remote";
     case SessionType::EsportGaming: return "gaming";
@@ -336,6 +340,9 @@ struct Engine::Impl {
     std::string offerPub;  // our fresh public key in this session's offer
     bool deviceAuth = false;  // control sessions: a paired device, proven in this connection (its key in the keys)
     std::string devicePub, deviceName;
+    double controlRequest = 0; // latest request number on this direct connection (0 for older viewers)
+    std::string controlPrompt; // local dialog token, invalidated on cancellation or disconnect
+    double controlUntil = 0;
     std::string pairPub, pairName; // a pair-request waiting for the owner
     bool guest = false;    // came in with a temporary invitation: it only ever watches
     std::string invite;    // (which one)
@@ -351,7 +358,7 @@ struct Engine::Impl {
   std::string hostProfile() const { return lossless ? losslessProfile : std::string(kHevcProfile); }
   /** Opus for this sharer's sessions: "opus" always, "flac" never, "auto" in gaming sessions. */
   bool opusWanted() const {
-    return !lossless && (cfg.audioCodec == "opus" || (cfg.audioCodec == "auto" && cfg.sessionType == SessionType::EsportGaming));
+    return !lossless && (cfg.audioCodec == "opus" || (cfg.audioCodec == "auto" && gamingSession(cfg.sessionType)));
   }
   /** The profile one viewer gets: the picture's; with Opus sound when wanted and the viewer plays it (else
    *  FLAC – and the viewers' list says why: audioWhy). */
@@ -399,6 +406,8 @@ struct Engine::Impl {
   input::Held held;
   int heldTimer = 0;
   int askTimer = 0; // the viewer asks again until the sharer answers (a control packet can be lost or come early)
+  int answerTimer = 0; // the sharer has acknowledged the request and is asking the owner
+  unsigned requestNumber = 0;
 
   /* ---- viewer */
   std::string viewCode, viewSession;
@@ -417,6 +426,7 @@ struct Engine::Impl {
     uint64_t frames = 0;
     bool picture = false;
     bool negotiated = false;
+    bool localGaming = false; // presentation hint only, never grants or removes privileges
     std::string profile; // the session's picture format (from the sharer's offer)
     bool deviceAuth = false; // control sessions: our paired computer, both device keys in the keys
   };
@@ -874,46 +884,80 @@ struct Engine::Impl {
     return why;
   }
 
-  void onHostControl(const std::string& id, const Json& c) {
-    auto it = viewers.find(id);
-    if (it == viewers.end() || !it->second.direct) return;
-    if (c["want"].b(false)) {
-      if (!controlSession(cfg.sessionType) || !it->second.deviceAuth) { // a guest: never
-        ep->sendControl(id, Json::object().set("granted", false).set("why", "session"));
-        return;
-      }
-      if (!cb.input) { ep->sendControl(id, Json::object().set("granted", false).set("why", "unsupported")); return; } // (this computer cannot apply input)
-      if (const std::string why = inputBlockedWhy(); !why.empty()) { ep->sendControl(id, Json::object().set("granted", false).set("why", why)); return; }
-      if (controlLocked) { ep->sendControl(id, Json::object().set("granted", false).set("why", "locked")); return; }
-      if (controller == id) { ep->sendControl(id, Json::object().set("granted", true)); return; }
-      if (cfg.unattendedControl) return allowControl(id, true); // (the owner allowed it when pairing)
-      Json e = Json::object();
-      e.set("type", "control-request").set("id", id).set("n", it->second.n).set("name", it->second.name);
-      emit(e);
-    } else if (c.has("want") && controller == id) {
-      endControl("released", true);
-    }
+  void controlReply(const Viewer& v, bool granted, const std::string& why = "") {
+    Json reply = Json::object().set("granted", granted).set("request", v.controlRequest);
+    if (!why.empty()) reply.set("why", why);
+    if (ep) ep->sendControl(v.id, reply);
   }
 
-  void allowControl(const std::string& id, bool allow) {
+  void onHostControl(const std::string& id, const Json& c) {
     auto it = viewers.find(id);
-    if (!allow) {
-      if (controller == id) endControl("taken", true);
-      else if (ep && it != viewers.end()) ep->sendControl(id, Json::object().set("granted", false).set("why", "denied"));
+    if (it == viewers.end() || !it->second.direct || !c["want"].isBool()) return;
+    Viewer& v = it->second;
+    const double request = c["request"].num();
+    if (request < v.controlRequest) return; // delayed datagram from an older request
+    const bool retry = request > 0 && request == v.controlRequest;
+    if (request > v.controlRequest) {
+      v.controlPrompt.clear();
+      v.controlRequest = request;
+    }
+    if (!c["want"].b()) {
+      v.controlPrompt.clear();
+      if (controller == id) endControl("released", true);
       return;
     }
+    if (!controlSession(cfg.sessionType) || !v.deviceAuth || v.guest) return controlReply(v, false, "session");
+    if (!cb.input) return controlReply(v, false, "unsupported");
+    if (const std::string why = inputBlockedWhy(); !why.empty()) return controlReply(v, false, why);
+    if (controlLocked) return controlReply(v, false, "locked");
+    if (controller == id) return controlReply(v, true);
+    if (retry && v.controlPrompt.empty()) return controlReply(v, false, "denied"); // already answered or withdrawn
+    if (cfg.unattendedControl) return allowControl(id, true);
+
+    const double now = nowMs();
+    if (!v.controlPrompt.empty() && now >= v.controlUntil) {
+      v.controlPrompt.clear();
+      if (retry) return controlReply(v, false, "timeout");
+    }
+    if (v.controlPrompt.empty()) {
+      for (const auto& kv : viewers) {
+        const Viewer& other = kv.second;
+        if (other.devicePub == v.devicePub && !other.controlPrompt.empty() && now < other.controlUntil)
+          return controlReply(v, false, "busy");
+      }
+      v.controlPrompt = randomHex(16);
+      v.controlUntil = now + kControlAnswerMs;
+      emit(Json::object().set("type", "control-request").set("id", id).set("n", v.n).set("name", v.name).set("prompt", v.controlPrompt));
+    }
+    // A lost acknowledgement can be resent without opening another dialog.
+    ep->sendControl(id, Json::object().set("pending", true).set("request", request));
+  }
+
+  void allowControl(const std::string& id, bool allow, const std::string& prompt = "") {
+    auto it = viewers.find(id);
     if (it == viewers.end() || !it->second.direct || !ep) return;
-    if (!controlSession(cfg.sessionType) || !it->second.deviceAuth || it->second.guest) return; // (watching sessions, guests: never)
-    if (!cb.input) { ep->sendControl(id, Json::object().set("granted", false).set("why", "unsupported")); return; }
-    if (const std::string why = inputBlockedWhy(); !why.empty()) { ep->sendControl(id, Json::object().set("granted", false).set("why", why)); return; }
-    if (controlLocked) { ep->sendControl(id, Json::object().set("granted", false).set("why", "locked")); return; }
+    Viewer& v = it->second;
+    if (!prompt.empty()) {
+      if (v.controlPrompt != prompt) return; // stale dialog, possibly from an earlier connection
+      v.controlPrompt.clear();
+      if (nowMs() >= v.controlUntil) return controlReply(v, false, "timeout");
+    } else if (!cfg.unattendedControl && allow) return;
+    if (!allow) {
+      if (controller == id) endControl("taken", true);
+      else { v.controlPrompt.clear(); controlReply(v, false, "denied"); }
+      return;
+    }
+    if (!controlSession(cfg.sessionType) || !v.deviceAuth || v.guest) return; // (watching sessions, guests: never)
+    if (!cb.input) return controlReply(v, false, "unsupported");
+    if (const std::string why = inputBlockedWhy(); !why.empty()) return controlReply(v, false, why);
+    if (controlLocked) return controlReply(v, false, "locked");
     if (!controller.empty() && controller != id) endControl("other", true);
     controller = id;
     inputRx.reset();
     inputLat.clear();
     inputProcUs.clear();
     inputRefused = 0;
-    ep->sendControl(id, Json::object().set("granted", true));
+    controlReply(v, true);
     loop.cancel(inputTimer);
     inputTimer = loop.setTimer(50, [this] { inputRx.tick(nowMs(), inputSink()); }, true);
     emit(Json::object().set("type", "control").set("id", id).set("on", true));
@@ -925,7 +969,15 @@ struct Engine::Impl {
   void setControlLocked(bool locked) {
     if (locked == controlLocked) return;
     controlLocked = locked;
-    if (locked) endControl("locked", true);
+    if (locked) {
+      for (auto& kv : viewers) {
+        Viewer& v = kv.second;
+        if (v.controlPrompt.empty()) continue;
+        v.controlPrompt.clear();
+        controlReply(v, false, "locked");
+      }
+      endControl("locked", true);
+    }
     emit(Json::object().set("type", "control-locked").set("locked", locked));
   }
 
@@ -944,7 +996,7 @@ struct Engine::Impl {
     controller.clear();
     loop.cancel(inputTimer);
     inputTimer = 0;
-    if (tell && ep) ep->sendControl(id, Json::object().set("granted", false).set("why", why));
+    if (tell && viewers.count(id)) controlReply(viewers.at(id), false, why);
     Json e = Json::object();
     e.set("type", "control").set("id", id).set("on", false).set("why", why);
     if (!inputProcUs.empty()) e.set("inputProcUs", inputProcSummary()); // (what that control measured here)
@@ -963,16 +1015,31 @@ struct Engine::Impl {
 
   void stopAsking() {
     loop.cancel(askTimer);
-    askTimer = 0;
+    loop.cancel(answerTimer);
+    askTimer = answerTimer = 0;
+  }
+  void sendControlRequest(bool want) {
+    if (ep && view) ep->sendControl("host", Json::object().set("want", want).set("request", requestNumber));
+  }
+  void controlTimedOut() {
+    stopAsking();
+    wantControl = false;
+    sendControlRequest(false);
+    setControlState("off", "timeout");
   }
   void askControl() {
-    if (!ep || !view || view->state != "connected" || !wantControl) return;
-    ep->sendControl("host", Json::object().set("want", true));
-    if (askTimer) return;
-    int tries = 0;
-    askTimer = loop.setTimer(400, [this, tries]() mutable {
-      if (controlState != "asked" || !wantControl || !ep || !view || view->state != "connected" || ++tries > 25) return stopAsking();
-      ep->sendControl("host", Json::object().set("want", true));
+    if (!ep || !view || view->state != "connected" || !wantControl || askTimer || answerTimer) return;
+    ++requestNumber;
+    sendControlRequest(true);
+    askTimer = loop.setTimer(400, [this, retries = 0, pendingTicks = 0]() mutable {
+      if (controlState != "asked" || !wantControl || !ep || !view || view->state != "connected") return stopAsking();
+      // The final decision can also be lost. Once acknowledged, check the
+      // same request less often, without extending the owner's deadline.
+      if (answerTimer) {
+        if (++pendingTicks % 6 != 0 || retries >= 25) return;
+      } else if (retries >= 25) return controlTimedOut();
+      ++retries;
+      sendControlRequest(true);
     }, true);
   }
 
@@ -985,7 +1052,7 @@ struct Engine::Impl {
         sendInputNow(&st, 1);
       }
       stopAsking();
-      if (ep && view) ep->sendControl("host", Json::object().set("want", false));
+      sendControlRequest(false);
       loop.cancel(heldTimer);
       heldTimer = 0;
       setControlState("off");
@@ -1001,10 +1068,16 @@ struct Engine::Impl {
   }
 
   void onViewControl(const Json& c) {
+    if (c.has("request") && c["request"].num() != requestNumber) return;
+    if (c["pending"].b() && askTimer) {
+      if (!answerTimer) answerTimer = loop.setTimer(kControlAnswerMs, [this] { controlTimedOut(); });
+      return;
+    }
     if (!c.has("granted")) return;
     stopAsking();
     if (c["granted"].b(false)) {
-      if (!wantControl) { if (ep) ep->sendControl("host", Json::object().set("want", false)); return; }
+      if (!wantControl) return sendControlRequest(false);
+      if (controlState == "granted") return;
       inputTx.reset();
       held.clear();
       loop.cancel(heldTimer);
@@ -1180,6 +1253,7 @@ struct Engine::Impl {
     auto it = viewers.find(v["id"].str());
     if (it == viewers.end() || !v["guest"].b(false)) return;
     it->second.guest = true;
+    it->second.controlPrompt.clear();
     it->second.invite = v["invite"].str();
     if (controller == it->second.id) endControl("taken", true);
     emitViewers();
@@ -1291,6 +1365,8 @@ struct Engine::Impl {
 
   void stopDirectViewer(Viewer& v) {
     loop.cancel(v.directTimer);
+    v.controlPrompt.clear();
+    v.controlRequest = 0;
     if (controller == v.id) endControl("gone", false);
     if (!v.direct) return;
     v.direct = false;
@@ -1340,6 +1416,7 @@ struct Engine::Impl {
       data.set("proof", roomkey::proof(roomKey, "host", session, offer.pub)); // (it holds the room's key)
       vi->second.offerPub = offer.pub;
       data.set("kind", sessionTypeName(cfg.sessionType));
+      if (cfg.sessionType == SessionType::LocalGaming) data.set("localGaming", true);
       if (cfg.device) data.set("device", device::pubOf(cfg.device->key)); // (which computer this is)
       send(Json::object().set("t", "signal").set("to", id).set("data", data));
       emitViewers();
@@ -1890,6 +1967,7 @@ struct Engine::Impl {
       view->deviceAuth = true;
     }
     view->negotiated = true;
+    view->localGaming = !controlSession(viewKind) && data["localGaming"].b(false);
     view->profile = profile;
     view->state = "connecting";
     ep->connectPeer("host", Offer::fromJson(data), psk);
@@ -2001,6 +2079,7 @@ struct Engine::Impl {
     if (!view->aead.empty()) e.set("aead", view->aead);
     e.set("encoder", hostStats["encoder"]).set("hw", hostStats["hw"]).set("encodeMs", hostStats["encodeMs"]);
     e.set("codec", codecOf(view->profile)); // HEVC / SLP1 / SLP2
+    if (view->localGaming) e.set("localGaming", true);
     emit(e);
   }
 };
@@ -2154,9 +2233,9 @@ void Engine::requestPairing() {
   impl->loop.post([impl] { impl->requestPairing(); });
 }
 
-void Engine::allowControl(const std::string& viewerId, bool allow) {
+void Engine::allowControl(const std::string& viewerId, bool allow, const std::string& prompt) {
   Impl* impl = impl_.get();
-  impl->loop.post([impl, viewerId, allow] { impl->allowControl(viewerId, allow); });
+  impl->loop.post([impl, viewerId, allow, prompt] { impl->allowControl(viewerId, allow, prompt); });
 }
 
 void Engine::setControlLocked(bool locked) {

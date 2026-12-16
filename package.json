@@ -9,7 +9,10 @@
   },
   "scripts": {
     "start": "node server/server.js",
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test \"test/*.test.js\"",
+    "check:install": "node scripts/check-install.mjs",
+    "check:platforms": "node scripts/check-platforms.mjs",
+    "test:input:local": "bash scripts/test-input-local.sh"
   },
   "dependencies": {
     "ws": "8.22.0"
