@@ -1107,6 +1107,14 @@ jobs:
             console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
           '
           if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
+      - name: "Remote control from this Mac: the raw keyboard and mouse reading starts and stops"
+        timeout-minutes: 2
+        run: |
+          "dist/Screen Share.app/Contents/MacOS/Screen Share" --smoke-capture "$PWD/capture.log"
+          cat capture.log
+          # it must start and stop cleanly (no hang); what it may read raw depends on the runner's permissions
+          grep -q '^CAPTURE raw=' capture.log
+          node -e 'const l=require("fs").readFileSync("capture.log","utf8"); const stop=Number(/stop-ms=([0-9.]+)/.exec(l)[1]); if (!(stop < 100)) { console.error("stopping took", stop, "ms"); process.exit(1); }'
       - name: "WebSocket round trips: NSURLSession and ours"
         timeout-minutes: 3
         run: |

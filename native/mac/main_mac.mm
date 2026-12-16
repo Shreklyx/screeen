@@ -17,6 +17,7 @@
 #include <climits>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <iterator>
@@ -26,6 +27,7 @@
 #include <optional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -37,6 +39,8 @@
 #include "clock.h"
 #include "engine.h"
 #include "host_mac.h"
+#include "../common/hid_keys.h"
+#include "capture_mac.h"
 #include "inject_mac.h"
 #include "player_mac.h"
 #include "ws_bench.h"
@@ -965,6 +969,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
 @property(nonatomic, readonly) NSWindow* window;
 - (instancetype)initFrom:(SSWin*)from watch:(BOOL)watch;
 - (NSEvent*)key:(NSEvent*)e;
+- (NSEvent*)input:(NSEvent*)e; // (keys and the mouse, before the window: remote control's capture)
 - (void)endSession;
 - (bool)busy;
 - (void)ask:(NSString*)title text:(NSString*)text ok:(NSString*)ok cancel:(NSString*)cancel danger:(BOOL)danger action:(void (^)(void))action;
@@ -1252,6 +1257,15 @@ static NSString* computerState(const Json& c) {
   Json _viewStats;
   NSString *_savedPassword, *_passwordToSave;
   NSTimer *_tickTimer, *_barTimer;
+  // remote control from this Mac (a control room): pairing, then control; this Mac's keyboard and mouse there
+  // while the picture was clicked (capture_mac: read raw where macOS allows it)
+  std::string _viewKind, _viewControl;
+  NSString* _controlNote;
+  NSButton* _controlButton;
+  std::unique_ptr<MacInputCapture> _capture;
+  bool _capturing, _rawKeys, _rawMouse, _cursorHidden;
+  double _fracX, _fracY, _scrollY, _scrollX;
+  uint32_t _heldFlags;
 }
 
 - (instancetype)initFrom:(SSWin*)from watch:(BOOL)watch {
@@ -2041,7 +2055,10 @@ static NSString* computerState(const Json& c) {
     [_chatBadge.centerXAnchor constraintEqualToAnchor:chat.trailingAnchor constant:-2], [_chatBadge.centerYAnchor constraintEqualToAnchor:chat.topAnchor constant:3],
     [_chatBadgeText.centerXAnchor constraintEqualToAnchor:_chatBadge.centerXAnchor], [_chatBadgeText.centerYAnchor constraintEqualToAnchor:_chatBadge.centerYAnchor]
   ]];
-  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
+  _controlButton = button(@"Irányítás", nil, self, @selector(controlPressed));
+  _controlButton.toolTip = @"Az egér és a billentyűzet a távoli gépre megy, ha a képre kattintasz. Vissza: bal Control + bal Option";
+  _controlButton.hidden = YES;
+  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
   // a narrow picture (the chat beside it): the less needed ones step aside first
   [row setVisibilityPriority:600 forView:_viewInfo];
   [row setVisibilityPriority:700 forView:_volume];
@@ -2237,6 +2254,11 @@ static NSString* computerState(const Json& c) {
 
 - (void)endSession {
   _session++;
+  [self stopCapture];
+  _viewKind = "screen";
+  _viewControl = "off";
+  _controlNote = nil;
+  [self updateControl];
   [self hidePop];
   if (_player) _player->detach(); // its decoder thread calls the engine no more
   if (_hostPipe) _hostPipe->stop();
@@ -2401,6 +2423,14 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   cfg.accountToken = U(loadPassword(@"account-token")); // (an account's control room lets in its own devices)
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
   cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
+  // the room decides whether it is a control room; there only our paired computers (and pairing with the link)
+  cfg.followRoomKind = true;
+  cfg.device = DeviceIdentity{macDeviceKey(), macComputerName()};
+  cfg.pairedDevice = [](const std::string& pub) -> std::optional<std::string> {
+    NSString* name = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"computers"][S(pub)];
+    if (![name isKindOfClass:NSString.class]) return std::nullopt;
+    return U(name);
+  };
   _player.reset(new MacPlayer(_video.layer));
   _audioOut.reset(new MacAudioOut());
   _audioOut->setVolume(_muted ? 0.0f : float(_volume.doubleValue / 100));
@@ -2783,6 +2813,31 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   } else if (type == "joined") {
     [self rememberRoom:e["code"].str() host:false token:""];
     _restoring = false;
+    _viewKind = e["kind"].str("screen");
+    [self updateControl];
+  } else if (type == "paired" && _current == _viewer) {
+    // a computer this Mac may control from now on (its key; the owner said yes, both showed the same code)
+    NSMutableDictionary* d = [[NSUserDefaults.standardUserDefaults dictionaryForKey:@"computers"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    d[S(e["pub"].str())] = S(e["name"].str("Számítógép"));
+    [NSUserDefaults.standardUserDefaults setObject:d forKey:@"computers"];
+    _overlayText.stringValue = S("Párosítva ezzel: " + e["name"].str("Számítógép") + " (kód: " + e["code"].str() + "). Csatlakozás…");
+  } else if (type == "pair-error" && _current == _viewer) {
+    const std::string why = e["why"].str();
+    _overlayText.stringValue = why == "insecure"    ? @"A párosításhoz a szoba teljes linkje kell (a kód önmagában nem elég)."
+                             : why == "unsupported" ? @"Ez a szoba nem távoli asztal – itt nincs párosítás."
+                                                    : @"A gép tulajdonosa nem engedélyezte a párosítást.";
+  } else if (type == "control" && _current == _viewer) {
+    _viewControl = e["state"].str("off");
+    if (_viewControl != "granted") [self stopCapture];
+    const std::string why = e["why"].str("");
+    _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
+                 : why == "permission"           ? @"A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek, addig nem lehet vezérelni"
+                 : why == "locked"               ? @"A gép képernyője zárolva: amíg fel nem oldják, senki nem vezérelheti"
+                 : _viewControl == "denied"      ? @"A gép tulajdonosa most nem engedte a vezérlést"
+                 : _viewControl == "granted"     ? nil
+                                                 : _controlNote;
+    [self updateControl];
+    [self tick];
   } else if (type == "join-error" && e["code"].str() == "access") {
     // the room has an entry password: back to the Nézés tab, the room in its field, the password asked
     // (a wrong one stays, selected: what is typed now takes its place)
@@ -2816,6 +2871,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     bool picture = e["picture"].b();
     if (picture != _picture) {
       _picture = picture;
+      [self updateControl];
       setDotColor(_viewDot, picture ? NSColor.systemGreenColor : NSColor.systemOrangeColor);
       if (picture) {
         animateAlpha(_overlay, 0, 0.25);
@@ -2918,8 +2974,249 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     }
     if (st.dropped) s += " · kihagyott kép: " + std::to_string(st.dropped);
     if (st.rejected) s += " · elutasított kép: " + std::to_string(st.rejected);
+    if (_capturing) {
+      std::string c = "Irányítod · vissza: bal Control + bal Option";
+      if (!_rawKeys) c += " · billentyűzet az ablakon át (a nyers olvasáshoz: Bemenetfigyelés engedély)";
+      if (_viewKind == "gaming" && !_rawMouse) c += " · egér gyorsítással (nincs nyers egér)";
+      s = c + " · " + s;
+    } else if (_viewControl == "granted") {
+      s = "Irányítás: kattints a képre · " + s;
+    } else if (_controlNote.length) {
+      s = U(_controlNote) + " · " + s;
+    }
     _viewInfo.stringValue = S(s);
   }
+}
+
+/* ---- remote control from this Mac: this Mac's keyboard and mouse on the computer watched */
+
+// Only while that computer gave us control and the picture was clicked. Remote desktop: the pointer's place on
+// the picture; gaming: the mouse's own raw motion, the pointer hidden and held. Left Control + left Option gives
+// them back to this Mac, as does another window or app, leaving, or losing control. Nothing is grabbed for the
+// whole system: macOS' own keys (⌘Tab, Mission Control, the lock screen) stay this Mac's.
+
+- (void)updateControl {
+  const bool control = _viewKind == "remote" || _viewKind == "gaming";
+  _controlButton.hidden = !control;
+  if (!control) return;
+  if (!_picture) {
+    _controlButton.title = @"Párosítás";
+    _controlButton.toolTip = @"Ezt a Macet párosítja a géppel (a gép tulajdonosa engedélyezi; a szoba linkjével)";
+    _controlButton.bezelColor = nil;
+  } else {
+    _controlButton.title = _viewControl == "granted" ? @"Irányítás ki" : _viewControl == "asked" ? @"Kérve…" : @"Irányítás";
+    _controlButton.toolTip = @"Az egér és a billentyűzet a távoli gépre megy, ha a képre kattintasz. Vissza: bal Control + bal Option";
+    _controlButton.bezelColor = _viewControl == "granted" || _viewControl == "asked" ? NSColor.controlAccentColor : nil;
+  }
+}
+
+- (void)controlPressed {
+  if (!_engine) return;
+  if (!_picture) {
+    _engine->requestPairing();
+    return;
+  }
+  if (_viewControl == "granted" || _viewControl == "asked") {
+    [self stopCapture];
+    _engine->requestControl(false);
+  } else {
+    _engine->requestControl(true);
+  }
+}
+
+/** The picture inside the video view (letterboxed as the player draws it), in the view's points. */
+- (NSRect)pictureRect {
+  NSRect r = _video.bounds;
+  MacPlayer::Stats st = _player ? _player->stats() : MacPlayer::Stats{};
+  if (st.width <= 0 || st.height <= 0 || r.size.width <= 0 || r.size.height <= 0) return r;
+  const double k = std::min(r.size.width / st.width, r.size.height / st.height);
+  const double w = st.width * k, h = st.height * k;
+  return NSMakeRect(NSMinX(r) + (r.size.width - w) / 2, NSMinY(r) + (r.size.height - h) / 2, w, h);
+}
+
+- (bool)onPicture:(NSEvent*)e {
+  NSPoint p = [_video convertPoint:e.locationInWindow fromView:nil];
+  return NSPointInRect(p, [self pictureRect]);
+}
+
+- (void)sendRemote:(const input::Event&)e {
+  if (_engine) _engine->sendInput(&e, 1);
+}
+
+- (void)startCapture {
+  if (_capturing || _viewControl != "granted" || !_engine || !_window.isKeyWindow) return;
+  const bool gaming = _viewKind == "gaming";
+  Engine* engine = _engine.get(); // (stopCapture comes before the engine goes: endSession)
+  __weak SSWin* weak = self;
+  _capture.reset(new MacInputCapture([engine](const input::Event& e) { engine->sendInput(&e, 1); },
+                                     [weak] { dispatch_async(dispatch_get_main_queue(), ^{ [weak stopCapture]; }); }));
+  if (MacInputCapture::keyboardAccess() == "unknown") MacInputCapture::requestKeyboardAccess(); // (macOS asks once)
+  MacInputCapture::Options o;
+  o.keyboard = true;
+  o.mouse = gaming;
+  const std::string got = _capture->start(o);
+  _rawKeys = got.find("keyboard") != std::string::npos;
+  _rawMouse = got.find("mouse") != std::string::npos;
+  if (!_rawKeys && !_rawMouse) _capture.reset();
+  _capturing = true;
+  _heldFlags = 0;
+  _fracX = _fracY = _scrollX = _scrollY = 0;
+  _window.acceptsMouseMovedEvents = YES;
+  if (gaming) {
+    CGAssociateMouseAndMouseCursorPosition(false); // (the pointer stays; the motion goes there)
+    [NSCursor hide];
+    _cursorHidden = true;
+  }
+  NSLog(@"CAPTURE raw=%s keyboard-access=%s", got.c_str(), MacInputCapture::keyboardAccess().c_str());
+  [self tick];
+}
+
+- (void)stopCapture {
+  if (!_capturing) return;
+  _capturing = false;
+  if (_capture) _capture->stop();
+  _capture.reset();
+  if (_cursorHidden) {
+    CGAssociateMouseAndMouseCursorPosition(true);
+    [NSCursor unhide];
+    _cursorHidden = false;
+  }
+  input::Event none; // nothing held any more: the computer lets go of every key and button
+  none.type = input::kState;
+  [self sendRemote:none];
+  [self tick];
+}
+
+/** A modifier key from the window's own events (without Input Monitoring): which side, from the device flags. */
+- (void)remoteFlags:(NSEvent*)e {
+  static const struct { unsigned short code; uint32_t mask; uint8_t usage; } mods[] = {
+    {0x3B, 0x0001, 0xE0}, {0x38, 0x0002, 0xE1}, {0x3A, 0x0020, 0xE2}, {0x37, 0x0008, 0xE3}, // left Ctrl Shift Option ⌘
+    {0x3E, 0x2000, 0xE4}, {0x3C, 0x0004, 0xE5}, {0x3D, 0x0040, 0xE6}, {0x36, 0x0010, 0xE7}, // right
+  };
+  const uint32_t flags = uint32_t(e.modifierFlags);
+  input::Event k;
+  k.type = input::kKey;
+  if (e.keyCode == 0x39) { // Caps Lock: macOS reports its state; there it is one press
+    k.a = 0x39;
+    k.b = 1;
+    [self sendRemote:k];
+    k.b = 0;
+    return [self sendRemote:k];
+  }
+  for (const auto& m : mods) {
+    if (m.code != e.keyCode) continue;
+    const bool down = (flags & m.mask) != 0;
+    if (bool(_heldFlags & m.mask) == down) return;
+    _heldFlags = down ? (_heldFlags | m.mask) : (_heldFlags & ~m.mask);
+    if ((_heldFlags & 0x0001) && (_heldFlags & 0x0020)) return [self stopCapture]; // (both left: back to this Mac)
+    k.a = m.usage;
+    k.b = down;
+    return [self sendRemote:k];
+  }
+}
+
+- (NSEvent*)input:(NSEvent*)e {
+  if (e.window != _window || _current != _viewer) return e;
+  const NSEventType t = e.type;
+  if (!_capturing) {
+    if (t == NSEventTypeLeftMouseDown && _viewControl == "granted" && !_window.attachedSheet && [self onPicture:e]) {
+      [self startCapture];
+      return _capturing ? nil : e; // (the click that starts it is this Mac's)
+    }
+    return t == NSEventTypeKeyDown ? [self key:e] : e;
+  }
+  input::Event ev;
+  switch (t) {
+    case NSEventTypeKeyDown:
+    case NSEventTypeKeyUp:
+      if (!_rawKeys && !e.isARepeat) { // (the remote computer makes its own repeats)
+        const uint8_t usage = keys::usageFromMac(e.keyCode);
+        if (usage) {
+          ev.type = input::kKey;
+          ev.a = usage;
+          ev.b = t == NSEventTypeKeyDown;
+          [self sendRemote:ev];
+        }
+      }
+      return nil; // (⌘Q and the like are the remote computer's now)
+    case NSEventTypeFlagsChanged:
+      if (!_rawKeys) [self remoteFlags:e];
+      return nil;
+    default: break;
+  }
+  const bool gaming = _viewKind == "gaming";
+  const bool inside = gaming || [self onPicture:e];
+  int button = 0;
+  bool down = false;
+  switch (t) {
+    case NSEventTypeLeftMouseDown: button = input::kLeft; down = true; break;
+    case NSEventTypeLeftMouseUp: button = input::kLeft; break;
+    case NSEventTypeRightMouseDown: button = input::kRight; down = true; break;
+    case NSEventTypeRightMouseUp: button = input::kRight; break;
+    case NSEventTypeOtherMouseDown: case NSEventTypeOtherMouseUp:
+      button = e.buttonNumber == 2 ? input::kMiddle : e.buttonNumber == 3 ? input::kBack : e.buttonNumber == 4 ? input::kForward : 0;
+      down = t == NSEventTypeOtherMouseDown;
+      break;
+    default: break;
+  }
+  if (gaming && _rawMouse) {
+    // the mouse's own reports go there (capture_mac); the window's copies of them are swallowed
+    return (t == NSEventTypeMouseMoved || t == NSEventTypeScrollWheel || button || t == NSEventTypeLeftMouseDragged ||
+            t == NSEventTypeRightMouseDragged || t == NSEventTypeOtherMouseDragged) ? nil : e;
+  }
+  if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged || t == NSEventTypeRightMouseDragged || t == NSEventTypeOtherMouseDragged) {
+    if (gaming) { // (no raw mouse: macOS' motion, with its acceleration – said in the bar)
+      _fracX += e.deltaX;
+      _fracY += e.deltaY;
+      const int dx = int(std::trunc(_fracX)), dy = int(std::trunc(_fracY));
+      _fracX -= dx;
+      _fracY -= dy;
+      if (dx || dy) {
+        ev.type = input::kMoveRel;
+        ev.a = std::clamp(dx, -32768, 32767);
+        ev.b = std::clamp(dy, -32768, 32767);
+        [self sendRemote:ev];
+      }
+      return nil;
+    }
+    if (!inside) return e;
+    const NSRect r = [self pictureRect];
+    const NSPoint p = [_video convertPoint:e.locationInWindow fromView:nil];
+    ev.type = input::kMoveAbs;
+    ev.a = std::clamp(int(std::lround((p.x - NSMinX(r)) * 65535 / std::max(1.0, r.size.width - 1))), 0, 65535);
+    ev.b = std::clamp(int(std::lround((NSMaxY(r) - p.y) * 65535 / std::max(1.0, r.size.height - 1))), 0, 65535); // (the view: y up)
+    [self sendRemote:ev];
+    return nil;
+  }
+  if (button) {
+    // (a press outside the picture is this window's own – a release always goes, so nothing stays down there)
+    if (down && !inside) return e;
+    ev.type = input::kButton;
+    ev.a = button;
+    ev.b = down;
+    [self sendRemote:ev];
+    return inside ? nil : e;
+  }
+  if (t == NSEventTypeScrollWheel) {
+    if (!inside) return e;
+    // the device's own direction (macOS' natural scrolling is the remote computer's to apply); a trackpad's
+    // points: about 10 to a notch
+    const double sign = e.isDirectionInvertedFromDevice ? -1 : 1;
+    const double k = e.hasPreciseScrollingDeltas ? 12 : 120;
+    _scrollY += e.scrollingDeltaY * sign * k;
+    _scrollX += e.scrollingDeltaX * sign * k;
+    const int wy = int(std::trunc(_scrollY)), wx = int(std::trunc(_scrollX));
+    _scrollY -= wy;
+    _scrollX -= wx;
+    if (wy || wx) {
+      ev.type = input::kWheel;
+      ev.a = std::clamp(wy, -32768, 32767);
+      ev.b = std::clamp(-wx, -32768, 32767); // (Windows' horizontal wheel: positive to the right)
+      [self sendRemote:ev];
+    }
+    return nil;
+  }
+  return e;
 }
 
 /* ---- window */
@@ -2943,6 +3240,10 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     return;
   }
   [self moved];
+}
+
+- (void)windowDidResignKey:(NSNotification*)n {
+  [self stopCapture]; // (another window or app: the keyboard and mouse are this Mac's again)
 }
 
 - (void)windowWillClose:(NSNotification*)n {
@@ -3002,12 +3303,17 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [NSApp activateIgnoringOtherApps:YES];
   [self checkUpdatesLater];
   __weak SSApp* weak = self;
-  [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+  // keys and the mouse go to their window first: its shortcuts, and remote control's capture while it is on
+  const NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged | NSEventMaskMouseMoved | NSEventMaskScrollWheel |
+                           NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDown |
+                           NSEventMaskRightMouseUp | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp |
+                           NSEventMaskOtherMouseDragged;
+  [NSEvent addLocalMonitorForEventsMatchingMask:mask
                                         handler:^NSEvent*(NSEvent* e) {
                                           SSApp* s = weak;
                                           if (s)
                                             for (SSWin* w in [s->_windows copy])
-                                              if (w.window == e.window) return [w key:e];
+                                              if (w.window == e.window) return [w input:e];
                                           return e;
                                         }];
 }
@@ -4036,6 +4342,26 @@ int main(int argc, const char* argv[]) {
     if (args.count == 6 && [args[1] isEqualToString:@"--smoke-agent"]) return runAgent(args);
     if (args.count == 3 && [args[1] isEqualToString:@"--login-item"]) return loginItemCommand(args[2]);
     if (args.count == 6 && ([args[1] isEqualToString:@"--smoke-host"] || [args[1] isEqualToString:@"--smoke-view"])) return smoke(args);
+    if (args.count == 3 && [args[1] isEqualToString:@"--smoke-capture"]) { // CI: remote control's raw reading starts and stops
+      FILE* log = fopen(args[2].fileSystemRepresentation, "w");
+      if (!log) return 1;
+      std::atomic<long long> n{0};
+      MacInputCapture capture([&n](const input::Event&) { ++n; }, [] {});
+      MacInputCapture::Options o;
+      o.keyboard = true;
+      o.mouse = true;
+      const double t0 = nowMs();
+      const std::string got = capture.start(o);
+      const double started = nowMs() - t0;
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      const double t1 = nowMs();
+      capture.stop();
+      capture.stop(); // (twice: nothing)
+      fprintf(log, "CAPTURE raw=%s keyboard-access=%s start-ms=%.1f stop-ms=%.1f events=%lld\n", got.empty() ? "none" : got.c_str(),
+              MacInputCapture::keyboardAccess().c_str(), started, nowMs() - t1, n.load());
+      fclose(log);
+      return 0;
+    }
     if (args.count == 4 && [args[1] isEqualToString:@"--ws-bench"]) { // CI: round trips through this WebSocket
       FILE* log = fopen(args[3].fileSystemRepresentation, "w");
       if (!log) return 1;
