@@ -48,10 +48,21 @@
     let s = String(input || '').trim();
     const hash = s.indexOf('#');
     if (hash >= 0) s = s.slice(hash + 1);
+    const tilde = s.indexOf('~');
+    if (tilde >= 0) s = s.slice(0, tilde); // (a temporary invitation's token follows)
     const dot = s.indexOf('.');
     if (dot < 0) return null;
     const key = unbase32(s.slice(dot + 1).toLowerCase().replace(/[^a-z2-7]/g, ''));
     return key?.length === 16 ? key : null;
+  }
+
+  /** A temporary invitation's token from "code.key~token" (none or malformed: null). The server checks it. */
+  function parseInvite(input) {
+    const s = String(input || '').trim();
+    const tilde = s.indexOf('~');
+    if (tilde < 0) return null;
+    const token = s.slice(tilde + 1);
+    return /^[A-Za-z0-9_-]{22}$/.test(token) ? token : null;
   }
 
   async function e2eProof(key, role, session, pub) {
@@ -68,5 +79,5 @@
     return diff === 0;
   }
 
-  root.RoomKey = { base32, unbase32, parseRoomKey, e2eProof, e2eProofOk };
+  root.RoomKey = { base32, unbase32, parseRoomKey, parseInvite, e2eProof, e2eProofOk };
 })(globalThis);

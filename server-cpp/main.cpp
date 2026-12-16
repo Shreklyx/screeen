@@ -45,7 +45,7 @@ struct Server {
     add("style.css","text/css; charset=utf-8");
     add("manifest.webmanifest","application/manifest+json; charset=utf-8");
     add("ss-web.wasm","application/wasm");
-    for (auto f:{"app.js","pixel-lossless.js","pixel-worker.js","direct-audio.js","direct-web.js","capture-audio.js","room-key.js","ss-web.js"})
+    for (auto f:{"app.js","account.js","pixel-lossless.js","pixel-worker.js","direct-audio.js","direct-web.js","capture-audio.js","room-key.js","ss-web.js"})
       add(f,"text/javascript; charset=utf-8");
     for (auto f:{"apple-touch-icon.png","icon-192.png","icon-512.png","icon-maskable-512.png"}) add(f,"image/png");
     auto addr=net::ip::make_address(this->cfg.host);
@@ -77,9 +77,11 @@ struct Server {
   }
   Task sweep() {
 
-    while (true) {
-      sweepTimer.expires_after(15s);
+    for (unsigned tick=1;;tick++) {
+      sweepTimer.expires_after(1s);
       co_await sweepTimer.async_wait(use_awaitable);
+      rooms.expireInvites(); // (an invitation ends on time)
+      if (tick%15) continue;
       rooms.sweep(Clock::now());
       relay.sweep(Clock::now());
     }
@@ -219,6 +221,7 @@ struct Connection:Wire,std::enable_shared_from_this<Connection> {
       co_await httpReply(req,path,true);
       co_return;
     }
+    this->origin=origin; // (a page's: passkeys are made for it – accounts.cpp)
     if (server.cfg.trustProxy) {
       auto xff=std::string(req["X-Forwarded-For"]);
       auto candidate=trim(xff.substr(xff.rfind(',')+1));

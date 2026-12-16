@@ -78,7 +78,7 @@ test('serves the page with security headers', async () => {
   assert.match(res.headers.get('permissions-policy'), /display-capture=\(self\)/);
   assert.match(res.headers.get('permissions-policy'), /microphone=\(self\)/); // audio source picker
   assert.equal((await fetch(`http://${base}/app.js`)).status, 200);
-  for (const f of ['/direct-web.js', '/direct-audio.js', '/capture-audio.js', '/room-key.js', '/ss-web.js']) assert.equal((await fetch(`http://${base}${f}`)).status, 200, f);
+  for (const f of ['/account.js', '/direct-web.js', '/direct-audio.js', '/capture-audio.js', '/room-key.js', '/ss-web.js']) assert.equal((await fetch(`http://${base}${f}`)).status, 200, f);
   // every script the page loads is served
   const page = await (await fetch(`http://${base}/`)).text();
   for (const [, src] of page.matchAll(/<script src="([^"]+)"/g)) assert.equal((await fetch(`http://${base}/${src}`)).status, 200, src);
@@ -209,6 +209,57 @@ test('full host/viewer flow with relay, state and close', async () => {
   assert.deepEqual(await v.next(is('error')), { t: 'error', code: 'notfound' });
   h.close();
   v.close();
+});
+
+test('session types: a watching room has no pairing or control path; a control room lets in only devices', async () => {
+  const dev = () => crypto.randomBytes(32).toString('base64');
+  // a watching room (the default): guests watch; pairing messages go nowhere
+  const h = await client();
+  h.send({ t: 'host', password: 'titok123' });
+  const hosted = await h.next(is('hosted'));
+  assert.equal(hosted.kind, 'screen');
+  const guest = await client();
+  guest.send({ t: 'join', code: hosted.code, device: dev() });
+  const g = await guest.next(is('joined'));
+  assert.equal(g.kind, 'screen');
+  await h.next(is('viewer'));
+  guest.send({ t: 'signal', to: 'host', data: { type: 'pair-request', pub: dev() } });
+  await h.nothing(is('signal'));
+  h.send({ t: 'signal', to: g.id, data: { type: 'pair-ok' } });
+  await guest.nothing(is('signal'));
+
+  // the sharer makes it a remote desktop room: those in it without a device go
+  const plain = await client();
+  plain.send({ t: 'join', code: hosted.code });
+  await plain.next(is('joined'));
+  await h.next(is('viewer'));
+  const h2 = await client();
+  h2.send({ t: 'host', resume: { code: hosted.code, token: hosted.token }, kind: 'remote' });
+  assert.equal((await h2.next(is('hosted'))).kind, 'remote');
+  assert.equal((await plain.next(is('closed'))).reason, 'kind');
+
+  // a guest's code without a device, or with a malformed one: refused
+  const late = await client();
+  late.send({ t: 'join', code: hosted.code });
+  assert.deepEqual(await late.next(is('error')), { t: 'error', code: 'device' });
+  late.send({ t: 'join', code: hosted.code, device: 'not-a-key' });
+  assert.deepEqual(await late.next(is('error')), { t: 'error', code: 'device' });
+
+  // a device comes in; pairing messages pass both ways, only here
+  const phoneKey = dev();
+  const phone = await client();
+  phone.send({ t: 'join', code: hosted.code, device: phoneKey });
+  const p = await phone.next(is('joined'));
+  assert.equal(p.kind, 'remote');
+  await h2.next((m) => m.t === 'viewer' && m.id === p.id);
+  phone.send({ t: 'signal', to: 'host', data: { type: 'pair-request', pub: phoneKey } });
+  assert.equal((await h2.next(is('signal'))).data.type, 'pair-request');
+  h2.send({ t: 'signal', to: p.id, data: { type: 'pair-no' } });
+  assert.equal((await phone.next(is('signal'))).data.type, 'pair-no');
+  // a viewer cannot send the sharer's answer
+  phone.send({ t: 'signal', to: 'host', data: { type: 'pair-ok' } });
+  await h2.nothing(is('signal'));
+  for (const c of [h, h2, guest, plain, late, phone]) c.close();
 });
 
 test('host can resume the room with its token after a reconnect', async () => {
@@ -358,6 +409,28 @@ test('direct mode: the host gets a UDP session for an app viewer; it ends when t
     assert.equal((await v.next(is('signal'))).data.why, 'profile');
     assert.equal((await h.next(is('signal'))).data.why, 'profile');
     await v.nothing(is('direct'));
+    // Opus sound (the apps' gaming sessions): a viewer that lists it may get it; one that does not (v2) never
+    const opus = { profile: 'hevc-opus-v1', codec: 'HEVC', session: 'picture4' };
+    const v3 = await client();
+    v3.send({ t: 'join', code, caps: { direct: true, profile, profiles: ['hevc-opus-v1', 'hevc-flac-f32-v1', 'opus-x', profile] } });
+    const { id: id3 } = await v3.next(is('joined'));
+    assert.deepEqual((await h.next(is('viewer'))).caps, { direct: true, profile, profiles: ['hevc-opus-v1', 'hevc-flac-f32-v1', profile] });
+    h.send({ t: 'direct', to: id2, profile: opus.profile, session: 'picture5' });
+    assert.equal((await v2.next(is('signal'))).data.why, 'profile');
+    assert.equal((await h.next(is('signal'))).data.why, 'profile');
+    h.send({ t: 'direct', to: id3, profile: opus.profile, session: opus.session });
+    const opusSession = await h.next(is('direct'));
+    await v3.next(is('direct'));
+    const opusOffer = { type: 'direct-offer', pub: 'x', udp: opusSession.session, ...opus };
+    h.send({ t: 'signal', to: id3, data: { ...opusOffer, profile: 'hevc-flac-f32-v1' } }); // FLAC instead: not the session's
+    assert.equal((await v3.next(is('signal'))).data.type, 'unsupported');
+    assert.equal((await h.next(is('signal'))).data.why, 'profile');
+    h.send({ t: 'signal', to: id3, data: opusOffer });
+    assert.equal((await v3.next(is('signal'))).data.type, 'direct-offer');
+    v3.send({ t: 'signal', to: 'host', data: { type: 'direct-answer', pub: 'y', ...opus } });
+    assert.equal((await h.next(is('signal'))).data.type, 'direct-answer');
+    v3.close();
+    await h.next(is('viewer-left'));
     v2.close();
     await h.next(is('viewer-left'));
 
@@ -719,9 +792,517 @@ test('corrupt room records cannot silently remove password protection or downgra
     JSON.stringify({ version: 2, rooms: [{ code, access: null }], temporary: [] }),
     JSON.stringify({ version: 2, rooms: [entry], temporary: [entry] }),
     JSON.stringify({ version: 99, rooms: [], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ id: 'x', hash: 'bad' }] }], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [{ ...entry, invites: {} }], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [{ ...entry, inviteOnly: 'yes' }], temporary: [] }),
+    // a numeric invitation must keep its code's hash; it cannot lose it
+    JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ id: '0123456789abcdef', hash: crypto.randomBytes(32).toString('base64'),
+      expires: Date.now() + 60e3, uses: 1, viewers: 1, access: null, label: '', guests: [], numeric: true }] }], temporary: [] }),
   ]) {
     fs.writeFileSync(store.file, data);
     await assert.rejects(store.start(), 'invalid room store must prevent startup');
     assert.equal(fs.readFileSync(store.file, 'utf8'), data, 'preserve the damaged file for recovery');
   }
+});
+
+test('temporary invitations: read-only guests, single use, own password and viewer limit, invite-only, revocation', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', password: 'titok123', access: 'szoba-jelszo' });
+  const hosted = await h.next(is('hosted'));
+  assert.deepEqual(hosted.invites, []);
+  assert.equal(hosted.inviteOnly, false);
+  const { code } = hosted;
+
+  // a single-use invitation for one viewer
+  h.send({ t: 'invite', ttl: 600, uses: 1, viewers: 1, label: 'Anna' });
+  const inv = await h.next(is('invite'));
+  assert.match(inv.token, /^[A-Za-z0-9_-]{22}$/);
+  assert.equal(inv.uses, 1);
+  assert.equal(inv.viewers, 1);
+  assert.equal(inv.label, 'Anna');
+  assert.equal(inv.access, false);
+  assert.ok(inv.expires > Date.now() + 590e3 && inv.expires <= Date.now() + 600e3);
+  assert.equal((await h.next(is('invites'))).list.length, 1);
+  assert.ok(!fs.readFileSync(store.file, 'utf8').includes(inv.token), 'only the token\'s hash is kept');
+
+  // the invitation stands in for the room's password; the guest only watches
+  const g = await store.connect();
+  g.send({ t: 'join', code, invite: inv.token });
+  const joined = await g.next(is('joined'));
+  assert.match(joined.guest, /^[A-Za-z0-9_-]{22}$/);
+  assert.equal(joined.inviteExpires, inv.expires);
+  const seen = await h.next(is('viewer'));
+  assert.equal(seen.guest, true);
+  assert.equal(seen.invite, inv.id);
+  const after = (await h.next(is('invites'))).list[0];
+  assert.equal(after.uses, 0);
+  assert.equal(after.watching, 1);
+  g.send({ t: 'signal', to: 'host', data: { type: 'pair-request', pub: crypto.randomBytes(32).toString('base64') } });
+  await h.nothing(is('signal'));
+  g.send({ t: 'invite', ttl: 600 }); // a viewer cannot make invitations
+  g.send({ t: 'invite-only', on: true });
+  await g.nothing(is('invite'));
+
+  // used up: nobody else comes in with it; a wrong or malformed token neither
+  const other = await store.connect();
+  await expectError(other, { t: 'join', code, invite: inv.token }, 'invite');
+  await expectError(other, { t: 'join', code, invite: 'A'.repeat(22) }, 'invite');
+  await expectError(other, { t: 'join', code, invite: 'nope' }, 'invite');
+  await expectError(other, { t: 'join', code, invite: inv.token, guest: 'B'.repeat(22) }, 'invite');
+
+  // the same guest comes back (a reload) without using it again
+  g.close();
+  await h.next(is('viewer-left'));
+  const g2 = await store.connect();
+  g2.send({ t: 'join', code, invite: inv.token, guest: joined.guest });
+  assert.equal((await g2.next(is('joined'))).guest, joined.guest);
+  // … but its one viewer is there now
+  const g3 = await store.connect();
+  await expectError(g3, { t: 'join', code, invite: inv.token, guest: joined.guest }, 'full');
+
+  // an invitation with its own password, any number of guests, two at a time
+  h.send({ t: 'invite', ttl: 3600, uses: 0, viewers: 2, access: 'meghivo' });
+  const open = await h.next(is('invite'));
+  assert.equal(open.uses, null);
+  assert.equal(open.access, true);
+  await expectError(other, { t: 'join', code, invite: open.token }, 'invite-access');
+  await expectError(other, { t: 'join', code, invite: open.token, inviteAccess: 'rossz' }, 'invite-access');
+  other.send({ t: 'join', code, invite: open.token, inviteAccess: 'meghivo' });
+  await other.next(is('joined'));
+  g3.send({ t: 'join', code, invite: open.token, inviteAccess: 'meghivo' });
+  await g3.next(is('joined'));
+  const fourth = await store.connect();
+  await expectError(fourth, { t: 'join', code, invite: open.token, inviteAccess: 'meghivo' }, 'full');
+
+  // invite-only: those who came in with the room's password go, and no one new comes in that way
+  const plain = await store.connect();
+  plain.send({ t: 'join', code, access: 'szoba-jelszo' });
+  await plain.next(is('joined'));
+  h.send({ t: 'invite-only', on: true });
+  assert.equal((await plain.next(is('closed'))).reason, 'invite-only');
+  await expectError(fourth, { t: 'join', code, access: 'szoba-jelszo' }, 'invite');
+  await g2.nothing(is('closed'));
+
+  // revoking closes its guests at once and the token stops working
+  h.send({ t: 'revoke', id: open.id });
+  assert.equal((await other.next(is('closed'))).reason, 'revoked');
+  assert.equal((await g3.next(is('closed'))).reason, 'revoked');
+  await g2.nothing(is('closed'));
+  await expectError(fourth, { t: 'join', code, invite: open.token, inviteAccess: 'meghivo' }, 'invite');
+  const left = await h.next((m) => m.t === 'invites' && m.only && m.list.length === 1);
+  assert.equal(left.list[0].id, inv.id);
+
+  // bad parameters
+  for (const bad of [{ ttl: 10 }, { ttl: 299 }, { ttl: -1 }, { ttl: 8 * 24 * 3600 }, { ttl: 'x' }, { uses: -1 }, { viewers: 0 }, { viewers: 21 }, { access: 5 },
+    { numeric: 'yes' }, { numeric: true, access: 'pw' }]) {
+    h.send({ t: 'invite', ...bad });
+    assert.deepEqual(await h.next((m) => m.t === 'error' || m.t === 'invite'), { t: 'error', code: 'invite-bad' }, JSON.stringify(bad));
+  }
+
+  // a control room has no invitations: it drops them, and its guests go
+  const h2 = await store.connect();
+  h2.send({ t: 'host', resume: { code, token: hosted.token }, kind: 'remote' });
+  const remote = await h2.next(is('hosted'));
+  assert.deepEqual(remote.invites, []);
+  assert.equal(remote.inviteOnly, false);
+  assert.equal((await g2.next(is('closed'))).reason, 'kind');
+  h2.send({ t: 'invite', ttl: 600 });
+  assert.deepEqual(await h2.next((m) => m.t === 'error' || m.t === 'invite'), { t: 'error', code: 'kind' });
+  await expectError(fourth, { t: 'join', code, invite: inv.token, guest: joined.guest, device: crypto.randomBytes(32).toString('base64') }, 'invite');
+});
+
+test('invitations are kept (hashed) across a restart and expire on time, closing their guests', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', password: 'titok123', permanent: true });
+  const hosted = await h.next(is('hosted'));
+  h.send({ t: 'invite', ttl: 3600, uses: 2 });
+  const inv = await h.next(is('invite'));
+  await store.start();
+  const g = await store.connect();
+  g.send({ t: 'join', code: hosted.code, invite: inv.token });
+  assert.equal((await g.next(is('joined'))).hostPresent, false);
+  const h2 = await store.connect();
+  h2.send({ t: 'host', resume: { code: hosted.code, token: hosted.token } });
+  const back = await h2.next(is('hosted'));
+  assert.equal(back.invites.length, 1);
+  assert.equal(back.invites[0].uses, 1);
+  assert.equal(back.viewers[0].guest, true);
+
+  // an invitation that runs out while its guest watches (written as the server would have kept it)
+  const db = JSON.parse(fs.readFileSync(store.file, 'utf8'));
+  const token = crypto.randomBytes(16).toString('base64url');
+  db.rooms[0].invites = [{ id: '0123456789abcdef', hash: crypto.createHash('sha256').update(`invite|${token}`).digest('base64'),
+    expires: Date.now() + 1500, uses: null, viewers: 3, access: null, label: '', guests: [] },
+  { id: 'fedcba9876543210', hash: crypto.randomBytes(32).toString('base64'), expires: Date.now() - 1000, uses: 1, viewers: 1, access: null, label: 'old', guests: [] }];
+  fs.writeFileSync(store.file, JSON.stringify(db));
+  await store.start();
+  const h3 = await store.connect();
+  h3.send({ t: 'host', resume: { code: hosted.code, token: hosted.token } });
+  assert.deepEqual((await h3.next(is('hosted'))).invites.map((i) => i.id), ['0123456789abcdef'], 'an expired one is gone');
+  const late = await store.connect();
+  late.send({ t: 'join', code: hosted.code, invite: token });
+  await late.next(is('joined'));
+  assert.equal((await late.next(is('closed'), 4000)).reason, 'expired');
+  await expectError(late, { t: 'join', code: hosted.code, invite: token }, 'invite');
+  assert.deepEqual((await h3.next((m) => m.t === 'invites' && m.list.length === 0)).list, []);
+  await store.start();
+  assert.ok(!JSON.parse(fs.readFileSync(store.file, 'utf8')).rooms[0].invites, 'nothing expired is kept');
+});
+
+test('invitation lifetimes: 5 minutes to 24 hours and custom, or until the sharer ends the session; numeric access codes', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', password: 'titok123', permanent: true });
+  const hosted = await h.next(is('hosted'));
+  const { code } = hosted;
+
+  // the apps' choices (5, 15, 30 minutes, 1 and 24 hours) and a custom one all go
+  for (const ttl of [300, 900, 1800, 3600, 86400, 4321]) {
+    h.send({ t: 'invite', ttl });
+    const made = await h.next(is('invite'));
+    assert.equal(made.session, false);
+    assert.ok(made.expires > Date.now() + (ttl - 10) * 1000 && made.expires <= Date.now() + ttl * 1000, String(ttl));
+    h.send({ t: 'revoke', id: made.id });
+  }
+  await h.next((m) => m.t === 'invites' && m.list.length === 0);
+
+  // until the sharer ends the session: no expiry, never on disk
+  h.send({ t: 'invite', ttl: 0, uses: 0, viewers: 2 });
+  const session = await h.next(is('invite'));
+  assert.equal(session.session, true);
+  assert.equal(session.expires, null);
+  assert.equal(JSON.parse(fs.readFileSync(store.file, 'utf8')).rooms[0].invites, undefined, 'a session invitation is not kept');
+
+  // a numeric access code: six digits, shown to the sharer once, typed by the guest
+  h.send({ t: 'invite', ttl: 900, numeric: true });
+  const numeric = await h.next(is('invite'));
+  assert.match(numeric.code, /^[0-9]{6}$/);
+  assert.equal(numeric.access, true);
+  assert.equal(numeric.numeric, true);
+  assert.ok(!fs.readFileSync(store.file, 'utf8').includes(`"${numeric.code}"`), 'the code is kept hashed');
+  const n1 = await store.connect();
+  await expectError(n1, { t: 'join', code, invite: numeric.token }, 'invite-access');
+  n1.send({ t: 'join', code, invite: numeric.token, inviteAccess: numeric.code });
+  assert.equal((await n1.next(is('joined'))).inviteExpires, numeric.expires);
+  // (single use: the code alone lets nobody else in)
+  const n2 = await store.connect();
+  await expectError(n2, { t: 'join', code, invite: numeric.token, inviteAccess: numeric.code }, 'invite');
+
+  // five wrong codes, and the invitation is gone (with its guest)
+  h.send({ t: 'invite', ttl: 900, uses: 0, viewers: 3, numeric: true });
+  const guarded = await h.next(is('invite'));
+  const w = await store.connect();
+  w.send({ t: 'join', code, invite: guarded.token, inviteAccess: guarded.code });
+  await w.next(is('joined'));
+  const bad = guarded.code === '000000' ? '000001' : '000000';
+  for (let i = 0; i < 4; i++) await expectError(n2, { t: 'join', code, invite: guarded.token, inviteAccess: bad }, 'invite-access');
+  await expectError(n2, { t: 'join', code, invite: guarded.token, inviteAccess: bad }, 'invite');
+  assert.equal((await w.next(is('closed'))).reason, 'attempts');
+  await expectError(n2, { t: 'join', code, invite: guarded.token, inviteAccess: guarded.code }, 'invite');
+
+  // the session invitation's guests watch until the sharer goes; then it and they are gone
+  const s1 = await store.connect();
+  s1.send({ t: 'join', code, invite: session.token });
+  assert.equal((await s1.next(is('joined'))).inviteExpires, null);
+  h.close();
+  assert.equal((await s1.next(is('closed'))).reason, 'ended');
+  assert.equal((await n1.next(is('host-away'))).t, 'host-away', 'the numeric guest stays, its invitation has a time');
+  const h2 = await store.connect();
+  h2.send({ t: 'host', resume: { code, token: hosted.token } });
+  const back = await h2.next(is('hosted'));
+  assert.deepEqual(back.invites.map((i) => i.id), [numeric.id]);
+  const s2 = await store.connect();
+  await expectError(s2, { t: 'join', code, invite: session.token }, 'invite');
+
+  // and a session invitation does not survive a restart
+  h2.send({ t: 'invite', ttl: 0 });
+  const again = await h2.next(is('invite'));
+  await store.start();
+  const h3 = await store.connect();
+  h3.send({ t: 'host', resume: { code, token: hosted.token } });
+  assert.deepEqual((await h3.next(is('hosted'))).invites.map((i) => i.id), [numeric.id]);
+  const s3 = await store.connect();
+  await expectError(s3, { t: 'join', code, invite: again.token }, 'invite');
+});
+
+test('authenticator codes follow RFC 6238 (SHA-1, 6 digits)', async () => {
+  const { totpCode } = await import('../server/server.js');
+  const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'; // "12345678901234567890"
+  assert.equal(totpCode(secret, Math.floor(59 / 30)), '287082');
+  assert.equal(totpCode(secret, Math.floor(1111111109 / 30)), '081804');
+  assert.equal(totpCode(secret, Math.floor(1234567890 / 30)), '005924');
+  assert.equal(totpCode(secret, Math.floor(2000000000 / 30)), '279037');
+});
+
+test('accounts: register with the server password, sign in, resume, authenticator codes, sign out', async (t) => {
+  const { totpCode } = await import('../server/server.js');
+  const store = roomStore(t);
+  await store.start();
+  const a = await store.connect();
+  await expectAccountError(a, { t: 'account-register', user: 'anna', password: 'hosszu-jelszo-1' }, 'auth');
+  await expectAccountError(a, { t: 'account-register', user: 'An', password: 'hosszu-jelszo-1', hostPassword: 'titok123' }, 'account-bad');
+  await expectAccountError(a, { t: 'account-register', user: 'anna', password: 'rovid', hostPassword: 'titok123' }, 'account-bad');
+  a.send({ t: 'account-register', user: 'Anna', password: 'hosszu-jelszo-1', hostPassword: 'titok123', label: 'laptop' });
+  const made = await a.next(is('account'));
+  assert.equal(made.user, 'anna');
+  assert.match(made.token, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(made.totp, false);
+  assert.deepEqual(made.computers, []);
+  const file = path.join(store.dir, 'accounts.json');
+  const saved = fs.readFileSync(file, 'utf8');
+  assert.ok(!saved.includes(made.token) && !saved.includes('hosszu-jelszo-1'), 'only hashes are kept');
+  await expectAccountError(await store.connect(), { t: 'account-register', user: 'anna', password: 'hosszu-jelszo-2', hostPassword: 'titok123' }, 'account-exists');
+
+  // sign in elsewhere: a wrong password, an unknown user, the right one
+  const b = await store.connect();
+  await expectAccountError(b, { t: 'account-login', user: 'anna', password: 'nem-ez-a-jelszo' }, 'account-auth');
+  await expectAccountError(b, { t: 'account-login', user: 'senki', password: 'hosszu-jelszo-1' }, 'account-auth');
+  b.send({ t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1' });
+  const second = await b.next(is('account'));
+  assert.notEqual(second.token, made.token);
+
+  // an authenticator app: the secret now, on once one of its codes checks out
+  a.send({ t: 'account-totp' });
+  const setup = await a.next(is('account-totp'));
+  assert.match(setup.secret, /^[A-Z2-7]{32}$/);
+  assert.ok(setup.uri.startsWith('otpauth://totp/'));
+  const step = Math.floor(Date.now() / 30000);
+  await expectAccountError(a, { t: 'account-totp-on', code: totpCode(setup.secret, step + 5) }, 'account-code', true);
+  a.send({ t: 'account-totp-on', code: totpCode(setup.secret, step) });
+  assert.equal((await a.next(is('account'))).totp, true);
+  assert.ok(!fs.readFileSync(file, 'utf8').includes(`"totp":null`));
+
+  // now signing in takes a code too; a code works once
+  const c = await store.connect();
+  await expectAccountError(c, { t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1' }, 'account-code');
+  await expectAccountError(c, { t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1', code: '000000' === totpCode(setup.secret, step + 1) ? '111111' : '000000' }, 'account-code', true);
+  await expectAccountError(c, { t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1', code: totpCode(setup.secret, step) }, 'account-code', true);
+  c.send({ t: 'account-login', user: 'anna', password: 'hosszu-jelszo-1', code: totpCode(setup.secret, step + 1) });
+  const third = await c.next(is('account'));
+  assert.equal(third.totp, true);
+
+  // a device comes back with its token (after a restart too); signing out ends that token only
+  await store.start();
+  const d = await store.connect();
+  d.send({ t: 'account-resume', token: second.token });
+  assert.equal((await d.next(is('account'))).user, 'anna');
+  d.send({ t: 'account-logout' });
+  assert.equal((await d.next(is('account'))).user, null);
+  await expectAccountError(await store.connect(), { t: 'account-resume', token: second.token }, 'account-auth');
+  const e = await store.connect();
+  e.send({ t: 'account-resume', token: made.token });
+  assert.equal((await e.next(is('account'))).user, 'anna');
+
+  // a new password ends every other sign-in
+  const f = await store.connect();
+  f.send({ t: 'account-resume', token: third.token });
+  await f.next(is('account'));
+  e.send({ t: 'account-password', password: 'hosszu-jelszo-1', newPassword: 'masik-hosszu-jelszo' });
+  const changed = await e.next((m) => m.t === 'account' && m.token);
+  assert.equal((await f.next(is('account'))).user, null);
+  await expectAccountError(await store.connect(), { t: 'account-resume', token: third.token }, 'account-auth');
+  const g = await store.connect();
+  g.send({ t: 'account-resume', token: changed.token });
+  assert.equal((await g.next(is('account'))).user, 'anna');
+});
+
+test('My Computers: an account\'s computer is listed online with its room; its control room lets in only the account\'s devices', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const phone = await store.connect();
+  phone.send({ t: 'account-register', user: 'bela', password: 'hosszu-jelszo-1', hostPassword: 'titok123' });
+  const acc = await phone.next(is('account'));
+  const pc = await store.connect();
+  pc.send({ t: 'account-resume', token: acc.token });
+  await pc.next(is('account'));
+  const pcKey = crypto.randomBytes(32).toString('base64');
+  await expectAccountError(pc, { t: 'computer', id: 'nope', name: 'Iroda', os: 'windows' }, 'account-bad');
+  pc.send({ t: 'computer', id: pcKey, name: 'Irodai gép', os: 'windows' });
+  const me = await pc.next(is('account'));
+  assert.equal(me.computer, pcKey);
+  const listed = await phone.next(is('computers'));
+  assert.deepEqual(listed.list.map(({ name, online, room }) => ({ name, online, room })), [{ name: 'Irodai gép', online: true, room: null }]);
+
+  // the computer shares for remote control: the room is its account's
+  pc.send({ t: 'host', password: 'titok123', kind: 'remote', permanent: true });
+  const hosted = await pc.next(is('hosted'));
+  assert.equal(hosted.owner, 'bela');
+  const withRoom = await phone.next((m) => m.t === 'computers' && m.list[0].room);
+  assert.equal(withRoom.list[0].room, hosted.code);
+  assert.equal(withRoom.list[0].kind, 'remote');
+
+  const device = () => crypto.randomBytes(32).toString('base64');
+  const stranger = await store.connect();
+  await expectError(stranger, { t: 'join', code: hosted.code, device: device() }, 'owner');
+  const other = await store.connect();
+  other.send({ t: 'account-register', user: 'cili', password: 'hosszu-jelszo-1', hostPassword: 'titok123' });
+  await other.next(is('account'));
+  await expectError(other, { t: 'join', code: hosted.code, device: device() }, 'owner');
+  phone.send({ t: 'join', code: hosted.code, device: device() });
+  await phone.next(is('joined'));
+  // signing out on a device ends its control of the computer
+  const tablet = await store.connect();
+  tablet.send({ t: 'account-login', user: 'bela', password: 'hosszu-jelszo-1' });
+  await tablet.next(is('account'));
+  tablet.send({ t: 'join', code: hosted.code, device: device() });
+  await tablet.next(is('joined'));
+  tablet.send({ t: 'account-logout' });
+  assert.equal((await tablet.next(is('closed'))).reason, 'owner');
+  assert.equal((await tablet.next(is('account'))).user, null);
+
+  // the owner is kept with the room (a restart, the computer back with the room's token)
+  await store.start();
+  const pc2 = await store.connect();
+  pc2.send({ t: 'host', resume: { code: hosted.code, token: hosted.token } });
+  assert.equal((await pc2.next(is('hosted'))).owner, 'bela');
+  await expectError(await store.connect(), { t: 'join', code: hosted.code, device: device() }, 'owner');
+
+  // offline once its connection goes; removed from the list
+  const phone2 = await store.connect();
+  phone2.send({ t: 'account-resume', token: acc.token });
+  const back = await phone2.next(is('account'));
+  assert.deepEqual(back.computers.map((c) => c.online), [false]);
+  phone2.send({ t: 'computer-remove', id: pcKey });
+  assert.deepEqual((await phone2.next(is('computers'))).list, []);
+
+  // deleting the account signs it out everywhere
+  phone2.send({ t: 'account-delete', password: 'hosszu-jelszo-1' });
+  assert.equal((await phone2.next(is('account'))).user, null);
+  await expectAccountError(await store.connect(), { t: 'account-resume', token: acc.token }, 'account-auth');
+});
+
+async function expectAccountError(c, msg, code, wrong) {
+  c.send(msg);
+  const got = await c.next((m) => ['error', 'account', 'account-totp'].includes(m.t));
+  assert.deepEqual(got, wrong ? { t: 'error', code, wrong: true } : { t: 'error', code }, JSON.stringify(msg));
+}
+
+/* ---- passkeys: a software authenticator (WebAuthn's "none" attestation, ES256) made with Node's own crypto */
+function cborEncode(v) {
+  const head = (major, n) => {
+    if (n < 24) return Buffer.from([(major << 5) | n]);
+    if (n < 256) return Buffer.from([(major << 5) | 24, n]);
+    if (n < 65536) { const b = Buffer.alloc(3); b[0] = (major << 5) | 25; b.writeUInt16BE(n, 1); return b; }
+    const b = Buffer.alloc(5); b[0] = (major << 5) | 26; b.writeUInt32BE(n, 1); return b;
+  };
+  if (Number.isInteger(v)) return v >= 0 ? head(0, v) : head(1, -1 - v);
+  if (Buffer.isBuffer(v)) return Buffer.concat([head(2, v.length), v]);
+  if (typeof v === 'string') { const b = Buffer.from(v); return Buffer.concat([head(3, b.length), b]); }
+  if (v instanceof Map) return Buffer.concat([head(5, v.size), ...[...v].flatMap(([k, x]) => [cborEncode(k), cborEncode(x)])]);
+  throw new Error('cbor');
+}
+
+function softAuthenticator() {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwk = publicKey.export({ format: 'jwk' });
+  const id = crypto.randomBytes(32);
+  let count = 0;
+  const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+  const clientData = (type, challenge, origin) => Buffer.from(JSON.stringify({ type, challenge, origin, crossOrigin: false }));
+  return {
+    id: id.toString('base64url'),
+    create(options, origin, { flags = 0x45, rpId = options.rpId } = {}) {
+      const cose = cborEncode(new Map([[1, 2], [3, -7], [-1, 1], [-2, Buffer.from(jwk.x, 'base64url')], [-3, Buffer.from(jwk.y, 'base64url')]]));
+      const idLen = Buffer.alloc(2);
+      idLen.writeUInt16BE(id.length);
+      const authData = Buffer.concat([crypto.createHash('sha256').update(rpId).digest(), Buffer.from([flags]), u32(count), Buffer.alloc(16), idLen, id, cose]);
+      return {
+        id: id.toString('base64url'),
+        clientDataJSON: clientData('webauthn.create', options.challenge, origin).toString('base64url'),
+        attestationObject: cborEncode(new Map([['fmt', 'none'], ['attStmt', new Map()], ['authData', authData]])).toString('base64url'),
+      };
+    },
+    get(options, origin, { flags = 0x05, rpId = options.rpId, at, spoil = false } = {}) {
+      count = at ?? count + 1;
+      const cd = clientData('webauthn.get', options.challenge, origin);
+      const authData = Buffer.concat([crypto.createHash('sha256').update(rpId).digest(), Buffer.from([flags]), u32(count)]);
+      const signature = crypto.sign('sha256', Buffer.concat([authData, crypto.createHash('sha256').update(cd).digest()]), privateKey); // (DER)
+      if (spoil) signature[signature.length - 3] ^= 1;
+      return { id: id.toString('base64url'), clientDataJSON: cd.toString('base64url'), authenticatorData: authData.toString('base64url'), signature: signature.toString('base64url') };
+    },
+  };
+}
+
+test('passkeys: added with the password from a signed-in page, then a sign-in by themselves; every check refuses a spoiled answer', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const a = await store.connect();
+  a.send({ t: 'account-register', user: 'bela', password: 'hosszu-jelszo-1', hostPassword: 'titok123' });
+  assert.deepEqual((await a.next(is('account'))).passkeys, []);
+  let origin = `http://${a.ws.url.split('/')[2]}`;
+  const key = softAuthenticator();
+  const options = async (c, msg) => {
+    c.send({ t: 'passkey-options', ...msg });
+    return c.next((m) => ['passkey-options', 'error'].includes(m.t));
+  };
+
+  // a new passkey: the password again; the options name this host
+  await expectAccountError(a, { t: 'passkey-options', mode: 'register', password: 'nem-ez' }, 'account-auth');
+  let opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  assert.equal(opt.rpId, '127.0.0.1');
+  assert.match(opt.challenge, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(opt.user.name, 'bela');
+  assert.deepEqual(opt.exclude, []);
+  // spoiled: another page's origin; no user verification; another site's id; a challenge used already
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, 'https://evil.example') }, 'passkey');
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, origin) }, 'passkey'); // (that challenge is gone)
+  opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, origin, { flags: 0x41 }) }, 'passkey');
+  opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, origin, { rpId: 'evil.example' }) }, 'passkey');
+  opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  a.send({ t: 'passkey-register', name: 'Telefon', ...key.create(opt, origin) });
+  const added = await a.next(is('account'));
+  assert.deepEqual(added.passkeys.map((k) => [k.id, k.name]), [[key.id, 'Telefon']]);
+  opt = await options(a, { mode: 'register', password: 'hosszu-jelszo-1' });
+  assert.deepEqual(opt.exclude, [key.id]);
+  await expectAccountError(a, { t: 'passkey-register', ...key.create(opt, origin) }, 'passkey-exists');
+
+  // signing in with it, after a restart too: no password, no code
+  await store.start();
+  const b = await store.connect();
+  const oldOrigin = origin;
+  origin = `http://${b.ws.url.split('/')[2]}`; // (a new port)
+  opt = await options(b, { mode: 'login' });
+  await expectAccountError(b, { t: 'passkey-login', ...key.get(opt, oldOrigin) }, 'account-auth'); // (another origin)
+  opt = await options(b, { mode: 'login' });
+  b.send({ t: 'passkey-login', label: 'tablet', ...key.get(opt, origin) });
+  const signed = await b.next(is('account'));
+  assert.equal(signed.user, 'bela');
+  assert.match(signed.token, /^[A-Za-z0-9_-]{43}$/);
+
+  // refused: a spoiled signature, a counter that did not grow (a copied key), another origin, no challenge, an unknown key
+  const c = await store.connect();
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, origin, { spoil: true }) }, 'account-auth');
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, origin, { at: 1 }) /* (the sign-in above was 1) */ }, 'account-auth');
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, 'https://evil.example') }, 'account-auth');
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, origin) }, 'account-auth');
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...softAuthenticator().get(opt, origin) }, 'account-auth');
+  opt = await options(c, { mode: 'login' });
+  await expectAccountError(c, { t: 'passkey-login', ...key.get(opt, origin, { flags: 0x01 }) }, 'account-auth'); // (not verified)
+
+  // an app (no page, no origin) cannot use passkeys here
+  const app = new WebSocket(`ws://${b.ws.url.split('/')[2]}/ws`);
+  await new Promise((resolve) => app.once('open', resolve));
+  const got = new Promise((resolve) => app.once('message', (raw) => resolve(JSON.parse(raw.toString()))));
+  app.send(JSON.stringify({ t: 'passkey-options', mode: 'login' }));
+  assert.deepEqual(await got, { t: 'error', code: 'passkey-origin' });
+  app.close();
+
+  // removed (the password again): it no longer signs in
+  await expectAccountError(b, { t: 'passkey-remove', id: key.id, password: 'nem-ez' }, 'account-auth');
+  b.send({ t: 'passkey-remove', id: key.id, password: 'hosszu-jelszo-1' });
+  assert.deepEqual((await b.next(is('account'))).passkeys, []);
+  const d = await store.connect();
+  opt = await options(d, { mode: 'login' });
+  await expectAccountError(d, { t: 'passkey-login', ...key.get(opt, origin) }, 'account-auth');
 });

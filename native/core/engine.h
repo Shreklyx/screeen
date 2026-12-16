@@ -12,9 +12,11 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include "../common/input.h"
 #include "../common/pixel_tiles.h"
 #include <string>
 
+#include "crypto.h"
 #include "direct.h"
 #include "json.h"
 #include "net.h"
@@ -22,8 +24,47 @@
 
 namespace ss {
 
+/** What a session is for – each with its own permissions (see Engine: remote control, pairing):
+ *  ScreenShare, Cinema: watching only. Anyone with the room's code or link may watch (the sharer's options
+ *    decide); input from a viewer is never applied, whatever it sends – there is no way to ask for it.
+ *  RemoteDesktop, EsportGaming: the owner's own paired devices only (a device key proven in every connection,
+ *    mixed into the keys). A viewer without a paired device gets no picture, no sound and no input; a device
+ *    the owner pairs (once, with their explicit yes at this computer) may control it. */
+enum class SessionType { ScreenShare, Cinema, RemoteDesktop, EsportGaming };
+// Engine::audioWanted: the sound formats the connected viewers take
+constexpr int kAudioFlac = 1, kAudioOpus = 2;
+const char* sessionTypeName(SessionType t); // "screen", "cinema", "remote", "gaming" (the server's names)
+inline bool controlSession(SessionType t) { return t == SessionType::RemoteDesktop || t == SessionType::EsportGaming; }
+
+/** This app's long-term device identity (the app keeps its secret in the system's credential store). */
+struct DeviceIdentity {
+  X25519 key;
+  std::string name; // the computer's name, shown to the other side when pairing
+};
+
 struct EngineConfig {
+  SessionType sessionType = SessionType::ScreenShare;
+  std::optional<DeviceIdentity> device; // required for RemoteDesktop / EsportGaming, both sides
+  // the name of a paired device (its public key, base64) – nullopt: not paired. The sharer: the devices that may
+  // connect; the viewer: the computers it may connect to (besides expectHost). Called on the engine's thread.
+  std::function<std::optional<std::string>(const std::string& pub)> pairedDevice;
+  // sharer, control sessions: a paired device controls at once (the owner allowed it when pairing); false: the
+  // owner is asked each time (control-request)
+  bool unattendedControl = true;
+  // viewer, control sessions: the computer we connect to – its device public key (base64), from pairing.
+  // Empty: we can only pair (requestPairing), never control.
+  std::string expectHost;
+  // viewer: the room's own kind decides (the server says it when we join): a control room makes this a control
+  // session (our device key goes with the join), a watching room a watching one. false: sessionType alone.
+  bool followRoomKind = false;
   std::string server = "https://mozizas.hu"; // http(s)://host[:port]
+  // The account this app is signed in to: the token a sign-in gave (kept by the app, encrypted – DPAPI / the
+  // Keychain). Every connection to the server resumes it first, before the room: a computer's room is then its
+  // account's, and a control room of an account lets in only that account's devices. Empty: no account.
+  std::string accountToken;
+  // This computer in the account's "Saját gépek": its id (the device key's public half, base64 – computerId, or
+  // `device`'s), name and system ("windows", "mac"). computerOs empty: the app does not list itself (a viewer).
+  std::string computerId, computerName, computerOs;
   WebSocketFactory webSocket;                // wss:// (and ws://) connections
   std::string encoderName = "H.265";   // shown to the viewers ("NVENC", "VideoToolbox", "SLP1", …)
   bool hardware = false;
@@ -35,12 +76,21 @@ struct EngineConfig {
   // Viewer: this app decodes H.265 (it tells the sharer; without it the sharer's H.265 is refused with the
   // reason, and only the lossless format can be watched).
   bool hevcDecode = false;
+  // Viewer: this app plays Opus sound (it links libopus – common/opus_audio.h): it lists "hevc-opus-v1".
+  bool opusDecode = false;
+  // Sharer: the sound's format for H.265 sessions. "auto": Opus (lossy, 2.5 ms frames, ~0.6 Mbit/s with its
+  // copies) in gaming sessions, lossless FLAC in all others; "opus": always Opus; "flac": never. A viewer
+  // that does not play Opus gets FLAC, and the viewers' list says so ("audio", "audioWhy"). The lossless
+  // picture always has lossless sound.
+  std::string audioCodec = "auto";
   bool hevcOnly = false; // production HEVC-only clients; legacy fixtures retain their SLP profiles
   // The lossless format: opt in only with a matching tiled capture or receive surface.
   std::optional<tiles::Format> tileFormat;
   // tests / troubleshooting (noAcks: a viewer that does not confirm its frames, as an older one)
   bool forceRelay = false, forceTurn = false, forceTcp = false, noAcks = false;
   bool preferChaCha = false; // (tests: ChaCha20-Poly1305 first – as a browser)
+  // tests only: this viewer sends INPUT packets without having control (a hostile viewer: the sharer must refuse them)
+  bool testInputWithoutControl = false;
 };
 
 struct EngineCallbacks {
@@ -60,6 +110,26 @@ struct EngineCallbacks {
    *                                                         supported: false – the server has no chat yet
    *   chat         {id, from, name, text, at, host, mine}  a message (ours too: then it was delivered)
    *   chat-limit {}  chat-offline {}                       too fast / not in a room right now: not sent
+   *   pairing (control sessions; the room's link proves both sides, the owner says yes at the sharer):
+   *   pair-request {id, name, pub, code}                    sharer: a device asks to be paired (code: compare)
+   *   paired {pub, name, code}                              both: done – keep the other side's key
+   *   pair-error {why: closed|denied|unsupported|insecure}  viewer: not paired
+   *   the account (accountToken, account()):
+   *   account      {user, totp, computers, computer, passkeys, token?, reason?}  signed in (token: a new sign-in –
+   *                                                         keep it, encrypted) – or out (user null; reason
+   *                                                         "expired": the kept token is no good, "signed-out")
+   *   computers    {list: [{id, name, os, added, online, room, kind}]}  the account's computers, as they change
+   *   account-totp {secret, uri}                            a new authenticator secret, to confirm with a code
+   *   account-error {code, wrong}                           account-auth (wrong password), account-code (a code is
+   *                                                         needed; wrong: it was not right), rate, account-bad,
+   *                                                         account-exists, account-full, storage, offline, timeout
+   *   remote control (control sessions, paired devices only; one viewer at a time):
+   *   control-request {id, n, name}                        sharer: a viewer asks to control this computer
+   *   control {id, on, why}                                sharer: who controls it now (on) or no longer
+   *   control {state: asked|granted|denied|off, why}       viewer: whether our input reaches the sharer (why
+   *                                                        "unsupported": that computer cannot be controlled;
+   *                                                        "permission": its owner has not allowed it there yet)
+   *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
    */
   std::function<void(const Json& event)> event;
   // sharer
@@ -70,6 +140,13 @@ struct EngineCallbacks {
   // video: meta.hevc – one H.265 access unit (Annex B, meta.key: with its VPS/SPS/PPS); else the lossless
   // format (SLP1 / SLP2). Audio: lossless FLAC.
   std::function<void(const MediaMeta& meta, const uint8_t* data, size_t n)> media;
+  // sharer, remote control: one event to apply on this computer – only ever the allowed viewer's, in order, once
+  // each; when control ends (taken back, the viewer left or fell silent) everything still held is released here
+  // too. Called on the engine's thread.
+  std::function<void(const input::Event& e)> input;
+  // sharer, remote control: why input cannot be applied right now (e.g. "permission": the Mac's Accessibility
+  // permission is not given), or "" – asked each time control is asked for; the viewer is told that why
+  std::function<std::string()> inputBlocked;
 };
 
 class Engine {
@@ -102,18 +179,55 @@ class Engine {
   void sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs);
   /** Sharer, lossless: independent SLP1 frame or one tile of the negotiated SLP2 format. */
   void sendLosslessVideo(std::vector<uint8_t> data, double captureMs, double tsUs);
-  /** Sharer: one sound packet (FLAC) of channel pair `pair` (of `channels`) – any thread. */
+  /** Sharer: one sound packet (FLAC) of channel pair `pair` (of `channels`) – any thread. Only the viewers
+   *  whose session has FLAC sound get it. */
   void sendAudio(int pair, int channels, const uint8_t* data, size_t n, double tsUs);
+  /** Sharer: one Opus packet (common/opus_audio.h's OpusSender) – any thread; only Opus sessions get it. */
+  void sendOpus(const uint8_t* data, size_t n, double tsUs);
+  /** Sharer: which sound the connected viewers take (any thread): kAudioFlac | kAudioOpus – encode only those. */
+  int audioWanted() const;
   /** Sharer: what the encoder measured, for the viewers' statistics – and the picture's size and frame
    *  rate, which set its bitrate (0: 60 FPS). */
   void setEncoderStats(double encodeMs, int width, int height, int fps = 0);
   /** Sharer: which encoder works ("NVENC", "Intel Quick Sync", …) and whether it is the GPU. */
   void setEncoder(const std::string& name, bool hardware);
 
+  /** Sharer, control sessions: devices may ask to be paired for this many seconds from now (0: no more).
+   *  Pairing needs the room's link (its key proves both sides) and the owner's yes for each device. */
+  void allowPairing(double seconds);
+  /** Sharer: the owner's answer to a pair-request (the app then keeps the device's key: pairedDevice). */
+  void approvePairing(const std::string& viewerId, bool approve);
+  /** Viewer (joined with the link): asks this computer's owner to pair our device. */
+  void requestPairing();
+  /** Sharer: lets this viewer control the computer (one at a time: another one loses it) – or not, or no more. */
+  void allowControl(const std::string& viewerId, bool allow);
+  /** The computer's screen is locked (or its user is away from it): nobody controls it meanwhile – who did
+   *  loses control ("locked") and a request is refused ("locked") until it is unlocked. The picture goes on
+   *  (what the system shows of a locked screen). Input never reaches a locked or protected desktop from here. */
+  void setControlLocked(bool locked);
+  /** Viewer: asks the sharer for control (true) – or gives it back (false: what we hold is released there). */
+  void requestControl(bool want);
+  /** Viewer: input events for the sharer's computer – any thread; nothing is sent without control. */
+  void sendInput(const input::Event* events, size_t n);
+
   /** Both: the name shown with our chat messages ("" = the server's: Megosztó / Néző N). */
   void setName(const std::string& name);
   /** Both: a chat message to everyone in the room. */
   void sendChat(const std::string& text);
+
+  /** Sharer, watching rooms (screen, cinema): a temporary read-only invitation – it lives ttlSec seconds
+   *  (the apps offer 5, 15, 30 minutes, 1 and 24 hours; any value from 300 to 7 days goes), or with ttlSec 0
+   *  until the sharer ends the session. It lets in `uses` guests (0: any number; 1: single use), `viewers` of
+   *  them at a time, with its own password ("" = none) or, with numericCode, a 6-digit access code the server
+   *  draws (five wrong codes and the invitation is gone). Guests only watch: never control, pairing, clipboard
+   *  or files. The "invite" event brings its link and code (shown once: the server keeps only hashes);
+   *  "invites" lists them all. */
+  void createInvite(int ttlSec, int uses, int viewers, const std::string& password = "", const std::string& label = "",
+                    bool numericCode = false);
+  /** Sharer: the invitation is no more; its guests are put out at once. */
+  void revokeInvite(const std::string& id);
+  /** Sharer: only invited guests come in (those in it without an invitation are put out). */
+  void setInviteOnly(bool on);
 
   /** Viewer: joins a room by its code (or "code.key" from a link: the key never goes to the server). */
   void join(const std::string& code);
@@ -130,7 +244,17 @@ class Engine {
 
   std::string siteUrl() const;
 
+  /** The account: one request to the server – {t: "account-login", user, password, code?, label},
+   *  "account-register" {user, password, hostPassword, label}, "account-logout", "account-revoke-sessions"
+   *  {password}, "account-password" {password, newPassword, label}, "account-delete" {password}, "account-totp",
+   *  "account-totp-on" {code}, "account-totp-off" {password, code}, "computer-remove" {id}; and at the app's
+   *  start "account-resume" {token}: its kept sign-in (resumed on every connection from then). One at a time, never
+   *  while a room is being opened or joined; the answer comes as an event ("account", "account-error", …). An
+   *  engine that was asked this keeps its connection to the server while signed in (the app's own sign-in). */
+  void account(const Json& request);
+
  private:
+  void sendAudioPacket(int sub, const uint8_t* data, size_t n, double tsUs);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
@@ -141,6 +265,7 @@ std::string base32(const Bytes& b);
 Bytes unbase32(const std::string& s);
 /** The key from "code.key" (none: empty). */
 Bytes fromRoom(const std::string& room);
+std::string invitation(const std::string& room);
 /** What proves that one side ("host" or "viewer") holds the key: over its public key and the session. */
 std::string proof(const Bytes& key, const char* role, const std::string& session, const std::string& pub);
 }  // namespace roomkey

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Always available (turned on in the Fiók tab, per user): launchd starts the app's menu-bar agent at login and
+     again if it crashes; quitting it ends it until the next login. Registered with SMAppService. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>hu.mozizas.screenshare.agent</string>
+  <key>BundleProgram</key>
+  <string>Contents/MacOS/Screen Share</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>Screen Share</string>
+    <string>--agent</string>
+  </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>hu.mozizas.screenshare.native</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+</dict>
+</plist>

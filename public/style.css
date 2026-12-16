@@ -715,7 +715,7 @@ body.viewing::before, body.viewing::after { opacity: 0.45; }
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
 }
 
-.card, .box, .downloads, .howto, .features li, .stats, .toast, .chat-panel {
+.card, .box, .downloads, .account, .howto, .features li, .stats, .toast, .chat-panel {
   background: var(--glass-fill);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -1111,3 +1111,16 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
   .hero h1 { filter: none; }
 }
+
+/* temporary invitations (the sharer's panel) */
+.invite-form { display: grid; gap: 8px; margin-top: 10px; }
+.invite-form .field { margin: 0; }
+.invites-box .link-row { margin-top: 10px; }
+.invite-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; }
+.invite-list li { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.invite-list li span { flex: 1; color: var(--text-muted); }
+.invite-list li strong { color: var(--text); font-weight: 600; }
+.invites-box .check { margin-top: 10px; }
+.viewer-guest { color: var(--text-muted); font-size: 12px; margin-left: 6px; }
+.invite-code { margin: 8px 0 0; font-size: 14px; }
+.invite-code strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; letter-spacing: 0.15em; }

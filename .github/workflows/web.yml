@@ -35,6 +35,8 @@ jobs:
           python -m pip install playwright==1.51.0
           python -m playwright install --with-deps chromium
           python test/browser/pixel_session.py
+      - name: The account in a browser (passkey through Chromium's virtual authenticator)
+        run: python test/browser/account_session.py
 
   # The native server (server-cpp – not deployed yet, the Node server stays until this matches it):
   # built, and the very same server tests run against it.
@@ -56,6 +58,15 @@ jobs:
           cmake --build build-server -j4
       - name: The server tests against the native server
         run: SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js
+      # Remote control through the native server: only a paired device, never a guest
+      - name: "Remote control through the native server"
+        run: |
+          cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release > /dev/null
+          cmake --build build-native --target ss-cli -j4 > /dev/null
+          SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" native/tests/control_session.sh build-native 8278 3678
+          SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" native/tests/audio_session.sh build-native 8279 3679
+          SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" native/tests/invite_session.sh build-native 8280 3680
+          SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" native/tests/account_session.sh build-native 8281 3681
       # Real sessions through it: one native ss-cli shares (the picture and lossless sound), another watches –
       # straight over UDP, through its UDP relay, in its WebSocket (also as a browser would: ChaCha20-Poly1305);
       # every frame has to arrive exact, every FLAC frame whole

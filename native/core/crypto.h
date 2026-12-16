@@ -21,6 +21,8 @@ struct X25519 {
   std::array<uint8_t, 32> secret{};
   std::array<uint8_t, 32> pub{};
   static X25519 generate();
+  /** A stored key again (its 32-byte secret, as generate() made it). */
+  static X25519 fromSecret(const uint8_t secret[32]);
   /** The shared secret with the other side's public key; false for an invalid key. */
   bool shared(const uint8_t peer[32], uint8_t out[32]) const;
 };

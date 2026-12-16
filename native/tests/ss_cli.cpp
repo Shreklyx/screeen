@@ -15,11 +15,18 @@
 //   the room's chat, both: [--name NAME] [--chat TEXT (once in the room)] [--chat-reply TEXT ({name}: who wrote)]
 //   host: [--resume CODE:TOKEN (take that room back)] [--keep (leave the room open at the end, as an app quitting)]
 //         [--kbps N (sets the raw fixture size for transport benchmarks)] [--relay] [--tcp] [--permanent] [--access PASSWORD (to enter)]
-//         [--tone (a 440/660 Hz stereo tone as the sound: lossless, FLAC)]
+//         [--tone (a 440/660 Hz stereo tone as the sound: lossless FLAC, and/or Opus to the viewers whose session has it)]
+//         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
+//         [--lock-at S --unlock-at S (the screen locked: nobody controls it meanwhile)]
+//         [--no-input (this computer cannot apply input: control is refused, "unsupported")]
+//         [--input-blocked WHY (input not allowed here now, as a Mac without the Accessibility permission: control
+//          is refused with WHY, e.g. "permission")]
 //   both: [--chacha] (ChaCha20-Poly1305 first, as a browser – else AES-128-GCM between two apps)
 //   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
 //         [--verify-pattern [--bars] (every picture exactly the host's fixture)]
+//         [--opus (plays Opus: lists "hevc-opus-v1")] [--verify-tone (FLAC: bit for bit; Opus: SNR ≥ 15 dB)]
+//         [--drop-opus N (every Nth Opus packet lost on its way: the copy / concealment)]
 //   ss-cli ws-bench --url ws://127.0.0.1:8095 [--count 240]   (round trips through an echo server; SS_NAGLE=1:
 //                                                             with Nagle's algorithm on, as a control)
 //   ss-cli ws-echo --port 8195 [--slow-acks]                   (that echo server, acknowledging late on Windows)
@@ -36,6 +43,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -43,6 +51,7 @@
 #include "clock.h"
 #include "engine.h"
 #include "flac_sender.h"
+#include "opus_audio.h"
 #include "pixel_lossless.h"
 #include "crypto.h"
 
@@ -181,6 +190,108 @@ struct Chat {
   }
 };
 
+
+/* ---- remote control and device keys (control sessions) */
+
+static SessionType kindArg(int argc, char** argv) {
+  const std::string k = arg(argc, argv, "--kind", "screen");
+  return k == "remote" ? SessionType::RemoteDesktop : k == "gaming" ? SessionType::EsportGaming : k == "cinema" ? SessionType::Cinema : SessionType::ScreenShare;
+}
+
+/** --device-key FILE: this run's device key (made and kept there the first time). */
+static std::optional<DeviceIdentity> deviceArg(int argc, char** argv) {
+  const std::string path = arg(argc, argv, "--device-key");
+  if (path.empty()) return std::nullopt;
+  uint8_t secret[32];
+  std::ifstream in(path, std::ios::binary);
+  if (!(in && in.read(reinterpret_cast<char*>(secret), 32) && in.gcount() == 32)) {
+    X25519 k = X25519::generate();
+    std::memcpy(secret, k.secret.data(), 32);
+    std::ofstream o(path, std::ios::binary | std::ios::trunc);
+    o.write(reinterpret_cast<const char*>(secret), 32);
+  }
+  DeviceIdentity d;
+  d.key = X25519::fromSecret(secret);
+  d.name = arg(argc, argv, "--device-name", "ss-cli");
+  line("DEVICE " + base64Encode(d.key.pub.data(), 32));
+  return d;
+}
+
+/** The account: --account-token-file FILE (the token a sign-in kept there; none: no account), --computer
+ *  NAME:OS (this run is that computer in the account's list – with --device-key). */
+static std::string readToken(const std::string& path) {
+  std::ifstream in(path);
+  std::string t;
+  std::getline(in, t);
+  return t;
+}
+static void accountArgs(int argc, char** argv, EngineConfig& cfg) {
+  const std::string tokenFile = arg(argc, argv, "--account-token-file");
+  if (!tokenFile.empty()) cfg.accountToken = readToken(tokenFile);
+  if (!arg(argc, argv, "--account-token").empty()) cfg.accountToken = arg(argc, argv, "--account-token");
+  const std::string computer = arg(argc, argv, "--computer");
+  const size_t colon = computer.rfind(':');
+  if (colon != std::string::npos) {
+    cfg.computerName = computer.substr(0, colon);
+    cfg.computerOs = computer.substr(colon + 1);
+  }
+}
+/** An event as the log shows it: a sign-in's token is not written out. */
+static std::string logged(Json e) {
+  if (e["token"].isString() && (e["type"].str() == "account")) e.set("token", "<kept>");
+  return e.dump();
+}
+
+/** --trust-file FILE: the paired devices' keys, one per line ("pub name"). */
+struct Trusted {
+  std::string path;
+  std::mutex mu;
+  std::vector<std::pair<std::string, std::string>> list;
+  void load() {
+    std::ifstream in(path);
+    std::string l;
+    while (std::getline(in, l)) {
+      size_t sp = l.find(' ');
+      if (sp != std::string::npos) list.emplace_back(l.substr(0, sp), l.substr(sp + 1));
+    }
+  }
+  std::optional<std::string> find(const std::string& pub) {
+    std::lock_guard<std::mutex> g(mu);
+    for (auto& [p, n] : list) if (p == pub) return n;
+    return std::nullopt;
+  }
+  void add(const std::string& pub, const std::string& name) {
+    std::lock_guard<std::mutex> g(mu);
+    list.emplace_back(pub, name);
+    if (!path.empty()) std::ofstream(path, std::ios::app) << pub << ' ' << name << '\n';
+  }
+};
+
+/** What the sharer applied (only the controlling, paired device's input). */
+struct Applied {
+  std::mutex mu;
+  long events = 0, dx = 0, dy = 0, keyDown = 0, keyUp = 0, buttonDown = 0, buttonUp = 0, wheel = 0, abs = 0;
+  std::vector<int> held = std::vector<int>(256, 0);
+  void on(const input::Event& e) {
+    std::lock_guard<std::mutex> g(mu);
+    ++events;
+    if (e.type == input::kMoveRel) { dx += e.a; dy += e.b; }
+    if (e.type == input::kMoveAbs) ++abs;
+    if (e.type == input::kWheel) wheel += e.a;
+    if (e.type == input::kKey) { (e.b ? keyDown : keyUp)++; held[size_t(e.a)] = e.b; }
+    if (e.type == input::kButton) (e.b ? buttonDown : buttonUp)++;
+  }
+  Json json() {
+    std::lock_guard<std::mutex> g(mu);
+    int still = 0;
+    for (int h : held) still += h;
+    Json j = Json::object();
+    j.set("events", double(events)).set("dx", double(dx)).set("dy", double(dy)).set("keyDown", double(keyDown)).set("keyUp", double(keyUp))
+        .set("buttonDown", double(buttonDown)).set("buttonUp", double(buttonUp)).set("wheel", double(wheel)).set("abs", double(abs)).set("keysHeld", double(still));
+    return j;
+  }
+};
+
 static int host(int argc, char** argv) {
   const std::string hevcFile = arg(argc, argv, "--hevc");
   const bool losslessSource = flag(argc, argv, "--pattern") || flag(argc, argv, "--8k-pq");
@@ -232,17 +343,64 @@ static int host(int argc, char** argv) {
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
   cfg.forceRelay = flag(argc, argv, "--relay");
   Chat chat(argc, argv);
+  cfg.sessionType = kindArg(argc, argv);
+  cfg.audioCodec = arg(argc, argv, "--audio", "auto"); // (auto: Opus in gaming sessions, to the viewers that play it)
+  cfg.device = deviceArg(argc, argv);
+  accountArgs(argc, argv, cfg);
+  Trusted trusted;
+  trusted.path = arg(argc, argv, "--trust-file");
+  trusted.load();
+  cfg.pairedDevice = [&trusted](const std::string& pub) { return trusted.find(pub); };
+  cfg.unattendedControl = !flag(argc, argv, "--ask-control");
+  const bool approvePairing = flag(argc, argv, "--approve-pairing");
+  Applied applied;
+  Engine* hostEngine = nullptr;
   const bool logViewers = flag(argc, argv, "--log-viewers"); // (the viewers' list as it changes: their lines)
+  // temporary invitations: --invite TTL:USES:VIEWERS[:PASSWORD|#] once the room is there (TTL 0: until the
+  // session ends; #: a numeric access code), --revoke-after S,
+  // --invite-only-after S (seconds from the start)
+  const std::string inviteSpec = arg(argc, argv, "--invite");
+  const double revokeAfter = std::stod(arg(argc, argv, "--revoke-after", "0"));
+  const double inviteOnlyAfter = std::stod(arg(argc, argv, "--invite-only-after", "0"));
+  std::mutex inviteMu;
+  std::string inviteId;
+  bool invited = false;
   EngineCallbacks cb;
-  cb.event = [&chat, logViewers](const Json& e) {
+  cb.event = [&chat, logViewers, &hostEngine, approvePairing, &trusted, &inviteSpec, &invited, &inviteMu, &inviteId](const Json& e) {
     if (e["type"].str() == "hosted") {
       line("CODE " + e["code"].str());
       line("TOKEN " + e["token"].str());
       const std::string& link = e["link"].str();
       line("ROOM " + link.substr(link.find('#') + 1)); // (code.key: what a viewer with the link joins)
+      if (!inviteSpec.empty() && !invited && hostEngine) {
+        invited = true;
+        std::vector<std::string> f;
+        for (size_t at = 0;;) {
+          size_t c = inviteSpec.find(':', at);
+          f.push_back(inviteSpec.substr(at, c == std::string::npos ? std::string::npos : c - at));
+          if (c == std::string::npos) break;
+          at = c + 1;
+        }
+        // (TTL 0: until the sharer ends the session; PASSWORD "#": a numeric access code the server draws)
+        const bool numeric = f.size() > 3 && f[3] == "#";
+        hostEngine->createInvite(std::atoi(f[0].c_str()), f.size() > 1 ? std::atoi(f[1].c_str()) : 1,
+                                 f.size() > 2 ? std::atoi(f[2].c_str()) : 1, f.size() > 3 && !numeric ? f[3] : "", "", numeric);
+      }
     }
-    if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + e.dump());
+    if (e["type"].str() == "invite") {
+      const std::string& link = e["link"].str();
+      std::lock_guard<std::mutex> l(inviteMu);
+      if (inviteId.empty()) inviteId = e["id"].str();
+      // (code.key~token: the guest's link; then its id, and its numeric access code if it has one)
+      line("INVITE " + link.substr(link.find('#') + 1) + " " + e["id"].str() + (e["code"].isString() ? " " + e["code"].str() : ""));
+    }
+    if (e["type"].str() == "pair-request" && hostEngine) hostEngine->approvePairing(e["id"].str(), approvePairing);
+    if (e["type"].str() == "paired") trusted.add(e["pub"].str(), e["name"].str());
+    if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + logged(e));
   };
+  // --no-input: a sharer that cannot apply input: control is refused ("unsupported")
+  if (!flag(argc, argv, "--no-input")) cb.input = [&applied](const input::Event& e) { applied.on(e); };
+  if (const std::string why = arg(argc, argv, "--input-blocked"); !why.empty()) cb.inputBlocked = [why] { return why; };
   cb.streaming = [&](bool on) {
     streaming = on;
     line(std::string("STREAMING ") + (on ? "on" : "off"));
@@ -253,9 +411,11 @@ static int host(int argc, char** argv) {
     asked = bps / 1000;
   };
   Engine engine(cfg, cb);
+  hostEngine = &engine;
   chat.engine = &engine;
   engine.setName(arg(argc, argv, "--name"));
   if (kbpsMax > 0) engine.setTargetKbps(kbpsMax);
+  if (!arg(argc, argv, "--allow-pairing").empty()) engine.allowPairing(std::stod(arg(argc, argv, "--allow-pairing")));
   std::string resume = arg(argc, argv, "--resume");
   size_t colon = resume.find(':');
   if (flag(argc, argv, "--permanent") || !arg(argc, argv, "--access").empty()) engine.setRoomOptions(flag(argc, argv, "--permanent"), arg(argc, argv, "--access"));
@@ -266,6 +426,8 @@ static int host(int argc, char** argv) {
   if (toneOn) {
     tone = std::thread([&] {
       FlacSender flac(2);
+      OpusSender opus(2, 120, std::atoi(arg(argc, argv, "--opus-kbps", "256").c_str()));
+      bool flacOn = false, opusOn = false;
       double at = nowMs(), ts = 0;
       long long sample = 0;
       std::vector<float> pcm(240);
@@ -277,7 +439,14 @@ static int host(int argc, char** argv) {
           pcm[size_t(i) * 2] = toneSample(sample, 0);
           pcm[size_t(i) * 2 + 1] = toneSample(sample, 1);
         }
-        if (streaming) flac.send(pcm.data(), 120, [&](int pair, const uint8_t* d, size_t n) { engine.sendAudio(pair, 2, d, n, ts); });
+        // what the viewers take: FLAC and/or Opus (each started afresh when it was not being sent)
+        const int want = streaming ? engine.audioWanted() : 0;
+        if ((want & kAudioFlac) && !flacOn) flac = FlacSender(2);
+        if ((want & kAudioOpus) && !opusOn) opus.reset();
+        flacOn = want & kAudioFlac;
+        opusOn = want & kAudioOpus;
+        if (flacOn) flac.send(pcm.data(), 120, [&](int pair, const uint8_t* d, size_t n) { engine.sendAudio(pair, 2, d, n, ts); });
+        if (opusOn) opus.send(pcm.data(), 120, ts, [&](const uint8_t* d, size_t n, double t) { engine.sendOpus(d, n, t); });
         ts += 2500;
       }
     });
@@ -285,7 +454,34 @@ static int host(int argc, char** argv) {
   double start = nowMs(), next = start;
   size_t n = 0, u = 0, hevcSent = 0;
   double lastViewers = 0;
+  bool revoked = false, inviteOnly = false;
+  // --lock-at S / --unlock-at S: the screen locked (as the always-available host does on the system's lock)
+  const double lockAt = std::stod(arg(argc, argv, "--lock-at", "0")), unlockAt = std::stod(arg(argc, argv, "--unlock-at", "0"));
+  bool locked = false, unlocked = false;
   while (nowMs() - start < seconds * 1000) {
+    if (lockAt > 0 && !locked && nowMs() - start >= lockAt * 1000) {
+      locked = true;
+      engine.setControlLocked(true);
+      line("LOCKED");
+    }
+    if (unlockAt > 0 && locked && !unlocked && nowMs() - start >= unlockAt * 1000) {
+      unlocked = true;
+      engine.setControlLocked(false);
+      line("UNLOCKED");
+    }
+    if (revokeAfter > 0 && !revoked && nowMs() - start >= revokeAfter * 1000) {
+      std::lock_guard<std::mutex> l(inviteMu);
+      if (!inviteId.empty()) {
+        revoked = true;
+        engine.revokeInvite(inviteId);
+        line("REVOKED " + inviteId);
+      }
+    }
+    if (inviteOnlyAfter > 0 && !inviteOnly && nowMs() - start >= inviteOnlyAfter * 1000) {
+      inviteOnly = true;
+      engine.setInviteOnly(true);
+      line("INVITE-ONLY");
+    }
     // the sharer switches the picture's format (its viewers are connected again in the new one)
     if (!lossless && switchAt > 0 && nowMs() - start >= switchAt * 1000) {
       lossless = true;
@@ -333,6 +529,8 @@ static int host(int argc, char** argv) {
   toneOn = false;
   if (tone.joinable()) tone.join();
   line("SENT " + std::to_string(n) + " hevc " + std::to_string(hevcSent) + " keyframe-requests " + std::to_string(keyframes.load()));
+  line("INPUT " + applied.json().dump());
+  hostEngine = nullptr;
   if (flag(argc, argv, "--keep")) engine.keepRoom();
   chat.engine = nullptr;
   return 0;
@@ -343,6 +541,11 @@ static int view(int argc, char** argv) {
   std::string out = arg(argc, argv, "--out");
   std::mutex mu;
   uint64_t frames = 0, keys = 0, bytes = 0, audio = 0, lossless = 0, losslessBad = 0;
+  // Opus (gaming sessions, --opus): frames decoded, bad packets, the tone's signal against the error
+  OpusReceiver opusRx;
+  const int dropOpus = std::atoi(arg(argc, argv, "--drop-opus", "0").c_str());
+  uint64_t opusPackets = 0, opusBad = 0;
+  double opusSignal = 0, opusError = 0;
   const bool verifyPattern = flag(argc, argv, "--verify-pattern");
   const bool verifyBars = flag(argc, argv, "--bars");
   const bool verifyTone = flag(argc, argv, "--verify-tone");
@@ -382,10 +585,27 @@ static int view(int argc, char** argv) {
   EngineConfig cfg;
   if (tiled) cfg.tileFormat = pq8k();
   cfg.hevcDecode = flag(argc, argv, "--hevc") || !hevcUnits.empty();
+  cfg.opusDecode = flag(argc, argv, "--opus");
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
   cfg.forceTcp = flag(argc, argv, "--tcp");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
   cfg.noAcks = flag(argc, argv, "--no-acks");
+  cfg.sessionType = kindArg(argc, argv);
+  cfg.audioCodec = arg(argc, argv, "--audio", "auto"); // (auto: Opus in gaming sessions, to the viewers that play it)
+  cfg.device = deviceArg(argc, argv);
+  accountArgs(argc, argv, cfg);
+  cfg.expectHost = arg(argc, argv, "--expect-host");
+  // --follow-kind: the room's kind decides (as the apps); --trust-file: the computers paired with (kept on pairing)
+  cfg.followRoomKind = flag(argc, argv, "--follow-kind");
+  Trusted trusted;
+  trusted.path = arg(argc, argv, "--trust-file");
+  trusted.load();
+  if (!trusted.path.empty()) cfg.pairedDevice = [&trusted](const std::string& pub) { return trusted.find(pub); };
+  cfg.testInputWithoutControl = flag(argc, argv, "--spoof-input");
+  const int controlMoves = std::atoi(arg(argc, argv, "--control", "0").c_str());
+  const bool pair = flag(argc, argv, "--pair");
+  std::atomic<bool> granted{false};
+  std::string controlState = "off", pairedPub;
   Chat chat(argc, argv);
   EngineCallbacks cb;
   cb.event = [&](const Json& e) {
@@ -394,7 +614,16 @@ static int view(int argc, char** argv) {
       skips += e["skips"].num(0);
       aead = e["aead"].str(aead);
     }
-    if (!chat.on(e)) line("EVENT " + e.dump());
+    if (e["type"].str() == "control") {
+      std::lock_guard<std::mutex> l(mu);
+      controlState = e["state"].str();
+      granted = controlState == "granted";
+    }
+    if (e["type"].str() == "paired") {
+      { std::lock_guard<std::mutex> l(mu); pairedPub = e["pub"].str(); line("PAIRED " + pairedPub); }
+      trusted.add(e["pub"].str(), e["name"].str());
+    }
+    if (!chat.on(e)) line("EVENT " + logged(e));
   };
   cb.media = [&](const MediaMeta& m, const uint8_t* d, size_t n) {
     std::lock_guard<std::mutex> l(mu);
@@ -404,6 +633,22 @@ static int view(int argc, char** argv) {
       if (std::isfinite(off)) {
         latestAudioAt = nowMs(); latestAudioAge = latestAudioAt + off - m.capture;
         audioLat.push_back(latestAudioAge);
+      }
+      // Opus: decoded (lost ones from the next one's copy, or concealed); the tone compared, 2.5 ms of look-ahead later
+      if (opus_audio::isOpus(m.sub)) {
+        ++opusPackets;
+        if (dropOpus > 0 && opusPackets % uint64_t(dropOpus) == 0) return; // (--drop-opus N: every Nth lost on its way)
+        bool ok = opusRx.push(d, n, m.ts, [&](const OpusReceiver::Frame& f) {
+          if (f.concealed || !verifyTone) return;
+          const auto start = std::llround(f.tsUs * 48000.0 / 1e6) - 120;
+          for (int i = 0; i < f.frames * 2; ++i) {
+            const double want = start + i / 2 >= 0 ? toneSample(start + i / 2, i % 2) : 0;
+            opusSignal += want * want;
+            opusError += (f.pcm[i] - want) * (f.pcm[i] - want);
+          }
+        });
+        if (!ok) ++opusBad;
+        return;
       }
       // lossless (FLAC): this frame (after its length) decodes, whole, with its checksums
       if (m.sub & FlacSender::kLosslessPair) {
@@ -522,6 +767,36 @@ static int view(int argc, char** argv) {
   if (!arg(argc, argv, "--access").empty()) engine.setAccess(arg(argc, argv, "--access"));
   engine.join(arg(argc, argv, "--code"));
   double start = nowMs();
+  if (pair) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    engine.requestPairing();
+  }
+  long inputSent = 0, sentDx = 0;
+  if (controlMoves > 0 || cfg.testInputWithoutControl) {
+    // ask for control as soon as the picture's connection is there; then, with it: a key held while the mouse
+    // moves controlMoves steps at 1000 Hz (each its own packet), a click and a wheel notch – and let go of control
+    if (!cfg.testInputWithoutControl) engine.requestControl(true);
+    while (nowMs() - start < seconds * 1000 && !granted && !cfg.testInputWithoutControl) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (cfg.testInputWithoutControl) std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    if (granted || cfg.testInputWithoutControl) {
+      auto ev = [&](input::Type t, int a, int b) { input::Event e; e.type = t; e.a = a; e.b = b; engine.sendInput(&e, 1); ++inputSent; };
+      ev(input::kKey, 26, 1); // W down
+      double at = nowMs();
+      for (int i = 0; i < std::max(controlMoves, 200); ++i) {
+        at += 1.0;
+        while (nowMs() < at) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        ev(input::kMoveRel, 1, -1);
+        ++sentDx;
+      }
+      ev(input::kButton, input::kLeft, 1);
+      ev(input::kButton, input::kLeft, 0);
+      ev(input::kWheel, 120, 0);
+      ev(input::kKey, 26, 0); // W up
+      if (flag(argc, argv, "--hold-at-end")) ev(input::kKey, 44, 1); // (Space held when control ends: the sharer must let go)
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      if (!flag(argc, argv, "--keep-control")) engine.requestControl(false);
+    }
+  }
   while (nowMs() - start < seconds * 1000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   std::lock_guard<std::mutex> l(mu);
   std::sort(lat.begin(), lat.end());
@@ -531,6 +806,9 @@ static int view(int argc, char** argv) {
   r.set("pixelErrors", double(pixelErrors)).set("notOpaque", double(notOpaque)).set("firstPixelSha256", firstHash);
   if (notOpaque) r.set("firstNotOpaque", firstNotOpaque);
   r.set("lossless", double(lossless)).set("losslessBad", double(losslessBad));
+  const double opusSnr = opusError > 0 ? 10 * std::log10(opusSignal / opusError) : (opusSignal > 0 ? 99 : 0);
+  r.set("opusPackets", double(opusPackets)).set("opusBad", double(opusBad)).set("opusDecoded", double(opusRx.decoded()));
+  r.set("opusRecovered", double(opusRx.recovered())).set("opusConcealed", double(opusRx.concealed())).set("opusSnr", std::round(opusSnr * 10) / 10);
   r.set("hevcFrames", double(hevcFrames)).set("hevcKeyframes", double(hevcKeys)).set("hevcFirstKey", hevcFirstKey).set("hevcBad", double(hevcBad));
   r.set("latMedian", lat.empty() ? Json() : Json(std::round(lat[lat.size() / 2] * 10) / 10));
   r.set("latP90", lat.empty() ? Json() : Json(std::round(lat[lat.size() * 9 / 10] * 10) / 10));
@@ -549,13 +827,80 @@ static int view(int argc, char** argv) {
     r.set("lateMedian", std::round(late[late.size() / 2] * 10) / 10).set("lateP99", std::round(late[late.size() * 99 / 100] * 10) / 10);
   r.set("maxGap", std::round(maxGap)).set("lastGap", lastFrameAt ? Json(std::round(nowMs() - lastFrameAt)) : Json()).set("skips", skips);
   r.set("aead", aead);
+  r.set("control", controlState).set("inputSent", double(inputSent)).set("sentDx", double(sentDx));
+  if (!pairedPub.empty()) r.set("paired", pairedPub);
   line("RESULT " + r.dump());
   enginePtr = nullptr;
   chat.engine = nullptr;
-  return pixelErrors || hevcBad || (verifyTone && (!lossless || losslessBad)) || ((tiled || verifyPattern) && !frames) ||
+  const bool toneBad = verifyTone && (opusPackets ? opusBad || opusSnr < 15 || lossless : !lossless || losslessBad);
+  return pixelErrors || hevcBad || toneBad || ((tiled || verifyPattern) && !frames) ||
                  (!hevcUnits.empty() && !hevcFrames)
              ? 1
              : 0;
+}
+
+/** ss-cli account: the app's own sign-in, without a room. --token-file FILE: the sign-in kept there (read at
+ *  the start, written when a new one comes, emptied when signed out). Then, in order: --register USER:PW:HOSTPW,
+ *  --login USER:PW[:CODE], --remove-computer ID, --logout, --logout-all PW; --seconds S: how long it stays on
+ *  (the computers' list as it changes: COMPUTERS lines). With --device-key and --computer NAME:OS it is that
+ *  computer. */
+static int account(int argc, char** argv) {
+  EngineConfig cfg;
+  cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
+  cfg.device = deviceArg(argc, argv);
+  const std::string tokenFile = arg(argc, argv, "--token-file");
+  accountArgs(argc, argv, cfg);
+  if (!tokenFile.empty()) cfg.accountToken = readToken(tokenFile);
+  std::mutex mu;
+  std::string user;
+  int answers = 0;
+  EngineCallbacks cb;
+  cb.event = [&](const Json& e) {
+    const std::string type = e["type"].str();
+    if (type == "account") {
+      std::lock_guard<std::mutex> l(mu);
+      if (e["token"].isString() && !tokenFile.empty()) std::ofstream(tokenFile, std::ios::trunc) << e["token"].str() << '\n';
+      if (e["user"].isNull() && !tokenFile.empty()) std::ofstream(tokenFile, std::ios::trunc);
+      user = e["user"].str("");
+      line("ACCOUNT " + (user.empty() ? std::string("-") : user) + " " + e["reason"].str(""));
+      answers++;
+    }
+    if (type == "computers") line("COMPUTERS " + e["list"].dump());
+    if (type == "account-error") {
+      std::lock_guard<std::mutex> l(mu);
+      answers++;
+    }
+    line("EVENT " + logged(e));
+  };
+  Engine engine(cfg, cb);
+  auto split = [](const std::string& v) {
+    std::vector<std::string> parts;
+    size_t at = 0;
+    for (size_t c; (c = v.find(':', at)) != std::string::npos; at = c + 1) parts.push_back(v.substr(at, c - at));
+    parts.push_back(v.substr(at));
+    return parts;
+  };
+  // (the sign-in kept: the app's start)
+  if (!cfg.accountToken.empty()) engine.account(Json::object().set("t", "account-resume").set("token", cfg.accountToken));
+  if (!arg(argc, argv, "--register").empty()) {
+    auto p = split(arg(argc, argv, "--register"));
+    if (p.size() < 3) return 2;
+    engine.account(Json::object().set("t", "account-register").set("user", p[0]).set("password", p[1]).set("hostPassword", p[2]).set("label", "ss-cli"));
+  }
+  if (!arg(argc, argv, "--login").empty()) {
+    auto p = split(arg(argc, argv, "--login"));
+    Json m = Json::object();
+    m.set("t", "account-login").set("user", p[0]).set("password", p.size() > 1 ? p[1] : "").set("label", "ss-cli");
+    if (p.size() > 2) m.set("code", p[2]);
+    engine.account(m);
+  }
+  if (!arg(argc, argv, "--remove-computer").empty()) engine.account(Json::object().set("t", "computer-remove").set("id", arg(argc, argv, "--remove-computer")));
+  if (flag(argc, argv, "--logout")) engine.account(Json::object().set("t", "account-logout"));
+  if (!arg(argc, argv, "--logout-all").empty()) engine.account(Json::object().set("t", "account-revoke-sessions").set("password", arg(argc, argv, "--logout-all")));
+  std::this_thread::sleep_for(std::chrono::milliseconds(int(std::stod(arg(argc, argv, "--seconds", "3")) * 1000)));
+  std::lock_guard<std::mutex> l(mu);
+  line("RESULT " + Json::object().set("user", user.empty() ? Json() : Json(user)).set("answers", answers).dump());
+  return 0;
 }
 
 int main(int argc, char** argv) {
@@ -566,6 +911,7 @@ int main(int argc, char** argv) {
   std::string mode = argv[1];
   if (mode == "host") return host(argc, argv);
   if (mode == "view") return view(argc, argv);
+  if (mode == "account") return account(argc, argv);
   if (mode == "ws-bench") {
     line("BENCH " + wsBench(openPlainWebSocket, arg(argc, argv, "--url"), std::atoi(arg(argc, argv, "--count", "240").c_str())).dump());
     return 0;

@@ -1756,6 +1756,236 @@ bool gcmOpen(const Gcm& g, const uint8_t iv[12], const uint8_t* aad, size_t aadL
   return diff == 0;
 }
 
+
+/* ---- P-256 (NIST curve, FIPS 186-5 / SEC 2): ECDSA verification for passkeys --------------------------
+   Numbers are 8 little-endian 32-bit limbs; field and scalar arithmetic in Montgomery form (CIOS), with the
+   inverse by Fermat (a^(m-2)). Points in Jacobian coordinates (a = -3). Nothing here is secret (a public key,
+   a signature, a hash), so nothing needs to run in constant time. */
+namespace {
+
+struct U256 { uint32_t v[8]; };  // 32-bit limbs: portable (MSVC has no 128-bit integer), fast enough here
+
+struct Mod {
+  U256 m;       // the modulus
+  uint32_t inv; // -m^-1 mod 2^32
+  U256 rr;      // R^2 mod m (R = 2^256)
+};
+
+// p = 2^256 - 2^224 + 2^192 + 2^96 - 1; n: the group's order
+const Mod kP = {{{0xffffffffu, 0xffffffffu, 0xffffffffu, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0xffffffffu}}, 0x00000001u,
+                {{0x00000003u, 0x00000000u, 0xffffffffu, 0xfffffffbu, 0xfffffffeu, 0xffffffffu, 0xfffffffdu, 0x00000004u}}};
+const Mod kN = {{{0xfc632551u, 0xf3b9cac2u, 0xa7179e84u, 0xbce6faadu, 0xffffffffu, 0xffffffffu, 0x00000000u, 0xffffffffu}}, 0xee00bc4fu,
+                {{0xbe79eea2u, 0x83244c95u, 0x49bd6fa6u, 0x4699799cu, 0x2b6bec59u, 0x2845b239u, 0xf3d95620u, 0x66e12d94u}}};
+const U256 kB = {{0x27d2604bu, 0x3bce3c3eu, 0xcc53b0f6u, 0x651d06b0u, 0x769886bcu, 0xb3ebbd55u, 0xaa3a93e7u, 0x5ac635d8u}};
+const U256 kGx = {{0xd898c296u, 0xf4a13945u, 0x2deb33a0u, 0x77037d81u, 0x63a440f2u, 0xf8bce6e5u, 0xe12c4247u, 0x6b17d1f2u}};
+const U256 kGy = {{0x37bf51f5u, 0xcbb64068u, 0x6b315eceu, 0x2bce3357u, 0x7c0f9e16u, 0x8ee7eb4au, 0xfe1a7f9bu, 0x4fe342e2u}};
+const U256 kOne = {{1, 0, 0, 0, 0, 0, 0, 0}};
+
+// 32 big-endian bytes
+U256 fromBytes(const uint8_t b[32]) {
+  U256 r;
+  for (int i = 0; i < 8; i++)
+    r.v[i] = (uint32_t)b[31 - 4 * i] | (uint32_t)b[30 - 4 * i] << 8 | (uint32_t)b[29 - 4 * i] << 16 | (uint32_t)b[28 - 4 * i] << 24;
+  return r;
+}
+bool isZero(const U256& a) {
+  uint32_t o = 0;
+  for (int i = 0; i < 8; i++) o |= a.v[i];
+  return o == 0;
+}
+bool eq(const U256& a, const U256& b) {
+  for (int i = 0; i < 8; i++)
+    if (a.v[i] != b.v[i]) return false;
+  return true;
+}
+// a < b
+bool less(const U256& a, const U256& b) {
+  for (int i = 7; i >= 0; i--)
+    if (a.v[i] != b.v[i]) return a.v[i] < b.v[i];
+  return false;
+}
+// r = a - b, the borrow out
+uint32_t sub(U256& r, const U256& a, const U256& b) {
+  uint64_t borrow = 0;
+  for (int i = 0; i < 8; i++) {
+    uint64_t d = (uint64_t)a.v[i] - b.v[i] - borrow;
+    r.v[i] = (uint32_t)d;
+    borrow = (d >> 32) & 1;
+  }
+  return (uint32_t)borrow;
+}
+uint32_t add(U256& r, const U256& a, const U256& b) {
+  uint64_t carry = 0;
+  for (int i = 0; i < 8; i++) {
+    uint64_t t = (uint64_t)a.v[i] + b.v[i] + carry;
+    r.v[i] = (uint32_t)t;
+    carry = t >> 32;
+  }
+  return (uint32_t)carry;
+}
+U256 modAdd(const Mod& m, const U256& a, const U256& b) {
+  U256 r, t;
+  uint32_t carry = add(r, a, b);
+  if (carry || !less(r, m.m)) sub(t, r, m.m), r = t;
+  return r;
+}
+U256 modSub(const Mod& m, const U256& a, const U256& b) {
+  U256 r, t;
+  if (sub(r, a, b)) add(t, r, m.m), r = t;
+  return r;
+}
+// Montgomery product (CIOS): a·b·R^-1 mod m (a, b < m)
+U256 mul(const Mod& m, const U256& a, const U256& b) {
+  uint32_t t[10] = {0};
+  for (int i = 0; i < 8; i++) {
+    uint64_t c = 0;
+    for (int j = 0; j < 8; j++) {
+      uint64_t x = (uint64_t)a.v[j] * b.v[i] + t[j] + c;
+      t[j] = (uint32_t)x;
+      c = x >> 32;
+    }
+    uint64_t x = (uint64_t)t[8] + c;
+    t[8] = (uint32_t)x;
+    t[9] = (uint32_t)(x >> 32);
+    uint32_t k = t[0] * m.inv;
+    x = (uint64_t)k * m.m.v[0] + t[0];
+    c = x >> 32;
+    for (int j = 1; j < 8; j++) {
+      x = (uint64_t)k * m.m.v[j] + t[j] + c;
+      t[j - 1] = (uint32_t)x;
+      c = x >> 32;
+    }
+    x = (uint64_t)t[8] + c;
+    t[7] = (uint32_t)x;
+    t[8] = t[9] + (uint32_t)(x >> 32);
+  }
+  U256 r, d;
+  for (int i = 0; i < 8; i++) r.v[i] = t[i];
+  if (t[8] || !less(r, m.m)) sub(d, r, m.m), r = d;
+  return r;
+}
+U256 toMont(const Mod& m, const U256& a) { return mul(m, a, m.rr); }
+U256 fromMont(const Mod& m, const U256& a) { return mul(m, a, kOne); }
+U256 oneMont(const Mod& m) { return toMont(m, kOne); }
+// a^(m-2): the inverse (a ≠ 0), in Montgomery form in and out
+U256 inverse(const Mod& m, const U256& a) {
+  U256 e, two = {{2, 0, 0, 0, 0, 0, 0, 0}};
+  sub(e, m.m, two);
+  U256 r = oneMont(m);
+  for (int i = 255; i >= 0; i--) {
+    r = mul(m, r, r);
+    if ((e.v[i / 32] >> (i % 32)) & 1) r = mul(m, r, a);
+  }
+  return r;
+}
+
+struct Jac { U256 x, y, z; }; // Montgomery form over p; z = 0: the point at infinity
+
+bool atInfinity(const Jac& p) { return isZero(p.z); }
+
+// dbl-2001-b (a = -3)
+Jac dbl(const Jac& p) {
+  if (atInfinity(p) || isZero(p.y)) return Jac{{}, {}, {}};
+  const Mod& f = kP;
+  U256 delta = mul(f, p.z, p.z), gamma = mul(f, p.y, p.y), beta = mul(f, p.x, gamma);
+  U256 t1 = modSub(f, p.x, delta), t2 = modAdd(f, p.x, delta);
+  U256 alpha = mul(f, t1, t2);
+  alpha = modAdd(f, modAdd(f, alpha, alpha), alpha);
+  U256 beta4 = modAdd(f, beta, beta);
+  beta4 = modAdd(f, beta4, beta4);
+  U256 beta8 = modAdd(f, beta4, beta4);
+  Jac r;
+  r.x = modSub(f, mul(f, alpha, alpha), beta8);
+  U256 yz = modAdd(f, p.y, p.z);
+  r.z = modSub(f, modSub(f, mul(f, yz, yz), gamma), delta);
+  U256 g2 = mul(f, gamma, gamma);
+  U256 g8 = modAdd(f, g2, g2);
+  g8 = modAdd(f, g8, g8);
+  g8 = modAdd(f, g8, g8);
+  r.y = modSub(f, mul(f, alpha, modSub(f, beta4, r.x)), g8);
+  return r;
+}
+
+// add-2007-bl, with the doubling and the opposite points handled
+Jac addPoints(const Jac& p, const Jac& q) {
+  if (atInfinity(p)) return q;
+  if (atInfinity(q)) return p;
+  const Mod& f = kP;
+  U256 z1z1 = mul(f, p.z, p.z), z2z2 = mul(f, q.z, q.z);
+  U256 u1 = mul(f, p.x, z2z2), u2 = mul(f, q.x, z1z1);
+  U256 s1 = mul(f, mul(f, p.y, q.z), z2z2), s2 = mul(f, mul(f, q.y, p.z), z1z1);
+  if (eq(u1, u2)) return eq(s1, s2) ? dbl(p) : Jac{{}, {}, {}};
+  U256 h = modSub(f, u2, u1);
+  U256 i = modAdd(f, h, h);
+  i = mul(f, i, i);
+  U256 j = mul(f, h, i);
+  U256 rr = modSub(f, s2, s1);
+  rr = modAdd(f, rr, rr);
+  U256 v = mul(f, u1, i);
+  Jac r;
+  r.x = modSub(f, modSub(f, modSub(f, mul(f, rr, rr), j), v), v);
+  U256 s1j = mul(f, s1, j);
+  r.y = modSub(f, mul(f, rr, modSub(f, v, r.x)), modAdd(f, s1j, s1j));
+  U256 zz = modAdd(f, p.z, q.z);
+  r.z = mul(f, modSub(f, modSub(f, mul(f, zz, zz), z1z1), z2z2), h);
+  return r;
+}
+
+bool bit(const U256& k, int i) { return (k.v[i / 32] >> (i % 32)) & 1; }
+
+// a·P + b·Q (Shamir's trick)
+Jac twoMul(const U256& a, const Jac& p, const U256& b, const Jac& q) {
+  Jac pq = addPoints(p, q), r{{}, {}, {}};
+  for (int i = 255; i >= 0; i--) {
+    r = dbl(r);
+    bool ba = bit(a, i), bb = bit(b, i);
+    if (ba && bb) r = addPoints(r, pq);
+    else if (ba) r = addPoints(r, p);
+    else if (bb) r = addPoints(r, q);
+  }
+  return r;
+}
+
+// y² = x³ - 3x + b (x, y below p, in Montgomery form)
+bool onCurve(const U256& xm, const U256& ym) {
+  const Mod& f = kP;
+  U256 x3 = mul(f, mul(f, xm, xm), xm);
+  U256 x3m = modSub(f, modSub(f, modSub(f, x3, xm), xm), xm);
+  U256 rhs = modAdd(f, x3m, toMont(f, kB));
+  return eq(mul(f, ym, ym), rhs);
+}
+
+}  // namespace
+
+bool p256Valid(const uint8_t xb[32], const uint8_t yb[32]) {
+  U256 x = fromBytes(xb), y = fromBytes(yb);
+  if (!less(x, kP.m) || !less(y, kP.m)) return false;
+  return onCurve(toMont(kP, x), toMont(kP, y));
+}
+
+bool p256Verify(const uint8_t xb[32], const uint8_t yb[32], const uint8_t hash[32], const uint8_t rb[32], const uint8_t sb[32]) {
+  U256 r = fromBytes(rb), s = fromBytes(sb);
+  if (isZero(r) || isZero(s) || !less(r, kN.m) || !less(s, kN.m)) return false;
+  U256 x = fromBytes(xb), y = fromBytes(yb);
+  if (!less(x, kP.m) || !less(y, kP.m)) return false;
+  Jac q{toMont(kP, x), toMont(kP, y), oneMont(kP)};
+  if (!onCurve(q.x, q.y)) return false;
+  // e: the hash as a number, mod n (one subtraction: n > 2^255)
+  U256 e = fromBytes(hash), t;
+  if (!less(e, kN.m)) sub(t, e, kN.m), e = t;
+  const Mod& n = kN;
+  U256 w = inverse(n, toMont(n, s));
+  U256 u1 = fromMont(n, mul(n, toMont(n, e), w)), u2 = fromMont(n, mul(n, toMont(n, r), w));
+  Jac g{toMont(kP, kGx), toMont(kP, kGy), oneMont(kP)};
+  Jac pt = twoMul(u1, g, u2, q);
+  if (atInfinity(pt)) return false;
+  // the affine x, mod n, against r
+  U256 zi = inverse(kP, pt.z);
+  U256 ax = fromMont(kP, mul(kP, pt.x, mul(kP, zi, zi)));
+  if (!less(ax, kN.m)) sub(t, ax, kN.m), ax = t;
+  return eq(ax, r);
+}
+
 void wipe(void* p, size_t n) {
   volatile uint8_t* b = static_cast<volatile uint8_t*>(p);
   for (size_t i = 0; i < n; i++) b[i] = 0;

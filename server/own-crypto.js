@@ -18,6 +18,10 @@ export const hmacSha256 = (key, data) => Buffer.from(own.hmacSha256(key, data));
 export const hmacSha1 = (key, data) => Buffer.from(own.hmacSha1(key, data));
 /** scrypt (RFC 7914) with N = 16384, r = 8, p = 1 – what node:crypto's scryptSync makes with its defaults. */
 export const scrypt = (password, salt, length = 32) => Buffer.from(own.scrypt(password, salt, { N: 16384, r: 8, p: 1 }, length));
+/** ECDSA P-256 over a 32-byte hash (WebAuthn's ES256): key x, y and r, s – 32 bytes each. */
+export const p256Verify = (x, y, hash, r, s) => own.p256Verify(x, y, hash, r, s);
+/** Whether (x, y) is a point on P-256. */
+export const p256Valid = (x, y) => own.p256Valid(x, y);
 
 /** Two byte strings compared in a time that does not tell where they differ (false when the lengths do). */
 export function equal(a, b) {

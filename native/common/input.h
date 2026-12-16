@@ -1,0 +1,254 @@
+// Screen Share – remote control: the viewer's mouse and keyboard on the sharer's computer.
+//
+// Only when the sharer allows it, for one viewer at a time (Engine: control-request / allowControl): watching
+// never gives control. The events travel in INPUT packets of the encrypted direct path (the same keys as the
+// picture; the server and the relay only see ciphertext), viewer → sharer, ahead of the picture's packets.
+//
+// One INPUT packet: one or more blocks, the newest first, then up to kRedundant older ones again (a lost packet
+// is rebuilt from the next one at once – no waiting for a resend; input is never worth waiting for).
+//   block: seq (u32, big-endian), sent (f64, the viewer's clock, ms), count (u8), the events
+//   event: type (u8), then its fields (big-endian):
+//     kMoveRel  dx i16, dy i16          raw relative motion (no acceleration added here or by the sharer)
+//     kMoveAbs  x u16, y u16            on the shared picture, 0…65535 each way
+//     kButton   button u8, down u8      1 left, 2 right, 3 middle, 4 back, 5 forward
+//     kWheel    dy i16, dx i16          in 1/120 of a notch (as Windows' WHEEL_DELTA)
+//     kKey      usage u16, down u8      USB HID keyboard usage (page 7): the same key on every platform
+//     kState    buttons u8, keys 32 B   what is held now (bit per HID usage 0…255): stuck keys are let go
+// The sharer applies each seq once, in order (a block older than the last applied one, or seen already, is
+// skipped – a duplicate or a replayed packet does nothing); a gap the redundancy could not fill is let go
+// (the next kState puts the held keys right). When the viewer stops, loses control, goes away or is quiet for
+// kQuietMs with something held, everything held is released.
+#pragma once
+
+#include <array>
+#include <bitset>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <vector>
+
+namespace ss::input {
+
+enum Type : uint8_t { kMoveRel = 1, kMoveAbs = 2, kButton = 3, kWheel = 4, kKey = 5, kState = 6 };
+enum Button : uint8_t { kLeft = 1, kRight = 2, kMiddle = 3, kBack = 4, kForward = 5 };
+
+struct Event {
+  Type type = kMoveRel;
+  int32_t a = 0, b = 0; // dx/dy, x/y, button/down, wheel dy/dx, usage/down
+  uint8_t buttons = 0;  // kState
+  std::array<uint8_t, 32> keys{};
+};
+
+constexpr size_t kMaxPacket = 1100; // (fits one encrypted UDP packet with room to spare)
+constexpr int kRedundant = 2;       // older blocks carried again in each packet
+constexpr int kMaxEvents = 64;      // per block
+constexpr double kQuietMs = 600;    // nothing from the controlling viewer for this long: let go of what it holds
+constexpr double kStateEveryMs = 100;
+
+inline size_t eventSize(Type t) {
+  switch (t) {
+    case kMoveRel: case kMoveAbs: case kWheel: return 5;
+    case kButton: return 3;
+    case kKey: return 4;
+    case kState: return 34;
+  }
+  return 0;
+}
+
+inline void put16(std::vector<uint8_t>& o, int v) { o.push_back(uint8_t(uint16_t(v) >> 8)); o.push_back(uint8_t(v)); }
+inline int16_t s16(const uint8_t* p) { return int16_t(uint16_t(p[0] << 8 | p[1])); }
+inline uint16_t u16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
+inline uint32_t u32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+
+inline void encodeEvent(std::vector<uint8_t>& o, const Event& e) {
+  o.push_back(e.type);
+  switch (e.type) {
+    case kMoveRel: case kWheel: put16(o, e.a); put16(o, e.b); break;
+    case kMoveAbs: put16(o, e.a & 0xffff); put16(o, e.b & 0xffff); break;
+    case kButton: o.push_back(uint8_t(e.a)); o.push_back(e.b ? 1 : 0); break;
+    case kKey: put16(o, e.a & 0xffff); o.push_back(e.b ? 1 : 0); break;
+    case kState: o.push_back(e.buttons); o.insert(o.end(), e.keys.begin(), e.keys.end()); break;
+  }
+}
+
+/** Decodes one event at p (n bytes left); 0: not a valid event. Values are range-checked. */
+inline size_t decodeEvent(const uint8_t* p, size_t n, Event& e) {
+  if (n < 1) return 0;
+  const Type t = Type(p[0]);
+  const size_t len = eventSize(t);
+  if (!len || n < len) return 0;
+  e = Event();
+  e.type = t;
+  switch (t) {
+    case kMoveRel: case kWheel: e.a = s16(p + 1); e.b = s16(p + 3); break;
+    case kMoveAbs: e.a = u16(p + 1); e.b = u16(p + 3); break;
+    case kButton: e.a = p[1]; e.b = p[2]; if (e.a < kLeft || e.a > kForward || e.b > 1) return 0; break;
+    case kKey: e.a = u16(p + 1); e.b = p[3]; if (e.a < 4 || e.a > 255 || e.b > 1) return 0; break;
+    case kState: e.buttons = p[1]; std::memcpy(e.keys.data(), p + 2, 32); break;
+  }
+  return len;
+}
+
+/** Viewer side: builds INPUT packets. Not thread-safe (the engine's loop owns it). */
+class Sender {
+ public:
+  /** One packet with these events (and the last kRedundant blocks again); empty: nothing to send. */
+  std::vector<uint8_t> packet(const Event* ev, size_t n, double nowMs) {
+    std::vector<uint8_t> block;
+    const uint32_t seq = ++seq_;
+    block.reserve(13 + n * 5);
+    block.push_back(uint8_t(seq >> 24)); block.push_back(uint8_t(seq >> 16)); block.push_back(uint8_t(seq >> 8)); block.push_back(uint8_t(seq));
+    uint64_t bits; std::memcpy(&bits, &nowMs, 8);
+    for (int i = 7; i >= 0; --i) block.push_back(uint8_t(bits >> (i * 8)));
+    const size_t countAt = block.size();
+    block.push_back(0);
+    int count = 0;
+    for (size_t i = 0; i < n && count < kMaxEvents; ++i) {
+      if (!eventSize(ev[i].type)) continue;
+      encodeEvent(block, ev[i]);
+      ++count;
+    }
+    block[countAt] = uint8_t(count);
+    std::vector<uint8_t> out = block;
+    for (const auto& old : recent_) {
+      if (out.size() + old.size() > kMaxPacket) break;
+      out.insert(out.end(), old.begin(), old.end());
+    }
+    recent_.push_front(std::move(block));
+    while (recent_.size() > size_t(kRedundant)) recent_.pop_back();
+    return out;
+  }
+  uint32_t lastSeq() const { return seq_; }
+  void reset() { recent_.clear(); }
+ private:
+  uint32_t seq_ = 0;
+  std::deque<std::vector<uint8_t>> recent_;
+};
+
+/** Sharer side: turns INPUT packets into the events to apply, once each, in order – and keeps what the viewer
+ *  holds, so it can all be let go. Not thread-safe (the engine's loop owns it). */
+class Receiver {
+ public:
+  struct Applied {
+    Event event;
+    uint32_t seq = 0;
+    double sentMs = 0; // the viewer's clock
+  };
+  using Sink = std::function<void(const Applied&)>;
+
+  struct Stats {
+    uint64_t packets = 0, blocks = 0, events = 0, duplicates = 0, recovered = 0, lostBlocks = 0, malformed = 0, released = 0;
+  };
+
+  /** One packet's body. Calls sink for every event to apply now (in order). false: malformed (nothing applied). */
+  bool onPacket(const uint8_t* p, size_t n, double nowMs, const Sink& sink) {
+    struct Block { uint32_t seq; double sent; std::vector<Event> events; };
+    std::vector<Block> blocks;
+    size_t at = 0;
+    while (at < n) {
+      if (n - at < 13 || blocks.size() > size_t(kRedundant)) { ++stats_.malformed; return false; }
+      Block b;
+      b.seq = u32(p + at);
+      uint64_t bits = 0;
+      for (int i = 0; i < 8; ++i) bits = bits << 8 | p[at + 4 + i];
+      std::memcpy(&b.sent, &bits, 8);
+      const int count = p[at + 12];
+      at += 13;
+      if (count > kMaxEvents) { ++stats_.malformed; return false; }
+      for (int i = 0; i < count; ++i) {
+        Event e;
+        const size_t len = decodeEvent(p + at, n - at, e);
+        if (!len) { ++stats_.malformed; return false; }
+        b.events.push_back(e);
+        at += len;
+      }
+      blocks.push_back(std::move(b));
+    }
+    if (blocks.empty()) { ++stats_.malformed; return false; }
+    ++stats_.packets;
+    lastHeard_ = nowMs;
+    // oldest first
+    for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+      const Block& b = *it;
+      if (started_ && int32_t(b.seq - last_) <= 0) { if (it == blocks.rend() - 1) ++stats_.duplicates; continue; }
+      if (started_ && b.seq != last_ + 1) stats_.lostBlocks += b.seq - last_ - 1;
+      if (it != blocks.rend() - 1) ++stats_.recovered;
+      started_ = true;
+      last_ = b.seq;
+      ++stats_.blocks;
+      for (const Event& e : b.events) apply(e, b.seq, b.sent, sink);
+    }
+    return true;
+  }
+
+  /** Lets go of everything held (control ended, the viewer went away or fell silent). */
+  void releaseAll(const Sink& sink) {
+    for (int u = 0; u < 256; ++u)
+      if (keys_[u]) emit(keyEvent(u, false), 0, 0, sink), ++stats_.released;
+    for (int b = kLeft; b <= kForward; ++b)
+      if (buttons_ & (1u << b)) emit(buttonEvent(b, false), 0, 0, sink), ++stats_.released;
+  }
+  /** The loop's timer: quiet for too long with something held – let go. */
+  void tick(double nowMs, const Sink& sink) {
+    if (holding() && nowMs - lastHeard_ > kQuietMs) releaseAll(sink);
+  }
+  /** A new controlling viewer (or the same one again): its numbering starts over. */
+  void reset() { started_ = false; last_ = 0; }
+  bool holding() const { return keys_.any() || buttons_; }
+  const Stats& stats() const { return stats_; }
+
+ private:
+  static Event keyEvent(int usage, bool down) { Event e; e.type = kKey; e.a = usage; e.b = down; return e; }
+  static Event buttonEvent(int b, bool down) { Event e; e.type = kButton; e.a = b; e.b = down; return e; }
+  void emit(const Event& e, uint32_t seq, double sent, const Sink& sink) {
+    if (e.type == kKey) keys_[size_t(e.a)] = e.b != 0;
+    if (e.type == kButton) buttons_ = e.b ? uint8_t(buttons_ | (1u << e.a)) : uint8_t(buttons_ & ~(1u << e.a));
+    ++stats_.events;
+    if (sink) sink(Applied{e, seq, sent});
+  }
+  void apply(const Event& e, uint32_t seq, double sent, const Sink& sink) {
+    if (e.type == kKey && (keys_[size_t(e.a)] == (e.b != 0))) return;        // (already so: no repeat)
+    if (e.type == kButton && (((buttons_ >> e.a) & 1) == (e.b ? 1u : 0u))) return;
+    if (e.type != kState) return emit(e, seq, sent, sink);
+    // what the viewer holds now: release the rest, press what it holds and we do not know of (a lost press)
+    for (int u = 0; u < 256; ++u) {
+      const bool want = (e.keys[size_t(u) / 8] >> (u % 8)) & 1;
+      if (u >= 4 && want != keys_[size_t(u)]) emit(keyEvent(u, want), seq, sent, sink);
+    }
+    for (int b = kLeft; b <= kForward; ++b) {
+      const bool want = (e.buttons >> b) & 1, have = (buttons_ >> b) & 1;
+      if (want != have) emit(buttonEvent(b, want), seq, sent, sink);
+    }
+  }
+
+  bool started_ = false;
+  uint32_t last_ = 0;
+  double lastHeard_ = 0;
+  std::bitset<256> keys_;
+  uint8_t buttons_ = 0;
+  Stats stats_;
+};
+
+/** Viewer side: what is held right now, as a kState event (from the keys and buttons the app saw go down / up). */
+class Held {
+ public:
+  void note(const Event& e) {
+    if (e.type == kKey && e.a >= 0 && e.a < 256) keys_[size_t(e.a)] = e.b != 0;
+    if (e.type == kButton && e.a >= kLeft && e.a <= kForward) buttons_ = e.b ? uint8_t(buttons_ | (1u << e.a)) : uint8_t(buttons_ & ~(1u << e.a));
+  }
+  Event state() const {
+    Event e;
+    e.type = kState;
+    e.buttons = buttons_;
+    for (int u = 0; u < 256; ++u) if (keys_[size_t(u)]) e.keys[size_t(u) / 8] |= uint8_t(1u << (u % 8));
+    return e;
+  }
+  void clear() { keys_.reset(); buttons_ = 0; }
+  bool any() const { return keys_.any() || buttons_; }
+ private:
+  std::bitset<256> keys_;
+  uint8_t buttons_ = 0;
+};
+
+}  // namespace ss::input

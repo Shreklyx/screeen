@@ -1,5 +1,6 @@
 // Sound on Windows. Sharer: everything the computer plays (WASAPI loopback, 5.1 / 7.1 too), lossless
-// (FLAC, common/flac_sender.h) in 2.5 ms packets, a channel pair at a time. Viewer:
+// (FLAC, common/flac_sender.h) in 1.25 ms packets, a channel pair at a time – and/or, for the viewers of a
+// gaming session, Opus (common/opus_audio.h: stereo, 2.5 ms frames): each only while someone takes it. Viewer:
 // the packets are decoded and placed by their timestamps; a small buffer that grows only when the
 // network makes it run dry (5–100 ms), played through WASAPI (downmixed for fewer speakers).
 #pragma once
@@ -15,7 +16,10 @@ class AudioCapture {
  public:
   /** pair, channels (all of them), FLAC packet, timestamp (µs) – from the capture thread. */
   using Packet = std::function<void(int pair, int channels, const uint8_t* data, size_t n, double tsUs)>;
-  explicit AudioCapture(Packet packet);
+  /** One Opus packet, timestamp (µs) – from the capture thread. */
+  using OpusPacket = std::function<void(const uint8_t* data, size_t n, double tsUs)>;
+  /** wanted: which the viewers take now (kAudioFlac | kAudioOpus – Engine::audioWanted); none given: FLAC. */
+  explicit AudioCapture(Packet packet, OpusPacket opus = {}, std::function<int()> wanted = {}, int opusKbps = 256);
   ~AudioCapture();
   /** "" or why not. */
   std::string start();
@@ -32,7 +36,7 @@ class AudioPlayer {
  public:
   AudioPlayer();
   ~AudioPlayer();
-  /** One sound packet (FLAC): sub = pair | channels << 4 (as sent), ts in µs – any thread. */
+  /** One sound packet (FLAC or Opus): sub = pair | channels << 4 (as sent), ts in µs – any thread. */
   void push(int sub, const uint8_t* data, size_t n, double tsUs);
   std::string status() const;
   void setVolume(float volume); // 0..1

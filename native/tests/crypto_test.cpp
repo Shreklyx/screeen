@@ -15,6 +15,8 @@
 #include "crypto_core.h"
 
 using namespace ss;
+using ss::crypto::p256Valid;
+using ss::crypto::p256Verify;
 
 static int failures = 0;
 #define CHECK(c, what)                                     \
@@ -388,6 +390,59 @@ static void scryptTests() {
 }
 
 /** How fast: sealing 1200-byte packets (what direct mode sends) for a third of a second. */
+// ECDSA P-256 verification (passkeys): RFC 6979 A.2.5's signatures, two from Node's OpenSSL, and each spoiled
+static void p256Tests() {
+  struct V { const char *x, *y, *hash, *r, *s; };
+  const char* rfcX = "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6";
+  const char* rfcY = "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299";
+  const V good[] = {
+      // RFC 6979 A.2.5, SHA-256 of "sample" and of "test"
+      {rfcX, rfcY, "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf",
+       "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716", "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"},
+      {rfcX, rfcY, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+       "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367", "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083"},
+      // the same signature with s replaced by n - s: ECDSA accepts both (WebAuthn does not ask for low s)
+      {rfcX, rfcY, "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf",
+       "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716", "0834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9"},
+      // Node (OpenSSL), fresh keys
+      {"d49270a79dea638c73d6ff32fcfe12cab2cfbc629d03ef392347b4969a8e44b2", "b63fd7d823bad61672d668cc4188e0d0534557a99a3cc972c687a2512f7621a7",
+       "7a8323af545106ddc19be35b5661eeadc2d556b7ff9d62d980fad85343bccc0b",
+       "bfe031707a9b858e33313f76180cf3526eecec1d6de789bf43ce950ede649303", "bd0641cd7bd3e572a361ac9d1d4106cc8cb14b8142ffcbcfeb85e160ff33d58c"},
+      {"3985640d7c22fd54adc7932d966924d78942bfb6139800c475847395715ed0cc", "0de1670e992a3b6eebe5ec76a4ab190718b6636caaac5fb227104043f693ab19",
+       "50d23ed007fd2b7141866b364f6c71e44730a7f53782e53e0cc1399fb1fc071d",
+       "9d18369caa43bf8123000238947e7b616dd9a3a9fa270e16ab51b6328c510f95", "bb1f1b804998781df1a96010e308182c2ec8320dd8271601ac509dc119f385db"},
+  };
+  const char* n = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+  const char* p = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
+  int ok = 0, spoiled = 0;
+  for (const V& v : good) {
+    Bytes x = hex(v.x), y = hex(v.y), h = hex(v.hash), r = hex(v.r), s = hex(v.s);
+    ok += p256Valid(x.data(), y.data()) && p256Verify(x.data(), y.data(), h.data(), r.data(), s.data());
+    Bytes h2 = h, r2 = r, s2 = s, y2 = y;
+    h2[31] ^= 1;
+    r2[0] ^= 0x80;
+    s2[17] ^= 4;
+    y2[31] ^= 1;  // off the curve
+    Bytes zero(32, 0), nb = hex(n), pb = hex(p);
+    spoiled += !p256Verify(x.data(), y.data(), h2.data(), r.data(), s.data());
+    spoiled += !p256Verify(x.data(), y.data(), h.data(), r2.data(), s.data());
+    spoiled += !p256Verify(x.data(), y.data(), h.data(), r.data(), s2.data());
+    spoiled += !p256Verify(x.data(), y.data(), h.data(), s.data(), r.data());  // r and s swapped
+    spoiled += !p256Valid(x.data(), y2.data()) && !p256Verify(x.data(), y2.data(), h.data(), r.data(), s.data());
+    spoiled += !p256Verify(x.data(), y.data(), h.data(), zero.data(), s.data());
+    spoiled += !p256Verify(x.data(), y.data(), h.data(), r.data(), zero.data());
+    spoiled += !p256Verify(x.data(), y.data(), h.data(), nb.data(), s.data());
+    spoiled += !p256Verify(x.data(), y.data(), h.data(), r.data(), nb.data());
+    spoiled += !p256Valid(pb.data(), y.data());  // a coordinate not below p
+  }
+  CHECK(ok == 5, "P-256: RFC 6979, high-s and OpenSSL signatures verify");
+  CHECK(spoiled == 50, "P-256: a changed hash, r or s, swapped r/s, zero or n, or a key off the curve is refused");
+  // the generator itself is on the curve, (0, 0) is not
+  Bytes gx = hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+        gy = hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"), zero(32, 0);
+  CHECK(p256Valid(gx.data(), gy.data()) && !p256Valid(zero.data(), zero.data()), "P-256: the generator is on the curve, (0, 0) is not");
+}
+
 static double speedOf(Aead& a) {
   uint8_t iv[12] = {0}, aad[14] = {0}, tag[16];
   Bytes packet(1200, 0x5a);
@@ -428,6 +483,7 @@ int main(int argc, char** argv) {
   chachaTests();
   aegisTests();
   scryptTests();
+  p256Tests();
   speed();
   std::printf(failures ? "%d FAILED\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;

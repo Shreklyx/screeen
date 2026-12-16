@@ -6,7 +6,9 @@
 #include <mmdeviceapi.h>
 #include <wrl/client.h>
 
+#include "engine.h"
 #include "flac_sender.h"
+#include "opus_audio.h"
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +81,9 @@ class DeviceWatch : public IMMNotificationClient {
 
 struct AudioCapture::Impl {
   Packet packet;
+  OpusPacket opus;
+  std::function<int()> wanted;
+  int opusKbps = 256;
   std::thread thread;
   std::atomic<bool> quit{false};
   std::mutex statusMu;
@@ -150,6 +155,10 @@ struct AudioCapture::Impl {
     client->GetService(IID_PPV_ARGS(&capture));
     // lossless: FLAC, our own encoder – a channel pair at a time, 2.5 ms frames
     FlacSender flac(channels, deviceRate);
+    // gaming sessions' viewers: Opus (stereo, 2.5 ms; resampled to 48 kHz when the device is not) – made only
+    // while one of them is connected, and started afresh when it was not (no stale "previous frame")
+    OpusSender opusTx(channels, 120, opusKbps, deviceRate);
+    bool flacOn = false, opusOn = false;
     DWORD task = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
     client->Start();
@@ -177,6 +186,7 @@ struct AudioCapture::Impl {
         if (streamUs < 0 || position != nextPosition || (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) {
           pending.clear();
           flac = FlacSender(channels, deviceRate);
+          opusTx.reset();
           // the timestamp: when this packet was captured (QPC, 100 ns) on the engine's clock
           LARGE_INTEGER now;
           QueryPerformanceCounter(&now);
@@ -194,7 +204,13 @@ struct AudioCapture::Impl {
           for (int c = 0; c < channels; ++c) pending.push_back(silent ? 0 : sampleAt(data, mix, i, c));
         capture->ReleaseBuffer(frames);
         while (pending.size() >= size_t(kFrame * channels)) {
-          flac.send(pending.data(), kFrame, [&](int pair, const uint8_t* d, size_t n) { packet(pair, channels, d, n, streamUs); });
+          const int want = wanted ? wanted() : kAudioFlac;
+          if ((want & kAudioFlac) && !flacOn) flac = FlacSender(channels, deviceRate);
+          if ((want & kAudioOpus) && !opusOn) opusTx.reset();
+          flacOn = (want & kAudioFlac) != 0;
+          opusOn = (want & kAudioOpus) != 0 && opus && opusTx.ok();
+          if (flacOn) flac.send(pending.data(), kFrame, [&](int pair, const uint8_t* d, size_t n) { packet(pair, channels, d, n, streamUs); });
+          if (opusOn) opusTx.send(pending.data(), kFrame, streamUs, [&](const uint8_t* d, size_t n, double ts) { opus(d, n, ts); });
           pending.erase(pending.begin(), pending.begin() + kFrame * channels);
           streamUs += kFrame * 1e6 / deviceRate;
         }
@@ -208,7 +224,12 @@ struct AudioCapture::Impl {
   }
 };
 
-AudioCapture::AudioCapture(Packet packet) : impl_(new Impl) { impl_->packet = std::move(packet); }
+AudioCapture::AudioCapture(Packet packet, OpusPacket opus, std::function<int()> wanted, int opusKbps) : impl_(new Impl) {
+  impl_->packet = std::move(packet);
+  impl_->opus = std::move(opus);
+  impl_->wanted = std::move(wanted);
+  impl_->opusKbps = opusKbps;
+}
 AudioCapture::~AudioCapture() { stop(); }
 
 std::string AudioCapture::start() {

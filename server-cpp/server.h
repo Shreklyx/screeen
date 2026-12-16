@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <vector>
 #include "bytes.h"
 
 namespace sc {
@@ -56,6 +57,7 @@ struct Budget {
 
 struct Wire {
   std::string ip;
+  std::string origin; // a page's (checked against the host); the apps send none
   virtual bool send(Packet, bool binary) = 0;
   virtual void end() = 0;
   // what waits to be written (bytes), and how long the oldest of it has waited
@@ -112,6 +114,22 @@ struct Client {
   uint32_t mediaId = 0;
   std::string mediaTag{}, mediaProfile{};
   bool offered=false;
+  std::string device{}; // a control room: the device key it came in with (see Rooms::join)
+  std::string invite{}; // a guest: the invitation it came in with (see Rooms::join)
+  // accounts (accounts.cpp): the account signed in here, its sign-in's hash, the computer this connection is
+  std::string account{}, sessionHash{}, computer{}, totpPending{};
+  struct { std::string challenge, mode, user; int64_t expires = 0; } passkey{}; // a passkey ceremony under way
+};
+// A temporary invitation to watch (server/server.js: invitations). Only the token's hash is kept.
+struct Invite {
+  std::string id, hash, label;
+  int64_t expires = 0; // milliseconds since 1970 (what the Node server keeps too); 0: until the sharer ends the session
+  int uses = -1; // left; -1: no limit
+  int viewers = 1; // at a time
+  json::value access = nullptr;
+  bool numeric = false; // its access code is the server's 6 digits
+  int fails = 0; // wrong access codes (in memory): a few, and it is gone
+  std::set<std::string> guests; // hashes of the guests' own tokens (they come back without using it up)
 };
 struct Room {
   std::string code;
@@ -120,10 +138,27 @@ struct Room {
   Client* host = nullptr;
   bool live = false, permanent = false;
   json::value access = nullptr;
+  std::string kind = "screen"; // screen, cinema (watching) / remote, gaming (control: paired devices only)
   std::map<std::string, Client*> viewers;
   Array chat;
   uint64_t chatSeq = 0, viewerSeq = 0;
   Time expires = Time::max();
+  std::map<std::string, Invite> invites;
+  bool inviteOnly = false;
+  std::string owner; // the account whose computer shares it: in a control room only its signed-in devices come in
+};
+// Accounts and their computers (server/account-store.js: the same accounts.json)
+struct AccountSession { std::string hash; int64_t expires; std::string label; };
+struct Computer { std::string id, name, os; int64_t added; };
+struct Passkey { std::string id, x, y; int64_t count; std::string name; int64_t added; };
+struct Account {
+  std::string user;
+  Object password;
+  std::string totp; // the authenticator app's secret (base32); empty: none
+  int64_t totpLast = 0;
+  std::vector<AccountSession> sessions;
+  std::vector<Computer> computers;
+  std::vector<Passkey> passkeys;
 };
 struct Window {
   unsigned max;
@@ -148,11 +183,30 @@ class Rooms {
   std::string tokenFor(const Room&) const;
   void close(Room&, const char* reason);
   bool save(const Room* omit = nullptr) const;
+  void invite(Client&, Room&, const Object&);
+  void dropInvite(Room&, std::string id, const char* reason); // (a copy: the invitation it names is erased)
+  void sendInvites(Room&);
+  Object inviteInfo(const Invite&, const Room&) const;
+  // accounts.cpp
+  std::map<std::string, Account> accounts;
+  std::map<std::string, std::set<Client*>> accountConns;
+  std::string dummyPassword;
+  void loadAccounts();
+  bool commitAccount(const std::string& user, const Account* account);
+  Array computerList(const Account&) const;
+  void sendComputers(const std::string& user);
+  Object accountInfo(const Account&, const Client&, const std::string& token = {}) const;
+  std::string newSession(Account&, const std::string& label, std::string& hash);
+  void signIn(Client&, const std::string& user, const std::string& hash);
+  void signOut(Client&);
+  void signOutAll(const std::string& user, Client* except = nullptr);
+  bool accountMessage(Client&, const std::string& t, const Object& m);
 public:
   Rooms(const Config&, Relay&);
   void connect(Wire&);
   void disconnect(Wire&);
   void message(Wire&, const Object&, size_t bytes);
   void sweep(Time);
+  void expireInvites(); // (every second)
 };
 }

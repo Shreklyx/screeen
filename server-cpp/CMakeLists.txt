@@ -3,7 +3,7 @@ project(ScreeenServer LANGUAGES CXX)
 find_package(Boost 1.81 REQUIRED)
 find_package(ICU REQUIRED COMPONENTS uc)
 find_package(Threads REQUIRED)
-add_executable(screeen-server main.cpp rooms.cpp relay.cpp support.cpp
+add_executable(screeen-server main.cpp rooms.cpp accounts.cpp relay.cpp support.cpp
   ../native/core/crypto.cpp ../native/core/crypto_core.cpp)
 target_compile_features(screeen-server PRIVATE cxx_std_20)
 target_compile_options(screeen-server PRIVATE -Wall -Wextra -Wpedantic)

@@ -34,6 +34,24 @@ jobs:
           build/lossless_test
           build/spatial_test
           build/audio_ring_test
+          build/input_test
+          build/keys_test
+          build/opus_test
+      # Remote control: who may send input, pairing with the link and the owner's yes, held keys let go
+      - name: "Remote control: only a paired device, never a guest"
+        run: native/tests/control_session.sh build 8120 3520
+      - name: "Input latency: this computer's part and the whole way, measured under three loads"
+        run: native/tests/input_bench.sh build 8124 3524
+      # Gaming sound: Opus to the viewers whose session has it, FLAC (bit for bit) to the others of the same sharer
+      - name: "Gaming sound: Opus and FLAC side by side, lost packets from the copies"
+        run: native/tests/audio_session.sh build 8121 3521
+      - name: "Temporary invitations: guests watch only, single use, revoke, invite-only"
+        run: native/tests/invite_session.sh build 8122 3522
+      - name: "Accounts in the app: kept sign-in, My Computers, the account's own control room"
+        run: native/tests/account_session.sh build 8123 3523
+      # The sound paths measured on this machine: raw PCM, FLAC, Opus 2.5 / 5 ms (delay, bitrate, CPU)
+      - name: "Sound paths: PCM / FLAC / Opus measured"
+        run: build/audio_bench 10
       # The lossless picture codec's speed on this machine: 4K encode / decode, p50/p95/p99 ms, per content
       - name: "Lossless picture: 4K speed"
         run: build/pixel_lossless_bench 3840 2160 15
@@ -378,9 +396,16 @@ jobs:
           build/pixel_lossless_test.exe
           build/pixel_tiles_test.exe
           build/crypto_test.exe --expect hardware
+          build/input_test.exe
+          build/keys_test.exe
+          build/opus_test.exe
+          build/audio_bench.exe 5
           build/crypto_portable_test.exe --expect portable
           build/audio_ring_test.exe
           build/pixel_lossless_bench.exe 3840 2160 15
+      - name: "Input latency: this computer's part and the whole way, measured under three loads"
+        shell: bash
+        run: native/tests/input_bench.sh build 8124 3524
       - name: "Smoke: the app shares the screen, a native viewer receives it; the app watches a native sharer"
         shell: bash
         run: |
@@ -511,6 +536,99 @@ jobs:
       # Round trips through a WebSocket and an echo server: the platform's (WinHTTP, what the app uses
       # towards browsers) next to our own (Nagle off). A platform one that holds the end of a message
       # back shows here as long round trips for the big messages.
+      - name: "Always available: the service installs, starts with Windows, comes back after a crash, uninstalls"
+        shell: bash
+        run: |
+          app=build/windows/ScreenShare.exe
+          fail() { echo "::error::$1"; cat "C:/ProgramData/Screeen/service.log" 2>/dev/null || true; exit 1; }
+          "$app" --install-service || fail "install: exit $?"
+          sc.exe qc ScreeenHost | tee qc.log
+          grep -q 'AUTO_START' qc.log || fail "not started with Windows"
+          grep -qi 'Program Files\\Screeen\\ScreeenHost.exe" --service' qc.log || fail "not run from its own copy in Program Files"
+          grep -q 'LocalSystem' qc.log || fail "not LocalSystem"
+          sc.exe qfailure ScreeenHost | tee qf.log
+          grep -q 'RESTART' qf.log || fail "no restart after a failure"
+          sc.exe query ScreeenHost | grep -q RUNNING || fail "not running after install"
+          pid() { sc.exe queryex ScreeenHost | awk '/PID/ {print $3}' | tr -d '\r'; }
+          old=$(pid); echo "service pid $old"
+          taskkill //F //PID "$old"
+          back=""
+          for i in $(seq 1 60); do
+            now=$(pid)
+            if [ -n "$now" ] && [ "$now" != "0" ] && [ "$now" != "$old" ] && sc.exe query ScreeenHost | grep -q RUNNING; then back=$now; break; fi
+            sleep 1
+          done
+          [ -n "$back" ] || fail "the service did not come back after it was killed"
+          echo "came back as pid $back after about $i s"
+          cat "C:/ProgramData/Screeen/service.log"
+          [ "$(grep -c 'szolgáltatás elindult' "C:/ProgramData/Screeen/service.log")" -ge 2 ] || fail "the log does not show both starts"
+          # the agent: started in the signed-in user's session, or the log says why not (no one signed in at the console)
+          for i in $(seq 1 40); do grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|senki nincs bejelentkezve|ügynök nem indult' "C:/ProgramData/Screeen/service.log" && break; sleep 0.5; done
+          grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|senki nincs bejelentkezve|ügynök nem indult' "C:/ProgramData/Screeen/service.log" || fail "the log says nothing about the agent"
+          # started in the runner's session: it is not turned on for this user (Fiók tab), so it ends at once (0) and waits for the next logon
+          if grep -q 'ügynök elindítva' "C:/ProgramData/Screeen/service.log"; then
+            for i in $(seq 1 30); do grep -q 'ügynök kilépett (0)' "C:/ProgramData/Screeen/service.log" && break; sleep 0.5; done
+            grep -q 'ügynök kilépett (0)' "C:/ProgramData/Screeen/service.log" || fail "the agent, not turned on for this user, did not end by itself"
+          fi
+          tail -5 "C:/ProgramData/Screeen/service.log"
+          "$app" --uninstall-service || fail "uninstall: exit $?"
+          sleep 2
+          if sc.exe query ScreeenHost > /dev/null 2>&1; then fail "the service is still there"; fi
+          [ ! -e "C:/Program Files/Screeen/ScreeenHost.exe" ] || echo "the copy goes at the next restart (it was still in use)"
+          echo "service ok"
+      - name: "Always available: the agent hosts the account's computer with no password, and gets its room back"
+        shell: bash
+        run: |
+          app=build/windows/ScreenShare.exe
+          cli=build/ss-cli.exe
+          srv=http://127.0.0.1:8097
+          data=$(mktemp -d)
+          PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 DATA_DIR=$data node server/server.js > ag-srv1.log 2>&1 &
+          s=$!
+          sleep 3
+          "$cli" account --server $srv --register "anna:jelszo-12345:ci" --token-file pc.token --seconds 2 > /dev/null
+          "$cli" account --server $srv --login "anna:jelszo-12345" --token-file phone.token --seconds 2 > /dev/null
+          "$app" --smoke-agent $srv pc.token 45 agent.log &
+          a=$!
+          for i in $(seq 1 80); do grep -q '^ROOM' agent.log 2>/dev/null && break; sleep 0.25; done
+          room=$(grep '^ROOM' agent.log | head -1 | awk '{print $2}' | tr -d '\r')
+          echo "room $room"
+          "$cli" account --server $srv --token-file phone.token --seconds 3 > phone-list.log
+          "$cli" view --server $srv --code "$room" --seconds 5 --kind remote --device-key phone.key --account-token-file phone.token > phone-view.log
+          kill $s; wait $s 2>/dev/null || true
+          sleep 2
+          PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 DATA_DIR=$data node server/server.js > ag-srv2.log 2>&1 &
+          s=$!
+          for i in $(seq 1 120); do [ "$(grep -c '^ROOM' agent.log)" -ge 2 ] && break; sleep 0.25; done
+          wait $a || true
+          kill $s || true
+          cat agent.log
+          node -e '
+            const fs = require("fs");
+            const log = fs.readFileSync("agent.log", "utf8").split(/\r?\n/);
+            const rooms = log.filter((l) => l.startsWith("ROOM ")).map((l) => l.slice(5));
+            // the list of computers: in the answer to the sign-in, then COMPUTERS lines as it changes
+            const lists = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).flatMap((l) => {
+              if (l.startsWith("COMPUTERS ")) return [JSON.parse(l.slice(10))];
+              if (l.startsWith("EVENT ")) { const e = JSON.parse(l.slice(6)); if (e.type === "account" && Array.isArray(e.computers)) return [e.computers]; }
+              return [];
+            });
+            const list = lists.pop() || [];
+            const shown = list.find((c) => c.online && c.kind === "remote" && c.room === (rooms[0] || "-").split(".")[0]);
+            const view = fs.readFileSync("phone-view.log", "utf8");
+            const problems = [];
+            if (!log.includes("TRAY ok")) problems.push("no tray icon");
+            if (!log.some((l) => l === "ACCOUNT anna")) problems.push("the agent did not resume its sign-in");
+            if (log.some((l) => l.startsWith("HOST-ERROR"))) problems.push("the room was refused: " + log.filter((l) => l.startsWith("HOST-ERROR")).join(" "));
+            if (!rooms.length) problems.push("no room");
+            if (rooms.length < 2 || rooms[1] !== rooms[0]) problems.push("after the server started again the room did not come back with its code: " + rooms.join(" | "));
+            if (!shown || shown.os !== "windows") problems.push("the phone did not see the computer online with its room: " + JSON.stringify(list));
+            if (!view.includes("\"type\":\"joined\"")) problems.push("the account'"'"'s phone did not get in: " + view.split("\n").filter((l) => l.startsWith("EVENT")).slice(0, 3).join(" "));
+            if (!log.includes("END")) problems.push("the agent did not end cleanly");
+            if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
+            console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
+          '
+          if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
       - name: "WebSocket round trips: WinHTTP and ours"
         shell: bash
         timeout-minutes: 6
@@ -619,7 +737,13 @@ jobs:
           build-arm64/crypto_test --expect hardware
           build-arm64/crypto_portable_test --expect portable
           build-arm64/audio_ring_test
+          build-arm64/input_test
+          build-arm64/keys_test
+          build-arm64/opus_test
+          build-arm64/audio_bench 5
           build-arm64/pixel_lossless_bench 3840 2160 15
+      - name: "Input latency: this computer's part and the whole way, measured under three loads"
+        run: native/tests/input_bench.sh build-arm64 8124 3524
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different
       # builds must get the same designated requirement, so that macOS keeps the permissions it gave
       - name: "Own signature: another build, the same identity"
@@ -901,6 +1025,96 @@ jobs:
             console.log('fewest frames:', r.fewestReceived, 'slowest FPS:', r.slowestFps);
             if (!(r.viewers && r.viewers.length === 6 && r.fewestReceived > 100 && r.slowestFps > 10)) { console.error('not every viewer got and showed the picture'); process.exit(1); }
           "
+      - name: "Always available: the menu-bar agent hosts the account's Mac with no password and gets its room back; the paired phone controls it"
+        run: |
+          app="dist/Screen Share.app/Contents/MacOS/Screen Share"
+          cli=build-arm64/ss-cli
+          job="dist/Screen Share.app/Contents/Library/LaunchAgents/hu.mozizas.screenshare.agent.plist"
+          plutil -lint "$job"
+          [ "$(plutil -extract BundleProgram raw "$job")" = "Contents/MacOS/Screen Share" ] || { echo "::error::the login item's job does not start this app"; exit 1; }
+          [ "$(plutil -extract ProgramArguments.1 raw "$job")" = "--agent" ] || { echo "::error::the login item does not start the agent"; exit 1; }
+          "$app" --login-item status
+          srv=http://127.0.0.1:8098
+          data=$(mktemp -d)
+          PORT=8098 HOST_PASSWORD=ci DIRECT_PORT=3498 DATA_DIR=$data node server/server.js > ag-srv1.log 2>&1 &
+          s=$!
+          sleep 3
+          "$cli" account --server $srv --register "anna:jelszo-12345:ci" --token-file pc.token --seconds 2 > /dev/null
+          "$cli" account --server $srv --login "anna:jelszo-12345" --token-file phone.token --seconds 2 > /dev/null
+          "$app" --smoke-agent $srv pc.token 45 agent.log &
+          a=$!
+          for i in $(seq 1 80); do grep -q '^ROOM' agent.log 2>/dev/null && break; sleep 0.25; done
+          room=$(grep '^ROOM' agent.log | head -1 | awk '{print $2}')
+          dev=$(grep '^DEVICE' agent.log | head -1 | awk '{print $2}')
+          echo "room $room"
+          link=$(grep '^PAIRLINK' agent.log | head -1 | awk '{print $2}')
+          "$cli" account --server $srv --token-file phone.token --seconds 3 > phone-list.log
+          # (--hevc: the phone plays H.265, as the apps do – the Mac shares H.265, and a viewer that cannot play it gets no session to pair in)
+          # a device not paired with this Mac: nothing (as in every remote-desktop room)
+          "$cli" view --server $srv --code "$room" --seconds 4 --kind remote --hevc --device-key other.key --account-token-file phone.token > other-view.log
+          # pairing: the room's link and the owner's yes (in CI the agent says yes by itself)
+          "$cli" view --server $srv --code "$link" --seconds 6 --kind remote --hevc --device-key phone.key --device-name "Telefon" --account-token-file phone.token --pair > phone-pair.log
+          "$cli" view --server $srv --code "$room" --seconds 6 --kind remote --hevc --device-key phone.key --account-token-file phone.token --expect-host "$dev" --control 50 > phone-view.log
+          kill $s; wait $s 2>/dev/null || true
+          sleep 2
+          PORT=8098 HOST_PASSWORD=ci DIRECT_PORT=3498 DATA_DIR=$data node server/server.js > ag-srv2.log 2>&1 &
+          s=$!
+          for i in $(seq 1 120); do [ "$(grep -c '^ROOM' agent.log)" -ge 2 ] && break; sleep 0.25; done
+          wait $a || true
+          kill $s || true
+          cat agent.log
+          grep -E '^PAIRED|"type":"(joined|control|pair-error|paired)"' phone-pair.log phone-view.log | head -8 || true
+          node -e '
+            const fs = require("fs");
+            const log = fs.readFileSync("agent.log", "utf8").split(/\r?\n/);
+            const rooms = log.filter((l) => l.startsWith("ROOM ")).map((l) => l.slice(5));
+            // the list of computers: in the answer to the sign-in, then COMPUTERS lines as it changes
+            const lists = fs.readFileSync("phone-list.log", "utf8").split(/\r?\n/).flatMap((l) => {
+              if (l.startsWith("COMPUTERS ")) return [JSON.parse(l.slice(10))];
+              if (l.startsWith("EVENT ")) { const e = JSON.parse(l.slice(6)); if (e.type === "account" && Array.isArray(e.computers)) return [e.computers]; }
+              return [];
+            });
+            const list = lists.pop() || [];
+            const shown = list.find((c) => c.online && c.kind === "remote" && c.room === (rooms[0] || "-").split(".")[0]);
+            const view = fs.readFileSync("phone-view.log", "utf8");
+            const problems = [];
+            if (!log.includes("STATUSITEM ok")) problems.push("no menu-bar item");
+            if (!log.some((l) => l === "ACCOUNT anna")) problems.push("the agent did not resume its sign-in");
+            if (log.some((l) => l.startsWith("HOST-ERROR"))) problems.push("the room was refused: " + log.filter((l) => l.startsWith("HOST-ERROR")).join(" "));
+            if (rooms.length < 2 || rooms[1] !== rooms[0]) problems.push("after the server started again the room did not come back with its code: " + rooms.join(" | "));
+            if (!shown || shown.os !== "mac") problems.push("the phone did not see the Mac online with its room: " + JSON.stringify(list));
+            const result = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8").split(/\r?\n/).filter((l) => l.startsWith("RESULT ")).pop().slice(7)); } catch { return {}; } };
+            const pictures = (r) => (r.frames || 0) + (r.hevcFrames || 0); // (H.265 is counted apart: the phone plays it, it does not decode it)
+            if (pictures(result("other-view.log")) !== 0) problems.push("a device not paired with the Mac got the picture");
+            const paired = (fs.readFileSync("phone-pair.log", "utf8").match(/^PAIRED (\S+)/m) || [])[1];
+            const dev = (log.find((l) => l.startsWith("DEVICE ")) || "").slice(7);
+            if (!paired || paired !== dev || !log.some((l) => l.startsWith("PAIRED "))) problems.push("pairing with the link did not work: " + paired + " / " + dev);
+            if (!view.includes("\"type\":\"joined\"")) problems.push("the account'"'"'s phone did not get in");
+            const perm = log.find((l) => l.startsWith("PERMISSIONS ")) || "";
+            // control: with the permission to post events the paired phone gets it and its input is pressed on the Mac
+            // (a key, 200 moves, a click, a wheel notch: 205 events); without it, refused as "permission"
+            const posted = Number((log.filter((l) => l.startsWith("INPUT ")).pop() || "INPUT 0").slice(6));
+            if (perm.includes("post=yes")) {
+              if (!view.includes("\"state\":\"granted\"")) problems.push("the paired phone did not get control of the Mac");
+              if (!(posted >= 205)) problems.push("the Mac did not press the input of the phone: " + posted + " events");
+            } else if (!view.includes("\"why\":\"permission\"") || view.includes("\"state\":\"granted\"")) problems.push("control was not refused for the missing permission");
+            console.log("control:", perm.includes("post=yes") ? "granted, " + posted + " events pressed on the Mac" : "refused: no permission to post events");
+            const pic = result("phone-view.log");
+            if (perm.includes("screen=yes") && !(pictures(pic) > 0)) problems.push("the paired phone got no picture: " + JSON.stringify(pic));
+            console.log("paired phone:", pictures(pic), "pictures (H.265:", pic.hevcFrames, "with", pic.hevcKeyframes, "keyframes);", perm);
+            if (!log.includes("END")) problems.push("the agent did not end cleanly");
+            if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
+            console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
+          '
+          if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
+      - name: "Remote control from this Mac: the raw keyboard and mouse reading starts and stops"
+        timeout-minutes: 2
+        run: |
+          "dist/Screen Share.app/Contents/MacOS/Screen Share" --smoke-capture "$PWD/capture.log"
+          cat capture.log
+          # it must start and stop cleanly (no hang); what it may read raw depends on the runner's permissions
+          grep -q '^CAPTURE raw=' capture.log
+          node -e 'const l=require("fs").readFileSync("capture.log","utf8"); const stop=Number(/stop-ms=([0-9.]+)/.exec(l)[1]); if (!(stop < 100)) { console.error("stopping took", stop, "ms"); process.exit(1); }'
       - name: "WebSocket round trips: NSURLSession and ours"
         timeout-minutes: 3
         run: |
