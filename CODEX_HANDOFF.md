@@ -103,8 +103,13 @@ First stage of the esport engine + permanent remote access program. Order: sessi
   OpenSSL's HMAC/HKDF/SHA-256/X25519, packets byte for byte, keys, controllers).
 - `test/browser/control_native.py` (new, in web.yml): Chromium against the real ss-cli sharer – pairing (same code
   both sides), the device key kept, control granted, moves/clicks/wheel/keys/controller applied and released,
-  back with no pairing, an unpaired browser refused. Runs in CI only (no Chromium here); its result is recorded
-  below when the run has finished.
+  back with no pairing, an unpaired browser refused. Runs in CI only (no Chromium here). CI web run 49809362645
+  (bc98b95, Chromium headless on Linux, the sharer on the same runner): all 10 checks passed; the sharer applied
+  24 absolute moves, 2 presses and 2 releases, one wheel notch (120), 4 key downs and 4 ups (none left held),
+  3 controller states ending neutral; the page sent 64 input packets. In the same job `npm test`: 95 tests,
+  94 passed, 0 failed, 1 skipped (TURN through coturn: coturn not installed). These are functional results;
+  no latency was measured in this test. Fixed on the way: ss-cli host now stops cleanly on Ctrl+C/SIGTERM
+  (it printed no INPUT line before).
 - Not possible in a browser: keys the OS keeps (Ctrl+Alt+Del, Win+L) and, outside full screen, the browser's own
   shortcuts; raw mouse at more than the browser's event rate; non-standard controller layouts are not sent.
 
