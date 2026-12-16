@@ -195,6 +195,7 @@ struct Chat {
 
 static SessionType kindArg(int argc, char** argv) {
   const std::string k = arg(argc, argv, "--kind", "screen");
+  if (k == "local-gaming") return SessionType::LocalGaming;
   return k == "remote" ? SessionType::RemoteDesktop : k == "gaming" ? SessionType::EsportGaming : k == "cinema" ? SessionType::Cinema : SessionType::ScreenShare;
 }
 

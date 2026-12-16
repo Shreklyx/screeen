@@ -32,6 +32,7 @@ class MacHost {
   struct Info {
     std::string encoder = "VideoToolbox HEVC";
     bool hardware = false;
+    bool ended = false; // system stop or permission withdrawn, must start a new share
     int width = 0, height = 0;
     double fps = 0, encodeMs = 0;
     uint64_t dropped = 0; // captured frames superseded before encoding
@@ -51,6 +52,7 @@ class MacHost {
   Info info() const;
 
  private:
+  friend struct MacHostStopTest;
   struct Impl;
   std::shared_ptr<Impl> impl_;
 };

@@ -243,11 +243,18 @@ void Loop::run() {
     for (int id : due) {
       auto it = timers_.find(id);
       if (it == timers_.end()) continue;
-      std::function<void()> fn = it->second.fn;
-      if (it->second.every > 0) it->second.due = std::max(it->second.due + it->second.every, now);
+      // Move the callback out while it runs: it may cancel itself. For a repeating
+      // timer put the same closure back, including changes to captured counters.
+      auto fn = std::move(it->second.fn);
+      const bool repeat = it->second.every > 0;
+      if (repeat) it->second.due = std::max(it->second.due + it->second.every, now);
       else timers_.erase(it);
       fn();
       if (!running_) return;
+      if (repeat) {
+        auto active = timers_.find(id);
+        if (active != timers_.end()) active->second.fn = std::move(fn);
+      }
     }
     // wait for a socket, a timer or a post
     double next = now + 50;

@@ -2,6 +2,7 @@
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <IOKit/hid/IOHIDLib.h>
+#import <IOKit/hid/IOHIDUsageTables.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 
 #include <pthread.h>
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <future>
 #include <thread>
+#include <unordered_map>
 
 namespace ss {
 
@@ -48,29 +50,94 @@ IOHIDManagerRef makeManager(std::initializer_list<std::pair<int, int>> devices) 
 
 int16_t clamp16(long long v) { return int16_t(std::clamp<long long>(v, -32768, 32767)); }
 
+// Opening a manager succeeds even when there are no matching devices. Check
+// the actual input elements before asking AppKit to suppress its own events.
+struct Capabilities {
+  bool keys = false, x = false, y = false, primary = false;
+  void note(uint32_t page, uint32_t usage, bool relative) {
+    if (page == kPageKeyboard && usage >= 4 && usage < 0xE0) keys = true;
+    if (page == kPageButton && usage == 1) primary = true;
+    if (page == kPageDesktop && relative) {
+      if (usage == kUsageX) x = true;
+      if (usage == kUsageY) y = true;
+    }
+  }
+};
+
+Capabilities inspectDevice(IOHIDDeviceRef device) {
+  Capabilities caps;
+  CFTypeRef transport = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDTransportKey));
+  if (transport && CFEqual(transport, CFSTR(kIOHIDTransportVirtualValue))) return caps;
+  const bool trackpad = IOHIDDeviceConformsTo(device, kHIDPage_Digitizer, kHIDUsage_Dig_TouchPad);
+  CFArrayRef elements = IOHIDDeviceCopyMatchingElements(device, nullptr, kIOHIDOptionsTypeNone);
+  if (!elements) return caps;
+  for (CFIndex i = 0; i < CFArrayGetCount(elements); ++i) {
+    auto el = (IOHIDElementRef)CFArrayGetValueAtIndex(elements, i);
+    auto type = IOHIDElementGetType(el);
+    if (type < kIOHIDElementTypeInput_Misc || type > kIOHIDElementTypeInput_ScanCodes) continue;
+    caps.note(IOHIDElementGetUsagePage(el), IOHIDElementGetUsage(el), !trackpad && IOHIDElementIsRelative(el));
+  }
+  CFRelease(elements);
+  return caps;
+}
+
 } // namespace
 
 struct MacInputCapture::Impl {
   std::function<void(const input::Event&)> send;
   std::function<void()> release;
-  Options opt;
-  IOHIDManagerRef keyboard = nullptr, mouse = nullptr;
+  struct Group {
+    Impl* owner;
+    bool keys;
+    IOHIDManagerRef manager = nullptr;
+    // Opaque references are local to this capture. No device ID goes on the wire.
+    std::unordered_map<IOHIDDeviceRef, std::bitset<256>> devices;
+    void add(IOHIDDeviceRef device, const Capabilities& caps) {
+      if (keys ? caps.keys : caps.x && caps.y && caps.primary) devices.try_emplace(device);
+    }
+    bool held(uint32_t usage) const {
+      for (const auto& device : devices) if (device.second[usage]) return true;
+      return false;
+    }
+    bool changed(IOHIDDeviceRef device, uint32_t usage, bool down) {
+      auto& state = devices.at(device);
+      if (state[usage] == down) return false;
+      state[usage] = down;
+      // Releasing one keyboard's Shift must not lift another keyboard's Shift.
+      for (const auto& other : devices) if (other.first != device && other.second[usage]) return false;
+      return true;
+    }
+  };
+  Group keyboard{this, true}, mouse{this, false};
   std::thread thread;
   CFRunLoopRef loop = nullptr;
   CFRunLoopObserverRef observer = nullptr;
   std::atomic<long long> count{0};
+  std::atomic<bool> stopping{false};
   std::atomic<bool> done{true}; // (the thread has let go of its loop)
 
   // (the capture's thread only)
-  std::bitset<256> held;
   bool released = false;
   long long pendX = 0, pendY = 0;
   bool hasX = false, hasY = false;
   uint64_t pendTs = 0;
+  IOHIDDeviceRef pendMouse = nullptr;
 
   void out(const input::Event& e) {
+    if (stopping) return;
     ++count;
     send(e);
+  }
+
+  void endCapture() {
+    if (released || stopping) return;
+    released = true;
+    hasX = hasY = false;
+    keyboard.devices.clear();
+    mouse.devices.clear();
+    // Let go immediately, even while the main thread is still handling UI work.
+    out(input::Event{input::kState});
+    if (release) release();
   }
 
   /** The X and Y of one report as one move (they come one after the other with the same time). */
@@ -85,42 +152,33 @@ struct MacInputCapture::Impl {
     if (e.a || e.b) out(e);
   }
 
-  void onValue(IOHIDValueRef value) {
-    IOHIDElementRef el = IOHIDValueGetElement(value);
-    if (!el) return;
-    const uint32_t page = IOHIDElementGetUsagePage(el), usage = IOHIDElementGetUsage(el);
-    const long long v = IOHIDValueGetIntegerValue(value);
-    const uint64_t ts = IOHIDValueGetTimeStamp(value);
+  void onValue(Group& group, IOHIDDeviceRef device, uint32_t page, uint32_t usage, bool relative, long long v, uint64_t ts) {
+    // A composite device can be in both managers. Each page has only one source.
+    if (released || group.keys != (page == kPageKeyboard) || !group.devices.count(device)) return;
     if (page == kPageDesktop && (usage == kUsageX || usage == kUsageY)) {
-      if (!opt.mouse || !IOHIDElementIsRelative(el)) return; // (a tablet's absolute place: not a mouse's motion)
+      if (!relative) return;
       bool& has = usage == kUsageX ? hasX : hasY;
-      if ((hasX || hasY) && (ts != pendTs || has)) flushMove(); // (a new report)
+      if ((hasX || hasY) && (device != pendMouse || ts != pendTs || has)) flushMove();
       (usage == kUsageX ? pendX : pendY) += v;
       has = true;
       pendTs = ts;
+      pendMouse = device;
       return;
     }
     flushMove(); // (the order stays: a move before the click that followed it)
     input::Event e;
     if (page == kPageKeyboard) {
-      if (!opt.keyboard || usage < 0x04 || usage > 0xE7) return; // (0–3: the keyboard's error states)
+      if (usage < 0x04 || usage > 0xE7) return; // (0–3: the keyboard's error states)
       const bool down = v != 0;
-      if (held[usage] == down) return; // (only changes: a key reported twice is pressed once)
-      held[usage] = down;
-      if (held[0xE0] && held[0xE2]) { // left Ctrl + left Option: back to this Mac (that key is not sent)
-        if (!released) {
-          released = true;
-          if (release) release();
-        }
-        return;
-      }
+      if (!group.changed(device, usage, down)) return;
+      if (keyboard.held(0xE0) && keyboard.held(0xE2)) return endCapture(); // left Ctrl + left Option
       e.type = input::kKey;
       e.a = int(usage);
       e.b = down;
       return out(e);
     }
-    if (!opt.mouse) return;
     if (page == kPageButton && usage >= 1 && usage <= 5) {
+      if (!group.changed(device, usage, v != 0)) return;
       static const input::Button map[] = {input::kLeft, input::kRight, input::kMiddle, input::kBack, input::kForward};
       e.type = input::kButton;
       e.a = map[usage - 1];
@@ -139,7 +197,27 @@ struct MacInputCapture::Impl {
     }
   }
 
-  static void callback(void* ctx, IOReturn, void*, IOHIDValueRef value) { static_cast<Impl*>(ctx)->onValue(value); }
+  static void added(void* ctx, IOReturn status, void*, IOHIDDeviceRef device) {
+    Group& group = *static_cast<Group*>(ctx);
+    if (status == kIOReturnSuccess && device && !group.owner->released && !group.devices.count(device))
+      group.add(device, inspectDevice(device));
+  }
+  static void removed(void* ctx, IOReturn, void*, IOHIDDeviceRef device) {
+    Group& group = *static_cast<Group*>(ctx);
+    if (group.devices.count(device)) group.owner->endCapture();
+  }
+  static void callback(void* ctx, IOReturn status, void*, IOHIDValueRef value) {
+    Group& group = *static_cast<Group*>(ctx);
+    if (status != kIOReturnSuccess || !value || group.owner->released || group.owner->stopping) return;
+    IOHIDElementRef el = IOHIDValueGetElement(value);
+    if (!el) return;
+    const uint32_t page = IOHIDElementGetUsagePage(el);
+    // Never read a composite keyboard's values through the mouse manager.
+    if (group.keys ? page != kPageKeyboard : (page != kPageButton && page != kPageDesktop && page != kPageConsumer)) return;
+    if (IOHIDValueGetLength(value) > CFIndex(sizeof(CFIndex))) return;
+    group.owner->onValue(group, IOHIDElementGetDevice(el), page, IOHIDElementGetUsage(el),
+                         IOHIDElementIsRelative(el), IOHIDValueGetIntegerValue(value), IOHIDValueGetTimeStamp(value));
+  }
 };
 
 MacInputCapture::MacInputCapture(std::function<void(const input::Event&)> send, std::function<void()> release) : impl_(new Impl) {
@@ -164,65 +242,75 @@ long long MacInputCapture::sent() const { return impl_->count.load(); }
 std::string MacInputCapture::start(const Options& o) {
   stop();
   Impl* d = impl_.get();
-  d->opt = o;
-  d->held.reset();
+  d->stopping = false;
   d->released = false;
   d->hasX = d->hasY = false;
   d->pendX = d->pendY = 0;
+  d->pendMouse = nullptr;
   d->count = 0;
   // each kind its own manager: one that cannot be opened (the keyboard without Input Monitoring) does not take the
   // other with it
-  if (o.keyboard && keyboardAccess() == "granted") {
-    d->keyboard = makeManager({{kPageDesktop, 0x06}, {kPageDesktop, 0x07}}); // keyboards, keypads
-    if (d->keyboard) IOHIDManagerRegisterInputValueCallback(d->keyboard, &Impl::callback, d);
-  }
-  if (o.mouse) {
-    d->mouse = makeManager({{kPageDesktop, 0x02}, {kPageDesktop, 0x01}}); // mice, pointers
-    if (d->mouse) IOHIDManagerRegisterInputValueCallback(d->mouse, &Impl::callback, d);
-  }
-  if (!d->keyboard && !d->mouse) return "";
+  if (o.keyboard && keyboardAccess() == "granted")
+    d->keyboard.manager = makeManager({{kPageDesktop, 0x06}, {kPageDesktop, 0x07}}); // keyboards, keypads
+  if (o.mouse) d->mouse.manager = makeManager({{kPageDesktop, 0x02}, {kPageDesktop, 0x01}}); // mice, pointers
+  if (!d->keyboard.manager && !d->mouse.manager) return "";
   d->done = false;
   std::promise<std::string> opened;
   auto result = opened.get_future();
-  d->thread = std::thread([d, &opened] {
+  d->thread = std::thread([d, opened = std::move(opened)]() mutable {
     pthread_setname_np("ss-input-capture");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); // (input first: ahead of the picture's threads)
     d->loop = CFRunLoopGetCurrent();
+    CFRetain(d->loop); // stop() can race the thread leaving its run loop
     std::string got;
-    auto open = [&](IOHIDManagerRef& m, const char* name) {
+    auto close = [&](Impl::Group& group) {
+      IOHIDManagerRef& m = group.manager;
       if (!m) return;
+      group.devices.clear();
+      IOHIDManagerUnscheduleFromRunLoop(m, d->loop, kCFRunLoopDefaultMode);
+      IOHIDManagerClose(m, kIOHIDOptionsTypeNone);
+      CFRelease(m);
+      m = nullptr;
+    };
+    auto open = [&](Impl::Group& group, const char* name) {
+      IOHIDManagerRef& m = group.manager;
+      if (!m) return;
+      IOHIDManagerRegisterDeviceMatchingCallback(m, &Impl::added, &group);
+      IOHIDManagerRegisterDeviceRemovalCallback(m, &Impl::removed, &group);
+      IOHIDManagerRegisterInputValueCallback(m, &Impl::callback, &group);
       IOHIDManagerScheduleWithRunLoop(m, d->loop, kCFRunLoopDefaultMode);
-      if (IOHIDManagerOpen(m, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
-        got += got.empty() ? name : std::string(",") + name;
-      } else {
-        IOHIDManagerUnscheduleFromRunLoop(m, d->loop, kCFRunLoopDefaultMode);
-        CFRelease(m);
-        m = nullptr;
+      if (IOHIDManagerOpen(m, kIOHIDOptionsTypeNone) != kIOReturnSuccess) return close(group);
+      if (CFSetRef devices = IOHIDManagerCopyDevices(m)) {
+        CFSetApplyFunction(devices, [](const void* item, void* context) {
+          Impl::added(context, kIOReturnSuccess, nullptr, (IOHIDDeviceRef)item);
+        }, &group);
+        CFRelease(devices);
       }
+      if (group.devices.empty()) return close(group);
+      got += got.empty() ? name : std::string(",") + name;
     };
     open(d->keyboard, "keyboard");
     open(d->mouse, "mouse");
     // what one pass of the loop brought (one report's X and Y) goes out before the thread sleeps again
     d->observer = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, kCFRunLoopBeforeWaiting, true, 0, ^(CFRunLoopObserverRef, CFRunLoopActivity) { d->flushMove(); });
     CFRunLoopAddObserver(d->loop, d->observer, kCFRunLoopDefaultMode);
-    const bool any = d->keyboard || d->mouse;
+    const bool any = d->keyboard.manager || d->mouse.manager;
     opened.set_value(got);
-    if (any) CFRunLoopRun();
+    if (any) {
+      CFRunLoopRun();
+      d->endCapture(); // also covers an unexpected loss of the run loop's last source
+    }
     CFRunLoopRemoveObserver(d->loop, d->observer, kCFRunLoopDefaultMode);
     CFRelease(d->observer);
     d->observer = nullptr;
-    for (IOHIDManagerRef* m : {&d->keyboard, &d->mouse}) {
-      if (!*m) continue;
-      IOHIDManagerClose(*m, kIOHIDOptionsTypeNone);
-      IOHIDManagerUnscheduleFromRunLoop(*m, d->loop, kCFRunLoopDefaultMode);
-      CFRelease(*m);
-      *m = nullptr;
-    }
+    close(d->keyboard);
+    close(d->mouse);
     d->done = true;
   });
   const std::string got = result.get();
   if (got.empty()) { // (nothing opened: the thread ends by itself)
     d->thread.join();
+    CFRelease(d->loop);
     d->loop = nullptr;
   }
   return got;
@@ -231,6 +319,7 @@ std::string MacInputCapture::start(const Options& o) {
 void MacInputCapture::stop() {
   Impl* d = impl_.get();
   if (!d->thread.joinable()) return;
+  d->stopping = true;
   // (until the thread is out of its loop: a stop that came before the loop ran is said again)
   while (!d->done.load()) {
     CFRunLoopStop(d->loop);
@@ -238,6 +327,7 @@ void MacInputCapture::stop() {
     if (!d->done.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   d->thread.join();
+  CFRelease(d->loop);
   d->loop = nullptr;
 }
 

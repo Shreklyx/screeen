@@ -126,6 +126,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   SSStreamOutput* output = nil;
   dispatch_source_t timer = nil;
   std::atomic<bool> streaming{false}, wantKey{true}, running{false};
+  bool disposed = false; // videoQueue only, the owner may release engine after stop()
   int restarts = 0;
   double restartsSince = 0;
   std::atomic<double> bitrate{20e6};
@@ -167,15 +168,16 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   void start(const Options& o) {
     opts = o;
     interval = 1000.0 / o.fps;
-    running = true;
+    if (!running) return; // a pending retry cannot restart a stopped capture
     auto self = shared_from_this();
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                onScreenWindowsOnly:YES
                                                  completionHandler:^(SCShareableContent* content, NSError* error) {
                                                    if (!self->running) return;
-                                                   if (!content && error.code != -3801 && self->restarts > 0) // (starting again: a locked screen has none yet)
+                                                   if (!content && self->terminalError(error)) return;
+                                                   if (!content && self->restarts > 0) // (starting again: a locked screen has none yet)
                                                      return dispatch_async(self->videoQueue, ^{ self->retry(); });
-                                                   if (!content) return self->fail(error.code == -3801 ? "permission" : "no-screen-access");
+                                                   if (!content) return self->fail("no-screen-access");
                                                    // on the video queue, as stop() is
                                                    dispatch_async(self->videoQueue, ^{
                                                      if (self->running) self->open(content);
@@ -349,19 +351,23 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     engine.setEncoderStats(0, w, h, opts.fps);
     auto self = shared_from_this();
     [stream startCaptureWithCompletionHandler:^(NSError* error) {
-      if (!error) return;
-      if (error.code != -3801 && self->restarts > 0) return dispatch_async(self->videoQueue, ^{ self->retry(); });
-      self->fail(error.code == -3801 ? "permission" : "capture-failed");
+      if (!error || !self->running || self->terminalError(error)) return;
+      if (self->restarts > 0) return dispatch_async(self->videoQueue, ^{ self->retry(); });
+      self->fail("capture-failed");
     }];
+    startRepeatTimer();
+  }
+
+  void startRepeatTimer() {
     // the screen stands still (ScreenCaptureKit sends no new image): the last one again at its turn – a
     // steady frame rate (the viewers' FPS does not fall to 0; a still picture costs a few hundred bytes a
     // frame), a keyframe asked for goes at once
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, videoQueue);
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), uint64_t(interval / 3 * NSEC_PER_MSEC), NSEC_PER_MSEC);
-    std::weak_ptr<Impl> weak = self;
+    std::weak_ptr<Impl> weak = shared_from_this();
     dispatch_source_set_event_handler(timer, ^{
       auto s = weak.lock();
-      if (!s || !s->streaming || !s->lastImage) return;
+      if (!s || !s->running || !s->streaming || !s->lastImage) return;
       double since = nowMs() - s->lastEncode;
       if (s->pendingImage || since >= 1000 || s->wantKey) s->encode(s->lastImage, s->pendingCapture);
     });
@@ -410,11 +416,13 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     int64_t pts = std::max(lastPts + 1, int64_t(started * 1000));
     lastPts = pts;
     const double encodeMs = nowMs() - started;
+    if (!running || !streaming) return;
     engine.sendLosslessVideo(std::move(data), capture, double(pts));
     stats(encodeMs);
   }
 
   void encode(CVPixelBufferRef image, double capture) {
+    if (!running || !streaming) return;
     const double started = nowMs();
     if (started < nextSend || started - lastEncode < interval * 0.90) return;
     if (CVPixelBufferGetPixelFormatType(image) != pixelFormat()) return;
@@ -498,24 +506,63 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     const size_t blockSamples = FlacSender::kPacketFrames * channels;
     size_t at = 0;
     for (; pending.size() - at >= blockSamples; at += blockSamples) {
+      if (!running) return;
       const int want = engine.audioWanted();
       if ((want & kAudioFlac) && !flacOn) flac.reset(new FlacSender(channels, captureRate));
       if ((want & kAudioOpus) && !opusOn && opus) opus->reset();
       flacOn = (want & kAudioFlac) != 0;
       opusOn = (want & kAudioOpus) != 0 && opus && opus->ok();
       if (flacOn) flac->send(pending.data() + at, FlacSender::kPacketFrames, [&](int pair, const uint8_t* d, size_t n) {
-        engine.sendAudio(pair, channels, d, n, pendingTs);
+        if (running) engine.sendAudio(pair, channels, d, n, pendingTs);
       });
-      if (opusOn) opus->send(pending.data() + at, FlacSender::kPacketFrames, pendingTs, [&](const uint8_t* d, size_t n, double ts) { engine.sendOpus(d, n, ts); });
+      if (opusOn) opus->send(pending.data() + at, FlacSender::kPacketFrames, pendingTs, [&](const uint8_t* d, size_t n, double ts) { if (running) engine.sendOpus(d, n, ts); });
       setInfo([](Info& i) { i.audioPackets++; });
       pendingTs += FlacSender::kPacketFrames * 1e6 / captureRate;
     }
     pending.erase(pending.begin(), pending.begin() + at);
   }
 
+  // Only on videoQueue. A timer or a new viewer must never resurrect the previous image.
+  void discardVideo() {
+    if (timer) dispatch_source_cancel(timer);
+    timer = nil;
+    closeEncoder();
+    if (lastImage) { CVPixelBufferRelease(lastImage); lastImage = nullptr; }
+    pendingImage = false;
+    pendingCapture = 0;
+  }
+
+  bool terminalError(NSError* error) {
+    const bool permission = error.code == SCStreamErrorUserDeclined;
+    if (!permission && error.code != SCStreamErrorUserStopped) return false;
+    // Close the send gate on the callback thread, then drain the encoders on
+    // their own queues. This callback may race stop() or run on videoQueue.
+    if (!running.exchange(false)) return true;
+    streaming = false;
+    auto self = shared_from_this();
+    dispatch_async(videoQueue, ^{
+      if (self->disposed) return;
+      self->engine.setLive(false);
+      self->stream = nil;
+      self->discardVideo();
+      dispatch_sync(self->audioQueue, ^{
+        self->flac.reset();
+        self->opus.reset();
+        self->pending.clear();
+        self->raw.clear();
+      });
+      self->setInfo([&](Info& i) {
+        i.ended = true;
+        i.error = permission ? "permission" : "capture-stopped";
+        i.audioLayout.clear();
+        i.audioNote.clear();
+      });
+    });
+    return true;
+  }
+
   void onStopped(NSError* error) override {
-    // not allowed (-3801), or stopped by the person from the menu bar (-3817): that is the end
-    if (error.code == -3801 || error.code == -3817 || !running) return fail(error.code == -3801 ? "permission" : "capture-stopped");
+    if (!running || terminalError(error)) return;
     auto self = shared_from_this();
     dispatch_async(videoQueue, ^{ self->retry(); });
   }
@@ -535,13 +582,9 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     auto self = shared_from_this();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(delay * NSEC_PER_SEC)), videoQueue, ^{
       if (!self->running) return;
-      if (self->timer) dispatch_source_cancel(self->timer);
-      self->timer = nil;
       self->stream = nil;
-      self->closeEncoder();
+      self->discardVideo();
       self->nextSend = 0;
-      if (self->lastImage) { CVPixelBufferRelease(self->lastImage); self->lastImage = nullptr; }
-      self->pendingImage = false;
       dispatch_sync(self->audioQueue, ^{ // (the sound's encoder is used there)
         self->flac.reset();
         self->pending.clear();
@@ -557,11 +600,10 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     streaming = false;
     // on the video queue: whatever runs there finishes first, nothing reaches the engine after
     dispatch_sync(videoQueue, ^{
-      if (timer) dispatch_source_cancel(timer);
-      timer = nil;
+      disposed = true;
       if (stream) [stream stopCaptureWithCompletionHandler:nil];
       stream = nil;
-      closeEncoder();
+      discardVideo();
     });
     dispatch_sync(audioQueue, ^{});
   }
@@ -571,6 +613,7 @@ MacHost::MacHost(Engine& engine) : impl_(std::make_shared<Impl>(engine)) {}
 MacHost::~MacHost() { stop(); }
 
 void MacHost::start(const Options& options) {  // (macOS 12.3+: the app's minimum)
+  impl_->running = true;
   impl_->restarts = 0; // (a new share: a failure to start is told, not tried again)
   impl_->start(options);
 }
@@ -578,8 +621,8 @@ void MacHost::start(const Options& options) {  // (macOS 12.3+: the app's minimu
 void MacHost::stop() { impl_->stop(); }
 
 void MacHost::setStreaming(bool on) {
-  impl_->streaming = on;
-  if (on) impl_->wantKey = true;
+  impl_->streaming = on && impl_->running;
+  if (impl_->streaming) impl_->wantKey = true;
 }
 
 void MacHost::keyframe() { impl_->wantKey = true; }

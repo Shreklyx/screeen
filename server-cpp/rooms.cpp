@@ -89,7 +89,8 @@ static std::optional<int64_t> whole(const Object& m,std::string_view key,int64_t
   if (n<min || n>max) return std::nullopt;
   return n;
 }
-static constexpr int kInvitesPerRoom=20, kInviteGuests=50, kInviteUses=1000, kInviteLabel=40, kViewersPerRoom=20, kInviteAttempts=5;
+static constexpr int kInvitesPerRoom=20, kInviteUses=1000, kInviteLabel=40, kViewersPerRoom=20, kInviteAttempts=5;
+static constexpr size_t kRoomStoreBytes=8<<20;
 static Invite loadInvite(const json::value& value) {
   if (!value.is_object()) throw std::runtime_error("invalid persisted invitation");
   const auto& o=value.as_object();
@@ -99,20 +100,24 @@ static Invite loadInvite(const json::value& value) {
   auto expires=whole(o,"expires",1,INT64_MAX,0), viewers=whole(o,"viewers",1,kViewersPerRoom,0);
   if (inv.id.size()!=16 || inv.id.find_first_not_of("0123456789abcdef")!=inv.id.npos || !canonical64(field(o,"hash"),32) ||
       !o.contains("expires") || !expires || !o.contains("viewers") || !viewers ||
-      !(uses.is_null() || (o.contains("uses") && whole(o,"uses",0,kInviteUses,0))) ||
+      !o.contains("uses") || !(uses.is_null() || whole(o,"uses",0,kInviteUses,0)) ||
       !o.contains("access") || !(field(o,"access").is_null() || (field(o,"access").is_object() && validAccess(object(o,"access")))) ||
       !field(o,"label").is_string() || codePoints(str(o,"label"))>size_t(kInviteLabel) ||
-      !field(o,"guests").is_array() || field(o,"guests").as_array().size()>size_t(kInviteGuests) ||
+      !field(o,"guests").is_array() ||
       (o.contains("numeric") && !(field(o,"numeric").is_bool() && field(o,"numeric").as_bool() && field(o,"access").is_object())))
     throw std::runtime_error("invalid persisted invitation");
-  for (const auto& g:field(o,"guests").as_array()) {
-    if (!canonical64(g,32)) throw std::runtime_error("invalid persisted invitation");
-    inv.guests.insert(std::string(g.as_string()));
-  }
   inv.hash=str(o,"hash");
   inv.expires=*expires;
   inv.viewers=int(*viewers);
   inv.uses=uses.is_null() ? -1 : int(*whole(o,"uses",0,kInviteUses,0));
+  const auto& guests=field(o,"guests").as_array();
+  if (guests.size()>size_t(kInviteUses-std::max(0,inv.uses))) throw std::runtime_error("invalid persisted invitation");
+  for (const auto& g:guests) {
+    if (!canonical64(g,32) || !inv.guests.insert(std::string(g.as_string())).second)
+      throw std::runtime_error("invalid persisted invitation");
+  }
+  // Old stores kept hashes for unlimited invitations. They no longer need a history.
+  if (inv.uses<0) inv.guests.clear();
   inv.access=field(o,"access");
   inv.label=str(o,"label");
   inv.numeric=o.contains("numeric");
@@ -136,7 +141,8 @@ Object Rooms::inviteInfo(const Invite& inv,const Room& room) const {
   for (const auto& [id,v]:room.viewers) if (v->invite==inv.id) watching++;
   return {{"id",inv.id},{"expires",inv.expires ? json::value(inv.expires) : json::value(nullptr)},{"session",inv.expires==0},
     {"uses",inv.uses<0 ? json::value(nullptr) : json::value(inv.uses)},{"viewers",inv.viewers},{"access",!inv.access.is_null()},
-    {"numeric",inv.numeric},{"label",inv.label},{"watching",watching},{"admitted",inv.guests.size()}};
+    {"numeric",inv.numeric},{"label",inv.label},{"watching",watching},
+    {"admitted",inv.uses<0 ? json::value(nullptr) : json::value(inv.guests.size())}};
 }
 void Rooms::sendInvites(Room& room) {
   if (!room.host) return;
@@ -220,7 +226,7 @@ Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signK
   loadAccounts();
   auto file=cfg.dataDir/"rooms.json";
   if (cfg.dataDir.empty() || !std::filesystem::exists(file)) return;
-  auto db=parse(readFile(file,8<<20));
+  auto db=parse(readFile(file,kRoomStoreBytes));
   if (!db || !field(*db,"rooms").is_array()) throw std::runtime_error("invalid room store");
   const bool legacy=!db->contains("version");
   if (legacy ? db->contains("temporary") :
@@ -297,8 +303,9 @@ bool Rooms::save(const Room* omit) const {
       if (!r.owner.empty()) entry["owner"]=r.owner; // (the account whose computer shares it)
       (r.permanent ? permanent : temporary).emplace_back(std::move(entry));
     }
-    atomicWrite(cfg.dataDir/"rooms.json",json::serialize(Object{
-      {"version",2},{"rooms",permanent},{"temporary",temporary}}));
+    auto data=json::serialize(Object{{"version",2},{"rooms",permanent},{"temporary",temporary}});
+    if (data.size()>kRoomStoreBytes) throw std::runtime_error("room store too large");
+    atomicWrite(cfg.dataDir/"rooms.json",data);
     return true;
   } catch (const std::exception& e) {
     std::fprintf(stderr,"could not save room store: %s\n",e.what());
@@ -491,10 +498,10 @@ void Rooms::join(Client& c,const Object& m) {
         return error(c,"invite-access");
       }
     }
-    // a guest who came in before (a reload, a lost connection) comes back without using it up
+    // Only limited invitations need to track return tokens.
     guest=str(m,"guest");
-    if (!validToken(guest) || !inv->guests.contains(inviteHash(guest))) guest.clear();
-    if (guest.empty() && (inv->uses==0 || inv->guests.size()>=size_t(kInviteGuests))) return error(c,"invite");
+    if (!validToken(guest) || (inv->uses>=0 && !inv->guests.contains(inviteHash(guest)))) guest.clear();
+    if (guest.empty() && inv->uses==0) return error(c,"invite");
     int watching=0;
     for (auto& [id,v]:r.viewers) if (v->invite==inv->id && v!=&c) watching++;
     if (watching>=inv->viewers) return error(c,"full");
@@ -515,15 +522,17 @@ void Rooms::join(Client& c,const Object& m) {
   if (controlKind(r.kind) && device.empty()) return error(c,"device");
   // an account's computer: only the account's own signed-in devices control it
   if (controlKind(r.kind) && !r.owner.empty() && c.account!=r.owner) return error(c,"owner");
+  // Keep the wire format for unlimited invitations, without tracking guests or rewriting the store.
+  if (inv && inv->uses<0 && guest.empty()) guest=b64(randomBytes(16),true);
   if (inv && guest.empty()) {
     // a new guest: one use of the invitation, kept on disk before the guest is let in
     guest=b64(randomBytes(16),true);
     auto h=inviteHash(guest);
     inv->guests.insert(h);
-    if (inv->uses>0) inv->uses--;
+    inv->uses--;
     if (!save()) {
       inv->guests.erase(h);
-      if (inv->uses>=0) inv->uses++;
+      inv->uses++;
       return error(c,"storage");
     }
   }

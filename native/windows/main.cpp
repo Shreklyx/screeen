@@ -15,6 +15,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <dbt.h>
 #include <commctrl.h>
 #include <dpapi.h>
 #include <dwmapi.h>
@@ -54,6 +55,7 @@
 #include "gpu.h"
 #include "host.h"
 #include "inject.h"
+#include "local_hid.h"
 #include "player.h"
 #include "service.h"
 #include "ui.h"
@@ -89,7 +91,7 @@ const UINT WM_AGENT_RELOAD = WM_APP + 23; // to the agent's window: its settings
 const UINT WM_AGENT_SETUP = WM_APP + 8; // wParam: what the setup (as an administrator) returned; lParam: 1 install, 0 remove
 const UINT WM_CLOSE_FOR_UPDATE = WM_APP + 6; // from another window or the installer: end, an update replaces the app
 
-const UINT_PTR TIMER_TICK = 1, TIMER_ANIM = 3;
+const UINT_PTR TIMER_TICK = 1, TIMER_ANIM = 3, TIMER_HID = 4;
 
 const char* kServer = "https://mozizas.hu";
 const wchar_t* kSite = L"https://mozizas.hu";
@@ -117,6 +119,7 @@ enum Id {
   B_SHARE = 200, B_JOIN, B_REMEMBER, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
   B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
   B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW, B_INVITE, B_TAB2, B_ACC_LOGIN, B_ACC_LOGOUT, B_AGENT, B_AGENT_UNATTENDED,
+  B_LOCAL_HID,
   B_COMPUTER0 = 300, // (… + kMaxComputers: a computer's "Megnézem")
 };
 const int kMaxComputers = 20;
@@ -147,7 +150,8 @@ const Kind kKinds[] = {
     {SessionType::ScreenShare, L"Képernyőmegosztás", L"Bárki nézheti, akinek megadod a kódot vagy a linket. Senki nem irányíthatja ezt a gépet."},
     {SessionType::Cinema, L"Mozi", L"Nézésre, mint a képernyőmegosztás: irányítás nincs. A legszebb képhez kapcsold be a veszteségmentes képet."},
     {SessionType::RemoteDesktop, L"Távoli asztal", L"Csak a párosított eszközeid csatlakozhatnak, és csak ők irányíthatják ezt a gépet. A kód vagy a link önmagában senkit nem enged be."},
-    {SessionType::EsportGaming, L"Játék", L"Mint a távoli asztal (csak párosított eszköz), az egér nyers mozgásával, a kép közepén tartott mutatóval."},
+    {SessionType::EsportGaming, L"Távoli játék", L"A párosított Macről is vezérelheted ezt a gépet. A helyi egér és billentyűzet is használható. A távoli bevitelhez a Windows SendInput funkcióját használjuk."},
+    {SessionType::LocalGaming, L"Helyi játék", L"A játékot ezen a gépen irányítod. A kóddal vagy a linkkel csatlakozó nézők csak képet és hangot kapnak. A belépést jelszóval védheted."},
 };
 
 struct Quality {
@@ -228,6 +232,8 @@ struct App {
   bool permanent = false; // a permanent room: always the same code (the server keeps it, also after it starts again)
   bool spatial = false;   // spatial sound for headphones (common/spatial.h)
   int kind = 0;           // kKinds: what the sharing is for
+  LocalHidList hid;
+  bool showHid = false;
 
   // remote control. Sharing: who controls this computer, pairing open until; watching: the room's kind, our state
   std::unique_ptr<Injector> injector;
@@ -321,6 +327,15 @@ struct App {
 
 App g;
 
+bool gamingHost() { return gamingSession(kKinds[size_t(g.kind)].type); }
+const wchar_t* permanentRoomKey() {
+  return kKinds[size_t(g.kind)].type == SessionType::LocalGaming ? L"LocalGamingRoom" : L"PermanentRoom";
+}
+
+void refreshLocalHid() {
+  if (gamingHost() && g.screen != Screen::Viewing && !g.shots) g.hid = listLocalHid();
+}
+
 void startCapture();
 void stopCapture();
 void onRawInput(HRAWINPUT handle);
@@ -379,7 +394,7 @@ void saveString(const wchar_t* name, const std::wstring& v) {
   RegSetKeyValueW(HKEY_CURRENT_USER, kKey, name, REG_SZ, v.c_str(), DWORD((v.size() + 1) * sizeof(wchar_t)));
 }
 
-/* ---- the rooms this app is in: Rooms\<code> = "h|w;<process>;<time>;<token>" */
+/* ---- the rooms this app is in: Rooms\<code> = "h<kind>|w;<process>;<time>;<token>" */
 
 const wchar_t* kRoomsKey = L"Software\\ScreenShare\\Rooms";
 const long long kRoomKeepS = 600; // the server keeps a room this long for its sharer
@@ -387,12 +402,13 @@ const long long kRoomKeepS = 600; // the server keeps a room this long for its s
 struct SavedRoom {
   std::string code, token;
   bool host = false;
+  int kind = -1; // legacy rooms used a bare 'h'
   DWORD pid = 0;
   long long at = 0;
 };
 
 void saveRoom(const std::string& code, bool host, const std::string& token) {
-  std::wstring v = std::wstring(host ? L"h;" : L"w;") + std::to_wstring(GetCurrentProcessId()) + L";" + std::to_wstring((long long)std::time(nullptr)) + L";" + widen(token);
+  std::wstring v = (host ? L"h" + std::to_wstring(g.kind) + L";" : L"w;") + std::to_wstring(GetCurrentProcessId()) + L";" + std::to_wstring((long long)std::time(nullptr)) + L";" + widen(token);
   RegSetKeyValueW(HKEY_CURRENT_USER, kRoomsKey, widen(code).c_str(), REG_SZ, v.c_str(), DWORD((v.size() + 1) * sizeof(wchar_t)));
 }
 
@@ -415,6 +431,10 @@ std::vector<SavedRoom> savedRooms() {
     size_t a = v.find(';'), b = a == std::string::npos ? a : v.find(';', a + 1), c = b == std::string::npos ? b : v.find(';', b + 1);
     if (c == std::string::npos) continue;
     r.host = v[0] == 'h';
+    if (r.host && a > 1) {
+      if (a != 2 || v[1] < '0' || v[1] > '9' || size_t(v[1] - '0') >= std::size(kKinds)) continue;
+      r.kind = v[1] - '0';
+    }
     r.pid = DWORD(std::strtoul(v.c_str() + a + 1, nullptr, 10));
     r.at = std::strtoll(v.c_str() + b + 1, nullptr, 10);
     r.token = v.substr(c + 1);
@@ -780,6 +800,29 @@ float errorText(const std::wstring& s, const char* animKey, float x, float y, fl
 
 /* ------------------------------------------------ the screens (each returns its content's bottom) */
 
+// Keep device metadata local. Neither mode registers for Windows input events
+// on the host. The game retains the physical devices throughout the session.
+float localDevices(float x, float y, float w) {
+  const auto& devices = g.hid.devices;
+  const size_t mice = std::count_if(devices.begin(), devices.end(), [](const LocalHidDevice& d) { return d.mouse; });
+  const std::wstring summary = !g.hid.ok ? L"A lista nem érhető el" : devices.empty() ? L"Nincs észlelt eszköz" :
+      std::to_wstring(mice) + L" egér  ·  " + std::to_wstring(devices.size() - mice) + L" billentyűzet";
+  const bool expanded = g.showHid && !devices.empty();
+  const float h = 50 + (expanded ? 26.0f * float(devices.size()) + 6 : 0);
+  group({x, y, w, h});
+  rowTitle({x, y, w, 50}, L"Helyi eszközök", summary);
+  button(B_LOCAL_HID, {x + w - 134, y + 12, 122, 26}, expanded ? L"Elrejtés" : L"Eszközlista", Style::Secondary, false, Icon::Info, !devices.empty());
+  if (expanded && !g.measuring) {
+    float line = y + 50;
+    for (const auto& device : devices) {
+      C().text(device.mouse ? L"Egér" : L"Billentyűzet", {x + 12, line, 90, 26}, 12, Regular, cMuted);
+      C().text(device.name, {x + 104, line, w - 116, 26}, 12, Regular, cText, Right);
+      line += 26;
+    }
+  }
+  return y + h + 14;
+}
+
 float sharePane(float x0, float y, float cw) {
   // what it is for
   group({x0, y, cw, 40});
@@ -788,6 +831,7 @@ float sharePane(float x0, float y, float cw) {
   popup(B_KIND, {x0 + cw - 12 - kw, y + 9, kw, 22}, kKinds[size_t(g.kind)].name);
   y += 40 + 6;
   y += note(kKinds[size_t(g.kind)].hint, x0 + 12, y, cw - 24, 11, cMuted) + 14;
+  if (gamingHost()) y = localDevices(x0, y, cw);
   // the password
   group({x0, y, cw, 80}, {y + 40});
   rowTitle({x0, y, cw, 40}, L"Jelszó");
@@ -1193,6 +1237,7 @@ float drawHosting(float W, float) {
   button(B_COPY, {std::floor(W / 2 - 100), y, 200, 30}, copied ? L"Kimásolva" : L"Link másolása", copied ? Style::Success : Style::Secondary, true,
          copied ? Icon::Check : Icon::Copy, !g.roomLink.empty());
   y += 30 + 24;
+  if (gamingHost()) y = localDevices(x0, y, cw);
   // remote desktop / gaming: who controls this computer; pairing a new device; taking control back
   if (controlSession(kKinds[size_t(g.kind)].type)) {
     const bool open = g.pairingUntil > nowMs();
@@ -1824,6 +1869,8 @@ void openMenu(int id) {
     saveDword(L"Quality4", DWORD(g.quality));
   } else if (cmd >= kMenuKind0 && cmd < kMenuKind0 + std::size(kKinds)) {
     g.kind = int(cmd - kMenuKind0);
+    g.showHid = false;
+    refreshLocalHid();
     saveDword(L"Kind", DWORD(g.kind));
   } else if (cmd >= kMenuMonitor0 && cmd < kMenuMonitor0 + g.monitors.size()) {
     g.monitor = int(cmd - kMenuMonitor0);
@@ -2207,14 +2254,14 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   std::wstring access = getText(g.access);
   saveSecret(L"RoomAccess", access);
   // the permanent room this computer made: taken back (unticked: once more, and it becomes a normal room)
-  std::string permanentRoom = narrow(loadString(L"PermanentRoom").c_str());
+  std::string permanentRoom = narrow(loadString(permanentRoomKey()).c_str());
   std::string resumeAt = resumeCode, resumeWith = resumeToken;
   size_t semi = permanentRoom.find(';');
   if (resumeAt.empty() && semi != std::string::npos) {
     resumeAt = permanentRoom.substr(0, semi);
     resumeWith = permanentRoom.substr(semi + 1);
   }
-  if (!g.permanent) saveString(L"PermanentRoom", L"");
+  if (!g.permanent) saveString(permanentRoomKey(), L"");
   g.shareErr.clear();
   endSession();
   int session = ++g.session;
@@ -2236,6 +2283,8 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
   EngineCallbacks cb = callbacks(session);
   // remote desktop / gaming: this computer's device key, the devices paired with it, their input pressed here
   const Kind& kind = kKinds[size_t(g.kind)];
+  g.showHid = false;
+  refreshLocalHid();
   cfg.sessionType = kind.type;
   saveDword(L"Kind", DWORD(g.kind));
   if (controlSession(kind.type)) {
@@ -2399,6 +2448,9 @@ void restoreRooms() {
     shared = shared || r.host;
     if (!here) {
       here = true;
+      // Another window may have selected a different type since we started.
+      // Keep the original room's control permissions on a restart.
+      if (r.host && r.kind >= 0) g.kind = r.kind;
       saveRoom(r.code, r.host, r.token); // (this window has it now)
       restoreInto(r);
     } else {
@@ -2440,7 +2492,13 @@ void startCapture() {
   if (g.viewKind == "gaming") {
     RECT pr = pictureRect();
     MapWindowPoints(g.video, nullptr, reinterpret_cast<POINT*>(&pr), 2);
-    ClipCursor(&pr);
+    // Do not trap the local pointer if Windows refuses the requested clip.
+    if (!ClipCursor(&pr)) {
+      g.capturing = false;
+      RAWINPUTDEVICE remove[2] = {{0x01, 0x02, RIDEV_REMOVE, nullptr}, {0x01, 0x06, RIDEV_REMOVE, nullptr}};
+      RegisterRawInputDevices(remove, 2, sizeof(RAWINPUTDEVICE));
+      return;
+    }
     while (ShowCursor(FALSE) >= 0) {}
   }
   relayout();
@@ -2451,8 +2509,12 @@ void stopCapture() {
   g.capturing = false;
   RAWINPUTDEVICE rid[2] = {{0x01, 0x02, RIDEV_REMOVE, nullptr}, {0x01, 0x06, RIDEV_REMOVE, nullptr}};
   RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE));
-  ClipCursor(nullptr);
-  while (ShowCursor(TRUE) < 0) {}
+  // Desktop-control mode never hides or clips the pointer. Do not change
+  // the global ShowCursor counter unless gaming mode changed it.
+  if (g.viewKind == "gaming") {
+    ClipCursor(nullptr);
+    while (ShowCursor(TRUE) < 0) {}
+  }
   input::Event none; // nothing held any more: the computer lets go of every key and button
   none.type = input::kState;
   sendRemote(none);
@@ -2460,8 +2522,12 @@ void stopCapture() {
 }
 
 void onRawInput(HRAWINPUT handle) {
-  alignas(8) BYTE buf[256];
-  UINT size = sizeof buf;
+  UINT size = 0;
+  if (GetRawInputData(handle, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 ||
+      size < sizeof(RAWINPUTHEADER) || size > 65536) return;
+  std::vector<BYTE> storage(size + alignof(RAWINPUT));
+  BYTE* buf = reinterpret_cast<BYTE*>((reinterpret_cast<uintptr_t>(storage.data()) + alignof(RAWINPUT) - 1) &
+                                      ~(uintptr_t(alignof(RAWINPUT) - 1)));
   if (GetRawInputData(handle, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == UINT(-1)) return;
   const RAWINPUT& ri = *reinterpret_cast<const RAWINPUT*>(buf);
   input::Event e;
@@ -2487,9 +2553,16 @@ void onRawInput(HRAWINPUT handle) {
   if (g.viewKind == "gaming") {
     if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE) && (m.lLastX || m.lLastY)) {
       e.type = input::kMoveRel;
-      e.a = std::clamp<LONG>(m.lLastX, -32768, 32767);
-      e.b = std::clamp<LONG>(m.lLastY, -32768, 32767);
-      sendRemote(e);
+      // Preserve every raw mouse count, even when a high-DPI device reports
+      // a delta larger than the signed 16-bit network event can carry.
+      int64_t dx = m.lLastX, dy = m.lLastY;
+      while (dx || dy) {
+        e.a = int32_t(std::clamp<int64_t>(dx, -32768, 32767));
+        e.b = int32_t(std::clamp<int64_t>(dy, -32768, 32767));
+        sendRemote(e);
+        dx -= e.a;
+        dy -= e.b;
+      }
     }
   } else {
     // the pointer's place on the picture
@@ -2534,9 +2607,9 @@ void onEngineEvent(const Json& e) {
   } else if (type == "hosted") {
     g.roomCode = toW(e["code"].str());
     g.roomLink = e["link"].str();
-    setTitle(L"Megosztás · " + g.roomCode);
+    setTitle((gamingHost() ? std::wstring(kKinds[size_t(g.kind)].name) : std::wstring(L"Megosztás")) + L" · " + g.roomCode);
     rememberRoom(e["code"].str(), true, e["token"].str());
-    if (e["permanent"].b()) saveString(L"PermanentRoom", toW(e["code"].str() + ";" + e["token"].str()));
+    if (e["permanent"].b()) saveString(permanentRoomKey(), toW(e["code"].str() + ";" + e["token"].str()));
     g.restoring = false;
     if (e["changed"].b()) ask(L"Új link készült", L"A korábbi szoba lejárt, ezért új kód és link készült – küldd el újra a nézőknek.", L"Rendben", L"", false, nullptr);
   } else if (type == "host-error") {
@@ -2659,6 +2732,8 @@ void onEngineEvent(const Json& e) {
       g.controlNote = why == "unsupported"          ? "Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
                     : why == "permission"           ? "A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek (Rendszerbeállítások > Adatvédelem és biztonság), addig nem lehet vezérelni"
                     : why == "locked"               ? "A gép képernyője zárolva: amíg fel nem oldják, senki nem vezérelheti"
+                    : why == "timeout"              ? "Az irányítási kérés lejárt. Próbáld újra."
+                    : why == "busy"                 ? "Erről az eszközről már van függőben lévő irányítási kérés."
                     : g.viewControl == "denied"     ? "A gép tulajdonosa most nem engedte a vezérlést"
                     : g.viewControl == "granted"    ? ""
                                                     : g.controlNote;
@@ -3088,6 +3163,11 @@ void onClick(int id) {
           [] { if (g.accountEngine) g.accountEngine->account(Json::object().set("t", "account-logout")); });
       break;
     case B_SHARE: startSharing(); break;
+    case B_LOCAL_HID:
+      g.showHid = !g.showHid;
+      if (g.showHid) refreshLocalHid();
+      relayout();
+      break;
     case B_JOIN: startWatching(parseCode(getText(g.code))); break;
     case B_REMEMBER: g.remember = !g.remember; break;
     case B_AUDIO: g.audio = !g.audio; break;
@@ -3251,6 +3331,7 @@ void createControls() {
   DWORD old = q3 != none ? q3 : q2;
   g.lossless = loadDword(L"Lossless", q3 == 0 ? 1 : 0) != 0;
   g.kind = int(std::min<DWORD>(loadDword(L"Kind", 0), DWORD(std::size(kKinds) - 1)));
+  refreshLocalHid();
   DWORD q = q4 != none ? q4 : old != none && old > 0 ? old - 1 : DWORD(kDefaultQuality);
   g.quality = int(std::min<DWORD>(q, DWORD(std::size(kQualities) - 1)));
   g.monitors = listMonitors();
@@ -3410,8 +3491,13 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_INPUT:
       if (g.capturing) onRawInput(HRAWINPUT(lp));
       return DefWindowProcW(h, msg, wp, lp);
+    case WM_DEVICECHANGE:
+      if (wp == DBT_DEVNODES_CHANGED && gamingHost() && g.screen != Screen::Viewing)
+        SetTimer(h, TIMER_HID, 450, nullptr);
+      return DefWindowProcW(h, msg, wp, lp);
     case WM_ACTIVATE:
       if (LOWORD(wp) == WA_INACTIVE) stopCapture(); // (another window: the keyboard and mouse are this computer's again)
+      else if (gamingHost() && g.screen != Screen::Viewing) SetTimer(h, TIMER_HID, 200, nullptr);
       return DefWindowProcW(h, msg, wp, lp);
     case WM_SYSKEYDOWN:
     case WM_SYSKEYUP:
@@ -3440,6 +3526,11 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
       if (wp == TIMER_TICK) tick();
       if (wp == TIMER_ANIM) invalidate();
+      if (wp == TIMER_HID) {
+        KillTimer(h, TIMER_HID);
+        refreshLocalHid();
+        if (gamingHost() && g.screen != Screen::Viewing) relayout();
+      }
       return 0;
     case WM_AGENT_SETUP: {
       g.agentBusy = false;
@@ -4074,7 +4165,7 @@ void agentEvent(const Json& e) {
     // the owner wants to be asked: whoever is at this computer says yes or no
     std::wstring who = toW(e["name"].str("Egy eszköz"));
     int answer = MessageBoxW(nullptr, (who + L" szeretné irányítani ezt a gépet. Engeded?").c_str(), L"Screeen – állandó elérés", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
-    if (agent.engine) agent.engine->allowControl(e["id"].str(), answer == IDYES);
+    if (agent.engine) agent.engine->allowControl(e["id"].str(), answer == IDYES, e["prompt"].str());
   } else if (type == "control-locked") {
     agentLog(std::string("LOCKED ") + (e["locked"].b() ? "on" : "off"));
   }

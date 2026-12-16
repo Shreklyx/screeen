@@ -558,11 +558,17 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
   if (t == "account-logout") {
     if (!mine) return c.wire.message({{"t", "account"}, {"user", nullptr}}), true;
     Account a = *mine;
+    // Multiple connections can share a sign-in. signOut clears its hash and changes the set.
+    const auto session = c.sessionHash;
     auto before = a.sessions.size();
-    std::erase_if(a.sessions, [&](const AccountSession& s) { return s.hash == c.sessionHash; });
+    std::erase_if(a.sessions, [&](const AccountSession& s) { return s.hash == session; });
     if (a.sessions.size() != before && !commitAccount(a.user, &a)) return error(c, "storage"), true;
-    signOut(c);
-    c.wire.message({{"t", "account"}, {"user", nullptr}});
+    const auto conns = accountConns.at(a.user);
+    for (auto* peer : conns) {
+      if (peer->sessionHash != session) continue;
+      signOut(*peer);
+      peer->wire.message({{"t", "account"}, {"user", nullptr}});
+    }
     return true;
   }
   if (t == "account-revoke-sessions" || t == "account-delete" || t == "account-password") {

@@ -19,7 +19,9 @@ void Injector::apply(const Event& e) {
       in.type = INPUT_MOUSE;
       in.mi.dx = e.a;
       in.mi.dy = e.b;
-      in.mi.dwFlags = MOUSEEVENTF_MOVE;
+      // Keep individual relative motion events separate for low-latency remote control.
+      // This is software injection, NOT physical USB Raw Input.
+      in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
       in.mi.dwExtraInfo = kMark;
       send(&in, 1);
       break;

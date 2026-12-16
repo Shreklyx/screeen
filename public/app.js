@@ -28,6 +28,7 @@ const SLP1_PROFILE = 'slp1-flac-f32-v1'; // lossless: SLP1 RGB, our C++ codec as
 const CODEC_OF = { [HEVC_PROFILE]: 'HEVC', [SLP1_PROFILE]: 'SLP1' };
 const MAX_KBPS = 3000000; // network budget; HEVC Main high tier has a lower codec ceiling
 const MAX_HEVC_KBPS = 800000;
+const HEVC_OUTPUT_TIMEOUT_MS = 500;
 const HEVC_CODECS = ['hev1.1.6.H186.B0', 'hev1.1.6.L153.B0', 'hev1.1.6.L120.B0'];
 const HEVC_MAIN10_CODECS = ['hev1.2.4.H186.B0', 'hev1.2.4.L153.B0', 'hev1.2.4.L120.B0'];
 // the same profiles as hvc1: some browsers answer only to that name (the frames stay Annex B either way –
@@ -93,7 +94,7 @@ const WHY_TEXT = {
 const $ = (sel) => document.querySelector(sel);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clockNow = () => performance.timeOrigin + performance.now();
-const evenPx = (x) => Math.max(2, Math.round(x / 2) * 2);
+const evenPx = (x) => Math.max(2, Math.floor(x / 2) * 2);
 
 // Storage can be missing or throw (private mode, blocked site data) – never let it break the page.
 const store = {
@@ -330,6 +331,8 @@ const host = {
   video: null,
   audio: null,
   audioDenied: false, // macOS refused system audio recording
+  captureRequest: 0, // a newer source choice or a pause supersedes a pending picker
+  audioRequest: null,
   viewers: new Map(),
   seq: 0,
   statsTimer: null,
@@ -349,9 +352,9 @@ const RAW_AUDIO = { echoCancellation: false, noiseSuppression: false, autoGainCo
 const useDeviceAudio = () => settings.audio && settings.audioSource !== 'display';
 
 // Audio from an input device instead of the shared screen (the Hangforrás list).
-async function captureDeviceAudio() {
+async function captureDeviceAudio(deviceId) {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { ...RAW_AUDIO, deviceId: { exact: settings.audioSource } } });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { ...RAW_AUDIO, deviceId: { exact: deviceId } } });
     const track = stream.getAudioTracks()[0];
     track.contentHint = 'music';
     return track;
@@ -361,12 +364,13 @@ async function captureDeviceAudio() {
   }
 }
 
-async function captureScreen() {
+async function captureScreen(source = settings.audio ? settings.audioSource : null) {
+  const request = host.captureRequest;
   const fps = captureFps();
   const video = { frameRate: { ideal: fps, max: fps }, cursor: 'always' };
   // Safari never shares the computer's sound, and a second try would no longer count as
   // a click (Safari refuses screen capture outside one): ask for the picture only.
-  const audio = settings.audio && !useDeviceAudio() && !IS_SAFARI ? { ...RAW_AUDIO, suppressLocalAudioPlayback: false } : false;
+  const audio = source === 'display' && !IS_SAFARI ? { ...RAW_AUDIO, suppressLocalAudioPlayback: false } : false;
   const extras = {
     systemAudio: audio ? 'include' : 'exclude',
     selfBrowserSurface: 'exclude',
@@ -389,7 +393,7 @@ async function captureScreen() {
   if (audioDenied) audioTrack = null;
   if (audioTrack) audioTrack.contentHint = 'music';
   const result = { video: videoTrack, audio: audioTrack, audioDenied };
-  if (useDeviceAudio()) result.audio = await captureDeviceAudio();
+  if (source && source !== 'display' && request === host.captureRequest) result.audio = await captureDeviceAudio(source);
   return result;
 }
 
@@ -409,10 +413,47 @@ async function populateAudioSources() {
   const inputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
   const options = [new Option('Képernyő / rendszerhang', 'display')];
   inputs.forEach((d, i) => options.push(new Option(d.label || `Hangbemenet ${i + 1}`, d.deviceId)));
+  if (settings.audioSource !== 'display' && !inputs.some(d => d.deviceId === settings.audioSource)) {
+    options.push(new Option(host.audio?.label || 'Korábban kiválasztott hangbemenet', settings.audioSource));
+  }
   if (!inputs.some((d) => d.label)) options.push(new Option('Eszközök listázása…', 'list'));
   select.replaceChildren(...options);
   select.value = settings.audioSource;
-  if (select.value !== settings.audioSource) select.value = 'display';
+}
+
+// Do not transmit the old input while the picker is open. If the picker is
+// cancelled, keep the old selection but require an explicit audio opt-in.
+async function switchAudioSource(source) {
+  const request = ++host.captureRequest;
+  host.audioRequest = request;
+  // A pause, a reload or a second screen picker during this prompt must
+  // not restart the old microphone using its saved preference.
+  settings.audio = false;
+  store.set('ss-settings', settings);
+  $('#setAudio').checked = false;
+  setHostAudio(null);
+  let tracks, input;
+  try {
+    if (source === 'display') tracks = await captureScreen(source);
+    else input = await captureDeviceAudio(source);
+  } catch (err) {
+    if (request !== host.captureRequest) return;
+    showCaptureError(err, (text) => toast(text, 'error', 8000));
+  }
+  if (request !== host.captureRequest || !isLive()) {
+    tracks?.video.stop();
+    tracks?.audio?.stop();
+    input?.stop();
+    return;
+  }
+  host.audioRequest = null;
+  settings.audio = Boolean(tracks || input);
+  if (settings.audio) settings.audioSource = source;
+  store.set('ss-settings', settings);
+  $('#setAudioSource').value = settings.audioSource;
+  $('#setAudio').checked = settings.audio;
+  if (tracks) setHostTracks(tracks);
+  else setHostAudio(input || null);
 }
 
 async function onAudioSourceChange(e) {
@@ -426,11 +467,10 @@ async function onAudioSourceChange(e) {
     await populateAudioSources();
     return;
   }
+  if (isLive() && (settings.audio || host.audioRequest === host.captureRequest)) return switchAudioSource(value);
+  ++host.captureRequest;
   settings.audioSource = value;
   store.set('ss-settings', settings);
-  if (!isLive() || !settings.audio) return;
-  if (useDeviceAudio()) setHostAudio(await captureDeviceAudio());
-  else switchSource(); // display audio only comes with a new screen pick
 }
 
 function hostSignal() {
@@ -772,6 +812,8 @@ function setHostTracks({ video, audio, audioDenied = false }) {
 }
 
 function stopTracks() {
+  ++host.captureRequest;
+  $('#setAudioSource').value = settings.audioSource;
   host.video?.stop();
   host.audio?.stop();
   host.video = null;
@@ -795,10 +837,18 @@ function pauseSharing() {
 
 async function switchSource() {
   ensureAudioCtx();
+  const request = ++host.captureRequest;
+  $('#setAudioSource').value = settings.audioSource;
   try {
-    setHostTracks(await captureScreen());
+    const tracks = await captureScreen();
+    if (request !== host.captureRequest) {
+      tracks.video.stop();
+      tracks.audio?.stop();
+      return;
+    }
+    setHostTracks(tracks);
   } catch (err) {
-    showCaptureError(err, (text) => toast(text, 'error', 8000));
+    if (request === host.captureRequest) showCaptureError(err, (text) => toast(text, 'error', 8000));
   }
 }
 
@@ -855,6 +905,9 @@ function updateCaptureInfo() {
   const el = $('#audioStatus');
   if (!host.video) {
     el.textContent = '';
+  } else if (host.audioRequest === host.captureRequest) {
+    el.textContent = 'Hangforrás váltása folyamatban. Addig a nézők nem kapnak hangot.';
+    el.className = 'hint';
   } else if (host.audio && !direct.canEncodeAudio) {
     el.textContent = 'Ez a böngésző nem tud hangot küldeni: a nézők hang nélkül kapják a képet. Hanghoz oszd meg friss Chrome-ból, Edge-ből vagy az asztali alkalmazásból.';
     el.className = 'hint warn';
@@ -864,7 +917,7 @@ function updateCaptureInfo() {
       : 'Hangforrás csatlakoztatva.');
     el.className = direct.audio?.error ? 'hint warn' : 'hint ok';
   } else if (!settings.audio) {
-    el.textContent = 'A hangmegosztás ki van kapcsolva a beállításokban.';
+    el.textContent = 'A nézők nem kapnak hangot. Az indításhoz jelöld be a „Hang megosztása” négyzetet.';
     el.className = 'hint';
   } else {
     if (useDeviceAudio()) {
@@ -915,6 +968,10 @@ function stopMeter() {
 }
 
 function updateSetting(key, value) {
+  if (key === 'audio') {
+    if (value && isLive()) return switchAudioSource($('#setAudioSource').value);
+    ++host.captureRequest;
+  }
   settings[key] = value;
   store.set('ss-settings', settings);
   if (key === 'fps' && isLive()) {
@@ -923,8 +980,8 @@ function updateSetting(key, value) {
   }
   if (key === 'mode' && host.video) host.video.contentHint = CONTENT_HINT[value];
   if (key === 'kbps' && direct.kbps) { direct.kbps = Math.min(maxKbps(), directTargetKbps()); DIRECT?.bitrate(direct.kbps * 1000); } // (fixed: what was set)
-  if (key === 'format') switchHostFormat();
-  if (key === 'audio') updateDirectPipelines();
+  if (key === 'format' || (key === 'res' && direct.failed)) switchHostFormat();
+  if (key === 'audio' && !value) return setHostAudio(null);
   updateCaptureInfo();
 }
 
@@ -1073,6 +1130,10 @@ async function initHostUi() {
 
   populateAudioSources();
   $('#setAudioSource').addEventListener('change', onAudioSourceChange);
+  $('#btnRefreshAudioDevices').addEventListener('click', async () => {
+    try { await populateAudioSources(); toast('Hangbemenetek frissítve'); }
+    catch { toast('Nem sikerült lekérni a mikrofonokat', 'error'); }
+  });
   navigator.mediaDevices?.addEventListener?.('devicechange', populateAudioSources);
 
   if (IS_IOS) {
@@ -1246,14 +1307,27 @@ function onHostDirectEvent(name, id, info) {
 }
 
 const directViewers = () => [...host.viewers.values()].filter((v) => v.direct?.state === 'connected');
+
+// WebCodecs scales each input to this configured raster. Keep the aspect
+// ratio and the source orientation, and use even dimensions for 4:2:0.
+function hevcSize(width, height) {
+  const limit = RES_TARGETS[settings.res];
+  const scale = limit ? Math.min(1, limit[0] / Math.max(width, height), limit[1] / Math.min(width, height)) : 1;
+  return { width: evenPx(width * scale), height: evenPx(height * scale) };
+}
+
 // The send budget. H.265: bounded by the user's network budget (encoder capabilities are checked separately).
 // Lossless: what was set, else 80 Mbit/s – it never lowers the picture's quality (SLP1 cannot be made
 // smaller), it only bounds what may wait in a viewer's socket: big frames then go less often.
-function directTargetKbps() {
-  if (hostLossless()) return settings.kbps !== 'auto' && Number.isFinite(Number(settings.kbps)) ? Math.max(1000, Math.min(MAX_KBPS, Number(settings.kbps))) : 80000;
-  const cfg = host.video?.getSettings?.() || {};
-  const estimate = (cfg.width || 1920) * (cfg.height || 1080) * captureFps() * 0.12 / 1000;
-  return settings.kbps !== 'auto' && Number.isFinite(Number(settings.kbps)) ? Math.max(1000, Math.min(MAX_KBPS, Number(settings.kbps))) : Math.max(5000, Math.min(MAX_KBPS, Math.round(estimate)));
+function directTargetKbps(size) {
+  if (settings.kbps !== 'auto' && Number.isFinite(Number(settings.kbps))) return Math.max(1000, Math.min(MAX_KBPS, Number(settings.kbps)));
+  if (hostLossless()) return 80000;
+  if (!size) {
+    const cfg = host.video?.getSettings?.() || {};
+    size = hevcSize(cfg.width || 1920, cfg.height || 1080);
+  }
+  const estimate = size.width * size.height * captureFps() * 0.12 / 1000;
+  return Math.max(5000, Math.min(MAX_KBPS, Math.round(estimate)));
 }
 
 /** Use observed per-viewer drops to reduce the common encoder rate. Do not equate received bitrate with link capacity. */
@@ -1278,7 +1352,7 @@ function adaptDirectBitrate() {
     if (drops > (v.direct.lastDrops || 0) || Number(r.skips) > 0) congested = true;
     v.direct.lastDrops = drops;
   }
-  const ceiling = Math.min(MAX_HEVC_KBPS, directTargetKbps());
+  const ceiling = Math.min(MAX_HEVC_KBPS, directTargetKbps(direct.video?.config));
   const actual = direct.video?.config?.bitrate / 1000 || direct.kbps;
   const current = Math.min(actual, direct.kbps, ceiling);
   const next = Math.max(Math.min(1000, ceiling), Math.round(congested ? current * 0.75 : Math.min(ceiling, current * 1.10)));
@@ -1412,10 +1486,30 @@ async function encodeDirectFrame(pipe, frame) {
   if (pipe.lossless) return encodeLosslessFrame(pipe, frame);
   try {
     if (pipe.stopped) return;
-    const start = performance.now(), w = frame.displayWidth, h = frame.displayHeight;
-    if (!w || !h || w * h > 16777216) throw Error('A képméret nem támogatott.');
-    const fps = captureFps(), budget = Math.min(MAX_HEVC_KBPS, direct.kbps || directTargetKbps()) * 1000;
+    const start = performance.now();
+    if (!frame.displayWidth || !frame.displayHeight) throw Error('A képméret nem támogatott.');
+    const size = hevcSize(frame.displayWidth, frame.displayHeight);
+    const { width: w, height: h } = size;
+    if (w * h > 16777216) throw Error('A képméret nem támogatott.');
+    const fps = captureFps();
     const sizeKey = `${w}x${h}/${fps}`;
+    if (pipe.sizeKey !== sizeKey && settings.kbps === 'auto') {
+      direct.kbps = Math.min(MAX_HEVC_KBPS, directTargetKbps(size));
+      DIRECT?.bitrate?.(direct.kbps * 1000);
+    }
+    const budget = Math.min(MAX_HEVC_KBPS, direct.kbps || directTargetKbps(size)) * 1000;
+    // Realtime encoders can silently drop inputs. Expire their timestamps
+    // before applying backpressure. Rebuild if there is no output at all.
+    if (pipe.encoder?.encodeQueueSize >= 2 && start - pipe.lastOutput >= HEVC_OUTPUT_TIMEOUT_MS) pipe.sizeKey = null;
+    for (const [timestamp, pending] of pipe.captured) {
+      if (start - pending.start < HEVC_OUTPUT_TIMEOUT_MS) break;
+      if (start - (pipe.lastOutput ?? pending.start) >= HEVC_OUTPUT_TIMEOUT_MS) {
+        pipe.sizeKey = null;
+        break;
+      }
+      pipe.captured.delete(timestamp);
+      ++pipe.skipped;
+    }
     // only the bitrate changed (the line got slower or faster): the same encoder takes the new rate – no new
     // encoder, no keyframe, no frames lost while one is made (a rebuild only if the encoder refuses it)
     if (pipe.encoder && pipe.sizeKey === sizeKey && Math.abs(pipe.config.bitrate - budget) > pipe.config.bitrate * 0.05 && !pipe.reconfiguring && pipe.refused !== budget) {
@@ -1446,7 +1540,7 @@ async function encodeDirectFrame(pipe, frame) {
         output(chunk) {
           if (pipe.stopped || pipe.encoder !== encoder) return;
           const source = pipe.captured.get(chunk.timestamp); pipe.captured.delete(chunk.timestamp);
-          if (!source) return;
+          if (!source) { direct.forceKey = true; return; }
           const bytes = new Uint8Array(chunk.byteLength); chunk.copyTo(bytes);
           if (!isHevcAnnexB(bytes)) { direct.failed = 'A kódoló nem Annex B H.265 adatot adott.'; stopDirectVideo(); renderEncoderStatus(); return; }
           pipe.encodeMs = performance.now() - source.start; pipe.lastOutput = performance.now();
@@ -1455,6 +1549,8 @@ async function encodeDirectFrame(pipe, frame) {
         error(error) { if (!pipe.stopped && pipe.encoder === encoder) { direct.failed = error.message; stopDirectVideo(); renderEncoderStatus(); } }
       });
       pipe.encoder = encoder; encoder.configure(config); pipe.config = config; pipe.sizeKey = sizeKey;
+      pipe.lastOutput = performance.now();
+      pipe.refused = null;
       direct.forceKey = true; direct.hw = null;
     }
     if (pipe.encoder.encodeQueueSize >= 2 || pipe.captured.size >= 8 || start < (pipe.nextAt || 0)) { pipe.skipped++; return; }
@@ -2201,6 +2297,36 @@ function toggleMute() {
   syncMuteUi();
 }
 
+function syncFullscreenExit() {
+  const active = Boolean(document.fullscreenElement || document.webkitFullscreenElement || $('#watch').classList.contains('pseudo-full'));
+  $('#btnExitFullscreen').hidden = !active;
+  $('#btnFullscreen').setAttribute('aria-pressed', String(active));
+}
+
+// Browser RAF sampling estimates presentation cadence, not the physical monitor EDID refresh.
+function estimateDisplayHz() {
+  if (!window.requestAnimationFrame) return;
+  const label = $('#displayHz');
+  let first, last, frames = 0;
+  const intervals = [];
+  function sample(t) {
+    first ??= t;
+    if (last !== undefined && t > last && t - last < 100) intervals.push(t - last);
+    last = t;
+    if (++frames < 90 && t - first < 3000 && intervals.length < 45) return window.requestAnimationFrame(sample);
+    label.textContent = '– Hz';
+    if (intervals.length < 15) return;
+    intervals.sort((a, b) => a - b);
+    const median = intervals[Math.floor(intervals.length / 2)];
+    // At 360–500 Hz, even rounding to 0.1 ms affects the median. Average
+    // nearby intervals while excluding missed frames and timing outliers.
+    const steady = intervals.filter(dt => Math.abs(dt - median) <= median / 2);
+    const hz = Math.round(1000 * steady.length / steady.reduce((sum, dt) => sum + dt, 0));
+    if (hz >= 20 && hz <= 500) label.textContent = `~${hz} Hz`;
+  }
+  window.requestAnimationFrame(sample);
+}
+
 function toggleFullscreen() {
   const watch = $('#watch'); // the picture and the chat next to it (if open)
   if (document.fullscreenElement || document.webkitFullscreenElement) {
@@ -2211,6 +2337,7 @@ function toggleFullscreen() {
     watch.webkitRequestFullscreen();
   } else {
     watch.classList.toggle('pseudo-full'); // an iPhone: the whole window
+    syncFullscreenExit();
   }
 }
 
@@ -2255,6 +2382,17 @@ function initViewerUi() {
   $('#btnSpatial').addEventListener('click', toggleSpatial);
   syncSpatialUi();
   $('#btnFullscreen').addEventListener('click', toggleFullscreen);
+  $('#btnExitFullscreen').addEventListener('click', () => {
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (exit) Promise.resolve(exit.call(document)).catch(() => {});
+    }
+    $('#watch').classList.remove('pseudo-full');
+    syncFullscreenExit();
+  });
+  document.addEventListener('fullscreenchange', syncFullscreenExit);
+  document.addEventListener('webkitfullscreenchange', syncFullscreenExit);
+  estimateDisplayHz();
   $('#btnStats').addEventListener('click', toggleStats);
   $('#btnChat').addEventListener('click', () => toggleChat());
   $('#btnChatClose').addEventListener('click', () => toggleChat(false));
@@ -2278,7 +2416,7 @@ function initViewerUi() {
     else if (k === 'h') toggleSpatial();
     else if (k === 's') toggleStats();
     else if (k === 'c') toggleChat();
-    else if (k === 'escape' && $('#watch').classList.contains('pseudo-full')) $('#watch').classList.remove('pseudo-full');
+    else if (k === 'escape' && $('#watch').classList.contains('pseudo-full')) { $('#watch').classList.remove('pseudo-full'); syncFullscreenExit(); }
     else return;
     e.preventDefault();
   });

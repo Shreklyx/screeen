@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -109,6 +110,25 @@ static void roomKeyTests() {
   const char* pub = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=";
   CHECK(roomkey::proof(key, "host", "0011223344556677", pub) == "UK0D35ordS81pSx+UUzQHQ==", "the sharer's proof");
   CHECK(roomkey::proof(key, "viewer", "0011223344556677", pub) == "svWv4TCw/ObLMyKUqLi+xg==", "the viewer's proof");
+}
+
+static void timerTest() {
+  Loop loop;
+  std::promise<int> result;
+  auto done = result.get_future();
+  int id = 0, calls = 0;
+  loop.start();
+  loop.post([&] {
+    id = loop.setTimer(2, [&, retries = 0]() mutable {
+      ++calls;
+      if (++retries <= 25) return;
+      loop.cancel(id);
+      result.set_value(calls);
+    }, true);
+  });
+  bool completed = done.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+  loop.stop();
+  CHECK(completed && done.get() == 26, "repeating timer retains its counter and can cancel itself after 25 retries");
 }
 
 /** Two endpoints in one loop exchange frames over loopback. `lossy`: the third packet of every frame
@@ -320,10 +340,14 @@ static void endpointTest(bool lossy, bool chacha = false, bool independent = fal
 }
 
 int main() {
+  static_assert(gamingSession(SessionType::LocalGaming) && !controlSession(SessionType::LocalGaming));
+  static_assert(gamingSession(SessionType::EsportGaming) && controlSession(SessionType::EsportGaming));
+  CHECK(std::string(sessionTypeName(SessionType::LocalGaming)) == "screen", "local controls stay on the host in a view-only room");
   netInit();
   jsonTests();
   packetTests();
   roomKeyTests();
+  timerTest();
   endpointTest(false);
   endpointTest(true);
   endpointTest(false, false, true);
