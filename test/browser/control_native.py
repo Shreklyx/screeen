@@ -28,6 +28,12 @@ from pixel_session import ROOT, port
 # a game controller the page can see (the Gamepad API's standard layout), moved by the test
 PAD = """
 window.__pad = { lx: 0, a: false };
+// every text the waiting overlay showed (the pairing code is there only a moment when the owner says yes at once)
+window.__overlay = [];
+addEventListener('DOMContentLoaded', () => {
+  const el = document.querySelector('#overlayText');
+  new MutationObserver(() => window.__overlay.push(el.textContent)).observe(el, { childList: true, characterData: true, subtree: true });
+});
 navigator.getGamepads = () => {
   const b = (p, v) => ({ pressed: p, touched: p, value: v ?? (p ? 1 : 0) });
   const buttons = Array.from({ length: 17 }, () => b(false));
@@ -95,8 +101,8 @@ def main():
                 expect(pair).to_be_visible(timeout=20000)
                 expect(page.locator('#btnControl')).to_be_hidden()
                 pair.click()
-                expect(page.locator('#overlayText')).to_contain_text('kódot', timeout=10000)
-                shown = re.search(r'(\d{6})', page.locator('#overlayText').inner_text()).group(1)
+                page.wait_for_function("() => window.__overlay.some((t) => /kódot: \\d{6}/.test(t))", timeout=10000)
+                shown = re.search(r'kódot: (\d{6})', '\n'.join(page.evaluate('() => window.__overlay'))).group(1)
                 # 2. paired: the computer connects again, to the paired device – picture, and the control button
                 expect(page.locator('#btnControl')).to_be_visible(timeout=20000)
                 host_code = re.search(r'"type":"paired"[^\n]*"code":"(\d{6})"', log.read_text()).group(1)
@@ -172,13 +178,14 @@ def main():
             ok('keys: A, Shift+B and C – every press released, C let go when control ended')
             assert applied['pads'] >= 2 and applied['padNeutral'] is True, applied
             ok('the game controller: its states applied, neutral again at the end')
+        except Exception:
+            print('--- the sharer\'s log (end) ---\n' + log.read_text(errors='replace')[-6000:], flush=True)
+            raise
         finally:
             if host and host.poll() is None:
                 host.kill()
             node.terminate()
             node.wait(timeout=10)
-            if os.environ.get('KEEP'):
-                print(log.read_text(errors='replace')[-5000:])
 
 
 if __name__ == '__main__':
