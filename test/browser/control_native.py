@@ -105,7 +105,8 @@ def main():
                 shown = re.search(r'kódot: (\d{6})', '\n'.join(page.evaluate('() => window.__overlay'))).group(1)
                 # 2. paired: the computer connects again, to the paired device – picture, and the control button
                 expect(page.locator('#btnControl')).to_be_visible(timeout=20000)
-                host_code = re.search(r'"type":"paired"[^\n]*"code":"(\d{6})"', log.read_text()).group(1)
+                events = [json.loads(l[6:]) for l in log.read_text().splitlines() if l.startswith('EVENT ')]
+                host_code = next(e['code'] for e in events if e.get('type') == 'paired')
                 assert shown == host_code, (shown, host_code)
                 ok(f'pairing: the page and the computer show the same code ({shown})')
                 kept = page.evaluate("() => JSON.parse(localStorage.getItem('ss-paired-computers'))")
