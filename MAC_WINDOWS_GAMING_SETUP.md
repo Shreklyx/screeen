@@ -12,7 +12,7 @@
 2. Run `npm run check:platforms`, `npm run check:install`, and `npm test`.
 3. Windows 10/11: install Visual Studio C++ Build Tools, CMake and Windows SDK; configure using the project's root CMakeLists.txt and compile on Windows. Windows 10 must meet the app's capture/codec feature requirements.
 4. macOS: install Xcode command line tools and CMake; compile the macOS app on a compatible Apple Silicon Mac. Grant Screen Recording, Accessibility, and microphone permissions as needed.
-5. Pair both computers using the app's existing server and explicitly approve remote control on the host. Test Mac → Windows, Windows → Mac, Windows 10 ↔ Windows 11 separately.
+5. Pair both computers using the app's existing server: compare the two codes and approve the pairing on the host. A paired device then controls the host without another question. Test Mac → Windows, Windows → Mac, Windows 10 ↔ Windows 11 separately.
 6. In a non-competitive game, verify relative movement, hold/release of WASD, simultaneous clicks, cursor lock, fullscreen exit, microphone and audio selection, FPS and refresh-rate display, disconnection safety, and reconnection.
 
 ## Known limitations

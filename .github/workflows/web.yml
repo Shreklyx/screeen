@@ -37,6 +37,13 @@ jobs:
           python test/browser/pixel_session.py
       - name: The account in a browser (passkey through Chromium's virtual authenticator)
         run: python test/browser/account_session.py
+      # Remote control from a browser against the real native sharer (ss-cli: the apps' C++ engine): pairing with
+      # the owner's yes, the device key proved, mouse, wheel, keys and a game controller applied, nothing left held
+      - name: Remote control from a browser (pairing, device proof, every input) against the native sharer
+        run: |
+          cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release > /dev/null
+          cmake --build build-native --target ss-cli -j4 > /dev/null
+          python test/browser/control_native.py "$PWD/build-native/ss-cli"
 
   # The native server (server-cpp – not deployed yet, the Node server stays until this matches it):
   # built, and the very same server tests run against it.

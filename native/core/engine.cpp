@@ -162,6 +162,14 @@ const char* sessionTypeName(SessionType t) {
  * between, and a guest's code or link alone opens nothing. */
 namespace device {
 std::string pubOf(const X25519& k) { return base64Encode(k.pub.data(), 32); }
+// Both sides authenticate exactly the same bytes. Keep the existing 64-byte limit
+// without splitting a UTF-8 character in the middle.
+std::string pairingName(const std::string& name) {
+  if (name.size() <= 64) return name;
+  size_t end = 64;
+  while (end && (uint8_t(name[end]) & 0xc0) == 0x80) --end;
+  return name.substr(0, end);
+}
 bool shared(const X25519& mine, const std::string& otherPub, uint8_t out[32]) {
   Bytes p = base64Decode(otherPub);
   return p.size() == 32 && mine.shared(p.data(), out);
@@ -343,13 +351,18 @@ struct Engine::Impl {
     double controlRequest = 0; // latest request number on this direct connection (0 for older viewers)
     std::string controlPrompt; // local dialog token, invalidated on cancellation or disconnect
     double controlUntil = 0;
-    std::string pairPub, pairName; // a pair-request waiting for the owner
     bool guest = false;    // came in with a temporary invitation: it only ever watches
     std::string invite;    // (which one)
   };
   std::string inviteToken, guestToken, inviteAccess; // (viewer) the invitation in the link; ours from the server
   double inviteExpires = 0;
   double pairingUntil = 0; // (sharer) devices may ask to be paired until then
+  int pairingTimer = 0;
+  struct PairRequest {
+    std::string viewerId, session, pub, name, nonce, prompt;
+  };
+  std::deque<PairRequest> pairRequests; // one owner dialog at a time, one request per viewer
+  std::string pairShown; // the request the owner is being asked about (its prompt)
   std::string password, code, token;
   Json iceServers;
   bool serverDirect = false, live = true, hostPending = false;
@@ -401,6 +414,8 @@ struct Engine::Impl {
 
   /* ---- remote control (viewer) */
   bool wantControl = false;
+  int hostPads = 0;            // the sharer's virtual game controllers (control's "pads")
+  uint64_t padsDropped = 0;    // controller events not sent (the sharer has none)
   std::string controlState = "off";
   input::Sender inputTx;
   input::Held held;
@@ -543,6 +558,10 @@ struct Engine::Impl {
   void onSignalClosed() {
     ws.reset();
     wsOpen = false;
+    pairRequests.clear();
+    withdrawPairRequest("gone");
+    pairNonce.clear();
+    pairHostDev.clear();
     accountConnLost();
     if (!wsWanted) return;
     if (mode == "host") {
@@ -766,53 +785,108 @@ struct Engine::Impl {
   }
 
   // pairing (sharer)
-  void allowPairing(double seconds) { pairingUntil = seconds > 0 ? nowMs() + std::min(seconds, 3600.0) * 1000 : 0; }
+  void refusePairing(const Viewer& v, const char* why) {
+    Json d = Json::object();
+    d.set("type", "pair-no").set("session", v.session).set("why", why);
+    send(Json::object().set("t", "signal").set("to", v.id).set("data", d));
+  }
+
+  // the owner is being asked about a request that nobody can answer any more: the app takes the question away
+  void withdrawPairRequest(const char* why) {
+    if (pairShown.empty()) return;
+    emit(Json::object().set("type", "pair-closed").set("id", pairShown).set("why", why));
+    pairShown.clear();
+  }
+
+  void closePairing(const char* why = "closed") {
+    loop.cancel(pairingTimer);
+    pairingTimer = 0;
+    pairingUntil = 0;
+    for (const auto& req : pairRequests) {
+      auto it = viewers.find(req.viewerId);
+      if (it != viewers.end() && it->second.session == req.session) refusePairing(it->second, "closed");
+    }
+    pairRequests.clear();
+    withdrawPairRequest(why);
+  }
+
+  void allowPairing(double seconds) {
+    closePairing(); // opening another window never revives a previous dialog
+    if (!(seconds > 0)) return;
+    const double ms = std::min(seconds, 3600.0) * 1000;
+    pairingUntil = nowMs() + ms;
+    pairingTimer = loop.setTimer(ms, [this] { closePairing("expired"); });
+  }
+
+  void showPairRequest() {
+    if (pairRequests.empty()) return;
+    if (nowMs() >= pairingUntil) return closePairing("expired");
+    const auto& req = pairRequests.front();
+    pairShown = req.prompt;
+    Json e = Json::object();
+    e.set("type", "pair-request").set("id", req.prompt).set("viewerId", req.viewerId)
+        .set("name", req.name).set("pub", req.pub)
+        .set("code", device::code(device::pubOf(cfg.device->key), req.pub, req.session));
+    emit(e);
+  }
+
+  auto pendingPair(const std::string& id) {
+    return std::find_if(pairRequests.begin(), pairRequests.end(), [&](const PairRequest& req) { return req.viewerId == id; });
+  }
+
+  void cancelPairRequest(const Viewer& v) {
+    auto it = pendingPair(v.id);
+    if (it == pairRequests.end()) return;
+    bool first = it == pairRequests.begin();
+    pairRequests.erase(it);
+    if (!first) return;
+    withdrawPairRequest("gone");
+    showPairRequest();
+  }
 
   void onPairRequest(Viewer& v, const Json& data) {
-    auto refuse = [&](const char* why) {
-      send(Json::object().set("t", "signal").set("to", v.id).set("data", Json::object().set("type", "pair-no").set("session", v.session).set("why", why)));
-    };
-    if (!controlSession(cfg.sessionType) || !cfg.device || v.guest) return refuse("unsupported");
-    if (nowMs() > pairingUntil) return refuse("closed");
-    const std::string vpub = data["pub"].str(""), name = data["name"].str("").substr(0, 64), nonce = data["nonce"].str("");
+    if (!controlSession(cfg.sessionType) || !cfg.device || v.guest || v.session.empty() || (v.direct && v.state == "connected"))
+      return refusePairing(v, "unsupported");
+    if (pendingPair(v.id) != pairRequests.end()) return;
+    if (nowMs() >= pairingUntil || controlLocked) return refusePairing(v, "closed");
+    const std::string vpub = data["pub"].str(""), name = device::pairingName(data["name"].str("")), nonce = data["nonce"].str("");
     // the room's key (the link) proves the device is the one the link was given to – and that no one between us
     // (the server) put their own key in its place
     const std::string msg = "ss-pair-v1|viewer|" + v.session + "|" + vpub + "|" + nonce + "|" + name;
     uint8_t mac[32];
-    if (roomKey.size() != 16 || base64Decode(vpub).size() != 32 || nonce.size() < 16) return refuse("insecure");
+    if (roomKey.size() != 16 || base64Decode(vpub).size() != 32 || nonce.size() < 16) return refusePairing(v, "insecure");
     hmacSha256(roomKey.data(), 16, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
-    if (!device::equal(base64Encode(mac, 16), data["mac"].str(""))) return refuse("insecure");
-    v.pairPub = vpub;
-    v.pairName = name;
-    pairNonce = nonce;
-    Json e = Json::object();
-    e.set("type", "pair-request").set("id", v.id).set("name", name).set("pub", vpub)
-        .set("code", device::code(device::pubOf(cfg.device->key), vpub, v.session));
-    emit(e);
+    if (!device::equal(base64Encode(mac, 16), data["mac"].str(""))) return refusePairing(v, "insecure");
+    // The viewer closed its media peer to ask for pairing. Don't let its 12 s connection
+    // timeout change the session while the owner is comparing the two codes.
+    directFailed(v, "device");
+    pairRequests.push_back({v.id, v.session, vpub, name, nonce, randomHex(16)});
+    if (pairRequests.size() == 1) showPairRequest();
   }
 
   void approvePairing(const std::string& id, bool approve) {
-    auto it = viewers.find(id);
-    if (it == viewers.end() || it->second.pairPub.empty() || !cfg.device) return;
+    if (pairRequests.empty() || id != pairRequests.front().prompt) return;
+    if (nowMs() >= pairingUntil || controlLocked) return closePairing(controlLocked ? "locked" : "expired");
+    pairShown.clear(); // (answered)
+    PairRequest req = std::move(pairRequests.front());
+    pairRequests.pop_front();
+    auto it = viewers.find(req.viewerId);
+    if (mode != "host" || !wsOpen || !controlSession(cfg.sessionType) || !cfg.device || roomKey.size() != 16 ||
+        it == viewers.end() || it->second.guest || it->second.session != req.session) return showPairRequest();
     Viewer& v = it->second;
-    const std::string vpub = v.pairPub, name = v.pairName;
-    v.pairPub.clear();
-    Json d = Json::object();
-    d.set("type", approve ? "pair-ok" : "pair-no").set("session", v.session);
     if (approve) {
       const std::string hpub = device::pubOf(cfg.device->key);
-      const std::string msg = "ss-pair-v1|host|" + v.session + "|" + hpub + "|" + vpub + "|" + pairNonce + "|" + cfg.device->name;
+      const std::string hostName = device::pairingName(cfg.device->name);
+      const std::string msg = "ss-pair-v1|host|" + req.session + "|" + hpub + "|" + req.pub + "|" + req.nonce + "|" + hostName;
       uint8_t mac[32];
       hmacSha256(roomKey.data(), 16, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
-      d.set("pub", hpub).set("name", cfg.device->name).set("mac", base64Encode(mac, 16));
+      Json d = Json::object();
+      d.set("type", "pair-ok").set("session", req.session).set("pub", hpub).set("name", hostName).set("mac", base64Encode(mac, 16));
+      send(Json::object().set("t", "signal").set("to", req.viewerId).set("data", d));
       Json e = Json::object();
-      e.set("type", "paired").set("pub", vpub).set("name", name).set("code", device::code(hpub, vpub, v.session));
+      e.set("type", "paired").set("pub", req.pub).set("name", req.name).set("code", device::code(hpub, req.pub, req.session));
       emit(e); // (the app keeps it: pairedDevice says yes from now on)
-    } else {
-      d.set("why", "denied");
-    }
-    send(Json::object().set("t", "signal").set("to", v.id).set("data", d));
-    if (approve) { // connect it again – now as the paired device
+      // Connect it again, this time using the paired key.
       loop.cancel(v.retryTimer);
       v.unsupported = false;
       v.why.clear();
@@ -821,13 +895,23 @@ struct Engine::Impl {
         auto vi = viewers.find(vid);
         if (vi != viewers.end() && !vi->second.direct) startDirectViewer(vi->second);
       });
+    } else {
+      refusePairing(v, "denied");
     }
+    showPairRequest();
   }
 
   // pairing (viewer)
+  void clearPairRequest() {
+    pairWanted = false;
+    pairNonce.clear();
+    pairHostDev.clear();
+  }
+
   void requestPairing() {
     if (!cfg.device || !controlSession(viewKind)) return emit(Json::object().set("type", "pair-error").set("why", "unsupported"));
     if (roomKey.size() != 16) return emit(Json::object().set("type", "pair-error").set("why", "insecure")); // (only with the link)
+    if (pairWanted && !pairNonce.empty()) return;
     pairWanted = true;
     if (wsOpen && mode == "viewer") send(Json::object().set("t", "signal").set("to", "host").set("data", Json::object().set("type", "recall")));
   }
@@ -837,7 +921,7 @@ struct Engine::Impl {
     randomBytes(n, 16);
     pairNonce = base64Encode(n, 16);
     pairHostDev = hostDev;
-    const std::string vpub = device::pubOf(cfg.device->key), name = cfg.device->name.substr(0, 64);
+    const std::string vpub = device::pubOf(cfg.device->key), name = device::pairingName(cfg.device->name);
     const std::string msg = "ss-pair-v1|viewer|" + viewSession + "|" + vpub + "|" + pairNonce + "|" + name;
     uint8_t mac[32];
     hmacSha256(roomKey.data(), 16, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
@@ -847,19 +931,22 @@ struct Engine::Impl {
   std::string pairHostDev;
 
   void onPairAnswer(const Json& data) {
-    if (!pairWanted || data["session"].str() != viewSession) return;
-    pairWanted = false;
+    if (!pairWanted || pairNonce.empty() || !cfg.device || roomKey.size() != 16 || data["session"].str() != viewSession) return;
+    const std::string nonce = pairNonce, host = pairHostDev;
+    clearPairRequest();
     if (data["type"].str() != "pair-ok") {
-      emit(Json::object().set("type", "pair-error").set("why", data["why"].str("denied") == "closed" ? "closed" : data["why"].str("denied")));
-      viewState("A párosítást a gép nem engedélyezte.");
+      const auto why = data["why"].str("denied");
+      emit(Json::object().set("type", "pair-error").set("why", why));
+      viewState(why == "closed" ? "A párosítási időszak lezárult. Kérd meg a gép tulajdonosát, hogy indítsa újra a párosítást."
+                                : "A párosítást a gép nem engedélyezte.");
       return;
     }
-    const std::string hpub = data["pub"].str(""), name = data["name"].str("").substr(0, 64);
+    const std::string hpub = data["pub"].str(""), name = device::pairingName(data["name"].str(""));
     const std::string vpub = device::pubOf(cfg.device->key);
-    const std::string msg = "ss-pair-v1|host|" + viewSession + "|" + hpub + "|" + vpub + "|" + pairNonce + "|" + name;
+    const std::string msg = "ss-pair-v1|host|" + viewSession + "|" + hpub + "|" + vpub + "|" + nonce + "|" + name;
     uint8_t mac[32];
     hmacSha256(roomKey.data(), 16, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), mac);
-    if (!device::equal(hpub, pairHostDev) || !device::equal(base64Encode(mac, 16), data["mac"].str(""))) {
+    if (!device::equal(hpub, host) || !device::equal(base64Encode(mac, 16), data["mac"].str(""))) {
       emit(Json::object().set("type", "pair-error").set("why", "insecure"));
       return;
     }
@@ -876,6 +963,9 @@ struct Engine::Impl {
     inputArrival = NAN; // (releases from the timer: not a packet's)
   }
 
+  /** Said when control is given: how many virtual game controllers this computer presents (0: none are sent). */
+  int virtualPads() { return cb.inputPads ? std::clamp(cb.inputPads(), 0, input::kMaxPads) : 0; }
+
   /** Why this computer cannot apply input now (the app says: a permission not given), or "". Only short words. */
   std::string inputBlockedWhy() const {
     if (!cb.inputBlocked) return "";
@@ -886,6 +976,7 @@ struct Engine::Impl {
 
   void controlReply(const Viewer& v, bool granted, const std::string& why = "") {
     Json reply = Json::object().set("granted", granted).set("request", v.controlRequest);
+    if (granted) reply.set("pads", virtualPads());
     if (!why.empty()) reply.set("why", why);
     if (ep) ep->sendControl(v.id, reply);
   }
@@ -970,6 +1061,7 @@ struct Engine::Impl {
     if (locked == controlLocked) return;
     controlLocked = locked;
     if (locked) {
+      if (mode == "host") closePairing("locked");
       for (auto& kv : viewers) {
         Viewer& v = kv.second;
         if (v.controlPrompt.empty()) continue;
@@ -1010,6 +1102,7 @@ struct Engine::Impl {
     Json e = Json::object();
     e.set("type", "control").set("state", state);
     if (!why.empty()) e.set("why", why);
+    if (state == "granted") e.set("pads", hostPads); // (0: game controllers do not go there – the app says so)
     emit(e);
   }
 
@@ -1048,8 +1141,7 @@ struct Engine::Impl {
     if (!want) {
       if (controlState == "granted" && held.any()) { // let go of what we hold, there first
         held.clear();
-        input::Event st = held.state();
-        sendInputNow(&st, 1);
+        sendHeld();
       }
       stopAsking();
       sendControlRequest(false);
@@ -1082,7 +1174,9 @@ struct Engine::Impl {
       held.clear();
       loop.cancel(heldTimer);
       // what we hold, every kStateEveryMs: the sharer lets go of what we no longer hold (and knows we are here)
-      heldTimer = loop.setTimer(input::kStateEveryMs, [this] { input::Event st = held.state(); sendInputNow(&st, 1); }, true);
+      hostPads = std::clamp(int(c["pads"].num(0)), 0, input::kMaxPads); // (its virtual game controllers: none – none sent)
+      padsDropped = 0;
+      heldTimer = loop.setTimer(input::kStateEveryMs, [this] { sendHeld(); }, true);
       setControlState("granted");
     } else {
       loop.cancel(heldTimer);
@@ -1093,12 +1187,27 @@ struct Engine::Impl {
     }
   }
 
+  /** What we hold now (keys, buttons) and each controller's state: the sharer puts right what was lost. */
+  void sendHeld() {
+    std::vector<input::Event> all{held.state()};
+    for (const input::Event& p : held.pads()) all.push_back(p);
+    sendInputNow(all.data(), all.size());
+  }
+
   void sendInputNow(const input::Event* e, size_t n) {
     if (!ep || !view || (!cfg.testInputWithoutControl && (controlState != "granted" || !view->deviceAuth))) return;
-    for (size_t i = 0; i < n; ++i) held.note(e[i]);
+    // a controller only to a sharer that has as many virtual ones (an older one would take the whole packet as bad)
+    std::vector<input::Event> kept;
+    kept.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      if (e[i].type == input::kPad && e[i].a >= hostPads) { ++padsDropped; continue; }
+      held.note(e[i]);
+      kept.push_back(e[i]);
+    }
+    if (kept.empty()) return;
     const double off = offset.load();
     // (the sharer's clock when known: its one-way estimate of the input's time on the way)
-    auto packet = inputTx.packet(e, n, std::isnan(off) ? NAN : nowMs() + off);
+    auto packet = inputTx.packet(kept.data(), kept.size(), std::isnan(off) ? NAN : nowMs() + off);
     ep->sendInput("host", packet.data(), packet.size());
   }
 
@@ -1136,6 +1245,7 @@ struct Engine::Impl {
 
   void startHost(const std::string& pw, const std::string& resumeCode, const std::string& resumeToken) {
     if (mode == "viewer") stopView();
+    if (mode == "host") closePairing();
     mode = "host";
     password = pw;
     roomKey.clear();
@@ -1253,6 +1363,7 @@ struct Engine::Impl {
     auto it = viewers.find(v["id"].str());
     if (it == viewers.end() || !v["guest"].b(false)) return;
     it->second.guest = true;
+    cancelPairRequest(it->second);
     it->second.controlPrompt.clear();
     it->second.invite = v["invite"].str();
     if (controller == it->second.id) endControl("taken", true);
@@ -1304,6 +1415,7 @@ struct Engine::Impl {
     if (id.empty()) return;
     auto it = viewers.find(id);
     if (it != viewers.end() && !name.empty()) it->second.name = name;
+    if (pendingPair(id) != pairRequests.end()) return;
     if (it != viewers.end() && it->second.direct && it->second.state != "failed" && it->second.state != "lost" && it->second.state != "closed") return;
     if (it == viewers.end()) {
       Viewer v;
@@ -1365,6 +1477,7 @@ struct Engine::Impl {
 
   void stopDirectViewer(Viewer& v) {
     loop.cancel(v.directTimer);
+    cancelPairRequest(v);
     v.controlPrompt.clear();
     v.controlRequest = 0;
     if (controller == v.id) endControl("gone", false);
@@ -1429,6 +1542,7 @@ struct Engine::Impl {
     Viewer& v = it->second;
     const std::string& type = data["type"].str();
     if (type == "recall") {
+      if (pendingPair(v.id) != pairRequests.end()) return;
       if (v.why == "device" && controlSession(cfg.sessionType)) { v.unsupported = false; v.why.clear(); loop.cancel(v.retryTimer); return startDirectViewer(v); }
       if (!v.unsupported && nowMs() - v.createdAt > 3000) startDirectViewer(v);
       return;
@@ -1576,6 +1690,8 @@ struct Engine::Impl {
     if (lossless == on) return;
     lossless = on;
     if (mode != "host") return;
+    pairRequests.clear(); // all sessions below are being replaced
+    withdrawPairRequest("gone");
     std::vector<std::string> ids;
     for (auto& kv : viewers) {
       Viewer& v = kv.second;
@@ -1679,6 +1795,7 @@ struct Engine::Impl {
   }
 
   void clearHost() {
+    closePairing();
     if (!controller.empty()) endControl("stopped", true);
     captureSkips = 0;
     audioQueueSkips = 0;
@@ -1708,6 +1825,8 @@ struct Engine::Impl {
       send(Json::object().set("t", "close"));
       clearHost();
     }
+    clearPairRequest();
+    pairedHost.clear();
     mode = "viewer";
     everJoined = false;
     // "code.key" from the link: the code goes to the server, the key never
@@ -1826,8 +1945,11 @@ struct Engine::Impl {
       else if (view && view->picture) viewState("", true);
       else viewState("Kép betöltése…");
     } else if (t == "host-away") {
+      pairNonce.clear();
+      pairHostDev.clear();
       if (!(view && view->state == "connected" && view->picture)) viewState("A megosztó kapcsolata megszakadt. Várakozás…");
     } else if (t == "closed") {
+      clearPairRequest();
       viewClosed = true;
       closeView();
       Json e = Json::object();
@@ -1962,6 +2084,7 @@ struct Engine::Impl {
         if (!want.empty() && !hostDev.empty() && !device::equal(hostDev, want)) emit(Json::object().set("type", "pair-error").set("why", "insecure"));
         return;
       }
+      clearPairRequest();
       deviceProof = device::proof(secret, "viewer", viewSession, view->mine.pub);
       psk = device::psk(secret, psk, viewSession, data["pub"].str(), view->mine.pub);
       view->deviceAuth = true;
@@ -2051,6 +2174,7 @@ struct Engine::Impl {
   }
 
   void stopView() {
+    clearPairRequest();
     if (wsOpen) send(Json::object().set("t", "leave"));
     viewClosed = true;
     closeView();
@@ -2223,9 +2347,9 @@ void Engine::allowPairing(double seconds) {
   impl->loop.post([impl, seconds] { impl->allowPairing(seconds); });
 }
 
-void Engine::approvePairing(const std::string& viewerId, bool approve) {
+void Engine::approvePairing(const std::string& requestId, bool approve) {
   Impl* impl = impl_.get();
-  impl->loop.post([impl, viewerId, approve] { impl->approvePairing(viewerId, approve); });
+  impl->loop.post([impl, requestId, approve] { impl->approvePairing(requestId, approve); });
 }
 
 void Engine::requestPairing() {

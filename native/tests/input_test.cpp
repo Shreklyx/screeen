@@ -177,6 +177,38 @@ int main() {
     std::printf("8000 events, 30%% loss (at most 2 in a row): %d of %d deltas applied, %llu recovered from redundancy\n",
                 l2.sumDx(), sent, (unsigned long long)r2.stats().recovered);
   }
+  {  // a game controller's whole state: exact both ways; a bad pad number makes the packet bad; a state again does
+     // nothing; when control ends the controller goes back to neutral (sticks centred, nothing pressed)
+    Event p; p.type = kPad; p.a = 1;
+    p.pad.buttons = kPadA | kPadLeftShoulder | kPadUp; p.pad.lt = 255; p.pad.rt = 7;
+    p.pad.lx = -32768; p.pad.ly = 32767; p.pad.rx = 1234; p.pad.ry = -1;
+    std::vector<uint8_t> enc;
+    encodeEvent(enc, p);
+    CHECK(enc.size() == eventSize(kPad) && enc.size() == 14);
+    Event back;
+    CHECK(decodeEvent(enc.data(), enc.size(), back) == 14 && back.type == kPad && back.a == 1 && back.pad == p.pad);
+    enc[1] = kMaxPads; // (no such controller)
+    CHECK(decodeEvent(enc.data(), enc.size(), back) == 0);
+    Sender s; Receiver r; Log log;
+    auto k1 = s.packet(&p, 1, 0);
+    auto k2 = s.packet(&p, 1, 1); // (the same state: the heartbeat)
+    CHECK(r.onPacket(k1.data(), k1.size(), 0, log.sink()) && r.onPacket(k2.data(), k2.size(), 1, log.sink()));
+    CHECK(log.got.size() == 1 && log.got[0].event.pad == p.pad && r.holding());
+    Event lost = p; lost.pad.lx = 0; // lost on the way: the next state puts it right
+    auto k3 = s.packet(&lost, 1, 2);
+    Event next = p; next.pad.lx = 100;
+    auto k4 = s.packet(&next, 1, 3);
+    (void)k3;
+    CHECK(r.onPacket(k4.data(), k4.size(), 3, log.sink()));
+    CHECK(r.pad(1).lx == 100 && r.stats().recovered == 1); // (k3 came again inside k4: both applied, in order)
+    log.got.clear();
+    r.releaseAll(log.sink());
+    CHECK(log.got.size() == 1 && log.got[0].event.type == kPad && log.got[0].event.pad.neutral() && !r.holding());
+    Held h; h.note(p);
+    CHECK(h.any() && h.pads().size() == 1 && h.pads()[0].pad == p.pad);
+    h.clear();
+    CHECK(!h.any() && h.pads().size() == 1 && h.pads()[0].pad.neutral()); // (the heartbeat then says: neutral)
+  }
   if (failures) { std::printf("%d failures\n", failures); return 1; }
   std::printf("input_test: ok\n");
   return 0;

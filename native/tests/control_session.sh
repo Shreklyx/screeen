@@ -144,6 +144,24 @@ wait $h
 grep -q '"why":"permission"' "$dir/p-view.log" && ! grep -q '"state":"granted"' "$dir/p-view.log" && grep -q '^RESULT' "$dir/p-view.log" \
   && ok "input not allowed there yet: control refused as permission (watching goes on)" || bad "permission: $(grep '"type":"control"' "$dir/p-view.log" | head -3)"
 
+# 13. game controllers: a computer with a virtual one gets every state of the device's controller, and it is back
+#     to neutral when control ends; a computer with none is not sent any (its keyboard and mouse input still all
+#     arrive – an older sharer would take a packet with a controller in it as bad)
+"$cli" host --server $srv --password ci --pattern --seconds 7 --kind gaming --device-key "$hostKey" --trust-file "$trust" --pads 1 > "$dir/pad-host.log" &
+h=$!; c=$(code_of "$dir/pad-host.log")
+"$cli" view --server $srv --code "$c" --seconds 5 --kind gaming --device-key "$phoneKey" --expect-host "$hostDev" --control 200 --pad 300 > "$dir/pad-view.log"
+wait $h
+[ "$(json padsAllowed RESULT < "$dir/pad-view.log")" = 1 ] && [ "$(json pads INPUT < "$dir/pad-host.log")" -ge 301 ] && [ "$(json padNeutral INPUT < "$dir/pad-host.log")" = true ] \
+  && [ "$(json dx INPUT < "$dir/pad-host.log")" = 200 ] \
+  && ok "controller: every state applied ($(json pads INPUT < "$dir/pad-host.log")), neutral again at the end" || bad "controller: $(grep RESULT "$dir/pad-view.log" | grep -o '"pad[A-Za-z]*":[^,]*') / $(grep INPUT "$dir/pad-host.log")"
+"$cli" host --server $srv --password ci --pattern --seconds 7 --kind gaming --device-key "$hostKey" --trust-file "$trust" > "$dir/nopad-host.log" &
+h=$!; c=$(code_of "$dir/nopad-host.log")
+"$cli" view --server $srv --code "$c" --seconds 5 --kind gaming --device-key "$phoneKey" --expect-host "$hostDev" --control 200 --pad 300 > "$dir/nopad-view.log"
+wait $h
+[ "$(json padsAllowed RESULT < "$dir/nopad-view.log")" = 0 ] && [ "$(json pads INPUT < "$dir/nopad-host.log")" = 0 ] && [ "$(json dx INPUT < "$dir/nopad-host.log")" = 200 ] \
+  && [ "$(json keyDown INPUT < "$dir/nopad-host.log")" = 1 ] \
+  && ok "no controller there: none sent, the keyboard and mouse still all arrive" || bad "no controller: $(grep INPUT "$dir/nopad-host.log")"
+
 if [ $fail != 0 ]; then
   for f in "$dir"/*.log; do echo "== $f"; grep -v '^EVENT {"type":"view-stats"' "$f" | tail -25; done
 fi

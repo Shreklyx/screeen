@@ -36,10 +36,14 @@ jobs:
           build/audio_ring_test
           build/input_test
           build/keys_test
+          build/vinput_test
+          build/local_mouse_test
           build/opus_test
       # Remote control: who may send input, pairing with the link and the owner's yes, held keys let go
       - name: "Remote control: only a paired device, never a guest"
         run: native/tests/control_session.sh build 8120 3520
+      - name: "Pairing: a question that nobody can answer any more is taken back"
+        run: native/tests/pairing_session.sh build 8132 3532
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         run: native/tests/input_bench.sh build 8124 3524
       # Gaming sound: Opus to the viewers whose session has it, FLAC (bit for bit) to the others of the same sharer
@@ -386,7 +390,7 @@ jobs:
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           set GEN=NMake Makefiles
           where ninja >nul 2>nul && set GEN=Ninja
-          cmake -S native -B build -G "%GEN%" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSS_VERSION=2.0.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }} || exit /b 1
+          cmake -S native -B build -G "%GEN%" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSS_VERSION=2.1.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }} || exit /b 1
           cmake --build build || exit /b 1
           dir build\windows
       - name: Core tests
@@ -398,6 +402,8 @@ jobs:
           build/crypto_test.exe --expect hardware
           build/input_test.exe
           build/keys_test.exe
+          build/vinput_test.exe
+          build/local_mouse_test.exe
           build/opus_test.exe
           build/audio_bench.exe 5
           build/crypto_portable_test.exe --expect portable
@@ -686,7 +692,7 @@ jobs:
           exe=$(cygpath -w "$PWD/build/windows/ScreenShare.exe")
           out=$(cygpath -w "$PWD/ScreenShare-Native-Setup.exe")
           ls -la build/windows/ScreenShare.exe
-          "$makensis" -V2 -DVERSION=2.0.${{ github.run_number }} "-DEXE=$exe" "-DOUT=$out" native/windows/installer.nsi
+          "$makensis" -V2 -DVERSION=2.1.${{ github.run_number }} "-DEXE=$exe" "-DOUT=$out" native/windows/installer.nsi
           ls -la ScreenShare-Native-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
@@ -722,7 +728,7 @@ jobs:
           set -e
           cmake -S native -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_C_FLAGS=-mcpu=apple-m1 -DCMAKE_CXX_FLAGS=-mcpu=apple-m1 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 -DSS_VERSION=2.0.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }}
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 -DSS_VERSION=2.1.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }}
           cmake --build build-arm64 -j4
           mkdir -p dist
           cp -R "build-arm64/mac/Screen Share.app" dist/
@@ -739,9 +745,15 @@ jobs:
           build-arm64/audio_ring_test
           build-arm64/input_test
           build-arm64/keys_test
+          build-arm64/vinput_test
+          build-arm64/local_mouse_test
           build-arm64/opus_test
           build-arm64/audio_bench 5
           build-arm64/pixel_lossless_bench 3840 2160 15
+      # the app's own code, with made-up input: no window shown, no permission asked, no server, no keychain
+      - name: "Mac app: input devices and controllers, the end of a capture, clicks on the picture, the pairing question"
+        timeout-minutes: 3
+        run: for t in capture_devices capture_stop picture_click pairing_alert; do build-arm64/mac/mac_${t}_test || exit 1; done
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         run: native/tests/input_bench.sh build-arm64 8124 3524
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different
@@ -1169,7 +1181,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: 2.0.${{ github.run_number }}
+          VERSION: 2.1.${{ github.run_number }}
         run: |
           set -e
           cd out

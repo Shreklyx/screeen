@@ -1,6 +1,9 @@
 #include "capture_mac.h"
 
 #import <CoreFoundation/CoreFoundation.h>
+#import <Foundation/Foundation.h>
+#import <GameController/GameController.h>
+#import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDLib.h>
 #import <IOKit/hid/IOHIDUsageTables.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
@@ -11,7 +14,9 @@
 #include <atomic>
 #include <bitset>
 #include <chrono>
+#include <cmath>
 #include <future>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 
@@ -50,10 +55,31 @@ IOHIDManagerRef makeManager(std::initializer_list<std::pair<int, int>> devices) 
 
 int16_t clamp16(long long v) { return int16_t(std::clamp<long long>(v, -32768, 32767)); }
 
+IOHIDManagerRef mouseManager() {
+  return makeManager({{kPageDesktop, 0x02}, {kPageDesktop, 0x01}}); // mice, pointers
+}
+
+uint64_t mouseToken(IOHIDDeviceRef device) {
+  const io_service_t service = IOHIDDeviceGetService(device);
+  uint64_t token = 0;
+  return service && IORegistryEntryGetRegistryEntryID(service, &token) == KERN_SUCCESS ? token : 0;
+}
+
+std::string displayProperty(IOHIDDeviceRef device, CFStringRef property) {
+  CFTypeRef value = IOHIDDeviceGetProperty(device, property);
+  char text[256];
+  if (!value || CFGetTypeID(value) != CFStringGetTypeID() ||
+      !CFStringGetCString(static_cast<CFStringRef>(value), text, sizeof text, kCFStringEncodingUTF8)) return {};
+  std::string result(text);
+  for (char& ch : result) if (static_cast<unsigned char>(ch) < 32 || ch == 127) ch = ' ';
+  return result;
+}
+
 // Opening a manager succeeds even when there are no matching devices. Check
 // the actual input elements before asking AppKit to suppress its own events.
 struct Capabilities {
   bool keys = false, x = false, y = false, primary = false;
+  bool mouse() const { return x && y && primary; }
   void note(uint32_t page, uint32_t usage, bool relative) {
     if (page == kPageKeyboard && usage >= 4 && usage < 0xE0) keys = true;
     if (page == kPageButton && usage == 1) primary = true;
@@ -83,17 +109,43 @@ Capabilities inspectDevice(IOHIDDeviceRef device) {
 
 } // namespace
 
+std::vector<MacInputCapture::MouseSource> MacInputCapture::mouseSources() {
+  std::vector<MouseSource> result;
+  // Only enumerate descriptors. Do not schedule the manager or read any input values.
+  IOHIDManagerRef manager = mouseManager();
+  if (!manager) return result;
+  if (CFSetRef devices = IOHIDManagerCopyDevices(manager)) {
+    CFSetApplyFunction(devices, [](const void* item, void* context) {
+      auto device = (IOHIDDeviceRef)item;
+      const auto token = mouseToken(device);
+      if (!token || !inspectDevice(device).mouse()) return;
+      auto name = displayProperty(device, CFSTR(kIOHIDProductKey));
+      if (name.empty()) name = "HID-egér";
+      const auto transport = displayProperty(device, CFSTR(kIOHIDTransportKey));
+      if (!transport.empty()) name += " · " + transport;
+      static_cast<std::vector<MouseSource>*>(context)->push_back({token, std::move(name)});
+    }, &result);
+    CFRelease(devices);
+  }
+  CFRelease(manager);
+  std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.token < b.token; });
+  return result;
+}
+
 struct MacInputCapture::Impl {
   std::function<void(const input::Event&)> send;
   std::function<void()> release;
+  uint64_t selectedMouse = 0;
+  std::atomic<bool> mouseLost{false};
   struct Group {
     Impl* owner;
     bool keys;
     IOHIDManagerRef manager = nullptr;
     // Opaque references are local to this capture. No device ID goes on the wire.
     std::unordered_map<IOHIDDeviceRef, std::bitset<256>> devices;
-    void add(IOHIDDeviceRef device, const Capabilities& caps) {
-      if (keys ? caps.keys : caps.x && caps.y && caps.primary) devices.try_emplace(device);
+    void add(IOHIDDeviceRef device, const Capabilities& caps, uint64_t token = 0) {
+      if (keys ? caps.keys : (caps.mouse() && (!owner->selectedMouse || token == owner->selectedMouse)))
+        devices.try_emplace(device);
     }
     bool held(uint32_t usage) const {
       for (const auto& device : devices) if (device.second[usage]) return true;
@@ -200,11 +252,13 @@ struct MacInputCapture::Impl {
   static void added(void* ctx, IOReturn status, void*, IOHIDDeviceRef device) {
     Group& group = *static_cast<Group*>(ctx);
     if (status == kIOReturnSuccess && device && !group.owner->released && !group.devices.count(device))
-      group.add(device, inspectDevice(device));
+      group.add(device, inspectDevice(device), !group.keys && group.owner->selectedMouse ? mouseToken(device) : 0);
   }
   static void removed(void* ctx, IOReturn, void*, IOHIDDeviceRef device) {
     Group& group = *static_cast<Group*>(ctx);
-    if (group.devices.count(device)) group.owner->endCapture();
+    if (!group.devices.count(device)) return;
+    if (group.owner->selectedMouse && group.owner->mouse.devices.count(device)) group.owner->mouseLost = true;
+    group.owner->endCapture();
   }
   static void callback(void* ctx, IOReturn status, void*, IOHIDValueRef value) {
     Group& group = *static_cast<Group*>(ctx);
@@ -214,8 +268,10 @@ struct MacInputCapture::Impl {
     const uint32_t page = IOHIDElementGetUsagePage(el);
     // Never read a composite keyboard's values through the mouse manager.
     if (group.keys ? page != kPageKeyboard : (page != kPageButton && page != kPageDesktop && page != kPageConsumer)) return;
+    IOHIDDeviceRef device = IOHIDElementGetDevice(el);
+    if (!group.devices.count(device)) return;
     if (IOHIDValueGetLength(value) > CFIndex(sizeof(CFIndex))) return;
-    group.owner->onValue(group, IOHIDElementGetDevice(el), page, IOHIDElementGetUsage(el),
+    group.owner->onValue(group, device, page, IOHIDElementGetUsage(el),
                          IOHIDElementIsRelative(el), IOHIDValueGetIntegerValue(value), IOHIDValueGetTimeStamp(value));
   }
 };
@@ -238,12 +294,15 @@ std::string MacInputCapture::keyboardAccess() {
 void MacInputCapture::requestKeyboardAccess() { IOHIDRequestAccess(kIOHIDRequestTypeListenEvent); }
 
 long long MacInputCapture::sent() const { return impl_->count.load(); }
+bool MacInputCapture::mouseLost() const { return impl_->mouseLost.load(); }
 
 std::string MacInputCapture::start(const Options& o) {
   stop();
   Impl* d = impl_.get();
   d->stopping = false;
   d->released = false;
+  d->selectedMouse = o.mouseToken;
+  d->mouseLost = false;
   d->hasX = d->hasY = false;
   d->pendX = d->pendY = 0;
   d->pendMouse = nullptr;
@@ -252,7 +311,7 @@ std::string MacInputCapture::start(const Options& o) {
   // other with it
   if (o.keyboard && keyboardAccess() == "granted")
     d->keyboard.manager = makeManager({{kPageDesktop, 0x06}, {kPageDesktop, 0x07}}); // keyboards, keypads
-  if (o.mouse) d->mouse.manager = makeManager({{kPageDesktop, 0x02}, {kPageDesktop, 0x01}}); // mice, pointers
+  if (o.mouse) d->mouse.manager = mouseManager();
   if (!d->keyboard.manager && !d->mouse.manager) return "";
   d->done = false;
   std::promise<std::string> opened;
@@ -291,6 +350,11 @@ std::string MacInputCapture::start(const Options& o) {
     };
     open(d->keyboard, "keyboard");
     open(d->mouse, "mouse");
+    if (d->selectedMouse && !d->mouse.manager) {
+      // No keyboard-only capture or system pointer fallback if the chosen mouse is unavailable.
+      close(d->keyboard);
+      got.clear();
+    }
     // what one pass of the loop brought (one report's X and Y) goes out before the thread sleeps again
     d->observer = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, kCFRunLoopBeforeWaiting, true, 0, ^(CFRunLoopObserverRef, CFRunLoopActivity) { d->flushMove(); });
     CFRunLoopAddObserver(d->loop, d->observer, kCFRunLoopDefaultMode);
@@ -330,5 +394,150 @@ void MacInputCapture::stop() {
   CFRelease(d->loop);
   d->loop = nullptr;
 }
+
+/* ------------------------------------------------ game controllers */
+
+namespace {
+
+int16_t axis(float v) { return int16_t(std::lround(std::clamp(v, -1.0f, 1.0f) * (v < 0 ? 32768.0f : 32767.0f))); }
+uint8_t trigger(float v) { return uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255)); }
+
+input::Pad padState(GCExtendedGamepad* g) {
+  input::Pad p;
+  auto bit = [&](GCControllerButtonInput* b, uint16_t m) { if (b && b.pressed) p.buttons |= m; };
+  bit(g.dpad.up, input::kPadUp);
+  bit(g.dpad.down, input::kPadDown);
+  bit(g.dpad.left, input::kPadLeft);
+  bit(g.dpad.right, input::kPadRight);
+  bit(g.buttonA, input::kPadA);
+  bit(g.buttonB, input::kPadB);
+  bit(g.buttonX, input::kPadX);
+  bit(g.buttonY, input::kPadY);
+  bit(g.leftShoulder, input::kPadLeftShoulder);
+  bit(g.rightShoulder, input::kPadRightShoulder);
+  bit(g.leftThumbstickButton, input::kPadLeftThumb);
+  bit(g.rightThumbstickButton, input::kPadRightThumb);
+  bit(g.buttonMenu, input::kPadStart);
+  bit(g.buttonOptions, input::kPadBack);
+  if (@available(macOS 11.0, *)) bit(g.buttonHome, input::kPadGuide);
+  p.lt = trigger(g.leftTrigger.value);
+  p.rt = trigger(g.rightTrigger.value);
+  p.lx = axis(g.leftThumbstick.xAxis.value);
+  p.ly = axis(g.leftThumbstick.yAxis.value); // (up positive, as XInput)
+  p.rx = axis(g.rightThumbstick.xAxis.value);
+  p.ry = axis(g.rightThumbstick.yAxis.value);
+  return p;
+}
+
+} // namespace
+
+struct MacPadReader::Impl {
+  std::function<void(const input::Event&)> send;
+  dispatch_queue_t queue = nil;
+  id connectObserver = nil, disconnectObserver = nil;
+  std::mutex mu;
+  NSMutableArray<GCController*>* slots = nil; // (index: the pad's number; NSNull: free)
+  input::Pad last[input::kMaxPads];
+  std::atomic<long long> count{0};
+  std::atomic<bool> on{false};
+
+  void out(int i, const input::Pad& p) {
+    if (!on) return;
+    if (last[i] == p) return;
+    last[i] = p;
+    input::Event e;
+    e.type = input::kPad;
+    e.a = i;
+    e.pad = p;
+    ++count;
+    send(e);
+  }
+
+  void attach(GCController* c) {
+    if (!c.extendedGamepad) return;
+    int index = -1;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      for (NSUInteger i = 0; i < slots.count; ++i) if (slots[i] == (id)c) return;
+      for (NSUInteger i = 0; i < slots.count; ++i)
+        if (slots[i] == (id)NSNull.null) { slots[i] = c; index = int(i); break; }
+    }
+    if (index < 0) return; // (four already)
+    c.handlerQueue = queue;
+    Impl* d = this;
+    const int i = index;
+    c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad* g, GCControllerElement*) { d->out(i, padState(g)); };
+    dispatch_async(queue, ^{ d->out(i, padState(c.extendedGamepad)); });
+  }
+
+  void detach(GCController* c) {
+    int index = -1;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      for (NSUInteger i = 0; i < slots.count; ++i)
+        if (slots[i] == (id)c) { slots[i] = (id)NSNull.null; index = int(i); }
+    }
+    if (index < 0) return;
+    c.extendedGamepad.valueChangedHandler = nil;
+    Impl* d = this;
+    const int i = index;
+    dispatch_async(queue, ^{ d->out(i, input::Pad()); }); // (gone: neutral there)
+  }
+};
+
+MacPadReader::MacPadReader(std::function<void(const input::Event&)> send) : impl_(new Impl) { impl_->send = std::move(send); }
+MacPadReader::~MacPadReader() { stop(); }
+
+void MacPadReader::start() {
+  Impl* d = impl_.get();
+  if (d->on) return;
+  d->on = true;
+  d->count = 0;
+  for (auto& p : d->last) p = input::Pad();
+  dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+  d->queue = dispatch_queue_create("ss.pads", attr);
+  d->slots = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
+  for (GCController* c in GCController.controllers) d->attach(c);
+  d->connectObserver = [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidConnectNotification object:nil queue:nil
+                                                                   usingBlock:^(NSNotification* n) { d->attach(n.object); }];
+  d->disconnectObserver = [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidDisconnectNotification object:nil queue:nil
+                                                                      usingBlock:^(NSNotification* n) { d->detach(n.object); }];
+}
+
+void MacPadReader::stop() {
+  Impl* d = impl_.get();
+  if (!d->on) return;
+  if (d->connectObserver) [NSNotificationCenter.defaultCenter removeObserver:d->connectObserver];
+  if (d->disconnectObserver) [NSNotificationCenter.defaultCenter removeObserver:d->disconnectObserver];
+  d->connectObserver = d->disconnectObserver = nil;
+  NSArray* slots;
+  {
+    std::lock_guard<std::mutex> l(d->mu);
+    slots = [d->slots copy];
+  }
+  for (id c in slots)
+    if (c != (id)NSNull.null) ((GCController*)c).extendedGamepad.valueChangedHandler = nil;
+  dispatch_sync(d->queue, ^{ // (a handler under way has finished)
+    for (int i = 0; i < input::kMaxPads; ++i) d->out(i, input::Pad()); // (what was held on them is let go there)
+    d->on = false;                                                     // (nothing is sent after this)
+  });
+  d->slots = nil;
+  d->queue = nil;
+}
+
+bool MacPadReader::any() {
+  for (GCController* c in GCController.controllers)
+    if (c.extendedGamepad) return true;
+  return false;
+}
+
+int MacPadReader::connected() const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  int n = 0;
+  for (id c in impl_->slots) if (c != (id)NSNull.null) ++n;
+  return n;
+}
+
+long long MacPadReader::sent() const { return impl_->count.load(); }
 
 } // namespace ss

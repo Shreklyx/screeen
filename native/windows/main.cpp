@@ -56,6 +56,8 @@
 #include "host.h"
 #include "inject.h"
 #include "local_hid.h"
+#include "local_mouse.h"
+#include "pads_win.h"
 #include "player.h"
 #include "service.h"
 #include "ui.h"
@@ -63,7 +65,7 @@
 #include "ws_bench.h"
 
 #ifndef SS_VERSION
-#define SS_VERSION "2.0.0"
+#define SS_VERSION "2.1.0"
 #endif
 #ifndef SS_BUILD
 #define SS_BUILD "0"
@@ -91,7 +93,7 @@ const UINT WM_AGENT_RELOAD = WM_APP + 23; // to the agent's window: its settings
 const UINT WM_AGENT_SETUP = WM_APP + 8; // wParam: what the setup (as an administrator) returned; lParam: 1 install, 0 remove
 const UINT WM_CLOSE_FOR_UPDATE = WM_APP + 6; // from another window or the installer: end, an update replaces the app
 
-const UINT_PTR TIMER_TICK = 1, TIMER_ANIM = 3, TIMER_HID = 4;
+const UINT_PTR TIMER_TICK = 1, TIMER_ANIM = 3, TIMER_HID = 4, TIMER_MOUSE_TEST = 5;
 
 const char* kServer = "https://mozizas.hu";
 const wchar_t* kSite = L"https://mozizas.hu";
@@ -119,7 +121,7 @@ enum Id {
   B_SHARE = 200, B_JOIN, B_REMEMBER, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
   B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
   B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_PAIR_VIEW, B_INVITE, B_TAB2, B_ACC_LOGIN, B_ACC_LOGOUT, B_AGENT, B_AGENT_UNATTENDED,
-  B_LOCAL_HID,
+  B_LOCAL_HID, B_MOUSE_TEST, B_MOUSE_PRIORITY,
   B_COMPUTER0 = 300, // (… + kMaxComputers: a computer's "Megnézem")
 };
 const int kMaxComputers = 20;
@@ -234,6 +236,9 @@ struct App {
   int kind = 0;           // kKinds: what the sharing is for
   LocalHidList hid;
   bool showHid = false;
+  LocalMouse mouse;
+  bool mousePriority = false, mouseError = false;
+  double nextMousePaint = 0;
 
   // remote control. Sharing: who controls this computer, pairing open until; watching: the room's kind, our state
   std::unique_ptr<Injector> injector;
@@ -243,6 +248,9 @@ struct App {
   std::string viewKind = "screen", viewControl = "off";
   std::string controlNote; // why control was refused or ended (shown in the bar)
   bool capturing = false;  // this device's keyboard and mouse go to the computer watched
+  int viewPads = 0;        // the computer watched: its virtual game controllers (0: ours are not sent)
+  bool padsStay = false;   // … and this PC has one: said while capturing
+  std::unique_ptr<PadReader> pads; // this PC's game controllers while capturing (XInput)
   bool ctrlHeld = false, altHeld = false;
 
   std::unique_ptr<Engine> engine;
@@ -297,6 +305,7 @@ struct App {
     std::wstring title, text, ok, cancel;
     bool danger = false;
     bool input = false; // with a text box (see askText)
+    std::string pairId; // the pair-request it asks about, "": another question
     std::function<void()> action, cancelAction;
   } modal;
 
@@ -332,8 +341,94 @@ const wchar_t* permanentRoomKey() {
   return kKinds[size_t(g.kind)].type == SessionType::LocalGaming ? L"LocalGamingRoom" : L"PermanentRoom";
 }
 
+using MouseMode = LocalMouse::Mode;
+
+// Only one registration per usage is allowed per process. The host relinquishes
+// the mouse before a viewer can start capture. No legacy messages are suppressed.
+void stopLocalMouse() {
+  if (g.mouse.mode != MouseMode::Off) {
+    RAWINPUTDEVICE remove{1, 2, RIDEV_REMOVE, nullptr};
+    RegisterRawInputDevices(&remove, 1, sizeof(remove));
+    KillTimer(g.wnd, TIMER_MOUSE_TEST);
+  }
+  g.mouse = {};
+  g.mouseError = false;
+}
+
+bool haveMouse() {
+  return g.hid.ok && std::any_of(g.hid.devices.begin(), g.hid.devices.end(),
+                                [](const auto& d) { return d.mouse && d.handle; });
+}
+
+void startLocalMouse(MouseMode mode) {
+  stopLocalMouse();
+  if (g.capturing || g.shots || !gamingHost() || !haveMouse()) return;
+  const bool probe = mode == MouseMode::Probe;
+  if (probe) {
+    if (g.screen != Screen::Home || g.tab != 0 || !g.showHid || GetForegroundWindow() != g.wnd) return;
+  } else if (mode != MouseMode::Reclaim || g.screen != Screen::Hosting || !g.mousePriority ||
+             kKinds[size_t(g.kind)].type != SessionType::EsportGaming || g.controlId.empty()) return;
+  if (!probe && g.injector) g.injector->presses.listen();
+  RAWINPUTDEVICE mouse{1, 2, DWORD(probe ? 0 : RIDEV_INPUTSINK), g.wnd};
+  if (!RegisterRawInputDevices(&mouse, 1, sizeof(mouse))) {
+    g.mouseError = true;
+    return;
+  }
+  g.mouse.mode = mode;
+  g.nextMousePaint = 0;
+  if (probe && !SetTimer(g.wnd, TIMER_MOUSE_TEST, 30000, nullptr)) {
+    stopLocalMouse();
+    g.mouseError = true;
+  }
+}
+
+void syncMousePriority() {
+  if (g.screen != Screen::Hosting) return;
+  const bool enabled = g.mousePriority && !g.controlId.empty() && haveMouse();
+  if (!enabled) stopLocalMouse();
+  else if (g.mouse.mode != MouseMode::Reclaim) startLocalMouse(MouseMode::Reclaim);
+}
+
 void refreshLocalHid() {
-  if (gamingHost() && g.screen != Screen::Viewing && !g.shots) g.hid = listLocalHid();
+  if (!gamingHost() || g.screen == Screen::Viewing || g.shots) return;
+  g.hid = listLocalHid();
+  if (g.mouse.mode == MouseMode::Probe) {
+    if (!haveMouse()) stopLocalMouse();
+    else if (g.mouse.source && !LocalMouse::known(g.hid, g.mouse.source)) g.mouse = LocalMouse{MouseMode::Probe};
+  }
+  syncMousePriority();
+}
+
+void onLocalMouse(HRAWINPUT input, bool foreground) {
+  RAWINPUT ri{};
+  UINT size = sizeof(ri);
+  const UINT n = GetRawInputData(input, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER));
+  if (n == UINT(-1) || n < sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) ||
+      ri.header.dwType != RIM_TYPEMOUSE) return;
+  const auto& m = ri.data.mouse;
+  const USHORT f = m.usButtonFlags;
+  unsigned buttons = ((f & RI_MOUSE_LEFT_BUTTON_DOWN) ? 1u : 0u) |
+                     ((f & RI_MOUSE_RIGHT_BUTTON_DOWN) ? 2u : 0u) |
+                     ((f & RI_MOUSE_MIDDLE_BUTTON_DOWN) ? 4u : 0u) |
+                     ((f & RI_MOUSE_BUTTON_4_DOWN) ? 8u : 0u) |
+                     ((f & RI_MOUSE_BUTTON_5_DOWN) ? 16u : 0u);
+  const bool marked = m.ulExtraInformation == Injector::kMark;
+  // Without a device: a precision touchpad, or what the remote device pressed through us.
+  std::uintptr_t device = reinterpret_cast<std::uintptr_t>(ri.header.hDevice);
+  if (!device) {
+    device = kTouchpadHandle;
+    if (g.injector) buttons = g.injector->presses.others(buttons, marked);
+  }
+  const auto result = g.mouse.accept(g.hid, device, marked, foreground, m.lLastX, m.lLastY,
+      (m.usFlags & MOUSE_MOVE_ABSOLUTE) != 0, buttons,
+      (f & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL)) ? SHORT(m.usButtonData) : 0, (f & RI_MOUSE_HWHEEL) != 0);
+  if (result == LocalMouse::Action::Revoke && g.engine && !g.controlId.empty()) {
+    stopLocalMouse();
+    g.engine->allowControl(g.controlId, false);
+  } else if (result == LocalMouse::Action::Display && (buttons || f || nowMs() >= g.nextMousePaint)) {
+    g.nextMousePaint = nowMs() + 33;
+    InvalidateRect(g.wnd, nullptr, FALSE);
+  }
 }
 
 void startCapture();
@@ -800,24 +895,43 @@ float errorText(const std::wstring& s, const char* animKey, float x, float y, fl
 
 /* ------------------------------------------------ the screens (each returns its content's bottom) */
 
-// Keep device metadata local. Neither mode registers for Windows input events
-// on the host. The game retains the physical devices throughout the session.
+// The device list and test readout never leave this UI as control data.
 float localDevices(float x, float y, float w) {
   const auto& devices = g.hid.devices;
-  const size_t mice = std::count_if(devices.begin(), devices.end(), [](const LocalHidDevice& d) { return d.mouse; });
+  const size_t mice = std::count_if(devices.begin(), devices.end(), [](const LocalHidDevice& d) { return d.mouse; }); // (and touchpads)
+  const size_t pads = std::count_if(devices.begin(), devices.end(), [](const LocalHidDevice& d) { return d.touchpad; });
   const std::wstring summary = !g.hid.ok ? L"A lista nem érhető el" : devices.empty() ? L"Nincs észlelt eszköz" :
-      std::to_wstring(mice) + L" egér  ·  " + std::to_wstring(devices.size() - mice) + L" billentyűzet";
+      std::to_wstring(mice - pads) + L" egér  ·  " + (pads ? std::to_wstring(pads) + L" érintőpad  ·  " : L"") +
+      std::to_wstring(devices.size() - mice) + L" billentyűzet";
   const bool expanded = g.showHid && !devices.empty();
-  const float h = 50 + (expanded ? 26.0f * float(devices.size()) + 6 : 0);
+  const bool test = expanded && mice && g.screen == Screen::Home;
+  const bool probing = g.mouse.mode == MouseMode::Probe;
+  const float h = 50 + (expanded ? 26.0f * float(devices.size()) + 20.0f * float(mice) + 6 : 0) + (test ? 46 : 0);
   group({x, y, w, h});
   rowTitle({x, y, w, 50}, L"Helyi eszközök", summary);
   button(B_LOCAL_HID, {x + w - 134, y + 12, 122, 26}, expanded ? L"Elrejtés" : L"Eszközlista", Style::Secondary, false, Icon::Info, !devices.empty());
   if (expanded && !g.measuring) {
     float line = y + 50;
+    if (test) {
+      C().text(probing ? L"Egérpróba  ·  30 mp" : L"Helyi egérpróba", {x + 12, line, w - 154, 22}, 12, Semibold, probing ? cOk : cText);
+      const auto hint = g.mouseError ? std::wstring(L"Nem sikerült elindítani a próbát.") : probing ? g.mouse.reading() :
+                        std::wstring(L"30 másodpercig, csak ebben az ablakban.");
+      C().text(hint, {x + 12, line + 22, w - 24, 20}, 11, Regular, g.mouseError ? cWarn : cMuted);
+      button(B_MOUSE_TEST, {x + w - 134, line, 122, 24}, probing ? L"Leállítás" : L"Próba indítása", Style::Secondary);
+      line += 46;
+    }
+    unsigned idx = 0;
     for (const auto& device : devices) {
-      C().text(device.mouse ? L"Egér" : L"Billentyűzet", {x + 12, line, 90, 26}, 12, Regular, cMuted);
-      C().text(device.name, {x + 104, line, w - 116, 26}, 12, Regular, cText, Right);
+      const bool active = probing && g.mouse.source && g.mouse.source == device.handle;
+      const auto label = device.touchpad ? std::wstring(L"Érintőpad") :
+                         device.mouse ? L"Egér " + std::to_wstring(++idx) : std::wstring(L"Billentyűzet");
+      C().text(label, {x + 12, line, 90, 26}, 12, Regular, active ? cOk : cMuted);
+      C().text(device.name, {x + 104, line, w - 116, 26}, 12, Regular, active ? cOk : cText, Right);
       line += 26;
+      if (device.mouse) {
+        C().text(mouseDetails(device), {x + 12, line - 2, w - 24, 20}, 11, Regular, cMuted, Right);
+        line += 20;
+      }
     }
   }
   return y + h + 14;
@@ -1240,6 +1354,22 @@ float drawHosting(float W, float) {
   if (gamingHost()) y = localDevices(x0, y, cw);
   // remote desktop / gaming: who controls this computer; pairing a new device; taking control back
   if (controlSession(kKinds[size_t(g.kind)].type)) {
+    if (kKinds[size_t(g.kind)].type == SessionType::EsportGaming) {
+      const bool locked = !g.controlId.empty();
+      group({x0, y, cw, 50});
+      if (!g.measuring) {
+        const wchar_t* text = g.mouseError ? L"Egérhiba. Használd az Irányítás vissza gombot." :
+          g.mousePriority && !haveMouse() ? L"Nincs észlelt egér. Használd az Irányítás vissza gombot." :
+          locked && !g.mousePriority ? L"Csak a távoli vezérlés előtt kapcsolható be." :
+          L"Helyi kattintással leáll a távoli vezérlés, más ablakban is.";
+        C().text(L"Helyi egér elsőbbsége", {x0 + 12, y + 7, cw - 94, 18}, 13, Regular, cText);
+        C().text(text, {x0 + 12, y + 25, cw - 86, 17}, 11, Regular, g.mouseError ? cWarn : cMuted);
+        if (locked) C().text(g.mouse.mode == MouseMode::Reclaim ? L"Aktív" : L"Ki",
+            {x0 + cw - 70, y, 58, 50}, 12, Semibold, g.mouse.mode == MouseMode::Reclaim ? cOk : cMuted, Right);
+        else toggleSwitch(B_MOUSE_PRIORITY, {x0, y, cw, 50}, g.mousePriority);
+      }
+      y += 50 + 10;
+    }
     const bool open = g.pairingUntil > nowMs();
     std::wstring sub = open ? L"Párosítás nyitva: a másik eszközön nyisd meg ennek a szobának a linkjét"
                      : g.injector && g.injector->refused() ? L"Rendszergazdai (UAC) ablakba távolról nem lehet írni"
@@ -1488,6 +1618,7 @@ void drawModal(float W, float H) {
 }
 
 void ask(const std::wstring& title, const std::wstring& text, const std::wstring& ok, const std::wstring& cancel, bool danger, std::function<void()> action) {
+  if (g.mouse.mode == MouseMode::Probe) stopLocalMouse();
   if (!g.modal.open) { // it comes up from nothing
     A().set("modal", 0);
     A().set("modalScale", 0.88f);
@@ -1499,6 +1630,7 @@ void ask(const std::wstring& title, const std::wstring& text, const std::wstring
   g.modal.cancel = cancel;
   g.modal.danger = danger;
   g.modal.input = false;
+  g.modal.pairId.clear();
   g.modal.action = std::move(action);
   g.modal.cancelAction = nullptr;
   g.hover = g.pressed = ID_NONE;
@@ -1522,6 +1654,7 @@ void askText(const std::wstring& title, const std::wstring& text, const std::wst
 void closeModal(bool confirmed) {
   if (!g.modal.open) return;
   g.modal.open = false;
+  g.modal.pairId.clear();
   if (g.modal.input) {
     g.modal.input = false;
     updateChildren();
@@ -1747,6 +1880,7 @@ void paint() {
 
 void show(Screen s) {
   if (s == g.screen) return;
+  stopLocalMouse();
   bool fromViewer = g.screen == Screen::Viewing;
   g.prev = g.screen;
   g.screen = s;
@@ -1771,6 +1905,7 @@ void show(Screen s) {
 /** Megosztás or Nézés on the home screen. */
 void setTab(int tab) {
   if (tab == g.tab) return;
+  if (g.screen == Screen::Home) stopLocalMouse();
   g.tab = tab;
   saveDword(L"Tab", DWORD(tab));
   A().set("pane", 0);
@@ -1868,6 +2003,7 @@ void openMenu(int id) {
     g.quality = int(cmd - kMenuQuality0);
     saveDword(L"Quality4", DWORD(g.quality));
   } else if (cmd >= kMenuKind0 && cmd < kMenuKind0 + std::size(kKinds)) {
+    stopLocalMouse();
     g.kind = int(cmd - kMenuKind0);
     g.showHid = false;
     refreshLocalHid();
@@ -2106,6 +2242,8 @@ std::string hostErrorText(const std::string& code) {
 }
 
 void endSession() {
+  stopLocalMouse();
+  g.mousePriority = false;
   g.session++;
   hidePop();
   if (g.host) g.host->stop(); // no more frames to the engine
@@ -2116,10 +2254,12 @@ void endSession() {
   g.controlId.clear();
   g.controlBy.clear();
   g.pairingUntil = 0;
+  if (!g.modal.pairId.empty()) closeModal(false); // (nobody is left to answer)
   g.invites = Json::array();
   g.inviteOnly = false;
   g.viewKind = "screen";
   g.viewControl = "off";
+  g.viewPads = 0;
   g.controlNote.clear();
   g.host.reset();
   g.player.reset();
@@ -2293,6 +2433,7 @@ void startSharing(const std::string& resumeCode = "", const std::string& resumeT
     g.injector.reset(new Injector(g.monitors[size_t(g.monitor)].rect));
     Injector* injector = g.injector.get();
     cb.input = [injector](const input::Event& e) { injector->apply(e); };
+    cb.inputPads = [injector] { return injector->prepare(); }; // (the virtual devices, where installed)
   }
   // the pipeline exists before the engine can call it
   auto host = std::make_shared<HostPipeline*>(nullptr);
@@ -2485,6 +2626,7 @@ void sendRemote(const input::Event& e) {
 
 void startCapture() {
   if (g.capturing || g.viewControl != "granted" || !g.video) return;
+  stopLocalMouse();
   RAWINPUTDEVICE rid[2] = {{0x01, 0x02, 0, g.wnd}, {0x01, 0x06, 0, g.wnd}}; // the mouse, the keyboard (while we have the focus)
   if (!RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE))) return;
   g.capturing = true;
@@ -2501,12 +2643,20 @@ void startCapture() {
     }
     while (ShowCursor(FALSE) >= 0) {}
   }
+  if (g.viewPads > 0) { // its game controllers too, where that computer has virtual ones
+    Engine* engine = g.engine.get(); // (stopCapture comes before the engine goes: endSession)
+    g.pads = std::make_unique<PadReader>([engine](const input::Event& e) { if (engine) engine->sendInput(&e, 1); });
+    if (!g.pads->start()) g.pads.reset();
+  }
+  g.padsStay = g.viewPads == 0 && PadReader::any();
   relayout();
 }
 
 void stopCapture() {
   if (!g.capturing) return;
   g.capturing = false;
+  if (g.pads) g.pads->stop(); // (before the release below: nothing from them after it)
+  g.pads.reset();
   RAWINPUTDEVICE rid[2] = {{0x01, 0x02, RIDEV_REMOVE, nullptr}, {0x01, 0x06, RIDEV_REMOVE, nullptr}};
   RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE));
   // Desktop-control mode never hides or clips the pointer. Do not change
@@ -2700,10 +2850,20 @@ void onEngineEvent(const Json& e) {
             toW(e["code"].str()) + L". Párosítva később kód nélkül is csatlakozhat, és irányíthatja a gépet.",
         L"Párosítás", L"Elutasítás", false, [id] { if (g.engine) g.engine->approvePairing(id, true); });
     g.modal.cancelAction = [id] { if (g.engine) g.engine->approvePairing(id, false); };
+    g.modal.pairId = id;
     if (GetForegroundWindow() != g.wnd) {
       FLASHWINFO f{sizeof f, g.wnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0};
       FlashWindowEx(&f);
     }
+  } else if (type == "pair-closed" && g.screen == Screen::Hosting) {
+    // that request cannot be answered any more: a note takes its question's place (also if the yes came too late)
+    const bool expired = e["why"].str() == "expired";
+    if (expired) g.pairingUntil = 0;
+    if (!g.modal.open || g.modal.pairId == e["id"].str())
+      ask(L"Nem jött létre a párosítás",
+          expired ? L"Letelt a két perc. Nyisd meg újra a párosítást, és kérd újra a másik eszközön."
+                  : L"Ez a kérés már nem érvényes. Kérd újra a párosítást a másik eszközön.",
+          L"Rendben", L"", false, nullptr);
   } else if (type == "paired") {
     if (g.screen == Screen::Hosting) {
       keepPaired(kPairedKey, e["pub"].str(), e["name"].str());
@@ -2720,12 +2880,14 @@ void onEngineEvent(const Json& e) {
   } else if (type == "control") {
     if (g.screen == Screen::Hosting) {
       g.controlId = e["on"].b() ? e["id"].str() : "";
+      syncMousePriority();
       g.controlBy.clear();
       for (const Json& v : g.viewers.items())
         if (v["id"].str() == g.controlId) g.controlBy = toW(v["name"].str("Egy eszköz"));
       if (!g.controlId.empty() && g.controlBy.empty()) g.controlBy = L"Egy eszköz";
     } else {
       g.viewControl = e["state"].str("off");
+      if (g.viewControl == "granted") g.viewPads = int(e["pads"].num(0));
       if (g.viewControl != "granted") stopCapture();
       // why control was refused or ended, said on the picture
       const std::string why = e["why"].str("");
@@ -2828,7 +2990,8 @@ void tick() {
     } else {
       s = "Várakozás a képre…";
     }
-    if (g.capturing) s = "Irányítod a gépet · vissza: Ctrl+Alt · " + s;
+    if (g.capturing) s = std::string("Irányítod a gépet · vissza: Ctrl+Alt · ") +
+                         (g.pads && g.pads->connected() ? "kontroller is · " : g.padsStay ? "kontroller nem megy át (a gépen nincs virtuális kontroller) · " : "") + s;
     else if (g.viewControl == "granted") s = "Irányítás: kattints a képre · " + s;
     else if (!g.controlNote.empty()) s = g.controlNote + " · " + s;
     g.viewInfo = toW(s);
@@ -3166,6 +3329,24 @@ void onClick(int id) {
     case B_LOCAL_HID:
       g.showHid = !g.showHid;
       if (g.showHid) refreshLocalHid();
+      else if (g.screen == Screen::Home) stopLocalMouse();
+      relayout();
+      break;
+    case B_MOUSE_TEST:
+      if (g.screen != Screen::Home || !g.showHid) break;
+      if (g.mouse.mode == MouseMode::Probe) stopLocalMouse();
+      else {
+        SetFocus(g.wnd);
+        refreshLocalHid();
+        startLocalMouse(MouseMode::Probe);
+      }
+      relayout();
+      break;
+    case B_MOUSE_PRIORITY:
+      if (g.screen != Screen::Hosting || !g.controlId.empty() ||
+          kKinds[size_t(g.kind)].type != SessionType::EsportGaming) break;
+      g.mousePriority = !g.mousePriority;
+      syncMousePriority();
       relayout();
       break;
     case B_JOIN: startWatching(parseCode(getText(g.code))); break;
@@ -3490,13 +3671,18 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_INPUT:
       if (g.capturing) onRawInput(HRAWINPUT(lp));
+      else if (g.mouse.mode != MouseMode::Off)
+        onLocalMouse(HRAWINPUT(lp), GET_RAWINPUT_CODE_WPARAM(wp) == RIM_INPUT);
       return DefWindowProcW(h, msg, wp, lp);
     case WM_DEVICECHANGE:
       if (wp == DBT_DEVNODES_CHANGED && gamingHost() && g.screen != Screen::Viewing)
         SetTimer(h, TIMER_HID, 450, nullptr);
       return DefWindowProcW(h, msg, wp, lp);
     case WM_ACTIVATE:
-      if (LOWORD(wp) == WA_INACTIVE) stopCapture(); // (another window: the keyboard and mouse are this computer's again)
+      if (LOWORD(wp) == WA_INACTIVE) {
+        if (g.mouse.mode == MouseMode::Probe) { stopLocalMouse(); invalidate(); }
+        stopCapture();
+      }
       else if (gamingHost() && g.screen != Screen::Viewing) SetTimer(h, TIMER_HID, 200, nullptr);
       return DefWindowProcW(h, msg, wp, lp);
     case WM_SYSKEYDOWN:
@@ -3510,7 +3696,8 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (g.capturing) return 0;
       if (g.modal.open) {
         if (wp == VK_ESCAPE) closeModal(false);
-        else if (wp == VK_RETURN) closeModal(true);
+        // (a pairing question comes up on its own, maybe while somebody is typing: only its button says yes)
+        else if (wp == VK_RETURN && g.modal.pairId.empty()) closeModal(true);
         return 0;
       }
       if (g.screen == Screen::Viewing) {
@@ -3526,6 +3713,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
       if (wp == TIMER_TICK) tick();
       if (wp == TIMER_ANIM) invalidate();
+      if (wp == TIMER_MOUSE_TEST && g.mouse.mode == MouseMode::Probe) { stopLocalMouse(); invalidate(); }
       if (wp == TIMER_HID) {
         KillTimer(h, TIMER_HID);
         refreshLocalHid();
@@ -4082,6 +4270,7 @@ void agentStart() {
   agent.injector.reset(new Injector(screen));
   Injector* injector = agent.injector.get();
   cb.input = [injector](const input::Event& e) { injector->apply(e); };
+  cb.inputPads = [injector] { return injector->prepare(); }; // (the virtual devices, where installed)
   auto host = std::make_shared<HostPipeline*>(nullptr);
   cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
   cb.keyframe = [host] { if (*host) (*host)->keyframe(); };

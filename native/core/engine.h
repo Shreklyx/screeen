@@ -112,7 +112,10 @@ struct EngineCallbacks {
    *   chat         {id, from, name, text, at, host, mine}  a message (ours too: then it was delivered)
    *   chat-limit {}  chat-offline {}                       too fast / not in a room right now: not sent
    *   pairing (control sessions; the room's link proves both sides, the owner says yes at the sharer):
-   *   pair-request {id, name, pub, code}                    sharer: a device asks to be paired (code: compare)
+   *   pair-request {id, viewerId, name, pub, code}          sharer: compare the code, answer using the request id
+   *   pair-closed {id, why: expired|locked|gone|closed}     sharer: the displayed request cannot be answered any more
+   *                                                         (its time is over, the screen got locked, the device or
+   *                                                         the server is gone, pairing ended): take it off the screen
    *   paired {pub, name, code}                              both: done – keep the other side's key
    *   pair-error {why: closed|denied|unsupported|insecure}  viewer: not paired
    *   the account (accountToken, account()):
@@ -127,7 +130,7 @@ struct EngineCallbacks {
    *   remote control (control sessions, paired devices only; one viewer at a time):
    *   control-request {id, n, name, prompt}                sharer: a viewer asks to control this computer
    *   control {id, on, why}                                sharer: who controls it now (on) or no longer
-   *   control {state: asked|granted|denied|off, why}       viewer: whether our input reaches the sharer (why
+   *   control {state: asked|granted|denied|off, why, pads} viewer: whether our input reaches the sharer (why
    *                                                        "unsupported": that computer cannot be controlled;
    *                                                        "permission": its owner has not allowed it there yet)
    *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
@@ -148,6 +151,9 @@ struct EngineCallbacks {
   // sharer, remote control: why input cannot be applied right now (e.g. "permission": the Mac's Accessibility
   // permission is not given), or "" – asked each time control is asked for; the viewer is told that why
   std::function<std::string()> inputBlocked;
+  // sharer: how many virtual game controllers this computer can present now (kPad events, 0…4); unset or 0: none –
+  // the viewer then does not send its controllers (control's "pads")
+  std::function<int()> inputPads;
 };
 
 class Engine {
@@ -193,11 +199,13 @@ class Engine {
   /** Sharer: which encoder works ("NVENC", "Intel Quick Sync", …) and whether it is the GPU. */
   void setEncoder(const std::string& name, bool hardware);
 
-  /** Sharer, control sessions: devices may ask to be paired for this many seconds from now (0: no more).
-   *  Pairing needs the room's link (its key proves both sides) and the owner's yes for each device. */
+  /** Sharer, control sessions: open a pairing window for this many seconds (0 closes it).
+   *  Expiry and reopening both invalidate all pending requests. Pairing needs the room's link
+   *  (its key proves both sides) and the owner's yes for each device. */
   void allowPairing(double seconds);
-  /** Sharer: the owner's answer to a pair-request (the app then keeps the device's key: pairedDevice). */
-  void approvePairing(const std::string& viewerId, bool approve);
+  /** Sharer: answer the displayed pair-request using its one-time id. Stale answers are ignored (see pair-closed).
+   *  The app keeps the device's key on the paired event (pairedDevice). */
+  void approvePairing(const std::string& requestId, bool approve);
   /** Viewer (joined with the link): asks this computer's owner to pair our device. */
   void requestPairing();
   /** Sharer: answer the matching control-request with its prompt token. To take back

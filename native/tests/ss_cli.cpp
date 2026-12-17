@@ -19,6 +19,7 @@
 //         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
 //         [--lock-at S --unlock-at S (the screen locked: nobody controls it meanwhile)]
+//         [--pair-answer-delay-ms N (simulate the owner reading the pairing dialog)]
 //         [--no-input (this computer cannot apply input: control is refused, "unsupported")]
 //         [--input-blocked WHY (input not allowed here now, as a Mac without the Accessibility permission: control
 //          is refused with WHY, e.g. "permission")]
@@ -38,9 +39,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <optional>
@@ -271,7 +274,8 @@ struct Trusted {
 /** What the sharer applied (only the controlling, paired device's input). */
 struct Applied {
   std::mutex mu;
-  long events = 0, dx = 0, dy = 0, keyDown = 0, keyUp = 0, buttonDown = 0, buttonUp = 0, wheel = 0, abs = 0;
+  long events = 0, dx = 0, dy = 0, keyDown = 0, keyUp = 0, buttonDown = 0, buttonUp = 0, wheel = 0, abs = 0, pads = 0;
+  input::Pad pad; // (controller 0 as it is now)
   std::vector<int> held = std::vector<int>(256, 0);
   void on(const input::Event& e) {
     std::lock_guard<std::mutex> g(mu);
@@ -281,6 +285,7 @@ struct Applied {
     if (e.type == input::kWheel) wheel += e.a;
     if (e.type == input::kKey) { (e.b ? keyDown : keyUp)++; held[size_t(e.a)] = e.b; }
     if (e.type == input::kButton) (e.b ? buttonDown : buttonUp)++;
+    if (e.type == input::kPad) { ++pads; if (e.a == 0) pad = e.pad; }
   }
   Json json() {
     std::lock_guard<std::mutex> g(mu);
@@ -288,10 +293,15 @@ struct Applied {
     for (int h : held) still += h;
     Json j = Json::object();
     j.set("events", double(events)).set("dx", double(dx)).set("dy", double(dy)).set("keyDown", double(keyDown)).set("keyUp", double(keyUp))
-        .set("buttonDown", double(buttonDown)).set("buttonUp", double(buttonUp)).set("wheel", double(wheel)).set("abs", double(abs)).set("keysHeld", double(still));
+        .set("buttonDown", double(buttonDown)).set("buttonUp", double(buttonUp)).set("wheel", double(wheel)).set("abs", double(abs)).set("keysHeld", double(still))
+        .set("pads", double(pads)).set("padLx", double(pad.lx)).set("padNeutral", pad.neutral());
     return j;
   }
 };
+
+/** Ctrl+C / SIGTERM ends a host run early, cleanly: its SENT and INPUT lines still printed. */
+static volatile std::sig_atomic_t gStop = 0;
+static void onStopSignal(int) { gStop = 1; }
 
 static int host(int argc, char** argv) {
   const std::string hevcFile = arg(argc, argv, "--hevc");
@@ -354,6 +364,9 @@ static int host(int argc, char** argv) {
   cfg.pairedDevice = [&trusted](const std::string& pub) { return trusted.find(pub); };
   cfg.unattendedControl = !flag(argc, argv, "--ask-control");
   const bool approvePairing = flag(argc, argv, "--approve-pairing");
+  const double pairDelay = std::stod(arg(argc, argv, "--pair-answer-delay-ms", "0"));
+  std::mutex pairMu;
+  std::deque<std::pair<double, std::string>> pairAnswers;
   Applied applied;
   Engine* hostEngine = nullptr;
   const bool logViewers = flag(argc, argv, "--log-viewers"); // (the viewers' list as it changes: their lines)
@@ -367,7 +380,8 @@ static int host(int argc, char** argv) {
   std::string inviteId;
   bool invited = false;
   EngineCallbacks cb;
-  cb.event = [&chat, logViewers, &hostEngine, approvePairing, &trusted, &inviteSpec, &invited, &inviteMu, &inviteId](const Json& e) {
+  cb.event = [&chat, logViewers, &hostEngine, approvePairing, pairDelay, &pairMu, &pairAnswers,
+              &trusted, &inviteSpec, &invited, &inviteMu, &inviteId](const Json& e) {
     if (e["type"].str() == "hosted") {
       line("CODE " + e["code"].str());
       line("TOKEN " + e["token"].str());
@@ -395,13 +409,20 @@ static int host(int argc, char** argv) {
       // (code.key~token: the guest's link; then its id, and its numeric access code if it has one)
       line("INVITE " + link.substr(link.find('#') + 1) + " " + e["id"].str() + (e["code"].isString() ? " " + e["code"].str() : ""));
     }
-    if (e["type"].str() == "pair-request" && hostEngine) hostEngine->approvePairing(e["id"].str(), approvePairing);
+    if (e["type"].str() == "pair-request" && hostEngine) {
+      if (pairDelay > 0) {
+        std::lock_guard<std::mutex> l(pairMu);
+        pairAnswers.emplace_back(nowMs() + pairDelay, e["id"].str());
+      } else hostEngine->approvePairing(e["id"].str(), approvePairing);
+    }
     if (e["type"].str() == "paired") trusted.add(e["pub"].str(), e["name"].str());
     if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + logged(e));
   };
   // --no-input: a sharer that cannot apply input: control is refused ("unsupported")
   if (!flag(argc, argv, "--no-input")) cb.input = [&applied](const input::Event& e) { applied.on(e); };
   if (const std::string why = arg(argc, argv, "--input-blocked"); !why.empty()) cb.inputBlocked = [why] { return why; };
+  // --pads N: this computer presents N virtual game controllers (the test counts what would be pressed on them)
+  if (const int pads = std::atoi(arg(argc, argv, "--pads", "0").c_str()); pads > 0) cb.inputPads = [pads] { return pads; };
   cb.streaming = [&](bool on) {
     streaming = on;
     line(std::string("STREAMING ") + (on ? "on" : "off"));
@@ -459,7 +480,17 @@ static int host(int argc, char** argv) {
   // --lock-at S / --unlock-at S: the screen locked (as the always-available host does on the system's lock)
   const double lockAt = std::stod(arg(argc, argv, "--lock-at", "0")), unlockAt = std::stod(arg(argc, argv, "--unlock-at", "0"));
   bool locked = false, unlocked = false;
-  while (nowMs() - start < seconds * 1000) {
+  std::signal(SIGINT, onStopSignal);
+  std::signal(SIGTERM, onStopSignal);
+  while (nowMs() - start < seconds * 1000 && !gStop) {
+    if (pairDelay > 0) {
+      std::lock_guard<std::mutex> l(pairMu);
+      while (!pairAnswers.empty() && nowMs() >= pairAnswers.front().first) {
+        engine.approvePairing(pairAnswers.front().second, approvePairing);
+        pairAnswers.pop_front();
+        line("PAIR-ANSWER");
+      }
+    }
     if (lockAt > 0 && !locked && nowMs() - start >= lockAt * 1000) {
       locked = true;
       engine.setControlLocked(true);
@@ -607,6 +638,9 @@ static int view(int argc, char** argv) {
   const bool pair = flag(argc, argv, "--pair");
   std::atomic<bool> granted{false};
   std::string controlState = "off", pairedPub;
+  const int padMoves = std::atoi(arg(argc, argv, "--pad", "0").c_str()); // (controller 0: its left stick swept, A held)
+  int padsAllowed = -1;
+  long padSent = 0;
   Chat chat(argc, argv);
   EngineCallbacks cb;
   cb.event = [&](const Json& e) {
@@ -619,6 +653,7 @@ static int view(int argc, char** argv) {
       std::lock_guard<std::mutex> l(mu);
       controlState = e["state"].str();
       granted = controlState == "granted";
+      if (granted) padsAllowed = int(e["pads"].num(0));
     }
     if (e["type"].str() == "paired") {
       { std::lock_guard<std::mutex> l(mu); pairedPub = e["pub"].str(); line("PAIRED " + pairedPub); }
@@ -792,6 +827,18 @@ static int view(int argc, char** argv) {
       ev(input::kButton, input::kLeft, 1);
       ev(input::kButton, input::kLeft, 0);
       ev(input::kWheel, 120, 0);
+      for (int i = 1; i <= padMoves; ++i) { // a controller at 1000 Hz: each state its own packet
+        at += 1.0;
+        while (nowMs() < at) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        input::Event p;
+        p.type = input::kPad;
+        p.a = 0;
+        p.pad.buttons = input::kPadA;
+        p.pad.lx = int16_t(std::min(32767, i * 16));
+        p.pad.rt = uint8_t(i & 0xff);
+        engine.sendInput(&p, 1);
+        ++padSent;
+      }
       ev(input::kKey, 26, 0); // W up
       if (flag(argc, argv, "--hold-at-end")) ev(input::kKey, 44, 1); // (Space held when control ends: the sharer must let go)
       std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -829,6 +876,7 @@ static int view(int argc, char** argv) {
   r.set("maxGap", std::round(maxGap)).set("lastGap", lastFrameAt ? Json(std::round(nowMs() - lastFrameAt)) : Json()).set("skips", skips);
   r.set("aead", aead);
   r.set("control", controlState).set("inputSent", double(inputSent)).set("sentDx", double(sentDx));
+  if (padMoves) r.set("padSent", double(padSent)).set("padsAllowed", double(padsAllowed));
   if (!pairedPub.empty()) r.set("paired", pairedPub);
   line("RESULT " + r.dump());
   enginePtr = nullptr;

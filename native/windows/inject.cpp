@@ -6,6 +6,25 @@
 
 using ss::input::Event;
 
+int Injector::prepare() {
+  if (!vin_.opened()) vin_.open(); // (installed since the session started; another app may have let go of it)
+  if (vin_.keyboard()) vin_.plugKeyboardMouse();
+  return vin_.opened() ? ss::input::kMaxPads : 0;
+}
+
+const char* Injector::virtualDevices() const {
+  if (!vin_.opened()) return "";
+  return vin_.keyboard() ? "keyboard, mouse and controllers" : "controllers";
+}
+
+bool Injector::virtualKeyboard() {
+  if (!vin_.keyboard()) return false;
+  if (inputDesktopIsDefault()) return true;
+  // UAC's prompt or the sign-in screen has the input: nothing of ours may stay held there, and nothing goes there
+  if (vin_.keyboardMouseHeld()) vin_.releaseKeyboardMouse();
+  return false;
+}
+
 bool Injector::send(INPUT* in, UINT n) {
   if (SendInput(n, in, sizeof(INPUT)) == n) return true;
   ++refused_; // (UIPI: an elevated window, or the secure desktop – not ours to reach)
@@ -16,6 +35,7 @@ void Injector::apply(const Event& e) {
   INPUT in{};
   switch (e.type) {
     case ss::input::kMoveRel: {
+      if (virtualKeyboard() && vin_.move(e.a, e.b)) break;
       in.type = INPUT_MOUSE;
       in.mi.dx = e.a;
       in.mi.dy = e.b;
@@ -43,6 +63,7 @@ void Injector::apply(const Event& e) {
     }
     case ss::input::kButton: {
       const bool down = e.b != 0;
+      if (virtualKeyboard() && vin_.button(e.a, down)) break;
       in.type = INPUT_MOUSE;
       in.mi.dwExtraInfo = kMark;
       switch (e.a) {
@@ -53,10 +74,12 @@ void Injector::apply(const Event& e) {
         case ss::input::kForward: in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; in.mi.mouseData = XBUTTON2; break;
         default: return;
       }
-      send(&in, 1);
+      if (down) presses.sent(e.a);
+      if (!send(&in, 1) && down) presses.refused(e.a);
       break;
     }
     case ss::input::kWheel: {
+      if (virtualKeyboard() && vin_.wheel(e.a, e.b)) break;
       INPUT w[2]{};
       UINT n = 0;
       if (e.a) {
@@ -77,6 +100,7 @@ void Injector::apply(const Event& e) {
       break;
     }
     case ss::input::kKey: {
+      if (virtualKeyboard() && vin_.key(unsigned(e.a), e.b != 0)) break;
       const ss::keys::Key* k = ss::keys::byUsage(unsigned(e.a));
       if (!k) return;
       in.type = INPUT_KEYBOARD;
@@ -93,5 +117,6 @@ void Injector::apply(const Event& e) {
       break;
     }
     case ss::input::kState: break; // (the receiver turns these into presses and releases)
+    case ss::input::kPad: vin_.pad(e.a, e.pad); break; // (only sent when prepare() said there are controllers)
   }
 }

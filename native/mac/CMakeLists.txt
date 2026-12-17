@@ -1,6 +1,8 @@
 # Screen Share for macOS (native): "Screen Share.app" – AppKit, ScreenCaptureKit, VideoToolbox, Core Audio.
 # Apple silicon only (CMAKE_OSX_ARCHITECTURES=arm64, tuned with -mcpu=apple-m1: M1 and later).
-set(SS_VERSION "2.0.0" CACHE STRING "version shown and compared for updates")
+# (a build made here, without the CI's number: newer than every published 2.0.x, so that the update button does
+#  not put an older app in its place – and older than the first 2.1 the CI publishes from these sources)
+set(SS_VERSION "2.1.0" CACHE STRING "version shown and compared for updates")
 set(SS_BUILD "0" CACHE STRING "build number (CI run), shown in the About panel")
 
 add_executable(ScreenShareMac MACOSX_BUNDLE
@@ -19,11 +21,12 @@ target_include_directories(ScreenShareMac PRIVATE . ../common)
 target_compile_definitions(ScreenShareMac PRIVATE SS_VERSION="${SS_VERSION}" SS_BUILD="${SS_BUILD}")
 set_source_files_properties(main_mac.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_compile_options(ScreenShareMac PRIVATE -Wall -Wno-missing-field-initializers)
-target_link_libraries(ScreenShareMac PRIVATE sscore ssaudio
+set(SS_MAC_FRAMEWORKS
   "-framework CoreGraphics" "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
   "-framework VideoToolbox" "-framework ScreenCaptureKit" "-framework AudioToolbox" "-framework CoreAudio"
   "-framework QuartzCore" "-framework IOSurface" "-framework Metal" "-framework Security" "-framework CoreMotion"
-  "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit")
+  "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit" "-framework GameController")
+target_link_libraries(ScreenShareMac PRIVATE sscore ssaudio ${SS_MAC_FRAMEWORKS})
 
 # the icon (app.icns) when one was made beside the sources (CI: sips + iconutil from native/mac/icon.png)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/app.icns)
@@ -34,7 +37,7 @@ endif()
 if(SS_TESTS)
   add_executable(mac_capture_devices_test capture_devices_test.mm)
   set_source_files_properties(capture_devices_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
-  target_link_libraries(mac_capture_devices_test PRIVATE "-framework Foundation" "-framework IOKit")
+  target_link_libraries(mac_capture_devices_test PRIVATE "-framework Foundation" "-framework IOKit" "-framework GameController")
   add_test(NAME mac_capture_devices_test COMMAND mac_capture_devices_test)
 
   add_executable(mac_capture_stop_test host_stop_test.mm ../common/pixel_lossless.cpp)
@@ -43,4 +46,15 @@ if(SS_TESTS)
     "-framework Foundation" "-framework CoreGraphics" "-framework CoreAudio"
     "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox" "-framework ScreenCaptureKit")
   add_test(NAME mac_capture_stop_test COMMAND mac_capture_stop_test)
+
+  # the app itself, compiled into its tests: where a click on the picture lands, and the always-available Mac's
+  # question about a device that wants to be paired (neither shows a window)
+  foreach(t picture_click pairing_alert)
+    add_executable(mac_${t}_test ${t}_test.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm
+      ../common/pixel_lossless.cpp)
+    set_source_files_properties(${t}_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_include_directories(mac_${t}_test PRIVATE . ../common)
+    target_link_libraries(mac_${t}_test PRIVATE sscore ssaudio ${SS_MAC_FRAMEWORKS})
+    add_test(NAME mac_${t}_test COMMAND mac_${t}_test)
+  endforeach()
 endif()

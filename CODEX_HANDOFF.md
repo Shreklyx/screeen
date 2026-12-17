@@ -83,6 +83,58 @@ First stage of the esport engine + permanent remote access program. Order: sessi
 - Test build for the user: mingw-w64 cross build of 23c5f65 with SS_VERSION 2.0.99999 (so the release feed never offers the older build), not run on Windows. Both apps take `SS_SERVER` to use a test server instead of mozizas.hu.
 - Not tested on a real Mac or PC by a person: the UAC prompt, the tray/menu-bar UI, SMAppService approval, sleep/wake, fast user switching.
 
+### Remote control from the browser (2026-12-16, this commit)
+- `public/remote-control.js` (new): the apps' paired-device protocol in the page – the device key (WebCrypto X25519,
+  non-extractable, kept in IndexedDB; where the browser has no X25519 in WebCrypto: our own wasm X25519 with the
+  scalar in localStorage – XSS on the origin could read that one), proofs, the connection's extra key, pairing
+  (only with the room's key: the link) and the 6-digit code; `input.h`'s INPUT packets byte for byte (two older
+  blocks again, a block never over 1100 bytes), kState every 100 ms, KeyboardEvent.code → HID usage, the Gamepad
+  API's standard layout as kPad, pointerrawupdate (pointermove before the first), pointer lock with
+  unadjustedMovement in gaming rooms (absolute moves in remote-desktop rooms), Keyboard Lock in full screen.
+  Everything held is let go when control ends, the page loses focus or is hidden.
+- `direct-web.js`: INPUT (13) and CTRL (14) – sendInput / sendControl, the sharer's answers as a 'control' event.
+- `app.js`: a control room joins with the device key (server error `device`), an account's computer signs this
+  connection in first (`owner`); the offer is accepted only from a paired computer (its key proved, mixed into
+  the keys); otherwise "Párosítás kérése" (with the link) – the page sends direct-fail first, so the computer
+  offers again once its owner says yes. The control button asks, the sharer decides (guests and watching rooms:
+  never). `account.js`: an account's control computer gets an "Irányítás" button.
+- Servers (Node and server-cpp) serve `/remote-control.js`.
+- Verified here: `npm test` – 95 passed, 0 failed (6 new in test/remote-control.test.js: the protocol against
+  OpenSSL's HMAC/HKDF/SHA-256/X25519, packets byte for byte, keys, controllers).
+- `test/browser/control_native.py` (new, in web.yml): Chromium against the real ss-cli sharer – pairing (same code
+  both sides), the device key kept, control granted, moves/clicks/wheel/keys/controller applied and released,
+  back with no pairing, an unpaired browser refused. Runs in CI only (no Chromium here). CI web run 49809362645
+  (bc98b95, Chromium headless on Linux, the sharer on the same runner): all 10 checks passed; the sharer applied
+  24 absolute moves, 2 presses and 2 releases, one wheel notch (120), 4 key downs and 4 ups (none left held),
+  3 controller states ending neutral; the page sent 64 input packets. In the same job `npm test`: 95 tests,
+  94 passed, 0 failed, 1 skipped (TURN through coturn: coturn not installed). These are functional results;
+  no latency was measured in this test. Fixed on the way: ss-cli host now stops cleanly on Ctrl+C/SIGTERM
+  (it printed no INPUT line before).
+- Not possible in a browser: keys the OS keeps (Ctrl+Alt+Del, Win+L) and, outside full screen, the browser's own
+  shortcuts; raw mouse at more than the browser's event rate; non-standard controller layouts are not sent.
+
+### Game controllers and the Windows virtual input driver (2026-12-16, 5c838fa … this commit)
+
+- **Controllers on the wire (kPad):** a whole XInput-layout state per pad (14 bytes), sent only to a sharer whose
+  grant says it presents virtual controllers (`pads`); neutral when control ends. control_session.sh steps 12–13:
+  every state applied (301), and none sent where there are none. Linux 26/26; CI core, Windows, Mac green (9f39df0).
+- **Viewers read their controllers:** Windows XInput polled every 1 ms (change by packet number); Mac
+  GameController framework. Built in CI on both; not tried with a physical controller.
+- **Screeen Virtual Input (native/windows/vinput):** our own KMDF driver on Microsoft's VHF – keyboard (N-key
+  rollover), mouse (16-bit relative, 5 buttons, wheels), up to 4 controllers; vendor/product id 0, visible in
+  Device Manager under its own name; devices plugged in only while used, released and unplugged when the handle
+  closes; exclusive; keyboard/mouse only for an administrator's or the system's handle (no typing into UAC), and the
+  app sends them only while the input desktop is the normal one. `vinput_test` checks the descriptors and reports
+  (Linux: all passed).
+  **Not built:** GitHub's Windows runner has no WDK (km headers, KMDF, vhfkm.lib absent – run 49802521369), and the
+  owner declined downloading Microsoft's WDK package (its licence) for now. So: not compiled, not signed, never
+  loaded. A real install needs the owner's EV certificate + Microsoft attestation, or test signing (Secure Boot off,
+  which anti-cheat refuses). `vinput.yml` (by hand) + `build.ps1 -TestSign` do the build and a TEST signature once a
+  WDK is there.
+- **The app's side (vinput_client.cpp, Injector):** opens the driver if installed; controllers through it,
+  keyboard/relative mouse too where allowed, SendInput otherwise and for absolute moves. Compiles (MinGW syntax
+  check); without the driver it changes nothing.
+
 ### Mac remote control and the input path measured (2026-12-16; 657097b and the next commit)
 - Mac: `native/mac/inject_mac.{h,mm}` presses a paired device's input with CGEventPost (HID event tap), marked with its own user-data value; relative/absolute moves clamped to the shared display, drags, double-click counts, wheel in 1/120 notches, keys from the HID usage table, modifiers as flags-changed. Without the Accessibility/post-event permission control is refused with why "permission" (engine `inputBlocked` callback; Windows viewer shows it in Hungarian). The agent menu: take control back, unattended control for one's own paired devices (default on), an "allow?" prompt otherwise.
 - The first real-device test (the user, 2026-12-16): remote control worked between their own machines (which way not recorded).
@@ -622,3 +674,23 @@ than 1000 whole FLAC frames and the expected cipher. All four passed here, run a
 
 ## Latest checkpoint: Metal NV12
 See METAL_UPGRADE.md for exact changes, Linux test results and required Apple Silicon verification. Do not mark the hardware path verified without real tests.
+
+## 2026-12-17, Claude: 2.1.0, fixes after the review of the HID update
+
+- **Clicks on the Mac picture** (`mac/main_mac.mm`): the faded status and chat notification took them
+  (`SSPassThrough`, `_pop.hidden`), and the window's own buttons lost theirs to the picture (`onPicture:`). The chat
+  notification had collapsed to an empty dot. Test: `mac_picture_click_test`.
+- **Version**: 2.1.0 for a local build, 2.1.<run> in CI. A local 2.0.0 was replaced by any published 2.0.x.
+- **"Helyi egér elsőbbsége" with a precision touchpad**: its raw input has no device handle (`kTouchpadHandle`). Our own
+  injected clicks have none either: the mark tells them apart, and a count until a mark was seen (`own_presses.h`).
+  Whether Windows hands the mark back in raw input is not documented; the count covers the case that it does not.
+- **`pair-closed {id, why}`** (core/engine.h): the engine takes back the pairing question it showed. Both apps put a note
+  in its place. On Windows Enter does nothing in that question. On the Mac it is asked outside the main queue, or the
+  event could not arrive. Tests: `pairing_session.sh`, `mac_pairing_alert_test`.
+- **Documents**: no approval step exists for a paired device (`unattendedControl`); the guides said it did.
+- **The user decided against the RP2040 board**: input on the PC stays with SendInput.
+
+Verified here: see VERIFIED_STATUS.md. Windows was only cross-compiled, never run, and no touchpad was tried.
+
+Noticed, not changed: with "Kérés nélküli vezérlés" off, the always-available Mac asks before each control
+(`controlRequest:`). "Engedem" is the default button there, so a stray Enter says yes.

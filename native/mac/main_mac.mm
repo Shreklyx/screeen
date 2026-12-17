@@ -46,7 +46,7 @@
 #include "ws_bench.h"
 
 #ifndef SS_VERSION
-#define SS_VERSION "2.0.0"
+#define SS_VERSION "2.1.0"
 #endif
 #ifndef SS_BUILD
 #define SS_BUILD "0"
@@ -408,12 +408,13 @@ static void sizeTo(NSView* v, CGFloat w, CGFloat h) {
   if (h > 0) [v.heightAnchor constraintEqualToConstant:h].active = YES;
 }
 
-static void animateAlpha(NSView* v, CGFloat to, double seconds = 0.22) {
+/** A fade only changes how a view looks: at 0 it still takes the clicks (see SSPassThrough, -hidePop). */
+static void animateAlpha(NSView* v, CGFloat to, double seconds = 0.22, void (^done)(void) = nil) {
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
     ctx.duration = seconds;
     ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     v.animator.alphaValue = to;
-  }];
+  } completionHandler:done];
 }
 
 /* ---- motion: springs, as the system's own (none with "Reduce motion") */
@@ -655,6 +656,15 @@ static NSView* glassCapsule(NSView* content, CGFloat radius) {
 - (void)mouseDown:(NSEvent*)e {
   if (e.clickCount == 2 && self.onDoubleClick) self.onDoubleClick();
   if (self.onMouseMove) self.onMouseMove();
+}
+@end
+
+/** Shown over the picture, for reading only: the clicks go to the picture under it. */
+@interface SSPassThrough : NSView
+@end
+@implementation SSPassThrough
+- (NSView*)hitTest:(NSPoint)p {
+  return nil;
 }
 @end
 
@@ -1261,8 +1271,13 @@ static NSString* computerState(const Json& c) {
   // while the picture was clicked (capture_mac: read raw where macOS allows it)
   std::string _viewKind, _viewControl;
   NSString* _controlNote;
-  NSButton* _controlButton;
+  NSButton *_controlButton, *_mouseButton;
+  uint64_t _mouseToken, _captureGeneration;
+  NSString* _mouseName;
+  bool _mouseUnavailable;
   std::unique_ptr<MacInputCapture> _capture;
+  std::unique_ptr<MacPadReader> _pads; // this Mac's game controllers while capturing
+  int _viewPads;                       // the computer watched: its virtual game controllers (0: ours are not sent)
   bool _capturing, _rawKeys, _rawMouse, _cursorHidden;
   double _fracX, _fracY, _scrollY, _scrollX;
   uint32_t _heldFlags;
@@ -2006,7 +2021,11 @@ static NSString* computerState(const Json& c) {
   sizeTo(_overlaySpinner, 32, 32);
   _overlayText = label(@"", 14, NSFontWeightMedium, [NSColor colorWithWhite:1 alpha:0.85], 480);
   _overlayText.alignment = NSTextAlignmentCenter;
-  _overlay = vstack(@[ _overlaySpinner, _overlayText ], 14);
+  NSStackView* status = vstack(@[ _overlaySpinner, _overlayText ], 14);
+  _overlay = [SSPassThrough new]; // (it stays there, faded out, while the picture plays)
+  _overlay.translatesAutoresizingMaskIntoConstraints = NO;
+  [_overlay addSubview:status];
+  pin(status, _overlay);
   [_viewer addSubview:_overlay];
   [NSLayoutConstraint activateConstraints:@[
     [_overlay.centerXAnchor constraintEqualToAnchor:_video.centerXAnchor], [_overlay.centerYAnchor constraintEqualToAnchor:_viewer.centerYAnchor]
@@ -2058,13 +2077,21 @@ static NSString* computerState(const Json& c) {
   _controlButton = button(@"Irányítás", nil, self, @selector(controlPressed));
   _controlButton.toolTip = @"Az egér és a billentyűzet a távoli gépre megy, ha a képre kattintasz. Vissza: bal Control + bal Option";
   _controlButton.hidden = YES;
-  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
+  _mouseButton = button(@"Egér", nil, self, @selector(mouseMenu:));
+  _mouseButton.hidden = YES;
+  [_mouseButton setAccessibilityLabel:@"Egér kiválasztása ezen a Macen"];
+  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _mouseButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
   // a narrow picture (the chat beside it): the less needed ones step aside first
   [row setVisibilityPriority:600 forView:_viewInfo];
   [row setVisibilityPriority:700 forView:_volume];
   [row setVisibilityPriority:800 forView:more];
   [row setVisibilityPriority:750 forView:_spatialButton];
   [row setVisibilityPriority:900 forView:_viewTitle];
+  // At minimum width with chat open, keep the control, mouse and leave buttons reachable.
+  [row setVisibilityPriority:910 forView:_viewDot];
+  [row setVisibilityPriority:920 forView:full];
+  [row setVisibilityPriority:930 forView:_muteButton];
+  [row setVisibilityPriority:940 forView:chatBox];
   [row setCustomSpacing:14 afterView:_viewInfo];
   [row setCustomSpacing:4 afterView:_muteButton];
   [row setCustomSpacing:14 afterView:full];
@@ -2079,15 +2106,18 @@ static NSString* computerState(const Json& c) {
   ]];
   // with the panel closed, the newest message over the picture for a few seconds (a click opens the chat)
   _popText = label(@"", 13, NSFontWeightRegular, NSColor.labelColor, 400);
+  // (a wrapping label gives way by default – nothing else here gives this one its width)
+  [_popText setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
   NSStackView* popRow = hstack(@[ _popText ], 0);
   popRow.edgeInsets = NSEdgeInsetsMake(9, 14, 9, 14);
   _pop = glassCapsule(popRow, 14);
   _pop.alphaValue = 0;
+  _pop.hidden = YES;
   [_pop addGestureRecognizer:[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(openChat)]];
   [_viewer addSubview:_pop];
   [NSLayoutConstraint activateConstraints:@[
     [_pop.leadingAnchor constraintEqualToAnchor:_video.leadingAnchor constant:22], [_pop.bottomAnchor constraintEqualToAnchor:_bar.topAnchor constant:-12],
-    [_pop.widthAnchor constraintLessThanOrEqualToConstant:440]
+    [_pop.widthAnchor constraintLessThanOrEqualToConstant:440], [_pop.heightAnchor constraintEqualToAnchor:_popText.heightAnchor constant:18]
   ]];
 }
 
@@ -2169,6 +2199,7 @@ static NSString* computerState(const Json& c) {
   [s appendAttributedString:[[NSAttributedString alloc] initWithString:S(m["text"].str())
                                                             attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13], NSForegroundColorAttributeName : NSColor.labelColor}]];
   _popText.attributedStringValue = s;
+  _pop.hidden = NO;
   animateAlpha(_pop, 1, 0.15);
   [_popTimer invalidate];
   __weak SSWin* weak = self;
@@ -2178,7 +2209,12 @@ static NSString* computerState(const Json& c) {
 - (void)hidePop {
   [_popTimer invalidate];
   _popTimer = nil;
-  if (_pop.alphaValue > 0) animateAlpha(_pop, 0, 0.5);
+  if (_pop.hidden) return;
+  __weak SSWin* weak = self;
+  animateAlpha(_pop, 0, 0.5, ^{
+    SSWin* win = weak;
+    if (win && !win->_popTimer) win->_pop.hidden = YES; // (a newer message may be showing by now)
+  });
 }
 
 - (void)testWatch:(const std::string&)code server:(const std::string&)server {
@@ -2257,7 +2293,11 @@ static NSString* computerState(const Json& c) {
   [self stopCapture];
   _viewKind = "screen";
   _viewControl = "off";
+  _viewPads = 0;
   _controlNote = nil;
+  _mouseToken = 0;
+  _mouseName = nil;
+  _mouseUnavailable = false;
   [self updateControl];
   [self hidePop];
   if (_player) _player->detach(); // its decoder thread calls the engine no more
@@ -2815,6 +2855,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   } else if (type == "joined") {
     [self rememberRoom:e["code"].str() host:false token:""];
     _restoring = false;
+    if (_viewKind != e["kind"].str("screen")) [self stopCapture];
     _viewKind = e["kind"].str("screen");
     [self updateControl];
   } else if (type == "paired" && _current == _viewer) {
@@ -2830,6 +2871,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
                                                     : @"A gép tulajdonosa nem engedélyezte a párosítást.";
   } else if (type == "control" && _current == _viewer) {
     _viewControl = e["state"].str("off");
+    if (_viewControl == "granted") _viewPads = int(e["pads"].num(0));
     if (_viewControl != "granted") [self stopCapture];
     const std::string why = e["why"].str("");
     _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
@@ -2875,6 +2917,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     bool picture = e["picture"].b();
     if (picture != _picture) {
       _picture = picture;
+      if (!picture) [self stopCapture];
       [self updateControl];
       setDotColor(_viewDot, picture ? NSColor.systemGreenColor : NSColor.systemOrangeColor);
       if (picture) {
@@ -2991,9 +3034,14 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
       if (_rawMouse && _rawKeys) c += " · HID-egér és billentyűzet";
       else if (_rawMouse) c += " · HID-egér";
       else if (_rawKeys) c += " · HID-billentyűzet";
+      if (_rawMouse && _mouseToken) c += " · " + U(_mouseName);
       if (!_rawKeys) c += " · billentyűzet az ablakon át (a nyers olvasáshoz: Bemenetfigyelés engedély)";
       if (_viewKind == "gaming" && !_rawMouse) c += " · egér gyorsítással (nincs nyers egér)";
+      if (_pads && _pads->connected()) c += " · kontroller is";
+      else if (_viewPads == 0 && MacPadReader::any()) c += " · kontroller nem megy át (a gépen nincs virtuális kontroller)";
       s = c + " · " + s;
+    } else if (_viewKind == "gaming" && _mouseUnavailable && _picture) {
+      s = "A kiválasztott egér nem érhető el. Válassz az Egér menüben. · " + s;
     } else if (_viewControl == "granted") {
       s = "Irányítás: kattints a képre · " + s;
     } else if (_picture && _viewStats["localGaming"].b(false)) {
@@ -3015,6 +3063,11 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (void)updateControl {
   const bool control = _viewKind == "remote" || _viewKind == "gaming";
   _controlButton.hidden = !control;
+  _mouseButton.hidden = _viewKind != "gaming" || !_picture;
+  _mouseButton.title = _mouseUnavailable ? @"Egér ⚠" : @"Egér";
+  _mouseButton.toolTip = _mouseUnavailable ? @"A kiválasztott egér nem érhető el. Válassz újra."
+                         : _mouseToken ? [@"Csak ez az egér vezérel a Macről · " stringByAppendingString:_mouseName]
+                                       : @"Egér kiválasztása ezen a Macen · Automatikus";
   if (!control) return;
   if (!_picture) {
     _controlButton.title = @"Párosítás";
@@ -3025,6 +3078,51 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     _controlButton.toolTip = @"Az egér és a billentyűzet a távoli gépre megy, ha a képre kattintasz. Vissza: bal Control + bal Option";
     _controlButton.bezelColor = _viewControl == "granted" || _viewControl == "asked" ? NSColor.controlAccentColor : nil;
   }
+}
+
+- (void)mouseChosen:(NSMenuItem*)item {
+  if (item.tag != _session || _viewKind != "gaming" || !_picture) return;
+  [self stopCapture];
+  _mouseToken = [item.representedObject unsignedLongLongValue];
+  _mouseName = _mouseToken ? item.title : nil;
+  _mouseUnavailable = false;
+  [self updateControl];
+  [self moved];
+  [self tick];
+}
+
+- (void)mouseMenu:(NSButton*)sender {
+  if (_viewKind != "gaming" || !_picture || _capturing) return;
+  NSMenu* menu = [NSMenu new];
+  menu.autoenablesItems = NO;
+  [menu addItemWithTitle:@"Egér ezen a Macen" action:nil keyEquivalent:@""].enabled = NO;
+  auto option = [&](NSString* title, uint64_t token) {
+    NSMenuItem* item = [menu addItemWithTitle:title action:@selector(mouseChosen:) keyEquivalent:@""];
+    item.target = self;
+    item.tag = _session;
+    item.representedObject = @(token);
+    if (_mouseToken == token) item.state = NSControlStateValueOn;
+  };
+  option(@"Automatikus", 0);
+  [menu addItem:NSMenuItem.separatorItem];
+  const auto sources = MacInputCapture::mouseSources();
+  bool present = !_mouseToken;
+  int index = 0;
+  for (const auto& source : sources) {
+    NSString* name = S(source.name);
+    if (name.length > 64) name = [[name substringWithRange:[name rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 64)]] stringByAppendingString:@"…"];
+    option([NSString stringWithFormat:@"%d. %@", ++index, name], source.token);
+    if (source.token == _mouseToken) present = true;
+  }
+  if (!present) {
+    [menu addItemWithTitle:@"A korábban kiválasztott egér nem érhető el" action:nil keyEquivalent:@""].enabled = NO;
+    _mouseUnavailable = true;
+    [self updateControl];
+    [self tick];
+  } else if (sources.empty()) {
+    [menu addItemWithTitle:@"Nincs választható HID-egér" action:nil keyEquivalent:@""].enabled = NO;
+  }
+  [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height + 4) inView:sender];
 }
 
 - (void)controlPressed {
@@ -3052,6 +3150,14 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (bool)onPicture:(NSEvent*)e {
+  // The floating controls and chat notification overlap the video. Their clicks stay on this Mac.
+  if (!_picture || [_viewer hitTest:[_viewer.superview convertPoint:e.locationInWindow fromView:nil]] != _video) return false;
+  // So do the window's own buttons, while they show (the picture goes under the title bar).
+  if (!_barHidden && !(_window.styleMask & NSWindowStyleMaskFullScreen))
+    for (NSWindowButton b : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+      NSView* own = [_window standardWindowButton:b];
+      if (NSPointInRect([own convertPoint:e.locationInWindow fromView:nil], own.bounds)) return false;
+    }
   NSPoint p = [_video convertPoint:e.locationInWindow fromView:nil];
   return NSPointInRect(p, [self pictureRect]);
 }
@@ -3061,20 +3167,42 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (void)startCapture {
-  if (_capturing || _viewControl != "granted" || !_engine || !_window.isKeyWindow) return;
+  if (_capturing || !_picture || _viewControl != "granted" || !_engine || !_window.isKeyWindow) return;
   const bool gaming = _viewKind == "gaming";
+  if (!gaming && _viewKind != "remote") return;
   Engine* engine = _engine.get(); // (stopCapture comes before the engine goes: endSession)
   __weak SSWin* weak = self;
+  const uint64_t generation = ++_captureGeneration;
   _capture.reset(new MacInputCapture([engine](const input::Event& e) { engine->sendInput(&e, 1); },
-                                     [weak] { dispatch_async(dispatch_get_main_queue(), ^{ [weak stopCapture]; }); }));
+                                     [weak, generation] {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SSWin* win = weak;
+      if (win && generation == win->_captureGeneration) [win stopCapture];
+    });
+  }));
   if (MacInputCapture::keyboardAccess() == "unknown") MacInputCapture::requestKeyboardAccess(); // (macOS asks once)
   MacInputCapture::Options o;
   o.keyboard = true;
   o.mouse = gaming;
+  o.mouseToken = gaming ? _mouseToken : 0;
   const std::string got = _capture->start(o);
   _rawKeys = got.find("keyboard") != std::string::npos;
   _rawMouse = got.find("mouse") != std::string::npos;
   if (!_rawKeys && !_rawMouse) _capture.reset();
+  if (o.mouseToken) {
+    _mouseUnavailable = !_rawMouse;
+    [self updateControl];
+    if (_mouseUnavailable) {
+      _capture.reset();
+      [self moved];
+      [self tick];
+      return;
+    }
+  }
+  if (_viewPads > 0) { // its game controllers too, where that computer has virtual ones
+    _pads.reset(new MacPadReader([engine](const input::Event& e) { engine->sendInput(&e, 1); }));
+    _pads->start();
+  }
   _capturing = true;
   _heldFlags = 0;
   _fracX = _fracY = _scrollX = _scrollY = 0;
@@ -3091,8 +3219,17 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (void)stopCapture {
   if (!_capturing) return;
   _capturing = false;
-  if (_capture) _capture->stop();
+  if (_capture) {
+    _capture->stop();
+    if (_capture->mouseLost()) {
+      _mouseUnavailable = true;
+      [self updateControl];
+      [self moved];
+    }
+  }
   _capture.reset();
+  if (_pads) _pads->stop(); // (before the release below: nothing from them after it)
+  _pads.reset();
   if (_cursorHidden) {
     CGAssociateMouseAndMouseCursorPosition(true);
     [NSCursor unhide];
@@ -3135,6 +3272,10 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (NSEvent*)input:(NSEvent*)e {
   if (e.window != _window || _current != _viewer) return e;
   const NSEventType t = e.type;
+  if (_capturing && _capture && _capture->mouseLost()) {
+    [self stopCapture];
+    return e;
+  }
   if (!_capturing) {
     if (t == NSEventTypeLeftMouseDown && _viewControl == "granted" && !_window.attachedSheet && [self onPicture:e]) {
       [self startCapture];
@@ -3912,6 +4053,8 @@ static std::mutex gAgentPairedMu;
   bool _locked, _signedOut, _connected;
   NSString* _state;
   NSTimer* _tokenTimer;
+  NSAlert* _pairAlert; // the pairing question while it can be answered …
+  std::string _pairId; // … and the request it is about
 }
 
 - (instancetype)initSmoke:(NSArray<NSString*>*)args {
@@ -4020,6 +4163,7 @@ static std::mutex gAgentPairedMu;
   _session++;
   if (_host) _host->stop();
   _engine.reset(); // (it lets go of anything the controlling device held first)
+  [self pairClosed:false];
   _host.reset();
   _injector.reset();
   _controller.clear();
@@ -4158,6 +4302,10 @@ static std::mutex gAgentPairedMu;
   } else if (type == "pair-request") {
     [self log:"PAIR-REQUEST " + e["name"].str("")];
     [self pairRequest:e];
+  } else if (type == "pair-closed") {
+    const std::string why = e["why"].str("");
+    [self log:"PAIR-CLOSED " + why];
+    if (e["id"].str() == _pairId) [self pairClosed:why == "expired"];
   } else if (type == "paired") {
     const std::string pub = e["pub"].str(), name = e["name"].str("Eszköz");
     [self log:"PAIRED " + pub];
@@ -4225,14 +4373,37 @@ static std::mutex gAgentPairedMu;
     if (_engine) _engine->approvePairing(id, true);
     return;
   }
-  [NSApp activateIgnoringOtherApps:YES];
   NSAlert* a = [NSAlert new];
   a.messageText = [NSString stringWithFormat:@"%@ párosítást kér ezzel a Mackel", S(e["name"].str("Egy eszköz"))];
   a.informativeText = [NSString stringWithFormat:@"Ellenőrző kód: %@\n\nCsak akkor engedd, ha a másik eszközön is ez a kód látszik. Párosítva az az eszköz bármikor megnézheti ezt a Macet.", S(e["code"].str())];
   [a addButtonWithTitle:@"Nem engedem"];
   [a addButtonWithTitle:@"Engedem"];
+  _pairAlert = a;
+  _pairId = id;
+  // asked once this event is done: as long as the question were up inside it, the main queue would stand still,
+  // and pair-closed could not come in
+  [self performSelector:@selector(askPairing:) withObject:a afterDelay:0 inModes:@[NSRunLoopCommonModes]];
+}
+
+- (void)askPairing:(NSAlert*)a {
+  [NSApp activateIgnoringOtherApps:YES];
   const bool yes = [a runModal] == NSAlertSecondButtonReturn;
-  if (_engine) _engine->approvePairing(id, yes);
+  if (a != _pairAlert) return; // (it was only a note by then)
+  _pairAlert = nil;
+  [self log:std::string("PAIR-ANSWER ") + (yes ? "yes" : "no")];
+  if (_engine) _engine->approvePairing(_pairId, yes);
+}
+
+/** The pairing question on the screen cannot be answered any more: it turns into a note. */
+- (void)pairClosed:(bool)expired {
+  NSAlert* a = _pairAlert;
+  _pairAlert = nil;
+  a.messageText = @"Nem jött létre a párosítás";
+  a.informativeText = expired ? @"Letelt a két perc. Nyisd meg újra a párosítást, és kérd újra a másik eszközön."
+                              : @"Ez a kérés már nem érvényes. Kérd újra a párosítást a másik eszközön.";
+  a.buttons[0].title = @"Rendben";
+  a.buttons[1].hidden = YES;
+  [a layout];
 }
 
 - (void)forgetDevices {

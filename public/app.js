@@ -123,6 +123,12 @@ function parseCode(input) {
 
 const { base32, unbase32, parseRoomKey, parseInvite, e2eProof, e2eProofOk } = window.RoomKey; // (room-key.js)
 
+// remote control from the browser: paired devices only (remote-control.js – the apps' protocol)
+const REMOTE = window.ScreenShareRemote;
+const CONTROL_KINDS = new Set(['remote', 'gaming']);
+const wasmCrypto = async () => (await window.ScreenShareWasm.load()).crypto;
+const b64 = (bytes) => btoa(String.fromCharCode(...bytes));
+
 const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
 
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -1852,6 +1858,12 @@ const viewer = {
   access: '', // the room's entry password (when it has one)
   tick: 0,
   unread: 0, // chat messages that came while the panel was closed
+  kind: 'screen', // the room's kind (the server's): remote / gaming – only a paired device, which may control
+  device: null, // this browser's device key (remote-control.js), once a control room asked for it
+  accountResume: false, // a computer of an account: this connection signs in to it before joining
+  wantPair: false, // the owner was asked to pair: the next offer brings the pairing request
+  pair: null, // the pairing on its way: { host, nonce, session }
+  control: { want: false, state: 'off', pads: 0, ctl: null, askTimer: 0 },
 };
 
 const canvas = () => $('#directCanvas');
@@ -2008,7 +2020,15 @@ async function joinRoom() {
     const pass = viewer.invite
       ? { invite: viewer.invite, ...(viewer.guest ? { guest: viewer.guest } : {}), ...(viewer.access ? { inviteAccess: viewer.access } : {}) }
       : (viewer.access ? { access: viewer.access } : {});
-    const res = await viewer.signal.request({ t: 'join', code: viewer.code, caps: viewer.caps, name: chatName(), ...pass }, ['joined']);
+    if (viewer.accountResume) {
+      // (an account's computer: only its own signed-in devices – this connection signs in first, every time)
+      const token = store.get('ss-account-token', null);
+      if (token) await viewer.signal.request({ t: 'account-resume', token }, ['account']).catch(() => {});
+    }
+    const device = viewer.device ? { device: viewer.device.pub } : {};
+    const res = await viewer.signal.request({ t: 'join', code: viewer.code, caps: viewer.caps, name: chatName(), ...pass, ...device }, ['joined']);
+    viewer.kind = typeof res.kind === 'string' ? res.kind : 'screen';
+    syncControlUi();
     if (viewer.access && !viewer.invite) roomAccess.set(viewer.code, viewer.access); // (it let us in: kept for this room)
     if (viewer.invite && typeof res.guest === 'string') {
       viewer.guest = res.guest;
@@ -2027,6 +2047,28 @@ async function joinRoom() {
     if (err.code === 'offline') return; // reconnect will call joinRoom again
     if (err.code === 'access' || err.code === 'invite-access') {
       askAccess();
+      return;
+    }
+    // a control room (remote desktop, gaming): this browser comes in as a device – with its device key
+    if (err.code === 'device' && !viewer.device) {
+      try {
+        viewer.device = await REMOTE.getDevice(await wasmCrypto());
+      } catch {
+        setOverlay('Ez a böngésző nem tud eszközkulcsot tárolni (privát ablak?), ezért ezt a gépet innen nem lehet irányítani.', { spinner: false, actions: [{ label: 'Vissza a főoldalra', onClick: goHome, primary: true }] });
+        return;
+      }
+      joinRoom();
+      return;
+    }
+    if (err.code === 'owner') {
+      if (!viewer.accountResume && store.get('ss-account-token', null)) {
+        viewer.accountResume = true;
+        joinRoom();
+        return;
+      }
+      setOverlay('Ez a gép egy fiókhoz tartozik: csak a fiók saját eszközei irányíthatják. Jelentkezz be a főoldalon ugyanabba a fiókba, aztán nyisd meg újra.', {
+        spinner: false, actions: [{ label: 'Vissza a főoldalra', onClick: goHome, primary: true }],
+      });
       return;
     }
     if (err.code === 'invite') { // final: an invitation that is not good (any more) is not tried again
@@ -2170,6 +2212,8 @@ async function onHostSignal(data) {
       : 'Ez a böngésző nem tudja fogadni a képet. Nyisd meg friss Chrome-ban, Edge-ben, Firefoxban vagy Safariban, vagy az alkalmazásban.', { spinner: false });
   } else if (data.type === 'stats') {
     if (data.session === viewer.session) viewer.hostStats = data;
+  } else if (data.type === 'pair-ok' || data.type === 'pair-no') {
+    await onPairAnswer(data);
   }
 }
 
@@ -2394,6 +2438,8 @@ function initViewerUi() {
   document.addEventListener('webkitfullscreenchange', syncFullscreenExit);
   estimateDisplayHz();
   $('#btnStats').addEventListener('click', toggleStats);
+  $('#btnControl').addEventListener('click', () => setControl(!viewer.control.want));
+  document.addEventListener('fullscreenchange', syncKeyboardLock);
   $('#btnChat').addEventListener('click', () => toggleChat());
   $('#btnChatClose').addEventListener('click', () => toggleChat(false));
   $('#chatPop').addEventListener('click', () => toggleChat(true));
@@ -2408,7 +2454,7 @@ function initViewerUi() {
   });
 
   document.addEventListener('keydown', (e) => {
-    if ($('#view-viewer').hidden || e.ctrlKey || e.metaKey || e.altKey) return;
+    if ($('#view-viewer').hidden || e.ctrlKey || e.metaKey || e.altKey || viewer.control.ctl) return;
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
     const k = e.key.toLowerCase();
     if (k === 'f') toggleFullscreen();
@@ -2491,16 +2537,47 @@ async function onDirectOffer(data) {
     proof = await e2eProof(psk, 'viewer', data.session, res.pub);
     if (viewer.direct !== d) return;
   }
+  // remote desktop / gaming: only a paired computer (its device key) – this browser proves its own, and the two
+  // keys' secret goes into the connection's keys (as the apps: engine.cpp)
+  let device = null;
+  if (CONTROL_KINDS.has(viewer.kind)) {
+    const hostDev = typeof data.device === 'string' ? data.device : '';
+    const known = REMOTE.isPub(hostDev) ? REMOTE.paired.get(hostDev) : null;
+    let c;
+    let secret = null;
+    try {
+      c = await wasmCrypto();
+      viewer.device ||= await REMOTE.getDevice(c);
+      if (known) secret = await viewer.device.shared(hostDev);
+    } catch {
+      secret = null;
+    }
+    if (viewer.direct !== d) return;
+    if (!secret) {
+      closeDirectView();
+      // (the computer stops offering first: once its owner says yes it offers again – to the paired device)
+      sendToHost({ type: 'direct-fail', why: 'device' });
+      if (viewer.wantPair && viewer.key && viewer.device && REMOTE.isPub(hostDev)) { sendPairRequest(c, hostDev); return; }
+      showPairing();
+      return;
+    }
+    device = { device: viewer.device.pub, deviceProof: REMOTE.protocol.proof(c, secret, 'viewer', data.session, res.pub) };
+    psk = REMOTE.protocol.psk(c, secret, psk || null, data.session, data.pub, res.pub);
+    secret.fill(0);
+    d.deviceAuth = true;
+    d.computer = known.name;
+  }
   d.negotiated = true;
   d.state = 'connecting';
   DIRECT.connect('host', { pub: data.pub, cands: data.cands, tcp: data.tcp === true, aead: data.aead, psk });
-  sendToHost({ type: 'direct-answer', profile, codec: CODEC_OF[profile], pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, ...(proof ? { proof } : {}) });
+  sendToHost({ type: 'direct-answer', profile, codec: CODEC_OF[profile], pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, ...(proof ? { proof } : {}), ...(device || {}) });
   if (!hasPicture()) setOverlay('Kapcsolódás a megosztóhoz…');
 }
 
 function closeDirectView() {
   const d = viewer.direct;
   if (!d) return;
+  stopControl(); // (what is held is let go there first)
   viewer.direct = null;
   d.codecWorker?.close();
   d.nextPicture = null;
@@ -2516,6 +2593,8 @@ function onViewerDirectEvent(name, id, info) {
   if (!d || id !== 'host' || !info) return;
   if (name === 'state') {
     Object.assign(d, { state: info.state, path: info.path, rtt: info.rtt ?? d.rtt, aead: info.aead ?? d.aead });
+    if (info.state === 'connected' && viewer.control.want) askControl();
+    syncControlUi();
     if (info.state === 'failed') {
       closeDirectView();
       const why = info.diag && !info.diag.server && !info.diag.turn && !info.diag.tcp ? 'udp-blocked' : 'udp';
@@ -2528,6 +2607,8 @@ function onViewerDirectEvent(name, id, info) {
         sendToHost({ type: 'recall' });
       }
     }
+  } else if (name === 'control') {
+    onControlAnswer(info);
   } else if (name === 'clock') {
     d.offset = info.offset;
     d.rtt = info.rtt;
@@ -2539,6 +2620,179 @@ function onViewerDirectEvent(name, id, info) {
 function rejectViewProfile(why = 'profile') {
   closeDirectView(); sendToHost({ type: 'direct-fail', why }); setLive(false);
   setOverlay(why === 'hevc' ? 'Ez az eszköz nem tud H.265 képet lejátszani. A megosztó a veszteségmentes képre válthat, vagy nyisd meg az asztali alkalmazásban.' : WHY_TEXT.profile, { spinner: false });
+}
+
+/* ===================== REMOTE CONTROL from the browser (paired devices only) ===================== */
+// The apps' protocol (remote-control.js): pairing once – only over the room's link and with the owner's yes at
+// the computer – then every connection proves this browser's device key. Control itself is the computer's to
+// give (its owner allows it, or allowed it when pairing); a guest never gets it, a watching room never applies it.
+
+const PAIR_TEXT = {
+  closed: 'A gépen most nincs bekapcsolva a párosítás. A gép tulajdonosa engedélyezze az appban, aztán kérd újra.',
+  denied: 'A gép tulajdonosa nem engedélyezte a párosítást.',
+  insecure: 'A párosítás nem igazolta a szoba kulcsát (valaki közbeállhatott), ezért nem párosítottam.',
+  unsupported: 'Ez a gép nem fogad párosítást.',
+};
+
+/** Not paired with this computer: how to pair (only with the full link – its key proves the computer). */
+function showPairing(text = '') {
+  const home = { label: 'Vissza a főoldalra', onClick: goHome };
+  if (!viewer.key) {
+    setOverlay(text || 'Ezt a gépet csak párosított eszköz irányíthatja. Nyisd meg a gép teljes linkjét (a kulccsal), és kérj párosítást.', { spinner: false, actions: [home] });
+    return;
+  }
+  setOverlay(text || 'Ezt a gépet csak párosított eszköz irányíthatja. Kérj párosítást: a gép tulajdonosa engedélyezi a gépnél.', {
+    spinner: false,
+    actions: [{
+      label: 'Párosítás kérése',
+      primary: true,
+      onClick: () => {
+        viewer.wantPair = true;
+        setOverlay('Párosítás kérése…');
+        sendToHost({ type: 'recall' }); // (the computer offers again: the request goes with it)
+      },
+    }, home],
+  });
+}
+
+function sendPairRequest(c, hostDev) {
+  const nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
+  const { pub, name } = viewer.device;
+  viewer.pair = { host: hostDev, nonce, session: viewer.session };
+  const mac = REMOTE.protocol.pairAsk(c, viewer.key, viewer.session, pub, nonce, name);
+  sendToHost({ type: 'pair-request', pub, name, nonce, mac });
+  const code = REMOTE.protocol.code(c, hostDev, pub, viewer.session);
+  setOverlay(`Párosítás: a gép tulajdonosa engedélyezi a gépnél. Egyeztessétek a kódot: ${code}`, {
+    actions: [{ label: 'Mégse', onClick: () => { viewer.pair = null; viewer.wantPair = false; showPairing(); } }],
+  });
+}
+
+async function onPairAnswer(data) {
+  const p = viewer.pair;
+  if (!p || data.session !== p.session) return;
+  viewer.pair = null;
+  viewer.wantPair = false;
+  if (data.type !== 'pair-ok') {
+    showPairing(PAIR_TEXT[data.why] || PAIR_TEXT.denied);
+    return;
+  }
+  const c = await wasmCrypto();
+  const name = typeof data.name === 'string' ? data.name : '';
+  // the computer's answer: its key (the one it offered) and the room's key over both keys and our nonce
+  const mac = REMOTE.protocol.pairAnswer(c, viewer.key, p.session, String(data.pub), viewer.device.pub, p.nonce, name);
+  if (!REMOTE.protocol.equal(String(data.pub), p.host) || !REMOTE.protocol.equal(mac, String(data.mac))) {
+    showPairing(PAIR_TEXT.insecure);
+    return;
+  }
+  if (!REMOTE.paired.add(p.host, name)) {
+    showPairing('A párosítást ez a böngésző nem tudta elmenteni (privát ablak?).');
+    return;
+  }
+  const code = REMOTE.protocol.code(c, p.host, viewer.device.pub, p.session);
+  toast(`Párosítva: ${name.slice(0, 64) || 'a gép'} (kód: ${code}).`, 'info', 6000);
+  setOverlay('Párosítva. Kapcsolódás…'); // (the computer connects again, now to the paired device)
+}
+
+const CONTROL_TEXT = {
+  denied: 'A gép tulajdonosa nem engedélyezte az irányítást.',
+  locked: 'A gép képernyője zárolva van: amíg zárolva van, nem irányítható.',
+  session: 'Ez a szoba csak nézésre szól, irányítani nem lehet.',
+  unsupported: 'Ez a gép nem tud bemenetet fogadni.',
+  taken: 'A gép tulajdonosa visszavette az irányítást.',
+  other: 'Egy másik eszköz vette át az irányítást.',
+  permission: 'A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek, addig nem lehet irányítani.',
+  timeout: 'Az irányítási kérés lejárt. Próbáld újra.',
+  busy: 'Erről az eszközről már van függőben lévő irányítási kérés.',
+};
+
+/** The control button: only for a paired, connected computer. */
+function syncControlUi() {
+  const btn = $('#btnControl');
+  if (!btn) return;
+  const d = viewer.direct;
+  btn.hidden = !(CONTROL_KINDS.has(viewer.kind) && d?.deviceAuth && d.state === 'connected');
+  const st = viewer.control.state;
+  btn.setAttribute('aria-pressed', String(st === 'granted'));
+  btn.classList.toggle('asking', st === 'asked');
+  btn.title = st === 'granted' ? 'Irányítás befejezése' : st === 'asked' ? 'Irányítás kérése…' : 'A gép irányítása';
+  btn.setAttribute('aria-label', btn.title);
+}
+
+function setControl(want) {
+  const c = viewer.control;
+  c.want = want;
+  if (!want) {
+    stopControl(false);
+    DIRECT?.sendControl({ want: false });
+    syncControlUi();
+    return;
+  }
+  if (!CONTROL_KINDS.has(viewer.kind)) { c.want = false; toast(CONTROL_TEXT.session, 'warn'); return; }
+  c.state = 'asked';
+  askControl();
+  syncControlUi();
+}
+
+/** Asked until the computer answers (a lost packet is asked again). */
+function askControl() {
+  const c = viewer.control;
+  clearInterval(c.askTimer);
+  if (!c.want || viewer.direct?.state !== 'connected') return;
+  c.state = 'asked';
+  DIRECT.sendControl({ want: true });
+  let tries = 0;
+  c.askTimer = setInterval(() => {
+    if (c.state !== 'asked' || !c.want || viewer.direct?.state !== 'connected' || ++tries > 25) { clearInterval(c.askTimer); return; }
+    DIRECT.sendControl({ want: true });
+  }, 400);
+}
+
+function onControlAnswer(msg) {
+  const c = viewer.control;
+  if (typeof msg.granted !== 'boolean') return;
+  clearInterval(c.askTimer);
+  if (msg.granted) {
+    if (!c.want) { DIRECT.sendControl({ want: false }); return; }
+    if (c.ctl) return; // (granted again: the same control)
+    c.pads = Math.max(0, Math.min(4, Math.trunc(Number(msg.pads)) || 0));
+    const gaming = viewer.kind === 'gaming';
+    c.ctl = REMOTE.createController({
+      element: canvas(),
+      send: (body) => DIRECT.sendInput(body),
+      offset: () => viewer.direct?.offset ?? NaN,
+      pads: c.pads,
+      mode: gaming ? 'gaming' : 'remote',
+      onLock: () => syncControlUi(),
+    });
+    c.state = 'granted';
+    syncKeyboardLock();
+    toast(gaming ? 'Irányítod a gépet. Kattints a képre az egér befogásához, az Esc engedi el.' : 'Irányítod a gépet.', 'info', 5000);
+  } else {
+    stopControl(false);
+    c.want = false;
+    c.state = 'off';
+    if (msg.why && msg.why !== 'released') toast(CONTROL_TEXT[msg.why] || 'Az irányítás véget ért.', 'warn', 5000);
+  }
+  syncControlUi();
+}
+
+/** Control ends here: everything held is let go there (sent at once). keepWant: asked again on the next connection. */
+function stopControl(keepWant = true) {
+  const c = viewer.control;
+  clearInterval(c.askTimer);
+  c.ctl?.stop();
+  c.ctl = null;
+  c.state = keepWant && c.want ? 'asked' : 'off';
+  syncKeyboardLock();
+}
+
+/** In full screen while controlling: the keys the browser keeps for itself (Esc, Alt+Tab…) go to the computer too,
+ *  where the browser allows it (Keyboard Lock: Chromium). */
+function syncKeyboardLock() {
+  const kb = navigator.keyboard;
+  if (!kb?.lock) return;
+  if (viewer.control.ctl && document.fullscreenElement) kb.lock().catch(() => {});
+  else kb.unlock();
 }
 
 /** The lossless picture (SLP1): decoded by our C++ codec (WebAssembly, in a worker) into BGRA pixels. Only

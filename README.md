@@ -2,6 +2,8 @@
 
 A **Távoli játék** móddal párosított Macről vezérelheted a Windows-gépet. A **Helyi játék** mód a Windowsnál hagyja az irányítást. Mindkét mód támogatja a kis késleltetésű Opus hangot. Lásd a [teszteredményeket](VERIFIED_STATUS.md) és a ZIP-ben az INDITAS.txt fájlt.
 
+A Macen a **Távoli játék → Egér** menüben választhatsz helyi egeret. A Windowsban megosztás előtt az **Eszközlista → Próba indítása** mutatja, melyik egér küld jelet. A távoli mozgás a Windows SendInput függvényén át érkezik. A Windowsra kötött egér saját bemenetét a fizikai eszköz adja.
+
 A Screeen saját szerveren fut. Böngészőből, Windowsról és Macről oszthatsz meg képernyőt. A nézők meghívólinkkel csatlakoznak, regisztráció nélkül. A szobában beszélgetni is lehet.
 
 Ez a verzió **H.265 (HEVC) videót és veszteségmentesen kódolt hangot** használ. Kiadás előtt érdemes a tényleges eszközökön kipróbálni a megosztást és a lejátszást. A korábbi mérések körülményeit a [kiadási tesztjegyzőkönyv](RELEASE_VALIDATION.md) részletezi.

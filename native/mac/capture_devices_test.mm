@@ -4,6 +4,44 @@
 
 namespace ss {
 struct MacInputCaptureTest {
+  static bool explicitSource() {
+    using namespace input;
+    std::vector<Event> sent;
+    int releases = 0;
+    MacInputCapture capture([&](const Event& e) { sent.push_back(e); }, [&] { ++releases; });
+    auto& d = *capture.impl_;
+    d.selectedMouse = 42;
+    int ids[3];
+    auto a = reinterpret_cast<IOHIDDeviceRef>(&ids[0]);
+    auto b = reinterpret_cast<IOHIDDeviceRef>(&ids[1]);
+    auto other = reinterpret_cast<IOHIDDeviceRef>(&ids[2]);
+    Capabilities caps;
+    caps.note(kPageDesktop, kUsageX, true);
+    caps.note(kPageDesktop, kUsageY, true);
+    caps.note(kPageButton, 1, false);
+    d.mouse.add(a, caps, 41);
+    d.mouse.add(other, caps, 0); // no registry token
+    if (!d.mouse.devices.empty()) return false;
+    d.mouse.add(b, caps, 42);
+    if (d.mouse.devices.size() != 1) return false;
+    d.onValue(d.mouse, a, kPageButton, 1, false, 1, 1);
+    d.onValue(d.mouse, a, kPageDesktop, kUsageWheel, true, 1, 2);
+    d.onValue(d.mouse, a, kPageDesktop, kUsageX, true, 23, 3);
+    MacInputCapture::Impl::removed(&d.mouse, 0, nullptr, a);
+    if (capture.mouseLost() || releases || !sent.empty()) return false;
+    d.onValue(d.mouse, b, kPageDesktop, kUsageX, true, 3, 4);
+    d.onValue(d.mouse, b, kPageDesktop, kUsageY, true, -6, 4);
+    d.onValue(d.mouse, b, kPageDesktop, kUsageWheel, true, 1, 5);
+    d.onValue(d.mouse, b, kPageButton, 1, false, 1, 6);
+    if (sent.size() != 3 || sent[0].type != kMoveRel || sent[0].a != 3 || sent[0].b != -6 ||
+        sent[1].type != kWheel || sent[1].a != 120 || sent[2].type != kButton || sent[2].b != 1) return false;
+    d.onValue(d.mouse, b, kPageDesktop, kUsageY, true, 22, 7);
+    MacInputCapture::Impl::removed(&d.mouse, 0, nullptr, b);
+    d.onValue(d.mouse, a, kPageButton, 1, false, 1, 8);
+    d.flushMove();
+    return capture.mouseLost() && releases == 1 && sent.size() == 4 && sent.back().type == kState;
+  }
+
   static bool run(bool unplug) {
     using namespace input;
     std::vector<Event> sent;
@@ -78,11 +116,37 @@ struct MacInputCaptureTest {
     for (const auto& event : sent) held.note(event);
     return releases == 1 && sent.size() == 3 && sent.back().type == kState && !held.any();
   }
+
+  // A controller's state arrives as it is, and what is held on it is let go when the reading stops.
+  static bool controller() {
+    using namespace input;
+    std::vector<Event> sent;
+    MacPadReader pads([&](const Event& e) { sent.push_back(e); });
+    pads.start();
+    GCController* c = [GCController controllerWithExtendedGamepad];
+    [c.extendedGamepad.leftThumbstick setValueForXAxis:1 yAxis:-1];
+    [c.extendedGamepad.rightTrigger setValue:1];
+    [c.extendedGamepad.buttonA setValue:1];
+    [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidConnectNotification object:c];
+    if (pads.connected() < 1) return false;
+    pads.stop(); // (waits for the reader's queue)
+    const Event* held = nullptr; // (a real controller on this Mac would have another number)
+    for (const auto& e : sent)
+      if (e.pad.lx == 32767 && e.pad.ly == -32768 && e.pad.rt == 255 && e.pad.buttons == kPadA) held = &e;
+    if (!held) return false;
+    const Event* last = nullptr;
+    for (const auto& e : sent) if (e.a == held->a) last = &e;
+    return last > held && last->type == kPad && last->pad.neutral();
+  }
 };
 } // namespace ss
 
 int main() {
-  if (!ss::MacInputCaptureTest::run(true) || !ss::MacInputCaptureTest::run(false)) {
+  if (!ss::MacInputCaptureTest::controller()) {
+    std::fprintf(stderr, "Mac game controller test failed\n");
+    return 1;
+  }
+  if (!ss::MacInputCaptureTest::explicitSource() || !ss::MacInputCaptureTest::run(true) || !ss::MacInputCaptureTest::run(false)) {
     std::fprintf(stderr, "Mac input device state test failed\n");
     return 1;
   }
