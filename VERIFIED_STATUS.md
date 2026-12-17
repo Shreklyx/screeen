@@ -4,16 +4,18 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a Macről történő vezérlés é
 
 | Ellenőrzés | Eredmény |
 | --- | --- |
-| Windows x64, LLVM-MinGW | A grafikus kliens lefordult és linkelődött. Az eszközlista tesztje szimulált Windows API-val futott, érintőpaddal is. |
-| macOS arm64, CMake Release | A grafikus kliens lefordult. Mind a 21 natív teszt sikerült, a többeszközös HID-kezelés és a felengedés próbája is. |
-| Node.js | 99 sikeres, 0 sikertelen, 1 kihagyott. A coturn nem volt telepítve. |
-| Párosítás, vezérlés, kapcsolatbontás | Mind a 24 helyi ellenőrzés sikerült. A párosított eszköz 900 mozgása megérkezett, bontáskor nem maradt lenyomott gomb. |
+| Windows x64, LLVM-MinGW | A grafikus kliens lefordult és linkelődött. Az eszközlista tesztje szimulált Windows API-val futott, érintőpaddal és a saját virtuális egérrel is. |
+| macOS arm64, CMake Release | A grafikus kliens lefordult. Mind a 22 natív teszt sikerült, a többeszközös HID-kezelés és a felengedés próbája is. |
+| Node.js | 105 sikeres, 0 sikertelen, 1 kihagyott. A coturn nem volt telepítve. |
+| Párosítás, vezérlés, kapcsolatbontás | Mind a 26 helyi ellenőrzés sikerült. A párosított eszköz 900 mozgása és 301 kontrollerállapota megérkezett, bontáskor nem maradt lenyomott gomb. |
 | Több párosítási kérés | Sikeres jóváhagyási, lejárati, kilépési és képernyőzárolási próbák két nézővel, a korábbi nézővel is. |
-| Kép és hang | A 6 hangátviteli ellenőrzés sikerült. A Helyi játék próbájában 258 HEVC-kép és 1999 dekódolt Opus-csomag érkezett. A vezérlést a kliens elutasította. |
+| Kép és hang | A 6 hangátviteli ellenőrzés sikerült. A Helyi játék próbájában 256 HEVC-kép és 1999 dekódolt Opus-csomag érkezett. A vezérlést a kliens elutasította. |
 | Meghívók és fiókok | A 14 meghívási és a 17 fiókkezelési ellenőrzés sikerült. |
+| GitHub, valódi Windows- és Mac-gép | Az ugyanebből a forrásból fordított appok elindultak. A Windows-app megosztotta a képernyőt, és 675 képet fogadott. A Mac-app képet és hangot osztott meg, 362 képet fogadott, a vezérelt Mac pedig mind a 205 beviteli eseményt megkapta. A Windows-gépen nincs H.265-kódoló, ezért ott ez a próba kimaradt. |
+| Irányítás böngészőből (Chromium, GitHub) | Egy parancssoros megosztóval sikerült a párosítás és az irányítás. Megérkezett 24 mozgás, 2 kattintás, 1 görgetés, 4 billentyű és 3 kontrollerállapot, a végén semmi nem maradt lenyomva. A nem párosított böngészőt elutasította. |
 | Kísérleti USB-források | 10 Python-teszt és a szimulált USB-végpontokkal futó C-teszt sikerült. |
 
-A tesztek szintetikus képet, hangot és beviteli adatokat használtak. A tényleges Windows-futtatás, a valódi perifériák, a két gép közötti hálózat, a nyilvános szerver és az egyes játékok kompatibilitása ellenőrizetlen. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
+A tesztek szintetikus képet, hangot és beviteli adatokat használtak. A valódi perifériák, a két gép közötti hálózat, a nyilvános szerver és az egyes játékok kompatibilitása ebben a változatban ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
 ## Javítások a 2.1.0-ban
 
@@ -24,6 +26,19 @@ A tesztek szintetikus képet, hangot és beviteli adatokat használtak. A tényl
 - **Helyi egér elsőbbsége érintőpaddal (Windows).** A Windows a precíziós érintőpad eseményeinél nem ad meg eszközt, ezért a kattintása nem vette vissza az irányítást. A local_mouse_test ellenőrzi, hogy a távoli kattintás ilyenkor sem számít helyinek. Más program által szimulált kattintás érintőpados gépen helyinek számíthat.
 - **Párosítási kérdés.** Lejárat, kilépés vagy képernyőzárolás után a kérdés a képernyőn maradt, és Windowson az Enter jóváhagyásnak számított. A motor most visszavonja a kérdést, a helyén értesítés jelenik meg, igent pedig csak a gombbal lehet mondani. Ellenőrzi a pairing_session.sh és a mac_pairing_alert_test.
 - **Leírások.** A párosított eszköz külön kérdés nélkül kapja meg az irányítást. A leírások eddig jóváhagyást ígértek.
+
+## Beolvasztva az esport ágból
+
+- **Irányítás böngészőből.** A weboldal a párosított eszköz kulcsával kér irányítást, és egeret, billentyűzetet, kontrollert küld. Csak a szerver frissítése után érhető el. A rendszer saját billentyűit a böngésző nem kapja meg.
+- **Játékkontrollerek.** A Windows (XInput) és a Mac (GameController) app beolvassa őket, de csak olyan gépnek küldi, amelyik virtuális kontrollert jelez. Valódi kontrollerrel senki nem próbálta.
+- **Screeen Virtual Input meghajtó.** Csak forráskód. Nem volt lefordítva, aláírva vagy betöltve, ezért kontroller ma egyetlen gépre sem jut át. Nélküle a bevitel továbbra is a SendInput függvényen megy.
+
+A két ág együttes működéséhez ezek a javítások is kellettek:
+
+- Az irányítás végén a kontroller nyomva tartott gombjai és karjai is felengednek (Windows, Mac). A mac_capture_devices_test a javítás nélkül elbukik. A windowsos megfelelőjét csak a fordító ellenőrizte.
+- A saját virtuális egerünk kattintása nem számít helyi kattintásnak, ezért a Helyi egér elsőbbsége nem venné vissza tőle az irányítást.
+- Windowson a kontroller olvasása csak a befogás sikeres indulása után kezdődik.
+- A weboldal érthető szöveget ad, ha az irányítási kérés lejárt, már van egy függőben, vagy a Macen hiányzik az engedély.
 
 ## Egérkezelés ebben a kiadásban
 

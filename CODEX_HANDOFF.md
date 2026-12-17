@@ -4,7 +4,7 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
-## 2026-12-15 — session types, device pairing, remote control (Claude Code; branch `claude/esport-2026-12-15`, not merged)
+## 2026-12-15 — session types, device pairing, remote control (Claude Code; branch `claude/esport-2026-12-15`, merged into 2.1.0 on 2026-12-17, see the end)
 
 First stage of the esport engine + permanent remote access program. Order: session types and permissions first, so input is never reachable with a guest's code or link.
 
@@ -694,3 +694,37 @@ Verified here: see VERIFIED_STATUS.md. Windows was only cross-compiled, never ru
 
 Noticed, not changed: with "Kérés nélküli vezérlés" off, the always-available Mac asks before each control
 (`controlRequest:`). "Engedem" is the default button there, so a stray Enter says yes.
+
+## 2026-12-17, Claude: `claude/esport-2026-12-15` merged into 2.1.0 (96ac3e9), on the user's word
+
+The user asked for the release with everything in it. Nine files conflicted; both sides' work is kept. Every branch on
+GitHub and the source of the published 2.0.126 (a299982) are now contained in this one.
+
+What the two sides needed together, and Git did not show:
+
+- **A held controller is let go when the capture ends** (`PadReader::run`, `MacPadReader::stop`). The empty state sent on
+  focus loss speaks of keys and buttons only, and the periodic state kept the last stick position pressed. Test:
+  `mac_capture_devices_test` (a made-up GCController; it fails without the fix). The Windows half is compiled only.
+- **Our own virtual mouse is not this PC's mouse** (`ownVirtualDevice` in `windows/local_hid.cpp`, the ids now in
+  `vinput_shared.h`): with the driver installed, "Helyi egér elsőbbsége" would have taken each remote click for a local one.
+  Checked with a simulated Windows API outside the repository, not on Windows.
+- **Windows reads the controllers only once the capture has begun**: `ClipCursor` may refuse, and that path returns early.
+- **`controlReply` carries `pads`** next to `request`; esport's `grantMessage` is gone.
+- **"kontroller nem megy át"** is said only where a controller is connected (`PadReader::any`, `MacPadReader::any`).
+- **The website's texts** for `permission`, `timeout` and `busy`.
+- **The release gate** (`native.yml`) now also runs `local_mouse_test`, `pairing_session.sh` and the four Mac app tests.
+
+Verified here (Mac, Apple silicon): 22 of 22 native tests; control 26, pairing 4, audio 6, invite 14, account 17, all ok;
+local gaming 256 HEVC frames and 1999 Opus packets; `npm test` 105 passed, 0 failed, 1 skipped (no coturn). The signed Mac
+app watched a local sharer without a window (307 frames). Windows: cross-compiled with no warning in our own sources.
+
+CI: branch 96ac3e9, Native apps 128 (core, windows, mac) and Server and website 71 green, and so were both validation runs
+of PR 6. The user merged PR 6 (f6bc72b, the same tree); Native apps 129 on `main` published **2.1.129**. On windows-latest
+the app shared its screen bit for bit and watched (675 frames), the service and the agent came back, 2005 of 2005 input
+events were applied under each load. On macos-26 the app shared with sound, watched (362 frames), and the controlled Mac
+pressed 205 of 205 events. Chromium against ss-cli: every check of `control_native.py` passed.
+
+**Not verified:** a real controller, a real touchpad, two real computers, H.265 from the Windows app (that runner has no
+encoder), the cross-compiled Windows exe in `Windows/` (never started), the live server. **Not done:** the live server was
+not updated, so browser control is not on the website until `deploy/install.sh` is run there with the owner's approval.
+The virtual input driver is still unbuilt, so controllers reach no PC yet.

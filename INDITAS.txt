@@ -11,10 +11,15 @@ MI VÁLTOZOTT A 2.1.0-BAN
 • Macen az ablak bezáró gombja a kép fölött is az ablakot zárja be.
 • Macen a chatértesítés a teljes üzenetet mutatja.
 • A verziószám magasabb a korábban kiadott 2.0.x számoknál, ezért a
-  frissítés gomb nem cseréli le régebbi változatra.
+  frissítés gomb nem cseréli le régebbi változatra. A kiadott 2.1.129
+  ugyanebből a forrásból készült, nyugodtan elfogadhatod.
 • A Helyi egér elsőbbsége az érintőpad kattintását is figyeli.
 • A párosítási kérdésre két perc után már nem lehet igent mondani, és
   Windowson az Enter sem hagyja jóvá.
+• Böngészőből is irányítható a párosított gép. Ehhez a weboldalt
+  kiszolgáló szervert is frissíteni kell, addig a weboldal a régi.
+• Az app beolvassa a játékkontrollert, de az még nem jut át a másik
+  gépre. Lásd a KONTROLLER részt.
 
 MACRŐL SZERETNÉD IRÁNYÍTANI A WINDOWST
 
@@ -56,6 +61,24 @@ Az egérválasztás csak az adott munkamenetre szól.
 Az Automatikus beállítás több egeret is kezelhet. Ha egyik egér nyers
 adatai sem érhetők el, az app az ablak egéreseményeit használja.
 A nyers billentyűzetbevitelhez a macOS Bemenetfigyelés engedélye kell.
+
+IRÁNYÍTÁS BÖNGÉSZŐBŐL
+
+Nyisd meg a teljes szobalinket, és kattints a Párosítás kérése gombra.
+A másik gépen akkor hagyd jóvá, ha a két kód megegyezik. Ezután az
+A gép irányítása gombbal kezdheted az irányítást. Távoli játéknál
+kattints a képre, az Esc engedi el az egeret. A rendszer saját
+billentyűit, például a Ctrl+Alt+Del és a Windows+L kombinációt, a
+böngésző nem kapja meg.
+
+KONTROLLER
+
+A Windows és a Mac app beolvassa a csatlakoztatott kontrollert, de
+csak olyan Windows-gépnek küldi el, amelyen telepítve van a Screeen
+virtuális eszközmeghajtója. Ennek egyelőre csak a forráskódja van meg.
+Nincs lefordítva és aláírva, ezért a csomagban sincs benne. Nélküle a
+kontroller nem jut át, az egér és a billentyűzet ugyanúgy működik,
+mint eddig.
 
 A WINDOWSBA DUGOTT EGÉR
 
@@ -112,8 +135,11 @@ A Windows-program x64-es keresztfordítás, kiadói aláírás nélkül.
 A Mac-app arm64-es, helyi ad hoc aláírással, Apple-közjegyzés nélkül.
 A rendszer emiatt figyelmeztethet vagy megakadályozhatja az indítást.
 Az eredeti Mac-app az első indításkor helyi aláírást készíthet és
-újraindulhat. A gépeden nem telepítettem semmit.
+újraindulhat.
 
-A tesztek helyi szimulációban futottak. Két valódi gép közötti próba,
-Windows alatti futtatás és fizikai eszközteszt nem történt.
+Az ugyanebből a forrásból fordított app a GitHub Windows- és Mac-gépén
+elindult, képet osztott meg és képet fogadott. A csomagban lévő
+Windows-programot még senki nem indította el. Két valódi gép között,
+valódi érintőpaddal vagy kontrollerrel ez a változat nem volt
+kipróbálva.
 A részleteket az src/VERIFIED_STATUS.md tartalmazza.
