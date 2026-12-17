@@ -25,7 +25,7 @@ set(SS_MAC_FRAMEWORKS
   "-framework CoreGraphics" "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
   "-framework VideoToolbox" "-framework ScreenCaptureKit" "-framework AudioToolbox" "-framework CoreAudio"
   "-framework QuartzCore" "-framework IOSurface" "-framework Metal" "-framework Security" "-framework CoreMotion"
-  "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit")
+  "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit" "-framework GameController")
 target_link_libraries(ScreenShareMac PRIVATE sscore ssaudio ${SS_MAC_FRAMEWORKS})
 
 # the icon (app.icns) when one was made beside the sources (CI: sips + iconutil from native/mac/icon.png)
@@ -37,7 +37,7 @@ endif()
 if(SS_TESTS)
   add_executable(mac_capture_devices_test capture_devices_test.mm)
   set_source_files_properties(capture_devices_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
-  target_link_libraries(mac_capture_devices_test PRIVATE "-framework Foundation" "-framework IOKit")
+  target_link_libraries(mac_capture_devices_test PRIVATE "-framework Foundation" "-framework IOKit" "-framework GameController")
   add_test(NAME mac_capture_devices_test COMMAND mac_capture_devices_test)
 
   add_executable(mac_capture_stop_test host_stop_test.mm ../common/pixel_lossless.cpp)

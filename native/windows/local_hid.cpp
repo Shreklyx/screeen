@@ -9,6 +9,8 @@ extern "C" {
 #include <algorithm>
 #include <utility>
 
+#include "vinput/vinput_shared.h"
+
 namespace ss {
 namespace {
 
@@ -27,6 +29,18 @@ std::wstring label(const wchar_t* text) {
     result += c;
   }
   return result;
+}
+
+// Our own virtual mouse and keyboard carry the remote device's input: they are not this computer's.
+bool ownVirtualDevice(const wchar_t* path) {
+  HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  HIDD_ATTRIBUTES a{};
+  a.Size = sizeof(a);
+  const bool own = HidD_GetAttributes(h, &a) && a.VendorID == SCREEEN_VINPUT_VENDOR_ID &&
+                   a.ProductID == SCREEEN_VINPUT_PRODUCT_ID && a.VersionNumber == SCREEEN_VINPUT_DEVICE_VERSION;
+  CloseHandle(h);
+  return own;
 }
 
 void mouseMetadata(HANDLE h, LocalHidDevice& item) {
@@ -76,6 +90,7 @@ bool describe(HDEVINFO set, HANDLE raw, LocalHidDevice& item) {
   if (GetRawInputDeviceInfoW(raw, RIDI_DEVICENAME, nullptr, &count) == UINT(-1) || !count) return false;
   std::vector<wchar_t> path(size_t(count) + 1);  // RIDI_DEVICENAME counts characters
   if (GetRawInputDeviceInfoW(raw, RIDI_DEVICENAME, path.data(), &count) == UINT(-1)) return false;
+  if (ownVirtualDevice(path.data())) return false;
   if (item.mouse) {
     RID_DEVICE_INFO info{};
     info.cbSize = sizeof(info);
@@ -139,7 +154,7 @@ LocalHidList listLocalHid() {
       LocalHidDevice item{entry.dwType != RIM_TYPEKEYBOARD, {}};
       item.handle = touchpad ? kTouchpadHandle : reinterpret_cast<std::uintptr_t>(entry.hDevice);
       item.touchpad = touchpad;
-      if (!describe(set, entry.hDevice, item)) continue;  // e.g. unplugged during enumeration
+      if (!describe(set, entry.hDevice, item)) continue;  // unplugged during enumeration, or not a device of this computer
       if (item.name.empty()) item.name = touchpad ? L"Érintőpad" : item.mouse ? L"Egér" : L"Billentyűzet";
       result.devices.push_back(std::move(item));
     }

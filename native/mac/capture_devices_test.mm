@@ -116,10 +116,36 @@ struct MacInputCaptureTest {
     for (const auto& event : sent) held.note(event);
     return releases == 1 && sent.size() == 3 && sent.back().type == kState && !held.any();
   }
+
+  // A controller's state arrives as it is, and what is held on it is let go when the reading stops.
+  static bool controller() {
+    using namespace input;
+    std::vector<Event> sent;
+    MacPadReader pads([&](const Event& e) { sent.push_back(e); });
+    pads.start();
+    GCController* c = [GCController controllerWithExtendedGamepad];
+    [c.extendedGamepad.leftThumbstick setValueForXAxis:1 yAxis:-1];
+    [c.extendedGamepad.rightTrigger setValue:1];
+    [c.extendedGamepad.buttonA setValue:1];
+    [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidConnectNotification object:c];
+    if (pads.connected() < 1) return false;
+    pads.stop(); // (waits for the reader's queue)
+    const Event* held = nullptr; // (a real controller on this Mac would have another number)
+    for (const auto& e : sent)
+      if (e.pad.lx == 32767 && e.pad.ly == -32768 && e.pad.rt == 255 && e.pad.buttons == kPadA) held = &e;
+    if (!held) return false;
+    const Event* last = nullptr;
+    for (const auto& e : sent) if (e.a == held->a) last = &e;
+    return last > held && last->type == kPad && last->pad.neutral();
+  }
 };
 } // namespace ss
 
 int main() {
+  if (!ss::MacInputCaptureTest::controller()) {
+    std::fprintf(stderr, "Mac game controller test failed\n");
+    return 1;
+  }
   if (!ss::MacInputCaptureTest::explicitSource() || !ss::MacInputCaptureTest::run(true) || !ss::MacInputCaptureTest::run(false)) {
     std::fprintf(stderr, "Mac input device state test failed\n");
     return 1;

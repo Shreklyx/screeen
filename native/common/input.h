@@ -14,6 +14,10 @@
 //     kWheel    dy i16, dx i16          in 1/120 of a notch (as Windows' WHEEL_DELTA)
 //     kKey      usage u16, down u8      USB HID keyboard usage (page 7): the same key on every platform
 //     kState    buttons u8, keys 32 B   what is held now (bit per HID usage 0…255): stuck keys are let go
+//     kPad      pad u8, buttons u16, lt u8, rt u8, lx i16, ly i16, rx i16, ry i16
+//                                       a game controller's whole state (XInput's layout: buttons as its bits,
+//                                       triggers 0…255, sticks −32768…32767 with up positive); sent only to a
+//                                       sharer that said it has virtual controllers (control's "pads")
 // The sharer applies each seq once, in order (a block older than the last applied one, or seen already, is
 // skipped – a duplicate or a replayed packet does nothing); a gap the redundancy could not fill is let go
 // (the next kState puts the held keys right). When the viewer stops, loses control, goes away or is quiet for
@@ -31,14 +35,32 @@
 
 namespace ss::input {
 
-enum Type : uint8_t { kMoveRel = 1, kMoveAbs = 2, kButton = 3, kWheel = 4, kKey = 5, kState = 6 };
+enum Type : uint8_t { kMoveRel = 1, kMoveAbs = 2, kButton = 3, kWheel = 4, kKey = 5, kState = 6, kPad = 7 };
 enum Button : uint8_t { kLeft = 1, kRight = 2, kMiddle = 3, kBack = 4, kForward = 5 };
+
+constexpr int kMaxPads = 4;
+// XInput's button bits (the same on every platform here)
+enum PadButton : uint16_t {
+  kPadUp = 0x0001, kPadDown = 0x0002, kPadLeft = 0x0004, kPadRight = 0x0008, kPadStart = 0x0010, kPadBack = 0x0020,
+  kPadLeftThumb = 0x0040, kPadRightThumb = 0x0080, kPadLeftShoulder = 0x0100, kPadRightShoulder = 0x0200, kPadGuide = 0x0400,
+  kPadA = 0x1000, kPadB = 0x2000, kPadX = 0x4000, kPadY = 0x8000,
+};
+
+struct Pad {
+  uint16_t buttons = 0;
+  uint8_t lt = 0, rt = 0;
+  int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+  bool neutral() const { return !buttons && !lt && !rt && !lx && !ly && !rx && !ry; }
+  bool operator==(const Pad& o) const { return buttons == o.buttons && lt == o.lt && rt == o.rt && lx == o.lx && ly == o.ly && rx == o.rx && ry == o.ry; }
+  bool operator!=(const Pad& o) const { return !(*this == o); }
+};
 
 struct Event {
   Type type = kMoveRel;
-  int32_t a = 0, b = 0; // dx/dy, x/y, button/down, wheel dy/dx, usage/down
+  int32_t a = 0, b = 0; // dx/dy, x/y, button/down, wheel dy/dx, usage/down; kPad: a = the pad (0…kMaxPads-1)
   uint8_t buttons = 0;  // kState
   std::array<uint8_t, 32> keys{};
+  Pad pad; // kPad
 };
 
 constexpr size_t kMaxPacket = 1100; // (fits one encrypted UDP packet with room to spare)
@@ -53,6 +75,7 @@ inline size_t eventSize(Type t) {
     case kButton: return 3;
     case kKey: return 4;
     case kState: return 34;
+    case kPad: return 14;
   }
   return 0;
 }
@@ -70,6 +93,12 @@ inline void encodeEvent(std::vector<uint8_t>& o, const Event& e) {
     case kButton: o.push_back(uint8_t(e.a)); o.push_back(e.b ? 1 : 0); break;
     case kKey: put16(o, e.a & 0xffff); o.push_back(e.b ? 1 : 0); break;
     case kState: o.push_back(e.buttons); o.insert(o.end(), e.keys.begin(), e.keys.end()); break;
+    case kPad:
+      o.push_back(uint8_t(e.a));
+      put16(o, e.pad.buttons);
+      o.push_back(e.pad.lt); o.push_back(e.pad.rt);
+      put16(o, e.pad.lx); put16(o, e.pad.ly); put16(o, e.pad.rx); put16(o, e.pad.ry);
+      break;
   }
 }
 
@@ -87,6 +116,13 @@ inline size_t decodeEvent(const uint8_t* p, size_t n, Event& e) {
     case kButton: e.a = p[1]; e.b = p[2]; if (e.a < kLeft || e.a > kForward || e.b > 1) return 0; break;
     case kKey: e.a = u16(p + 1); e.b = p[3]; if (e.a < 4 || e.a > 255 || e.b > 1) return 0; break;
     case kState: e.buttons = p[1]; std::memcpy(e.keys.data(), p + 2, 32); break;
+    case kPad:
+      e.a = p[1];
+      if (e.a >= kMaxPads) return 0;
+      e.pad.buttons = u16(p + 2);
+      e.pad.lt = p[4]; e.pad.rt = p[5];
+      e.pad.lx = s16(p + 6); e.pad.ly = s16(p + 8); e.pad.rx = s16(p + 10); e.pad.ry = s16(p + 12);
+      break;
   }
   return len;
 }
@@ -196,6 +232,8 @@ class Receiver {
       if (keys_[u]) emit(keyEvent(u, false), 0, 0, sink), ++stats_.released;
     for (int b = kLeft; b <= kForward; ++b)
       if (buttons_ & (1u << b)) emit(buttonEvent(b, false), 0, 0, sink), ++stats_.released;
+    for (int i = 0; i < kMaxPads; ++i)
+      if (!pads_[size_t(i)].neutral()) emit(padEvent(i, Pad()), 0, 0, sink), ++stats_.released; // (sticks centred, nothing pressed)
   }
   /** The loop's timer: quiet for too long with something held – let go. */
   void tick(double nowMs, const Sink& sink) {
@@ -203,21 +241,29 @@ class Receiver {
   }
   /** A new controlling viewer (or the same one again): its numbering starts over. */
   void reset() { started_ = false; last_ = 0; }
-  bool holding() const { return keys_.any() || buttons_; }
+  bool holding() const {
+    if (keys_.any() || buttons_) return true;
+    for (const Pad& p : pads_) if (!p.neutral()) return true;
+    return false;
+  }
+  const Pad& pad(int i) const { return pads_[size_t(i)]; }
   const Stats& stats() const { return stats_; }
 
  private:
   static Event keyEvent(int usage, bool down) { Event e; e.type = kKey; e.a = usage; e.b = down; return e; }
   static Event buttonEvent(int b, bool down) { Event e; e.type = kButton; e.a = b; e.b = down; return e; }
+  static Event padEvent(int i, const Pad& p) { Event e; e.type = kPad; e.a = i; e.pad = p; return e; }
   void emit(const Event& e, uint32_t seq, double sent, const Sink& sink) {
     if (e.type == kKey) keys_[size_t(e.a)] = e.b != 0;
     if (e.type == kButton) buttons_ = e.b ? uint8_t(buttons_ | (1u << e.a)) : uint8_t(buttons_ & ~(1u << e.a));
+    if (e.type == kPad) pads_[size_t(e.a)] = e.pad;
     ++stats_.events;
     if (sink) sink(Applied{e, seq, sent});
   }
   void apply(const Event& e, uint32_t seq, double sent, const Sink& sink) {
     if (e.type == kKey && (keys_[size_t(e.a)] == (e.b != 0))) return;        // (already so: no repeat)
     if (e.type == kButton && (((buttons_ >> e.a) & 1) == (e.b ? 1u : 0u))) return;
+    if (e.type == kPad && pads_[size_t(e.a)] == e.pad) return; // (a state again – the heartbeat, a copy: nothing new)
     if (e.type != kState) return emit(e, seq, sent, sink);
     // what the viewer holds now: release the rest, press what it holds and we do not know of (a lost press)
     for (int u = 0; u < 256; ++u) {
@@ -235,6 +281,7 @@ class Receiver {
   double lastHeard_ = 0;
   std::bitset<256> keys_;
   uint8_t buttons_ = 0;
+  std::array<Pad, kMaxPads> pads_{};
   Stats stats_;
 };
 
@@ -249,6 +296,7 @@ class Held {
       for (size_t u = 0; u < keys_.size(); ++u) keys_[u] = (e.keys[u / 8] >> (u % 8)) & 1;
       return;
     }
+    if (e.type == kPad && e.a >= 0 && e.a < kMaxPads) { pads_[size_t(e.a)] = e.pad; used_ |= uint8_t(1u << e.a); }
     if (e.type == kKey && e.a >= 0 && e.a < 256) keys_[size_t(e.a)] = e.b != 0;
     if (e.type == kButton && e.a >= kLeft && e.a <= kForward) buttons_ = e.b ? uint8_t(buttons_ | (1u << e.a)) : uint8_t(buttons_ & ~(1u << e.a));
   }
@@ -259,11 +307,31 @@ class Held {
     for (int u = 0; u < 256; ++u) if (keys_[size_t(u)]) e.keys[size_t(u) / 8] |= uint8_t(1u << (u % 8));
     return e;
   }
-  void clear() { keys_.reset(); buttons_ = 0; }
-  bool any() const { return keys_.any() || buttons_; }
+  /** The controllers used in this control, each its state now (the heartbeat sends them again: a lost one is put
+   *  right within kStateEveryMs). */
+  std::vector<Event> pads() const {
+    std::vector<Event> out;
+    for (int i = 0; i < kMaxPads; ++i) {
+      if (!(used_ >> i & 1)) continue;
+      Event e;
+      e.type = kPad;
+      e.a = i;
+      e.pad = pads_[size_t(i)];
+      out.push_back(e);
+    }
+    return out;
+  }
+  void clear() { keys_.reset(); buttons_ = 0; pads_ = {}; }
+  bool any() const {
+    if (keys_.any() || buttons_) return true;
+    for (const Pad& p : pads_) if (!p.neutral()) return true;
+    return false;
+  }
  private:
   std::bitset<256> keys_;
   uint8_t buttons_ = 0;
+  std::array<Pad, kMaxPads> pads_{};
+  uint8_t used_ = 0;
 };
 
 }  // namespace ss::input

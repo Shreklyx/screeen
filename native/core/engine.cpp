@@ -414,6 +414,8 @@ struct Engine::Impl {
 
   /* ---- remote control (viewer) */
   bool wantControl = false;
+  int hostPads = 0;            // the sharer's virtual game controllers (control's "pads")
+  uint64_t padsDropped = 0;    // controller events not sent (the sharer has none)
   std::string controlState = "off";
   input::Sender inputTx;
   input::Held held;
@@ -961,6 +963,9 @@ struct Engine::Impl {
     inputArrival = NAN; // (releases from the timer: not a packet's)
   }
 
+  /** Said when control is given: how many virtual game controllers this computer presents (0: none are sent). */
+  int virtualPads() { return cb.inputPads ? std::clamp(cb.inputPads(), 0, input::kMaxPads) : 0; }
+
   /** Why this computer cannot apply input now (the app says: a permission not given), or "". Only short words. */
   std::string inputBlockedWhy() const {
     if (!cb.inputBlocked) return "";
@@ -971,6 +976,7 @@ struct Engine::Impl {
 
   void controlReply(const Viewer& v, bool granted, const std::string& why = "") {
     Json reply = Json::object().set("granted", granted).set("request", v.controlRequest);
+    if (granted) reply.set("pads", virtualPads());
     if (!why.empty()) reply.set("why", why);
     if (ep) ep->sendControl(v.id, reply);
   }
@@ -1096,6 +1102,7 @@ struct Engine::Impl {
     Json e = Json::object();
     e.set("type", "control").set("state", state);
     if (!why.empty()) e.set("why", why);
+    if (state == "granted") e.set("pads", hostPads); // (0: game controllers do not go there – the app says so)
     emit(e);
   }
 
@@ -1134,8 +1141,7 @@ struct Engine::Impl {
     if (!want) {
       if (controlState == "granted" && held.any()) { // let go of what we hold, there first
         held.clear();
-        input::Event st = held.state();
-        sendInputNow(&st, 1);
+        sendHeld();
       }
       stopAsking();
       sendControlRequest(false);
@@ -1168,7 +1174,9 @@ struct Engine::Impl {
       held.clear();
       loop.cancel(heldTimer);
       // what we hold, every kStateEveryMs: the sharer lets go of what we no longer hold (and knows we are here)
-      heldTimer = loop.setTimer(input::kStateEveryMs, [this] { input::Event st = held.state(); sendInputNow(&st, 1); }, true);
+      hostPads = std::clamp(int(c["pads"].num(0)), 0, input::kMaxPads); // (its virtual game controllers: none – none sent)
+      padsDropped = 0;
+      heldTimer = loop.setTimer(input::kStateEveryMs, [this] { sendHeld(); }, true);
       setControlState("granted");
     } else {
       loop.cancel(heldTimer);
@@ -1179,12 +1187,27 @@ struct Engine::Impl {
     }
   }
 
+  /** What we hold now (keys, buttons) and each controller's state: the sharer puts right what was lost. */
+  void sendHeld() {
+    std::vector<input::Event> all{held.state()};
+    for (const input::Event& p : held.pads()) all.push_back(p);
+    sendInputNow(all.data(), all.size());
+  }
+
   void sendInputNow(const input::Event* e, size_t n) {
     if (!ep || !view || (!cfg.testInputWithoutControl && (controlState != "granted" || !view->deviceAuth))) return;
-    for (size_t i = 0; i < n; ++i) held.note(e[i]);
+    // a controller only to a sharer that has as many virtual ones (an older one would take the whole packet as bad)
+    std::vector<input::Event> kept;
+    kept.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      if (e[i].type == input::kPad && e[i].a >= hostPads) { ++padsDropped; continue; }
+      held.note(e[i]);
+      kept.push_back(e[i]);
+    }
+    if (kept.empty()) return;
     const double off = offset.load();
     // (the sharer's clock when known: its one-way estimate of the input's time on the way)
-    auto packet = inputTx.packet(e, n, std::isnan(off) ? NAN : nowMs() + off);
+    auto packet = inputTx.packet(kept.data(), kept.size(), std::isnan(off) ? NAN : nowMs() + off);
     ep->sendInput("host", packet.data(), packet.size());
   }
 

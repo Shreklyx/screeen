@@ -1276,6 +1276,8 @@ static NSString* computerState(const Json& c) {
   NSString* _mouseName;
   bool _mouseUnavailable;
   std::unique_ptr<MacInputCapture> _capture;
+  std::unique_ptr<MacPadReader> _pads; // this Mac's game controllers while capturing
+  int _viewPads;                       // the computer watched: its virtual game controllers (0: ours are not sent)
   bool _capturing, _rawKeys, _rawMouse, _cursorHidden;
   double _fracX, _fracY, _scrollY, _scrollX;
   uint32_t _heldFlags;
@@ -2291,6 +2293,7 @@ static NSString* computerState(const Json& c) {
   [self stopCapture];
   _viewKind = "screen";
   _viewControl = "off";
+  _viewPads = 0;
   _controlNote = nil;
   _mouseToken = 0;
   _mouseName = nil;
@@ -2868,6 +2871,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
                                                     : @"A gép tulajdonosa nem engedélyezte a párosítást.";
   } else if (type == "control" && _current == _viewer) {
     _viewControl = e["state"].str("off");
+    if (_viewControl == "granted") _viewPads = int(e["pads"].num(0));
     if (_viewControl != "granted") [self stopCapture];
     const std::string why = e["why"].str("");
     _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
@@ -3033,6 +3037,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
       if (_rawMouse && _mouseToken) c += " · " + U(_mouseName);
       if (!_rawKeys) c += " · billentyűzet az ablakon át (a nyers olvasáshoz: Bemenetfigyelés engedély)";
       if (_viewKind == "gaming" && !_rawMouse) c += " · egér gyorsítással (nincs nyers egér)";
+      if (_pads && _pads->connected()) c += " · kontroller is";
+      else if (_viewPads == 0 && MacPadReader::any()) c += " · kontroller nem megy át (a gépen nincs virtuális kontroller)";
       s = c + " · " + s;
     } else if (_viewKind == "gaming" && _mouseUnavailable && _picture) {
       s = "A kiválasztott egér nem érhető el. Válassz az Egér menüben. · " + s;
@@ -3193,6 +3199,10 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
       return;
     }
   }
+  if (_viewPads > 0) { // its game controllers too, where that computer has virtual ones
+    _pads.reset(new MacPadReader([engine](const input::Event& e) { engine->sendInput(&e, 1); }));
+    _pads->start();
+  }
   _capturing = true;
   _heldFlags = 0;
   _fracX = _fracY = _scrollX = _scrollY = 0;
@@ -3218,6 +3228,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     }
   }
   _capture.reset();
+  if (_pads) _pads->stop(); // (before the release below: nothing from them after it)
+  _pads.reset();
   if (_cursorHidden) {
     CGAssociateMouseAndMouseCursorPosition(true);
     [NSCursor unhide];

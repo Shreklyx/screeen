@@ -30,6 +30,7 @@ const STATIC_FILES = {
   '/direct-web.js': ['direct-web.js', 'text/javascript; charset=utf-8'], // direct mode in the browser (WebSocket)
   '/capture-audio.js': ['capture-audio.js', 'text/javascript; charset=utf-8'], // sharing sound without MediaStreamTrackProcessor
   '/room-key.js': ['room-key.js', 'text/javascript; charset=utf-8'], // the room's own key in the link (end to end)
+  '/remote-control.js': ['remote-control.js', 'text/javascript; charset=utf-8'], // remote control: device key, pairing, input
   // our C/C++ code as WebAssembly: X25519, an Opus decoder (native/web)
   '/ss-web.js': ['ss-web.js', 'text/javascript; charset=utf-8'],
   '/ss-web.wasm': ['ss-web.wasm', 'application/wasm'],

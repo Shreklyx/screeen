@@ -63,4 +63,24 @@ class MacInputCapture {
   std::unique_ptr<Impl> impl_;
 };
 
+/** This Mac's game controllers (GameController framework: Xbox, PlayStation and MFi controllers), each change sent
+ *  as the controller's whole state (XInput's layout) from a queue of their own while started. Up to four, in the
+ *  order macOS lists them; one that goes away is sent as neutral, and so is each one when the reading stops. */
+class MacPadReader {
+ public:
+  explicit MacPadReader(std::function<void(const input::Event&)> send);
+  ~MacPadReader();
+  MacPadReader(const MacPadReader&) = delete;
+  MacPadReader& operator=(const MacPadReader&) = delete;
+  void start();
+  void stop();
+  static bool any();     // (this Mac has such a controller now)
+  int connected() const; // (controllers with a gamepad profile now)
+  long long sent() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 } // namespace ss
