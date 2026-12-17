@@ -64,7 +64,7 @@
 #include "ws_bench.h"
 
 #ifndef SS_VERSION
-#define SS_VERSION "2.0.0"
+#define SS_VERSION "2.1.0"
 #endif
 #ifndef SS_BUILD
 #define SS_BUILD "0"
@@ -301,6 +301,7 @@ struct App {
     std::wstring title, text, ok, cancel;
     bool danger = false;
     bool input = false; // with a text box (see askText)
+    std::string pairId; // the pair-request it asks about, "": another question
     std::function<void()> action, cancelAction;
   } modal;
 
@@ -363,6 +364,7 @@ void startLocalMouse(MouseMode mode) {
     if (g.screen != Screen::Home || g.tab != 0 || !g.showHid || GetForegroundWindow() != g.wnd) return;
   } else if (mode != MouseMode::Reclaim || g.screen != Screen::Hosting || !g.mousePriority ||
              kKinds[size_t(g.kind)].type != SessionType::EsportGaming || g.controlId.empty()) return;
+  if (!probe && g.injector) g.injector->presses.listen();
   RAWINPUTDEVICE mouse{1, 2, DWORD(probe ? 0 : RIDEV_INPUTSINK), g.wnd};
   if (!RegisterRawInputDevices(&mouse, 1, sizeof(mouse))) {
     g.mouseError = true;
@@ -398,16 +400,22 @@ void onLocalMouse(HRAWINPUT input, bool foreground) {
   UINT size = sizeof(ri);
   const UINT n = GetRawInputData(input, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER));
   if (n == UINT(-1) || n < sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) ||
-      ri.header.dwType != RIM_TYPEMOUSE || !ri.header.hDevice) return;
+      ri.header.dwType != RIM_TYPEMOUSE) return;
   const auto& m = ri.data.mouse;
   const USHORT f = m.usButtonFlags;
-  const unsigned buttons = ((f & RI_MOUSE_LEFT_BUTTON_DOWN) ? 1u : 0u) |
-                           ((f & RI_MOUSE_RIGHT_BUTTON_DOWN) ? 2u : 0u) |
-                           ((f & RI_MOUSE_MIDDLE_BUTTON_DOWN) ? 4u : 0u) |
-                           ((f & RI_MOUSE_BUTTON_4_DOWN) ? 8u : 0u) |
-                           ((f & RI_MOUSE_BUTTON_5_DOWN) ? 16u : 0u);
-  const auto result = g.mouse.accept(g.hid, reinterpret_cast<std::uintptr_t>(ri.header.hDevice),
-      m.ulExtraInformation == Injector::kMark, foreground, m.lLastX, m.lLastY,
+  unsigned buttons = ((f & RI_MOUSE_LEFT_BUTTON_DOWN) ? 1u : 0u) |
+                     ((f & RI_MOUSE_RIGHT_BUTTON_DOWN) ? 2u : 0u) |
+                     ((f & RI_MOUSE_MIDDLE_BUTTON_DOWN) ? 4u : 0u) |
+                     ((f & RI_MOUSE_BUTTON_4_DOWN) ? 8u : 0u) |
+                     ((f & RI_MOUSE_BUTTON_5_DOWN) ? 16u : 0u);
+  const bool marked = m.ulExtraInformation == Injector::kMark;
+  // Without a device: a precision touchpad, or what the remote device pressed through us.
+  std::uintptr_t device = reinterpret_cast<std::uintptr_t>(ri.header.hDevice);
+  if (!device) {
+    device = kTouchpadHandle;
+    if (g.injector) buttons = g.injector->presses.others(buttons, marked);
+  }
+  const auto result = g.mouse.accept(g.hid, device, marked, foreground, m.lLastX, m.lLastY,
       (m.usFlags & MOUSE_MOVE_ABSOLUTE) != 0, buttons,
       (f & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL)) ? SHORT(m.usButtonData) : 0, (f & RI_MOUSE_HWHEEL) != 0);
   if (result == LocalMouse::Action::Revoke && g.engine && !g.controlId.empty()) {
@@ -886,9 +894,11 @@ float errorText(const std::wstring& s, const char* animKey, float x, float y, fl
 // The device list and test readout never leave this UI as control data.
 float localDevices(float x, float y, float w) {
   const auto& devices = g.hid.devices;
-  const size_t mice = std::count_if(devices.begin(), devices.end(), [](const LocalHidDevice& d) { return d.mouse; });
+  const size_t mice = std::count_if(devices.begin(), devices.end(), [](const LocalHidDevice& d) { return d.mouse; }); // (and touchpads)
+  const size_t pads = std::count_if(devices.begin(), devices.end(), [](const LocalHidDevice& d) { return d.touchpad; });
   const std::wstring summary = !g.hid.ok ? L"A lista nem érhető el" : devices.empty() ? L"Nincs észlelt eszköz" :
-      std::to_wstring(mice) + L" egér  ·  " + std::to_wstring(devices.size() - mice) + L" billentyűzet";
+      std::to_wstring(mice - pads) + L" egér  ·  " + (pads ? std::to_wstring(pads) + L" érintőpad  ·  " : L"") +
+      std::to_wstring(devices.size() - mice) + L" billentyűzet";
   const bool expanded = g.showHid && !devices.empty();
   const bool test = expanded && mice && g.screen == Screen::Home;
   const bool probing = g.mouse.mode == MouseMode::Probe;
@@ -909,7 +919,8 @@ float localDevices(float x, float y, float w) {
     unsigned idx = 0;
     for (const auto& device : devices) {
       const bool active = probing && g.mouse.source && g.mouse.source == device.handle;
-      const auto label = device.mouse ? L"Egér " + std::to_wstring(++idx) : std::wstring(L"Billentyűzet");
+      const auto label = device.touchpad ? std::wstring(L"Érintőpad") :
+                         device.mouse ? L"Egér " + std::to_wstring(++idx) : std::wstring(L"Billentyűzet");
       C().text(label, {x + 12, line, 90, 26}, 12, Regular, active ? cOk : cMuted);
       C().text(device.name, {x + 104, line, w - 116, 26}, 12, Regular, active ? cOk : cText, Right);
       line += 26;
@@ -1615,6 +1626,7 @@ void ask(const std::wstring& title, const std::wstring& text, const std::wstring
   g.modal.cancel = cancel;
   g.modal.danger = danger;
   g.modal.input = false;
+  g.modal.pairId.clear();
   g.modal.action = std::move(action);
   g.modal.cancelAction = nullptr;
   g.hover = g.pressed = ID_NONE;
@@ -1638,6 +1650,7 @@ void askText(const std::wstring& title, const std::wstring& text, const std::wst
 void closeModal(bool confirmed) {
   if (!g.modal.open) return;
   g.modal.open = false;
+  g.modal.pairId.clear();
   if (g.modal.input) {
     g.modal.input = false;
     updateChildren();
@@ -2237,6 +2250,7 @@ void endSession() {
   g.controlId.clear();
   g.controlBy.clear();
   g.pairingUntil = 0;
+  if (!g.modal.pairId.empty()) closeModal(false); // (nobody is left to answer)
   g.invites = Json::array();
   g.inviteOnly = false;
   g.viewKind = "screen";
@@ -2822,10 +2836,20 @@ void onEngineEvent(const Json& e) {
             toW(e["code"].str()) + L". Párosítva később kód nélkül is csatlakozhat, és irányíthatja a gépet.",
         L"Párosítás", L"Elutasítás", false, [id] { if (g.engine) g.engine->approvePairing(id, true); });
     g.modal.cancelAction = [id] { if (g.engine) g.engine->approvePairing(id, false); };
+    g.modal.pairId = id;
     if (GetForegroundWindow() != g.wnd) {
       FLASHWINFO f{sizeof f, g.wnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0};
       FlashWindowEx(&f);
     }
+  } else if (type == "pair-closed" && g.screen == Screen::Hosting) {
+    // that request cannot be answered any more: a note takes its question's place (also if the yes came too late)
+    const bool expired = e["why"].str() == "expired";
+    if (expired) g.pairingUntil = 0;
+    if (!g.modal.open || g.modal.pairId == e["id"].str())
+      ask(L"Nem jött létre a párosítás",
+          expired ? L"Letelt a két perc. Nyisd meg újra a párosítást, és kérd újra a másik eszközön."
+                  : L"Ez a kérés már nem érvényes. Kérd újra a párosítást a másik eszközön.",
+          L"Rendben", L"", false, nullptr);
   } else if (type == "paired") {
     if (g.screen == Screen::Hosting) {
       keepPaired(kPairedKey, e["pub"].str(), e["name"].str());
@@ -3656,7 +3680,8 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (g.capturing) return 0;
       if (g.modal.open) {
         if (wp == VK_ESCAPE) closeModal(false);
-        else if (wp == VK_RETURN) closeModal(true);
+        // (a pairing question comes up on its own, maybe while somebody is typing: only its button says yes)
+        else if (wp == VK_RETURN && g.modal.pairId.empty()) closeModal(true);
         return 0;
       }
       if (g.screen == Screen::Viewing) {

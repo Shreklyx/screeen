@@ -113,6 +113,9 @@ struct EngineCallbacks {
    *   chat-limit {}  chat-offline {}                       too fast / not in a room right now: not sent
    *   pairing (control sessions; the room's link proves both sides, the owner says yes at the sharer):
    *   pair-request {id, viewerId, name, pub, code}          sharer: compare the code, answer using the request id
+   *   pair-closed {id, why: expired|locked|gone|closed}     sharer: the displayed request cannot be answered any more
+   *                                                         (its time is over, the screen got locked, the device or
+   *                                                         the server is gone, pairing ended): take it off the screen
    *   paired {pub, name, code}                              both: done – keep the other side's key
    *   pair-error {why: closed|denied|unsupported|insecure}  viewer: not paired
    *   the account (accountToken, account()):
@@ -197,7 +200,7 @@ class Engine {
    *  Expiry and reopening both invalidate all pending requests. Pairing needs the room's link
    *  (its key proves both sides) and the owner's yes for each device. */
   void allowPairing(double seconds);
-  /** Sharer: answer the displayed pair-request using its one-time id. Stale answers are ignored.
+  /** Sharer: answer the displayed pair-request using its one-time id. Stale answers are ignored (see pair-closed).
    *  The app keeps the device's key on the paired event (pairedDevice). */
   void approvePairing(const std::string& requestId, bool approve);
   /** Viewer (joined with the link): asks this computer's owner to pair our device. */

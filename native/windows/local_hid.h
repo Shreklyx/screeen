@@ -6,8 +6,12 @@
 
 namespace ss {
 
+// A precision touchpad moves the pointer through Windows' own gesture engine, and its raw input names no device
+// (RAWINPUTHEADER::hDevice is zero). It is listed under this handle.
+constexpr std::uintptr_t kTouchpadHandle = ~std::uintptr_t(0);
+
 struct LocalHidDevice {
-  bool mouse;
+  bool mouse;  // moves the pointer: a mouse or a precision touchpad
   std::wstring name;
   // Mouse metadata only. Vendor and product describe the model, not an individual unit.
   std::uint16_t vendor = 0, product = 0;
@@ -16,6 +20,7 @@ struct LocalHidDevice {
   bool capsKnown = false;
   std::uint32_t buttons = 0;  // Windows mouse button count, zero when unavailable
   std::uintptr_t handle = 0;  // Raw Input handle for the current attachment only
+  bool touchpad = false;      // a precision touchpad (its fallback mouse collection is listed as well)
 };
 
 struct LocalHidList {

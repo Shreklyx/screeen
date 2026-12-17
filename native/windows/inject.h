@@ -11,6 +11,7 @@
 #include <atomic>
 
 #include "../common/input.h"
+#include "own_presses.h"
 
 class Injector {
  public:
@@ -25,6 +26,9 @@ class Injector {
 
   /** How many presses Windows refused (an administrator window or a secure screen has the focus). */
   long refused() const { return refused_.load(); }
+
+  /** The presses sent, to know them when they come back as raw input (see "Helyi egér elsőbbsége"). */
+  ss::OwnPresses presses;
 
  private:
   bool send(INPUT* in, UINT n);

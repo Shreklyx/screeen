@@ -106,6 +106,14 @@ bool describe(HDEVINFO set, HANDLE raw, LocalHidDevice& item) {
   return true;
 }
 
+bool precisionTouchpad(HANDLE raw) {
+  RID_DEVICE_INFO info{};
+  info.cbSize = sizeof(info);
+  UINT bytes = sizeof(info);
+  return GetRawInputDeviceInfoW(raw, RIDI_DEVICEINFO, &info, &bytes) == sizeof(info) && info.dwType == RIM_TYPEHID &&
+         info.hid.usUsagePage == 0x0D && info.hid.usUsage == 0x05;  // Digitizers, Touch Pad
+}
+
 }  // namespace
 
 LocalHidList listLocalHid() {
@@ -125,11 +133,14 @@ LocalHidList listLocalHid() {
     LocalHidList result{true, {}};
     HDEVINFO set = SetupDiCreateDeviceInfoList(nullptr, nullptr);
     for (const auto& entry : raw) {
-      if (!entry.hDevice || (entry.dwType != RIM_TYPEMOUSE && entry.dwType != RIM_TYPEKEYBOARD)) continue;
-      LocalHidDevice item{entry.dwType == RIM_TYPEMOUSE, {}};
-      item.handle = reinterpret_cast<std::uintptr_t>(entry.hDevice);
+      if (!entry.hDevice) continue;
+      const bool touchpad = entry.dwType == RIM_TYPEHID && precisionTouchpad(entry.hDevice);
+      if (entry.dwType != RIM_TYPEMOUSE && entry.dwType != RIM_TYPEKEYBOARD && !touchpad) continue;
+      LocalHidDevice item{entry.dwType != RIM_TYPEKEYBOARD, {}};
+      item.handle = touchpad ? kTouchpadHandle : reinterpret_cast<std::uintptr_t>(entry.hDevice);
+      item.touchpad = touchpad;
       if (!describe(set, entry.hDevice, item)) continue;  // e.g. unplugged during enumeration
-      if (item.name.empty()) item.name = item.mouse ? L"Egér" : L"Billentyűzet";
+      if (item.name.empty()) item.name = touchpad ? L"Érintőpad" : item.mouse ? L"Egér" : L"Billentyűzet";
       result.devices.push_back(std::move(item));
     }
     if (set != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(set);

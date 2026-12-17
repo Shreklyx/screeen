@@ -53,7 +53,8 @@ void Injector::apply(const Event& e) {
         case ss::input::kForward: in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; in.mi.mouseData = XBUTTON2; break;
         default: return;
       }
-      send(&in, 1);
+      if (down) presses.sent(e.a);
+      if (!send(&in, 1) && down) presses.refused(e.a);
       break;
     }
     case ss::input::kWheel: {

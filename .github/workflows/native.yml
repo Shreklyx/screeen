@@ -386,7 +386,7 @@ jobs:
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           set GEN=NMake Makefiles
           where ninja >nul 2>nul && set GEN=Ninja
-          cmake -S native -B build -G "%GEN%" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSS_VERSION=2.0.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }} || exit /b 1
+          cmake -S native -B build -G "%GEN%" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSS_VERSION=2.1.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }} || exit /b 1
           cmake --build build || exit /b 1
           dir build\windows
       - name: Core tests
@@ -686,7 +686,7 @@ jobs:
           exe=$(cygpath -w "$PWD/build/windows/ScreenShare.exe")
           out=$(cygpath -w "$PWD/ScreenShare-Native-Setup.exe")
           ls -la build/windows/ScreenShare.exe
-          "$makensis" -V2 -DVERSION=2.0.${{ github.run_number }} "-DEXE=$exe" "-DOUT=$out" native/windows/installer.nsi
+          "$makensis" -V2 -DVERSION=2.1.${{ github.run_number }} "-DEXE=$exe" "-DOUT=$out" native/windows/installer.nsi
           ls -la ScreenShare-Native-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
@@ -722,7 +722,7 @@ jobs:
           set -e
           cmake -S native -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_C_FLAGS=-mcpu=apple-m1 -DCMAKE_CXX_FLAGS=-mcpu=apple-m1 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 -DSS_VERSION=2.0.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }}
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 -DSS_VERSION=2.1.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }}
           cmake --build build-arm64 -j4
           mkdir -p dist
           cp -R "build-arm64/mac/Screen Share.app" dist/
@@ -1169,7 +1169,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: 2.0.${{ github.run_number }}
+          VERSION: 2.1.${{ github.run_number }}
         run: |
           set -e
           cd out

@@ -362,6 +362,7 @@ struct Engine::Impl {
     std::string viewerId, session, pub, name, nonce, prompt;
   };
   std::deque<PairRequest> pairRequests; // one owner dialog at a time, one request per viewer
+  std::string pairShown; // the request the owner is being asked about (its prompt)
   std::string password, code, token;
   Json iceServers;
   bool serverDirect = false, live = true, hostPending = false;
@@ -556,6 +557,7 @@ struct Engine::Impl {
     ws.reset();
     wsOpen = false;
     pairRequests.clear();
+    withdrawPairRequest("gone");
     pairNonce.clear();
     pairHostDev.clear();
     accountConnLost();
@@ -787,7 +789,14 @@ struct Engine::Impl {
     send(Json::object().set("t", "signal").set("to", v.id).set("data", d));
   }
 
-  void closePairing() {
+  // the owner is being asked about a request that nobody can answer any more: the app takes the question away
+  void withdrawPairRequest(const char* why) {
+    if (pairShown.empty()) return;
+    emit(Json::object().set("type", "pair-closed").set("id", pairShown).set("why", why));
+    pairShown.clear();
+  }
+
+  void closePairing(const char* why = "closed") {
     loop.cancel(pairingTimer);
     pairingTimer = 0;
     pairingUntil = 0;
@@ -796,6 +805,7 @@ struct Engine::Impl {
       if (it != viewers.end() && it->second.session == req.session) refusePairing(it->second, "closed");
     }
     pairRequests.clear();
+    withdrawPairRequest(why);
   }
 
   void allowPairing(double seconds) {
@@ -803,13 +813,14 @@ struct Engine::Impl {
     if (!(seconds > 0)) return;
     const double ms = std::min(seconds, 3600.0) * 1000;
     pairingUntil = nowMs() + ms;
-    pairingTimer = loop.setTimer(ms, [this] { closePairing(); });
+    pairingTimer = loop.setTimer(ms, [this] { closePairing("expired"); });
   }
 
   void showPairRequest() {
     if (pairRequests.empty()) return;
-    if (nowMs() >= pairingUntil) return closePairing();
+    if (nowMs() >= pairingUntil) return closePairing("expired");
     const auto& req = pairRequests.front();
+    pairShown = req.prompt;
     Json e = Json::object();
     e.set("type", "pair-request").set("id", req.prompt).set("viewerId", req.viewerId)
         .set("name", req.name).set("pub", req.pub)
@@ -826,7 +837,9 @@ struct Engine::Impl {
     if (it == pairRequests.end()) return;
     bool first = it == pairRequests.begin();
     pairRequests.erase(it);
-    if (first) showPairRequest();
+    if (!first) return;
+    withdrawPairRequest("gone");
+    showPairRequest();
   }
 
   void onPairRequest(Viewer& v, const Json& data) {
@@ -851,7 +864,8 @@ struct Engine::Impl {
 
   void approvePairing(const std::string& id, bool approve) {
     if (pairRequests.empty() || id != pairRequests.front().prompt) return;
-    if (nowMs() >= pairingUntil || controlLocked) return closePairing();
+    if (nowMs() >= pairingUntil || controlLocked) return closePairing(controlLocked ? "locked" : "expired");
+    pairShown.clear(); // (answered)
     PairRequest req = std::move(pairRequests.front());
     pairRequests.pop_front();
     auto it = viewers.find(req.viewerId);
@@ -1041,7 +1055,7 @@ struct Engine::Impl {
     if (locked == controlLocked) return;
     controlLocked = locked;
     if (locked) {
-      if (mode == "host") closePairing();
+      if (mode == "host") closePairing("locked");
       for (auto& kv : viewers) {
         Viewer& v = kv.second;
         if (v.controlPrompt.empty()) continue;
@@ -1654,6 +1668,7 @@ struct Engine::Impl {
     lossless = on;
     if (mode != "host") return;
     pairRequests.clear(); // all sessions below are being replaced
+    withdrawPairRequest("gone");
     std::vector<std::string> ids;
     for (auto& kv : viewers) {
       Viewer& v = kv.second;

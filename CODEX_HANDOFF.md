@@ -622,3 +622,23 @@ than 1000 whole FLAC frames and the expected cipher. All four passed here, run a
 
 ## Latest checkpoint: Metal NV12
 See METAL_UPGRADE.md for exact changes, Linux test results and required Apple Silicon verification. Do not mark the hardware path verified without real tests.
+
+## 2026-12-17, Claude: 2.1.0, fixes after the review of the HID update
+
+- **Clicks on the Mac picture** (`mac/main_mac.mm`): the faded status and chat notification took them
+  (`SSPassThrough`, `_pop.hidden`), and the window's own buttons lost theirs to the picture (`onPicture:`). The chat
+  notification had collapsed to an empty dot. Test: `mac_picture_click_test`.
+- **Version**: 2.1.0 for a local build, 2.1.<run> in CI. A local 2.0.0 was replaced by any published 2.0.x.
+- **"Helyi egér elsőbbsége" with a precision touchpad**: its raw input has no device handle (`kTouchpadHandle`). Our own
+  injected clicks have none either: the mark tells them apart, and a count until a mark was seen (`own_presses.h`).
+  Whether Windows hands the mark back in raw input is not documented; the count covers the case that it does not.
+- **`pair-closed {id, why}`** (core/engine.h): the engine takes back the pairing question it showed. Both apps put a note
+  in its place. On Windows Enter does nothing in that question. On the Mac it is asked outside the main queue, or the
+  event could not arrive. Tests: `pairing_session.sh`, `mac_pairing_alert_test`.
+- **Documents**: no approval step exists for a paired device (`unattendedControl`); the guides said it did.
+- **The user decided against the RP2040 board**: input on the PC stays with SendInput.
+
+Verified here: see VERIFIED_STATUS.md. Windows was only cross-compiled, never run, and no touchpad was tried.
+
+Noticed, not changed: with "Kérés nélküli vezérlés" off, the always-available Mac asks before each control
+(`controlRequest:`). "Engedem" is the default button there, so a stray Enter says yes.

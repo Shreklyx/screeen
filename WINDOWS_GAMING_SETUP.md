@@ -7,7 +7,7 @@ This package contains source code, not a verified Windows binary.
 1. On the host and viewer, install Node.js >=22. In this directory run `npm ci --no-audit --no-fund` (requires internet access).
 2. Run `npm run check:install` and `npm test`. Do not treat missing dependencies as successful tests.
 3. Build the Windows native application using `native/windows/CMakeLists.txt` and the documented Windows build prerequisites. Check compiler diagnostics on the actual Windows machine.
-4. Start the server according to README.md, then run the native host and viewer. Share the intended monitor and explicitly approve remote control.
+4. Start the server according to README.md, then run the native host and viewer. Share the intended monitor, compare the two codes and approve the pairing on the host. A paired viewer then controls it without another question.
 5. Test mouse movement, buttons, keyboard down/up, Ctrl+Alt release capture, disconnect while holding W, fullscreen exit, microphone and system-audio selection, FPS selection, and reconnect.
 6. Measure end-to-end video and input latency on the actual hardware and network.
 

@@ -11,7 +11,7 @@ This patch adds protocol-level rejection of oversized, null, and invalid-timesta
 ## Next steps on actual machines
 
 1. Build the Windows native host and macOS/Windows viewer using the repository build instructions.
-2. Start a host session and explicitly approve a controller. Confirm viewer-only links cannot send input.
+2. Start a host session and approve the pairing of the controlling device; once paired, it is not asked about again. Confirm viewer-only links cannot send input.
 3. Test mouse movement, buttons, scrolling, WASD, focus loss, disconnect and forced release of held keys.
 4. Test audio input/output selection, fullscreen exit, FPS and display refresh separately.
 5. Measure end-to-end video and input latency on the target network; do not assume zero latency or 1000 Hz delivery.

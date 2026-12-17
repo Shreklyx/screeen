@@ -46,7 +46,7 @@
 #include "ws_bench.h"
 
 #ifndef SS_VERSION
-#define SS_VERSION "2.0.0"
+#define SS_VERSION "2.1.0"
 #endif
 #ifndef SS_BUILD
 #define SS_BUILD "0"
@@ -408,12 +408,13 @@ static void sizeTo(NSView* v, CGFloat w, CGFloat h) {
   if (h > 0) [v.heightAnchor constraintEqualToConstant:h].active = YES;
 }
 
-static void animateAlpha(NSView* v, CGFloat to, double seconds = 0.22) {
+/** A fade only changes how a view looks: at 0 it still takes the clicks (see SSPassThrough, -hidePop). */
+static void animateAlpha(NSView* v, CGFloat to, double seconds = 0.22, void (^done)(void) = nil) {
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
     ctx.duration = seconds;
     ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     v.animator.alphaValue = to;
-  }];
+  } completionHandler:done];
 }
 
 /* ---- motion: springs, as the system's own (none with "Reduce motion") */
@@ -655,6 +656,15 @@ static NSView* glassCapsule(NSView* content, CGFloat radius) {
 - (void)mouseDown:(NSEvent*)e {
   if (e.clickCount == 2 && self.onDoubleClick) self.onDoubleClick();
   if (self.onMouseMove) self.onMouseMove();
+}
+@end
+
+/** Shown over the picture, for reading only: the clicks go to the picture under it. */
+@interface SSPassThrough : NSView
+@end
+@implementation SSPassThrough
+- (NSView*)hitTest:(NSPoint)p {
+  return nil;
 }
 @end
 
@@ -2009,7 +2019,11 @@ static NSString* computerState(const Json& c) {
   sizeTo(_overlaySpinner, 32, 32);
   _overlayText = label(@"", 14, NSFontWeightMedium, [NSColor colorWithWhite:1 alpha:0.85], 480);
   _overlayText.alignment = NSTextAlignmentCenter;
-  _overlay = vstack(@[ _overlaySpinner, _overlayText ], 14);
+  NSStackView* status = vstack(@[ _overlaySpinner, _overlayText ], 14);
+  _overlay = [SSPassThrough new]; // (it stays there, faded out, while the picture plays)
+  _overlay.translatesAutoresizingMaskIntoConstraints = NO;
+  [_overlay addSubview:status];
+  pin(status, _overlay);
   [_viewer addSubview:_overlay];
   [NSLayoutConstraint activateConstraints:@[
     [_overlay.centerXAnchor constraintEqualToAnchor:_video.centerXAnchor], [_overlay.centerYAnchor constraintEqualToAnchor:_viewer.centerYAnchor]
@@ -2090,15 +2104,18 @@ static NSString* computerState(const Json& c) {
   ]];
   // with the panel closed, the newest message over the picture for a few seconds (a click opens the chat)
   _popText = label(@"", 13, NSFontWeightRegular, NSColor.labelColor, 400);
+  // (a wrapping label gives way by default – nothing else here gives this one its width)
+  [_popText setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
   NSStackView* popRow = hstack(@[ _popText ], 0);
   popRow.edgeInsets = NSEdgeInsetsMake(9, 14, 9, 14);
   _pop = glassCapsule(popRow, 14);
   _pop.alphaValue = 0;
+  _pop.hidden = YES;
   [_pop addGestureRecognizer:[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(openChat)]];
   [_viewer addSubview:_pop];
   [NSLayoutConstraint activateConstraints:@[
     [_pop.leadingAnchor constraintEqualToAnchor:_video.leadingAnchor constant:22], [_pop.bottomAnchor constraintEqualToAnchor:_bar.topAnchor constant:-12],
-    [_pop.widthAnchor constraintLessThanOrEqualToConstant:440]
+    [_pop.widthAnchor constraintLessThanOrEqualToConstant:440], [_pop.heightAnchor constraintEqualToAnchor:_popText.heightAnchor constant:18]
   ]];
 }
 
@@ -2180,6 +2197,7 @@ static NSString* computerState(const Json& c) {
   [s appendAttributedString:[[NSAttributedString alloc] initWithString:S(m["text"].str())
                                                             attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13], NSForegroundColorAttributeName : NSColor.labelColor}]];
   _popText.attributedStringValue = s;
+  _pop.hidden = NO;
   animateAlpha(_pop, 1, 0.15);
   [_popTimer invalidate];
   __weak SSWin* weak = self;
@@ -2189,7 +2207,12 @@ static NSString* computerState(const Json& c) {
 - (void)hidePop {
   [_popTimer invalidate];
   _popTimer = nil;
-  if (_pop.alphaValue > 0) animateAlpha(_pop, 0, 0.5);
+  if (_pop.hidden) return;
+  __weak SSWin* weak = self;
+  animateAlpha(_pop, 0, 0.5, ^{
+    SSWin* win = weak;
+    if (win && !win->_popTimer) win->_pop.hidden = YES; // (a newer message may be showing by now)
+  });
 }
 
 - (void)testWatch:(const std::string&)code server:(const std::string&)server {
@@ -3123,6 +3146,12 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (bool)onPicture:(NSEvent*)e {
   // The floating controls and chat notification overlap the video. Their clicks stay on this Mac.
   if (!_picture || [_viewer hitTest:[_viewer.superview convertPoint:e.locationInWindow fromView:nil]] != _video) return false;
+  // So do the window's own buttons, while they show (the picture goes under the title bar).
+  if (!_barHidden && !(_window.styleMask & NSWindowStyleMaskFullScreen))
+    for (NSWindowButton b : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+      NSView* own = [_window standardWindowButton:b];
+      if (NSPointInRect([own convertPoint:e.locationInWindow fromView:nil], own.bounds)) return false;
+    }
   NSPoint p = [_video convertPoint:e.locationInWindow fromView:nil];
   return NSPointInRect(p, [self pictureRect]);
 }
@@ -4012,6 +4041,8 @@ static std::mutex gAgentPairedMu;
   bool _locked, _signedOut, _connected;
   NSString* _state;
   NSTimer* _tokenTimer;
+  NSAlert* _pairAlert; // the pairing question while it can be answered …
+  std::string _pairId; // … and the request it is about
 }
 
 - (instancetype)initSmoke:(NSArray<NSString*>*)args {
@@ -4120,6 +4151,7 @@ static std::mutex gAgentPairedMu;
   _session++;
   if (_host) _host->stop();
   _engine.reset(); // (it lets go of anything the controlling device held first)
+  [self pairClosed:false];
   _host.reset();
   _injector.reset();
   _controller.clear();
@@ -4258,6 +4290,10 @@ static std::mutex gAgentPairedMu;
   } else if (type == "pair-request") {
     [self log:"PAIR-REQUEST " + e["name"].str("")];
     [self pairRequest:e];
+  } else if (type == "pair-closed") {
+    const std::string why = e["why"].str("");
+    [self log:"PAIR-CLOSED " + why];
+    if (e["id"].str() == _pairId) [self pairClosed:why == "expired"];
   } else if (type == "paired") {
     const std::string pub = e["pub"].str(), name = e["name"].str("Eszköz");
     [self log:"PAIRED " + pub];
@@ -4325,14 +4361,37 @@ static std::mutex gAgentPairedMu;
     if (_engine) _engine->approvePairing(id, true);
     return;
   }
-  [NSApp activateIgnoringOtherApps:YES];
   NSAlert* a = [NSAlert new];
   a.messageText = [NSString stringWithFormat:@"%@ párosítást kér ezzel a Mackel", S(e["name"].str("Egy eszköz"))];
   a.informativeText = [NSString stringWithFormat:@"Ellenőrző kód: %@\n\nCsak akkor engedd, ha a másik eszközön is ez a kód látszik. Párosítva az az eszköz bármikor megnézheti ezt a Macet.", S(e["code"].str())];
   [a addButtonWithTitle:@"Nem engedem"];
   [a addButtonWithTitle:@"Engedem"];
+  _pairAlert = a;
+  _pairId = id;
+  // asked once this event is done: as long as the question were up inside it, the main queue would stand still,
+  // and pair-closed could not come in
+  [self performSelector:@selector(askPairing:) withObject:a afterDelay:0 inModes:@[NSRunLoopCommonModes]];
+}
+
+- (void)askPairing:(NSAlert*)a {
+  [NSApp activateIgnoringOtherApps:YES];
   const bool yes = [a runModal] == NSAlertSecondButtonReturn;
-  if (_engine) _engine->approvePairing(id, yes);
+  if (a != _pairAlert) return; // (it was only a note by then)
+  _pairAlert = nil;
+  [self log:std::string("PAIR-ANSWER ") + (yes ? "yes" : "no")];
+  if (_engine) _engine->approvePairing(_pairId, yes);
+}
+
+/** The pairing question on the screen cannot be answered any more: it turns into a note. */
+- (void)pairClosed:(bool)expired {
+  NSAlert* a = _pairAlert;
+  _pairAlert = nil;
+  a.messageText = @"Nem jött létre a párosítás";
+  a.informativeText = expired ? @"Letelt a két perc. Nyisd meg újra a párosítást, és kérd újra a másik eszközön."
+                              : @"Ez a kérés már nem érvényes. Kérd újra a párosítást a másik eszközön.";
+  a.buttons[0].title = @"Rendben";
+  a.buttons[1].hidden = YES;
+  [a layout];
 }
 
 - (void)forgetDevices {
