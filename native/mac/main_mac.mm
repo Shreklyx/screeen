@@ -1261,7 +1261,10 @@ static NSString* computerState(const Json& c) {
   // while the picture was clicked (capture_mac: read raw where macOS allows it)
   std::string _viewKind, _viewControl;
   NSString* _controlNote;
-  NSButton* _controlButton;
+  NSButton *_controlButton, *_mouseButton;
+  uint64_t _mouseToken, _captureGeneration;
+  NSString* _mouseName;
+  bool _mouseUnavailable;
   std::unique_ptr<MacInputCapture> _capture;
   bool _capturing, _rawKeys, _rawMouse, _cursorHidden;
   double _fracX, _fracY, _scrollY, _scrollX;
@@ -2058,13 +2061,21 @@ static NSString* computerState(const Json& c) {
   _controlButton = button(@"Irányítás", nil, self, @selector(controlPressed));
   _controlButton.toolTip = @"Az egér és a billentyűzet a távoli gépre megy, ha a képre kattintasz. Vissza: bal Control + bal Option";
   _controlButton.hidden = YES;
-  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
+  _mouseButton = button(@"Egér", nil, self, @selector(mouseMenu:));
+  _mouseButton.hidden = YES;
+  [_mouseButton setAccessibilityLabel:@"Egér kiválasztása ezen a Macen"];
+  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _mouseButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
   // a narrow picture (the chat beside it): the less needed ones step aside first
   [row setVisibilityPriority:600 forView:_viewInfo];
   [row setVisibilityPriority:700 forView:_volume];
   [row setVisibilityPriority:800 forView:more];
   [row setVisibilityPriority:750 forView:_spatialButton];
   [row setVisibilityPriority:900 forView:_viewTitle];
+  // At minimum width with chat open, keep the control, mouse and leave buttons reachable.
+  [row setVisibilityPriority:910 forView:_viewDot];
+  [row setVisibilityPriority:920 forView:full];
+  [row setVisibilityPriority:930 forView:_muteButton];
+  [row setVisibilityPriority:940 forView:chatBox];
   [row setCustomSpacing:14 afterView:_viewInfo];
   [row setCustomSpacing:4 afterView:_muteButton];
   [row setCustomSpacing:14 afterView:full];
@@ -2258,6 +2269,9 @@ static NSString* computerState(const Json& c) {
   _viewKind = "screen";
   _viewControl = "off";
   _controlNote = nil;
+  _mouseToken = 0;
+  _mouseName = nil;
+  _mouseUnavailable = false;
   [self updateControl];
   [self hidePop];
   if (_player) _player->detach(); // its decoder thread calls the engine no more
@@ -2815,6 +2829,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   } else if (type == "joined") {
     [self rememberRoom:e["code"].str() host:false token:""];
     _restoring = false;
+    if (_viewKind != e["kind"].str("screen")) [self stopCapture];
     _viewKind = e["kind"].str("screen");
     [self updateControl];
   } else if (type == "paired" && _current == _viewer) {
@@ -2875,6 +2890,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     bool picture = e["picture"].b();
     if (picture != _picture) {
       _picture = picture;
+      if (!picture) [self stopCapture];
       [self updateControl];
       setDotColor(_viewDot, picture ? NSColor.systemGreenColor : NSColor.systemOrangeColor);
       if (picture) {
@@ -2991,9 +3007,12 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
       if (_rawMouse && _rawKeys) c += " · HID-egér és billentyűzet";
       else if (_rawMouse) c += " · HID-egér";
       else if (_rawKeys) c += " · HID-billentyűzet";
+      if (_rawMouse && _mouseToken) c += " · " + U(_mouseName);
       if (!_rawKeys) c += " · billentyűzet az ablakon át (a nyers olvasáshoz: Bemenetfigyelés engedély)";
       if (_viewKind == "gaming" && !_rawMouse) c += " · egér gyorsítással (nincs nyers egér)";
       s = c + " · " + s;
+    } else if (_viewKind == "gaming" && _mouseUnavailable && _picture) {
+      s = "A kiválasztott egér nem érhető el. Válassz az Egér menüben. · " + s;
     } else if (_viewControl == "granted") {
       s = "Irányítás: kattints a képre · " + s;
     } else if (_picture && _viewStats["localGaming"].b(false)) {
@@ -3015,6 +3034,11 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (void)updateControl {
   const bool control = _viewKind == "remote" || _viewKind == "gaming";
   _controlButton.hidden = !control;
+  _mouseButton.hidden = _viewKind != "gaming" || !_picture;
+  _mouseButton.title = _mouseUnavailable ? @"Egér ⚠" : @"Egér";
+  _mouseButton.toolTip = _mouseUnavailable ? @"A kiválasztott egér nem érhető el. Válassz újra."
+                         : _mouseToken ? [@"Csak ez az egér vezérel a Macről · " stringByAppendingString:_mouseName]
+                                       : @"Egér kiválasztása ezen a Macen · Automatikus";
   if (!control) return;
   if (!_picture) {
     _controlButton.title = @"Párosítás";
@@ -3025,6 +3049,51 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     _controlButton.toolTip = @"Az egér és a billentyűzet a távoli gépre megy, ha a képre kattintasz. Vissza: bal Control + bal Option";
     _controlButton.bezelColor = _viewControl == "granted" || _viewControl == "asked" ? NSColor.controlAccentColor : nil;
   }
+}
+
+- (void)mouseChosen:(NSMenuItem*)item {
+  if (item.tag != _session || _viewKind != "gaming" || !_picture) return;
+  [self stopCapture];
+  _mouseToken = [item.representedObject unsignedLongLongValue];
+  _mouseName = _mouseToken ? item.title : nil;
+  _mouseUnavailable = false;
+  [self updateControl];
+  [self moved];
+  [self tick];
+}
+
+- (void)mouseMenu:(NSButton*)sender {
+  if (_viewKind != "gaming" || !_picture || _capturing) return;
+  NSMenu* menu = [NSMenu new];
+  menu.autoenablesItems = NO;
+  [menu addItemWithTitle:@"Egér ezen a Macen" action:nil keyEquivalent:@""].enabled = NO;
+  auto option = [&](NSString* title, uint64_t token) {
+    NSMenuItem* item = [menu addItemWithTitle:title action:@selector(mouseChosen:) keyEquivalent:@""];
+    item.target = self;
+    item.tag = _session;
+    item.representedObject = @(token);
+    if (_mouseToken == token) item.state = NSControlStateValueOn;
+  };
+  option(@"Automatikus", 0);
+  [menu addItem:NSMenuItem.separatorItem];
+  const auto sources = MacInputCapture::mouseSources();
+  bool present = !_mouseToken;
+  int index = 0;
+  for (const auto& source : sources) {
+    NSString* name = S(source.name);
+    if (name.length > 64) name = [[name substringWithRange:[name rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 64)]] stringByAppendingString:@"…"];
+    option([NSString stringWithFormat:@"%d. %@", ++index, name], source.token);
+    if (source.token == _mouseToken) present = true;
+  }
+  if (!present) {
+    [menu addItemWithTitle:@"A korábban kiválasztott egér nem érhető el" action:nil keyEquivalent:@""].enabled = NO;
+    _mouseUnavailable = true;
+    [self updateControl];
+    [self tick];
+  } else if (sources.empty()) {
+    [menu addItemWithTitle:@"Nincs választható HID-egér" action:nil keyEquivalent:@""].enabled = NO;
+  }
+  [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height + 4) inView:sender];
 }
 
 - (void)controlPressed {
@@ -3052,6 +3121,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (bool)onPicture:(NSEvent*)e {
+  // The floating controls and chat notification overlap the video. Their clicks stay on this Mac.
+  if (!_picture || [_viewer hitTest:[_viewer.superview convertPoint:e.locationInWindow fromView:nil]] != _video) return false;
   NSPoint p = [_video convertPoint:e.locationInWindow fromView:nil];
   return NSPointInRect(p, [self pictureRect]);
 }
@@ -3061,20 +3132,38 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (void)startCapture {
-  if (_capturing || _viewControl != "granted" || !_engine || !_window.isKeyWindow) return;
+  if (_capturing || !_picture || _viewControl != "granted" || !_engine || !_window.isKeyWindow) return;
   const bool gaming = _viewKind == "gaming";
+  if (!gaming && _viewKind != "remote") return;
   Engine* engine = _engine.get(); // (stopCapture comes before the engine goes: endSession)
   __weak SSWin* weak = self;
+  const uint64_t generation = ++_captureGeneration;
   _capture.reset(new MacInputCapture([engine](const input::Event& e) { engine->sendInput(&e, 1); },
-                                     [weak] { dispatch_async(dispatch_get_main_queue(), ^{ [weak stopCapture]; }); }));
+                                     [weak, generation] {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SSWin* win = weak;
+      if (win && generation == win->_captureGeneration) [win stopCapture];
+    });
+  }));
   if (MacInputCapture::keyboardAccess() == "unknown") MacInputCapture::requestKeyboardAccess(); // (macOS asks once)
   MacInputCapture::Options o;
   o.keyboard = true;
   o.mouse = gaming;
+  o.mouseToken = gaming ? _mouseToken : 0;
   const std::string got = _capture->start(o);
   _rawKeys = got.find("keyboard") != std::string::npos;
   _rawMouse = got.find("mouse") != std::string::npos;
   if (!_rawKeys && !_rawMouse) _capture.reset();
+  if (o.mouseToken) {
+    _mouseUnavailable = !_rawMouse;
+    [self updateControl];
+    if (_mouseUnavailable) {
+      _capture.reset();
+      [self moved];
+      [self tick];
+      return;
+    }
+  }
   _capturing = true;
   _heldFlags = 0;
   _fracX = _fracY = _scrollX = _scrollY = 0;
@@ -3091,7 +3180,14 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (void)stopCapture {
   if (!_capturing) return;
   _capturing = false;
-  if (_capture) _capture->stop();
+  if (_capture) {
+    _capture->stop();
+    if (_capture->mouseLost()) {
+      _mouseUnavailable = true;
+      [self updateControl];
+      [self moved];
+    }
+  }
   _capture.reset();
   if (_cursorHidden) {
     CGAssociateMouseAndMouseCursorPosition(true);
@@ -3135,6 +3231,10 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (NSEvent*)input:(NSEvent*)e {
   if (e.window != _window || _current != _viewer) return e;
   const NSEventType t = e.type;
+  if (_capturing && _capture && _capture->mouseLost()) {
+    [self stopCapture];
+    return e;
+  }
   if (!_capturing) {
     if (t == NSEventTypeLeftMouseDown && _viewControl == "granted" && !_window.attachedSheet && [self onPicture:e]) {
       [self startCapture];

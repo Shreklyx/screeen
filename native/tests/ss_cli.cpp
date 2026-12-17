@@ -19,6 +19,7 @@
 //         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
 //         [--lock-at S --unlock-at S (the screen locked: nobody controls it meanwhile)]
+//         [--pair-answer-delay-ms N (simulate the owner reading the pairing dialog)]
 //         [--no-input (this computer cannot apply input: control is refused, "unsupported")]
 //         [--input-blocked WHY (input not allowed here now, as a Mac without the Accessibility permission: control
 //          is refused with WHY, e.g. "permission")]
@@ -41,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <optional>
@@ -354,6 +356,9 @@ static int host(int argc, char** argv) {
   cfg.pairedDevice = [&trusted](const std::string& pub) { return trusted.find(pub); };
   cfg.unattendedControl = !flag(argc, argv, "--ask-control");
   const bool approvePairing = flag(argc, argv, "--approve-pairing");
+  const double pairDelay = std::stod(arg(argc, argv, "--pair-answer-delay-ms", "0"));
+  std::mutex pairMu;
+  std::deque<std::pair<double, std::string>> pairAnswers;
   Applied applied;
   Engine* hostEngine = nullptr;
   const bool logViewers = flag(argc, argv, "--log-viewers"); // (the viewers' list as it changes: their lines)
@@ -367,7 +372,8 @@ static int host(int argc, char** argv) {
   std::string inviteId;
   bool invited = false;
   EngineCallbacks cb;
-  cb.event = [&chat, logViewers, &hostEngine, approvePairing, &trusted, &inviteSpec, &invited, &inviteMu, &inviteId](const Json& e) {
+  cb.event = [&chat, logViewers, &hostEngine, approvePairing, pairDelay, &pairMu, &pairAnswers,
+              &trusted, &inviteSpec, &invited, &inviteMu, &inviteId](const Json& e) {
     if (e["type"].str() == "hosted") {
       line("CODE " + e["code"].str());
       line("TOKEN " + e["token"].str());
@@ -395,7 +401,12 @@ static int host(int argc, char** argv) {
       // (code.key~token: the guest's link; then its id, and its numeric access code if it has one)
       line("INVITE " + link.substr(link.find('#') + 1) + " " + e["id"].str() + (e["code"].isString() ? " " + e["code"].str() : ""));
     }
-    if (e["type"].str() == "pair-request" && hostEngine) hostEngine->approvePairing(e["id"].str(), approvePairing);
+    if (e["type"].str() == "pair-request" && hostEngine) {
+      if (pairDelay > 0) {
+        std::lock_guard<std::mutex> l(pairMu);
+        pairAnswers.emplace_back(nowMs() + pairDelay, e["id"].str());
+      } else hostEngine->approvePairing(e["id"].str(), approvePairing);
+    }
     if (e["type"].str() == "paired") trusted.add(e["pub"].str(), e["name"].str());
     if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + logged(e));
   };
@@ -460,6 +471,14 @@ static int host(int argc, char** argv) {
   const double lockAt = std::stod(arg(argc, argv, "--lock-at", "0")), unlockAt = std::stod(arg(argc, argv, "--unlock-at", "0"));
   bool locked = false, unlocked = false;
   while (nowMs() - start < seconds * 1000) {
+    if (pairDelay > 0) {
+      std::lock_guard<std::mutex> l(pairMu);
+      while (!pairAnswers.empty() && nowMs() >= pairAnswers.front().first) {
+        engine.approvePairing(pairAnswers.front().second, approvePairing);
+        pairAnswers.pop_front();
+        line("PAIR-ANSWER");
+      }
+    }
     if (lockAt > 0 && !locked && nowMs() - start >= lockAt * 1000) {
       locked = true;
       engine.setControlLocked(true);

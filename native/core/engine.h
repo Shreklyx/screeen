@@ -112,7 +112,7 @@ struct EngineCallbacks {
    *   chat         {id, from, name, text, at, host, mine}  a message (ours too: then it was delivered)
    *   chat-limit {}  chat-offline {}                       too fast / not in a room right now: not sent
    *   pairing (control sessions; the room's link proves both sides, the owner says yes at the sharer):
-   *   pair-request {id, name, pub, code}                    sharer: a device asks to be paired (code: compare)
+   *   pair-request {id, viewerId, name, pub, code}          sharer: compare the code, answer using the request id
    *   paired {pub, name, code}                              both: done – keep the other side's key
    *   pair-error {why: closed|denied|unsupported|insecure}  viewer: not paired
    *   the account (accountToken, account()):
@@ -193,11 +193,13 @@ class Engine {
   /** Sharer: which encoder works ("NVENC", "Intel Quick Sync", …) and whether it is the GPU. */
   void setEncoder(const std::string& name, bool hardware);
 
-  /** Sharer, control sessions: devices may ask to be paired for this many seconds from now (0: no more).
-   *  Pairing needs the room's link (its key proves both sides) and the owner's yes for each device. */
+  /** Sharer, control sessions: open a pairing window for this many seconds (0 closes it).
+   *  Expiry and reopening both invalidate all pending requests. Pairing needs the room's link
+   *  (its key proves both sides) and the owner's yes for each device. */
   void allowPairing(double seconds);
-  /** Sharer: the owner's answer to a pair-request (the app then keeps the device's key: pairedDevice). */
-  void approvePairing(const std::string& viewerId, bool approve);
+  /** Sharer: answer the displayed pair-request using its one-time id. Stale answers are ignored.
+   *  The app keeps the device's key on the paired event (pairedDevice). */
+  void approvePairing(const std::string& requestId, bool approve);
   /** Viewer (joined with the link): asks this computer's owner to pair our device. */
   void requestPairing();
   /** Sharer: answer the matching control-request with its prompt token. To take back

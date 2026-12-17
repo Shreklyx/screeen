@@ -29,15 +29,38 @@ std::wstring label(const wchar_t* text) {
   return result;
 }
 
-std::wstring productName(const wchar_t* path) {
+void mouseMetadata(HANDLE h, LocalHidDevice& item) {
+  HIDD_ATTRIBUTES attributes{};
+  attributes.Size = sizeof(attributes);
+  if (HidD_GetAttributes(h, &attributes)) {
+    item.vendor = attributes.VendorID;
+    item.product = attributes.ProductID;
+  }
+
+  // Descriptor metadata only. Report sizes alone do not describe supported commands.
+  PHIDP_PREPARSED_DATA data = nullptr;
+  if (!HidD_GetPreparsedData(h, &data) || !data) return;
+  HIDP_CAPS caps{};
+  if (HidP_GetCaps(data, &caps) == HIDP_STATUS_SUCCESS) {
+    item.inputBytes = caps.InputReportByteLength;
+    item.outputBytes = caps.OutputReportByteLength;
+    item.featureBytes = caps.FeatureReportByteLength;
+    item.capsKnown = true;
+  }
+  HidD_FreePreparsedData(data);
+}
+
+void describeHid(const wchar_t* path, LocalHidDevice& item) {
+  if (!item.mouse && !item.name.empty()) return;
   // Zero desired access. Windows owns the keyboard and mouse collections.
   HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-  if (h == INVALID_HANDLE_VALUE) return {};
+  if (h == INVALID_HANDLE_VALUE) return;
+  if (item.mouse) mouseMetadata(h, item);
   wchar_t text[256]{};
-  const bool ok = HidD_GetProductString(h, text, sizeof(text)) != FALSE;
+  const bool ok = item.name.empty() && HidD_GetProductString(h, text, sizeof(text)) != FALSE;
   text[255] = 0;
   CloseHandle(h);
-  return ok ? label(text) : std::wstring{};
+  if (ok) item.name = label(text);
 }
 
 std::wstring property(HDEVINFO set, SP_DEVINFO_DATA& device, DWORD key) {
@@ -48,11 +71,18 @@ std::wstring property(HDEVINFO set, SP_DEVINFO_DATA& device, DWORD key) {
   return label(text);
 }
 
-bool describe(HDEVINFO set, HANDLE raw, std::wstring& name) {
+bool describe(HDEVINFO set, HANDLE raw, LocalHidDevice& item) {
   UINT count = 0;
   if (GetRawInputDeviceInfoW(raw, RIDI_DEVICENAME, nullptr, &count) == UINT(-1) || !count) return false;
   std::vector<wchar_t> path(size_t(count) + 1);  // RIDI_DEVICENAME counts characters
   if (GetRawInputDeviceInfoW(raw, RIDI_DEVICENAME, path.data(), &count) == UINT(-1)) return false;
+  if (item.mouse) {
+    RID_DEVICE_INFO info{};
+    info.cbSize = sizeof(info);
+    UINT bytes = sizeof(info);
+    if (GetRawInputDeviceInfoW(raw, RIDI_DEVICEINFO, &info, &bytes) == sizeof(info) && info.dwType == RIM_TYPEMOUSE)
+      item.buttons = info.mouse.dwNumberOfButtons;
+  }
 
   SP_DEVICE_INTERFACE_DATA iface{};
   iface.cbSize = sizeof(iface);
@@ -66,13 +96,13 @@ bool describe(HDEVINFO set, HANDLE raw, std::wstring& name) {
     SetupDiDeleteDeviceInterfaceData(set, &iface);
     if (found) {
       if (property(set, device, SPDRP_ENUMERATOR_NAME) == L"ROOT") return false;
-      name = property(set, device, SPDRP_FRIENDLYNAME);
-      if (name.empty()) name = productName(path.data());
-      if (name.empty()) name = property(set, device, SPDRP_DEVICEDESC);
+      item.name = property(set, device, SPDRP_FRIENDLYNAME);
+      describeHid(path.data(), item);
+      if (item.name.empty()) item.name = property(set, device, SPDRP_DEVICEDESC);
       return true;
     }
   }
-  name = productName(path.data());
+  describeHid(path.data(), item);
   return true;
 }
 
@@ -96,15 +126,16 @@ LocalHidList listLocalHid() {
     HDEVINFO set = SetupDiCreateDeviceInfoList(nullptr, nullptr);
     for (const auto& entry : raw) {
       if (!entry.hDevice || (entry.dwType != RIM_TYPEMOUSE && entry.dwType != RIM_TYPEKEYBOARD)) continue;
-      std::wstring name;
-      if (!describe(set, entry.hDevice, name)) continue;  // e.g. unplugged during enumeration
-      const bool mouse = entry.dwType == RIM_TYPEMOUSE;
-      if (name.empty()) name = mouse ? L"Egér" : L"Billentyűzet";
-      result.devices.push_back({mouse, std::move(name)});
+      LocalHidDevice item{entry.dwType == RIM_TYPEMOUSE, {}};
+      item.handle = reinterpret_cast<std::uintptr_t>(entry.hDevice);
+      if (!describe(set, entry.hDevice, item)) continue;  // e.g. unplugged during enumeration
+      if (item.name.empty()) item.name = item.mouse ? L"Egér" : L"Billentyűzet";
+      result.devices.push_back(std::move(item));
     }
     if (set != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(set);
     std::sort(result.devices.begin(), result.devices.end(), [](const LocalHidDevice& a, const LocalHidDevice& b) {
-      return a.mouse != b.mouse ? a.mouse : a.name < b.name;
+      if (a.mouse != b.mouse) return a.mouse;
+      return a.name != b.name ? a.name < b.name : a.handle < b.handle;
     });
     return result;
   }

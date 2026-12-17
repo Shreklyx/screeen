@@ -8,13 +8,16 @@
 //
 // macOS lets a program read the keyboard this way only with the Input Monitoring permission (System Settings >
 // Privacy & Security). Without it the keyboard comes from the window's own key events instead (the app says so);
-// the window also handles the pointer if no usable relative mouse is attached. Nothing is seized or hidden.
+// In automatic mode the window handles the pointer if no usable relative mouse is attached.
+// When a particular HID mouse is selected, losing it ends capture instead of using another device.
 // The window swallows what it captures only while it is the key window and the capture is on.
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "../common/input.h"
 
@@ -25,7 +28,14 @@ class MacInputCapture {
   struct Options {
     bool keyboard = true;  // the keyboard's usages
     bool mouse = false;    // the mouse's raw motion, buttons and wheel (gaming); false: the window gives the pointer
+    uint64_t mouseToken = 0; // 0 = automatic. Otherwise require this particular attached mouse.
   };
+  struct MouseSource {
+    uint64_t token; // local registry entry, valid only for this attachment. Never persisted or sent.
+    std::string name;
+  };
+  /** Snapshot of usable relative pointing devices. Does not start input capture. */
+  static std::vector<MouseSource> mouseSources();
   // Both callbacks run on the capture thread. On left Ctrl + left Option or device loss,
   // an empty snapshot goes out, then release asks the UI to stop capture asynchronously.
   MacInputCapture(std::function<void(const input::Event&)> send, std::function<void()> release);
@@ -34,9 +44,10 @@ class MacInputCapture {
   MacInputCapture& operator=(const MacInputCapture&) = delete;
 
   /** Starts reading. Returns what is read raw: "keyboard,mouse", "mouse", "keyboard" or "" (nothing: the window's
-   *  events stand in for it). */
+   *  events stand in for it in automatic mode). No capture starts if a required mouse is unavailable. */
   std::string start(const Options& o);
   void stop();
+  bool mouseLost() const;
 
   /** Input Monitoring: "granted", "denied" or "unknown" (not asked yet). */
   static std::string keyboardAccess();
