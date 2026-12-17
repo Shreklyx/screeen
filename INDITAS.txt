@@ -1,9 +1,20 @@
 SCREEEN • WINDOWS VEZÉRLÉSE MACRŐL
-2026. december 16. • Helyi tesztkiadás
+2026. december 17. • 2.1.0, javított változat
 
 Csomagold ki a ZIP-et mindkét gépen. A Windows mappában az x64-es
 ScreenShare.exe, a macOS mappában az Apple Silicon gépekhez készült
 Screen Share.app található. Az src mappában a javított forráskód van.
+
+MI VÁLTOZOTT A 2.1.0-BAN
+
+• Macen a kép közepére kattintva is elindul az irányítás.
+• Macen az ablak bezáró gombja a kép fölött is az ablakot zárja be.
+• Macen a chatértesítés a teljes üzenetet mutatja.
+• A verziószám magasabb a korábban kiadott 2.0.x számoknál, ezért a
+  frissítés gomb nem cseréli le régebbi változatra.
+• A Helyi egér elsőbbsége az érintőpad kattintását is figyeli.
+• A párosítási kérdésre két perc után már nem lehet igent mondani, és
+  Windowson az Enter sem hagyja jóvá.
 
 MACRŐL SZERETNÉD IRÁNYÍTANI A WINDOWST
 
@@ -21,27 +32,69 @@ MACRŐL SZERETNÉD IRÁNYÍTANI A WINDOWST
    A linket kezeld bizalmasan.
 4. Macen a Screen Share app Nézés fülén illeszd be a teljes linket,
    csatlakozz, majd kattints a Párosítás gombra. Windows alatt akkor
-   hagyd jóvá, ha a két kód megegyezik. A párosított eszköz később
-   ismét kérhet vezérlést.
-5. A Macen válaszd az Irányítás gombot, majd kattints a képre.
-   A Mac saját egerével és billentyűzetével így vezérelheted a PC-t.
-   A nyers billentyűzetbevitelhez a macOS Bemenetfigyelés engedélye
-   szükséges. Ha nincs megfelelő HID-egér, az app az ablak eseményeit
-   használja. Első próbának egy üres Jegyzettömb-ablakot javaslok.
+   kattints a kérdésben a Párosítás gombra, ha a két kód megegyezik.
+   A párosított eszköz később újabb kérdés nélkül irányíthatja a gépet.
+5. Amikor már látod a képet, Macen a Távoli játék nézet Egér
+   menüjében válaszd ki a Machez csatlakoztatott egeret. Az
+   Automatikus opciót is használhatod. Kattints az Irányítás gombra,
+   majd a videóra. A párosított Mac azonnal megkapja az irányítást,
+   a PC-n nem jelenik meg külön kérdés.
+   Első próbának egy üres Jegyzettömb-ablakot javaslok.
 6. A bal Control + bal Option kombinációval visszatérhetsz a Macre.
    A Windows gépen az Irányítás vissza gombbal bármikor leállíthatod
    a másik gép vezérlését.
 
-A FIZIKAI EGÉR ÉS BILLENTYŰZET
+EGÉRVÁLASZTÁS A MACEN
+
+Az Egér menü a Macen elérhető, relatív X és Y tengellyel és elsődleges
+gombbal rendelkező HID-eszközöket kínálja fel. Ha kiválasztasz egyet,
+az egérmozgás, a gombok és a görgetés csak erről az eszközről érkezik.
+Kihúzáskor az app felengedi a lenyomott gombokat és leállítja a
+bevitelt. Válassz újra az Egér menüben, majd kattints a képre.
+Az egérválasztás csak az adott munkamenetre szól.
+
+Az Automatikus beállítás több egeret is kezelhet. Ha egyik egér nyers
+adatai sem érhetők el, az app az ablak egéreseményeit használja.
+A nyers billentyűzetbevitelhez a macOS Bemenetfigyelés engedélye kell.
+
+A WINDOWSBA DUGOTT EGÉR
+
+• Az élő próbához még megosztás előtt válaszd a Távoli játék vagy a
+  Helyi játék módot, majd az Eszközlista és a Próba indítása gombot.
+  Mozgasd az egeret, kattints vagy görgess. Az app zölddel jelöli az
+  utolsó jelet adó egeret. A próba 30 másodpercig fut, ablakváltáskor
+  és megosztáskor leáll. A kattintások közben is működnek, ezért az
+  ablak üres részén próbáld ki.
+• A VID és PID a gyártó és a termék azonosítója. Az IN/OUT/F értékek
+  a bemeneti, kimeneti és funkciójelentések legnagyobb méretét mutatják
+  bájtban, az azonosító bájtjával együtt. Kimeneti adat meglétéből nem
+  következik, hogy az egér mozgásparancsot is fogad.
+• Ha a PC-n egy helyi kattintással szeretnéd leállítani a távoli
+  irányítást, a Távoli játék megosztása után kapcsold be a Helyi egér
+  elsőbbsége lehetőséget, még mielőtt a Macen az Irányítás gombra
+  kattintasz. Vezérlés közben már nem kapcsolható be. A funkció
+  alapból ki van kapcsolva, és csak erre a megosztásra érvényes.
+  Aktív állapotban a listán szereplő egér vagy érintőpad gombjának
+  lenyomása más ablakban is visszaveszi az irányítást. A kattintást az
+  adott ablak is megkapja. A megosztás folytatódik. Az app a helyi
+  egéreseményeket nem naplózza, és nem továbbítja a nézőnek.
+  Ha nincs észlelt egér vagy érintőpad, használd az Irányítás vissza
+  gombot.
+
 
 A Windowsra dugott eszközök a Windows saját illesztőprogramjával
 működnek. A játék módok Eszközlista gombja a Windows által jelzett
-helyi egereket és billentyűzeteket mutatja. Egy USB-vevőhöz több
-bejegyzés is tartozhat. A nevek a képernyőmegosztásban láthatók, ha
-kinyitod a listát. Külön eszközadatokat az app nem küld a Macnek.
+helyi egereket, érintőpadokat és billentyűzeteket mutatja. Egy
+USB-vevőhöz több bejegyzés is tartozhat. A nevek a
+képernyőmegosztásban láthatók, ha kinyitod a listát. Külön
+eszközadatokat az app nem küld a Macnek.
 
 A párosított Mac távoli eseményeit Windows alatt a SendInput kezeli.
-Ezek szoftveres események. A csak fizikai bemenetet elfogadó alkalmazások
+Ezek szoftveres események. A Windowsra csatlakoztatott egér saját
+mozgásjelét a hardver állítja elő. A szabványos HID-egerekhez nincs
+általános parancs, amellyel a Mac ilyen jelet kérhetne az egértől.
+Az alkalmazás nem ír a csatlakoztatott egérre.
+A csak fizikai bemenetet elfogadó alkalmazások
 figyelmen kívül hagyhatják őket. A csomag nem módosítja a Windows
 kernelét vagy a csatlakoztatott eszközök azonosítóját. Sem külön
 USB-panelre, sem a kísérleti VHF-forrás telepítésére nincs szükség.
