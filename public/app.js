@@ -140,6 +140,7 @@ function showView(id, then) {
   const apply = () => {
     for (const el of document.querySelectorAll('[data-view]')) el.hidden = el.id !== id;
     document.body.classList.toggle('viewing', id === 'view-viewer');
+    window.scrollTo(0, 0); // (each starts at its top, however far down the one before was)
     then?.();
   };
   // from one view to another: the browser crosses them over where it can (style.css: view-transition)

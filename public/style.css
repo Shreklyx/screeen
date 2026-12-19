@@ -649,6 +649,10 @@ input[type="password"] {
   body.viewing main { padding: 0 !important; max-width: none; }
   body.viewing .player { height: 100vh; height: 100dvh; max-height: none; aspect-ratio: auto; border-radius: 0; border: 0; }
 }
+@media (orientation: landscape) and (max-height: 520px) and (max-width: 900px) {
+  /* (the chat goes under the picture here, in a column: the player keeps the screen's height, also while it is empty) */
+  body.viewing .watch:not(:fullscreen):not(.pseudo-full) > .player { flex: none; }
+}
 
 /* Phones: keep clear of the notch, rounded corners and home indicator (viewport-fit=cover) */
 @media (max-width: 720px), (orientation: landscape) and (max-height: 520px) {
@@ -1222,6 +1226,11 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
 .ask input { width: 100%; margin-top: 16px; font-size: 16px; }
 .ask-buttons { display: flex; flex-flow: row-reverse wrap; gap: 10px; margin-top: 22px; }
 
+@media (max-width: 720px) {
+  /* a question before the first picture needs its own height here: the player grows with it, above the controls */
+  .watch:not(:fullscreen):not(.pseudo-full) > .player:has(> #directCanvas[hidden]):has(> .overlay:not([hidden]) .overlay-actions:not(:empty)) { aspect-ratio: auto; }
+  .watch:not(:fullscreen):not(.pseudo-full) > .player > #directCanvas[hidden] + .overlay:has(.overlay-actions:not(:empty)) { position: relative; padding: 30px 16px 78px; }
+}
 @media (max-width: 560px) {
   .account { padding: 20px 16px; }
   .account-form .field { grid-template-columns: minmax(0, 1fr); gap: 6px; }

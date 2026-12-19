@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -55,7 +56,7 @@ def main():
                 expect(page.locator('#view-home')).to_be_visible(timeout=10000)
                 page.locator('#shareFormat').select_option('lossless')  # (pixel exact: SLP1, not H.265)
                 page.locator('#btnShare').click()
-                page.wait_for_function("document.querySelector('#roomLink').value.startsWith(location.origin)")
+                expect(page.locator('#roomLink')).to_have_value(re.compile('^' + re.escape(url) + '/#'), timeout=10000)
                 expect(page.locator('#ask')).to_be_hidden()
                 room = page.locator('#roomLink').input_value().split('#')[1]
                 proc = subprocess.run([args.cli.resolve(), 'view', '--server', url, '--code', room,
