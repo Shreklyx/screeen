@@ -215,7 +215,7 @@ window.ScreenShareAccount = (() => {
     const password = $('#accountPassword').value;
     const code = $('#accountCode').value.trim();
     if (!user) return gateError('Add meg a felhasználónevet.', '#accountName');
-    if (registering && !NAME.test(user)) return gateError(NAME_RULE, '#accountName');
+    if (registering && !NAME.test(user)) return gateError('Ez a név így nem jó: 3–32 jel legyen, ékezet és szóköz nélkül.', '#accountName');
     if (!password) return gateError('Add meg a jelszót.', '#accountPassword');
     if (registering && password.length < PASSWORD_MIN) return gateError('A jelszó legalább 10 karakter legyen.', '#accountPassword');
     if (registering && password !== $('#accountAgain').value) return gateError('A két jelszó nem egyezik.', '#accountAgain');

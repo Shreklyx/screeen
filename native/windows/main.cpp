@@ -485,6 +485,7 @@ void startCapture();
 void stopCapture(panel::Stop why);
 void onRawInput(HRAWINPUT handle);
 void updatePanel();
+void tick();
 
 /** What the sharer chose: the lossless picture, or the chosen H.265 quality. */
 const Quality& currentQuality() { return g.lossless ? kLosslessQuality : kQualities[g.quality]; }
@@ -1012,10 +1013,10 @@ float sharePane(float x0, float y, float cw) {
   rowTitle({x0, y, cw, 40}, L"Képernyő");
   float mw = popupWidth(g.monitors.size(), [](size_t i) { return g.monitors[i].name; }, cw * 0.62f);
   popup(B_MONITOR, {x0 + cw - 12 - mw, y + 9, mw, 22}, g.monitors.empty() ? L"Nem találok képernyőt" : g.monitors[size_t(g.monitor)].name, !g.monitors.empty());
-  rowTitle({x0, y + 40, cw, 46}, L"Veszteségmentes kép", g.lossless ? L"bekapcsolva: minden képpont pontos (SLP1)" : L"kikapcsolva: H.265 (HEVC)");
+  rowTitle({x0, y + 40, cw, 46}, L"Veszteségmentes kép", g.lossless ? L"bekapcsolva: minden képpont pontos" : L"kikapcsolva: H.265 (HEVC)");
   toggleSwitch(B_LOSSLESS, {x0, y + 40, cw, 46}, g.lossless);
   rowTitle({x0, y + 86, cw, 40}, L"Minőség");
-  float qw = popupWidth(std::size(kQualities), [](size_t i) { return std::wstring(kQualities[i].name); }, cw * 0.5f);
+  float qw = popupWidth(std::size(kQualities) + 1, [](size_t i) { return std::wstring((i < std::size(kQualities) ? kQualities[i] : kLosslessQuality).name); }, cw * 0.5f);
   popup(B_QUALITY, {x0 + cw - 12 - qw, y + 95, qw, 22}, currentQuality().name, !g.lossless);
   rowTitle({x0, y + 126, cw, 46}, L"A gép hangja", L"5.1 / 7.1 térhang is");
   toggleSwitch(B_AUDIO, {x0, y + 126, cw, 46}, g.audio);
@@ -2441,12 +2442,13 @@ void showPop(const ChatLine& m) {
   int pw = px(w), ph = px(th + 40);
   POINT at{(g.panelOpen ? px(kPanelW) : 0) + px(16), rc.bottom - px(18) - ph};
   ClientToScreen(g.wnd, &at);
+  SetLayeredWindowAttributes(g.pop, 0, 0, LWA_ALPHA); // (not seen until it is drawn: the message before may be up, in another size)
   placeOver(g.pop, at.x, at.y, pw, ph);
   SetWindowRgn(g.pop, CreateRoundRectRgn(0, 0, pw + 1, ph + 1, px(20), px(20)), TRUE);
-  if (g.popAt == 0) SetLayeredWindowAttributes(g.pop, 0, 0, LWA_ALPHA);
   g.popAt = nowMs();
   ShowWindow(g.pop, SW_SHOWNOACTIVATE);
   InvalidateRect(g.pop, nullptr, FALSE);
+  UpdateWindow(g.pop);
   SetTimer(g.pop, 1, 16, nullptr);
 }
 
@@ -2490,12 +2492,14 @@ void showNote() {
   const int w = px(std::ceil(std::min(most, std::max(tw, sw))) + 72), h = px(std::ceil(th + sh) + 2 + 22);
   POINT at{px(left + room / 2) - w / 2, (g.fullscreen ? 0 : px(kBarH)) + px(16)};
   ClientToScreen(g.wnd, &at);
+  // not seen until it is drawn: the switch before may still be told there, in another size
+  SetLayeredWindowAttributes(g.note, 0, 0, LWA_ALPHA);
   placeOver(g.note, at.x, at.y, w, h);
   SetWindowRgn(g.note, CreateRoundRectRgn(0, 0, w + 1, h + 1, px(32), px(32)), TRUE);
-  if (g.noteShownAt == 0) SetLayeredWindowAttributes(g.note, 0, 0, LWA_ALPHA);
   g.noteShownAt = nowMs();
   ShowWindow(g.note, SW_SHOWNOACTIVATE);
   InvalidateRect(g.note, nullptr, FALSE);
+  UpdateWindow(g.note); // (at once: painting waits while other messages come)
   SetTimer(g.note, 1, 16, nullptr);
 }
 
@@ -2884,7 +2888,7 @@ void accountSubmit() {
     if (c >= L'A' && c <= L'Z') c = wchar_t(c - L'A' + L'a');
   const bool named = user.size() >= 3 && user.size() <= 32 && user.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789._-") == std::wstring::npos;
   if (user.empty()) return gateError(L"Add meg a felhasználónevet.", g.accUser);
-  if (create && !named) return gateError(L"A név 3–32 jel lehet: kis angol betű, szám, pont, kötőjel, aláhúzás.", g.accUser);
+  if (create && !named) return gateError(L"Ez a név így nem jó: 3–32 jel legyen, ékezet és szóköz nélkül.", g.accUser);
   if (password.empty()) return gateError(L"Add meg a jelszót.", g.accPass);
   if (create && password.size() < 10) return gateError(L"A jelszó legalább 10 karakter legyen.", g.accPass);
   if (create && password != getText(g.accAgain)) return gateError(L"A két jelszó nem egyezik.", g.accAgain);
@@ -3294,6 +3298,7 @@ void startCapture() {
     if (!g.pads->start()) g.pads.reset();
   }
   updatePanel();
+  tick(); // (the bar tells it too: now, not at the next second)
   relayout();
 }
 
@@ -3315,6 +3320,7 @@ void stopCapture(panel::Stop why) {
   sendRemote(none);
   g.panelState.stopping(why);
   updatePanel();
+  tick();
   relayout();
 }
 
@@ -4900,12 +4906,15 @@ int uiShots(const std::wstring& dir) {
   updatePanel();
   snap(L"9b-panel-here", g.wnd);
   check("control given: the switch to the other computer", g.panelView.main.id == "start" && g.panelView.second.id == "give-up");
+  auto noted = [](const wchar_t* title) { return g.note && IsWindowVisible(g.note) && !GetUpdateRect(g.note, nullptr, FALSE) && g.noteTitle == title; }; // (up, and drawn already)
   g.capturing = true;
   updatePanel();
+  const bool toldThere = noted(L"A távoli gépet irányítod");
   pumpFor(600);
   shootScreen(dir + L"\\9c-panel-there.png"); // (with the note over the picture)
-  check("driven: the way back first, the note over the picture", g.panelView.main.id == "back" && shown(B_PANEL_MAIN) && shown(B_PANEL_SECOND) && g.note && IsWindowVisible(g.note));
+  check("driven: the way back first, the note over the picture", g.panelView.main.id == "back" && shown(B_PANEL_MAIN) && shown(B_PANEL_SECOND) && toldThere);
   stopCapture(panel::Stop::Keys);
+  check("back: the note tells it at once", noted(L"A saját gépedet irányítod"));
   snap(L"9d-panel-back", g.wnd);
   check("back: the log tells why", !g.capturing && g.panelLog.size() >= 3 && g.panelLog.front().detail.find(L"megnyomtad") != std::wstring::npos);
   // what is typed in the chat is not a shortcut of the viewer's; without a text box it is
@@ -5107,21 +5116,23 @@ int uiWatch(const std::string& server, const std::string& code, const std::wstri
   pumpFor(900);
   shootScreen(dir + L"\\watch-panel-here.png");
   const int before = framedEdges();
+  auto barSays = [](const wchar_t* text) { return g.viewInfo.rfind(text, 0) == 0; };
   startCapture();
-  const bool captured = g.capturing;
+  const bool captured = g.capturing, barThere = barSays(L"A távoli gépet irányítod");
   pumpFor(700);
   const int during = framedEdges();
   shootScreen(dir + L"\\watch-panel-there.png");
   stopCapture(panel::Stop::Button);
+  const bool barBack = barSays(L"Irányítás: kattints a képre");
   pumpFor(300);
   const int after = framedEdges();
   shootScreen(dir + L"\\watch-panel-back.png");
-  const bool paneled = captured && before == 0 && during == 4 && after == 0;
+  const bool paneled = captured && before == 0 && during == 4 && after == 0 && barThere && barBack;
   VideoPlayer::Stats st = g.player ? g.player->stats() : VideoPlayer::Stats{};
   char report[500];
   std::snprintf(report, sizeof report,
-                "picture %d, shown %d, grabbed %d, bright %.3f, bars %d/6, chat %d, typed %d, driven %d with the frame at %d/%d/%d edges, %dx%d, %.0f FPS, decoding %s, latency %.1f ms\n",
-                g.picture ? 1 : 0, pictured ? 1 : 0, grabbed ? 1 : 0, share, bars, chatted ? 1 : 0, typed ? 1 : 0, captured ? 1 : 0, before, during, after, st.width, st.height, st.fps,
+                "picture %d, shown %d, grabbed %d, bright %.3f, bars %d/6, chat %d, typed %d, driven %d with the frame at %d/%d/%d edges and the bar saying so %d/%d, %dx%d, %.0f FPS, decoding %s, latency %.1f ms\n",
+                g.picture ? 1 : 0, pictured ? 1 : 0, grabbed ? 1 : 0, share, bars, chatted ? 1 : 0, typed ? 1 : 0, captured ? 1 : 0, before, during, after, barThere ? 1 : 0, barBack ? 1 : 0, st.width, st.height, st.fps,
                 st.hardware ? "GPU" : "CPU", st.latencyMs);
   if (FILE* f = _wfopen((dir + L"\\ui-watch.txt").c_str(), L"w")) {
     std::fputs(report, f);

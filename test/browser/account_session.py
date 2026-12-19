@@ -97,7 +97,8 @@ def main():
                 for view in ("#view-home", "#view-host", "#view-viewer"):
                     expect(page.locator(view)).to_be_hidden()
                 for (user, first, again), wrong in {
-                    ("An", "", ""): "A név 3–32 jel lehet",
+                    ("An", "", ""): "Ez a név így nem jó",
+                    ("Tamás", ACCOUNT_PASSWORD, ACCOUNT_PASSWORD): "ékezet és szóköz nélkül",
                     ("anna", "rovid", "rovid"): "legalább 10 karakter",
                     ("anna", ACCOUNT_PASSWORD, "masik-jelszo-2"): "A két jelszó nem egyezik",
                 }.items():

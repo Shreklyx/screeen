@@ -2184,7 +2184,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   NSString* user = [_accUser.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
   if (!user.length) return [self gateError:@"Add meg a felhasználónevet." at:_accUser];
   if (create && [user rangeOfString:@"^[a-z0-9._-]{3,32}$" options:NSRegularExpressionSearch].location == NSNotFound)
-    return [self gateError:@"A név 3–32 jel lehet: kis angol betű, szám, pont, kötőjel, aláhúzás." at:_accUser];
+    return [self gateError:@"Ez a név így nem jó: 3–32 jel legyen, ékezet és szóköz nélkül." at:_accUser];
   if (!_accPass.stringValue.length) return [self gateError:@"Add meg a jelszót." at:_accPass];
   if (create && (_accPass.stringValue.length < 10 || _accPass.stringValue.length > 128)) return [self gateError:@"A jelszó legalább 10 karakter legyen." at:_accPass];
   if (create && ![_accPass.stringValue isEqualToString:_accAgain.stringValue]) return [self gateError:@"A két jelszó nem egyezik." at:_accAgain];

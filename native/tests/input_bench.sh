@@ -24,7 +24,6 @@ ok() { echo "ok - $1"; }
 bad() { echo "not ok - $1"; fail=1; }
 code_of() { for i in $(seq 1 100); do grep -q '^CODE' "$1" 2>/dev/null && break; sleep 0.1; done; grep '^CODE' "$1" | awk '{print $2}'; }
 room_of() { grep '^ROOM' "$1" | awk '{print $2}'; }
-dev_of() { grep '^DEVICE' "$1" | head -1 | awk '{print $2}'; }
 
 if [ -n "${SCREEEN_SERVER_BINARY:-}" ]; then
   HOST=127.0.0.1 PORT=$PORT HOST_PASSWORD=ci DIRECT_PORT=$UDP "$SCREEEN_SERVER_BINARY" > "$dir/server.log" 2>&1 &
@@ -48,7 +47,9 @@ run() { # NAME, the viewer's picture flags, the sharer's picture flags
     "$cli" view --server $srv --code "$room" --seconds 6 --kind remote --device-key "$phoneKey" --device-name "Bench viewer" \
       --trust-file "$dir/phone-trusted.txt" --pair > "$dir/pair.log" 2>&1
   fi
-  "$cli" view --server $srv --code "$c" --seconds $secs --kind remote --device-key "$phoneKey" --expect-host "$(dev_of "$dir/$name-host.log")" \
+  # (the sharer's key comes from the pairing's file, as in the apps: on a command line Git Bash on Windows takes one
+  # that begins with "/" – one in 64 – for a path, and changes it)
+  "$cli" view --server $srv --code "$c" --seconds $secs --kind remote --device-key "$phoneKey" --trust-file "$dir/phone-trusted.txt" \
     --control "$MOVES" $viewFlags > "$dir/$name-view.log" 2>&1
   wait $h 2>/dev/null
   node - "$name" "$dir/$name-host.log" "$dir/$name-view.log" "$MOVES" <<'EOF'
