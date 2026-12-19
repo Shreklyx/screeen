@@ -2,7 +2,7 @@
 # Apple silicon only (CMAKE_OSX_ARCHITECTURES=arm64, tuned with -mcpu=apple-m1: M1 and later).
 # (a build made here, without the CI's number: newer than every published 2.0.x, so that the update button does
 #  not put an older app in its place – and older than the first 2.1 the CI publishes from these sources)
-set(SS_VERSION "2.1.0" CACHE STRING "version shown and compared for updates")
+set(SS_VERSION "2.2.0" CACHE STRING "version shown and compared for updates")
 set(SS_BUILD "0" CACHE STRING "build number (CI run), shown in the About panel")
 
 add_executable(ScreenShareMac MACOSX_BUNDLE

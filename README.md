@@ -10,10 +10,19 @@ Ez a verzió **H.265 (HEVC) videót és veszteségmentesen kódolt hangot** hasz
 
 ## Megosztás és nézés
 
-1. Nyisd meg az appot, vagy a weboldalt HTTPS-en, helyi teszthez a `localhost` címen. Hozz létre **fiókot**, vagy lépj be. Belépés előtt az app csak ezt a képernyőt és az ideiglenes nézést mutatja.
+1. Nyisd meg az appot, vagy a weboldalt HTTPS-en, helyi teszthez a `localhost` címen. Hozz létre **fiókot**, vagy lépj be. Belépés előtt az app és a weboldal is csak ezt a képernyőt és az ideiglenes nézést mutatja.
 2. Kattints a **Képernyő megosztása** gombra. Válaszd ki a forrást, és ha a böngésző felajánlja, engedélyezd a lap vagy a rendszer hangjának megosztását.
 3. Akinek van fiókja, annak küldd el a szoba teljes linkjét. A **Nézés** mezőjébe a link vagy a hatkarakteres szobakód is beírható. Akinek nincs, annak az **Ideiglenes nézés** gombbal készíts linket. Ez a beállított idő után magától lejár, és bármikor visszavonhatod. Távoli vezérlésű szobába nem készíthető.
 4. A néző az **S** billentyűvel nyithatja meg a statisztikát. Az **F** a teljes képernyőt, az **M** a némítást, a **C** a csevegést, a **H** a fejhallgatós térhatást kapcsolja.
+
+### A saját gépeid irányítása
+
+1. Mindkét gépen lépj be **ugyanabba a fiókba**. A gépek a **Gépeim** lapon jelennek meg.
+2. Azon a gépen, amelyiket irányítani szeretnéd, kapcsold be az **Állandó elérést**, vagy indíts megosztást **Távoli asztal** vagy **Távoli játék** módban. Mac csak állandó eléréssel irányítható, és ehhez a Kisegítő hozzáférés engedélye is kell.
+3. A másik gépen a **Gépeim** lapon nyomd meg az **Irányítás** gombot. Ugyanez a weboldalról is működik.
+4. Az első alkalommal a két gépet párosítani kell. Az app ehhez a szoba **teljes linkjét** kéri, a szobakód nem elég. Windowson az **Eszköz párosítása**, majd a **Link másolása** gomb adja meg. Macen a menüsor Screen Share ikonja alatt az **Eszköz párosítása…** pont másolja ki. A párosítást a másik gépen kell jóváhagyni, ha mindkét képernyőn ugyanaz a kód áll.
+
+A Windows- és a Mac-appban a kép mellett **Kezelőpult** nyitható, irányításnál magától nyitva van. Megmutatja, hogy most melyik gépet irányítod, hová megy az egér, a billentyűzet és a kontroller, van-e kép és hang, és miért kapcsolt ki az irányítás. A naplója minden váltást időponttal jegyez fel. Innen visszatérhetsz a saját gépedre, kiléphetsz a szobából vagy az egész appból. A **K** billentyű nyitja és zárja, Macen a **⌘K**.
 
 ### Melyik eszközzel?
 
@@ -60,6 +69,12 @@ A megosztói token önmagában is jogosít a szoba folytatására, a fiók jelsz
 2. Az új Node.js- és C++-szerver ugyanazt a 2-es `rooms.json` formátumot használja. Egyszerre egy szerver írjon a könyvtárba. Régi verziót ne indíts az új fájllal. Visszaálláskor az összetartozó mentést és verziót használd. Egy korábbi mentés visszahozhat időközben visszavont hozzáféréseket.
 3. Az érvényes régi fájlban szereplő állandó szobák ugyanazzal az aláírókulccsal megtartják a tokenjüket. A korábban csak memóriában tárolt ideiglenes szobákhoz indíts új megosztást, és küldj új meghívót.
 4. Frissítés után ellenőrizd a visszacsatlakozást és a fiókos belépést újraindítás után is. Sérült szobafájlnál állíts helyre ellenőrzött mentést. A régi weboldalt töltsd újra, és mindkét végponton használj HEVC-kompatibilis klienst.
+
+### Fiókok és visszaállás régebbi szerverre
+
+A fiókok az adatkönyvtár `accounts.json` fájljában vannak. Ez a verzió legfeljebb 500 fiókot kezel. Egy korábbi szerver csak 50 fiókig fogadja el a fájlt, ezért több fiókkal csak a hozzá tartozó mentéssel együtt állj vissza.
+
+A `REQUIRE_ACCOUNT=1` beállítás nélkül a szerver a korábbi szabályok szerint működik. Ha `HOST_PASSWORD` is van, az app és a weboldal új fiókhoz egyszer ezt a jelszót is kéri.
 
 ## Helyi indítás és tesztek
 

@@ -70,7 +70,7 @@
 #include "ws_bench.h"
 
 #ifndef SS_VERSION
-#define SS_VERSION "2.1.0"
+#define SS_VERSION "2.2.0"
 #endif
 #ifndef SS_BUILD
 #define SS_BUILD "0"

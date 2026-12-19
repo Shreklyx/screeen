@@ -75,6 +75,13 @@ for load in "small|--pattern|" "bars|--pattern --bars|" "8k|--8k-pq|--8k-pq"; do
   IFS='|' read -r name hostFlags viewFlags <<< "$load"
   # shellcheck disable=SC2086
   run "$name" "$viewFlags" $hostFlags --fps 60 | tee "$dir/out.txt"
-  grep -q '^not ok' "$dir/out.txt" && fail=1
+  grep -q '^not ok' "$dir/out.txt" || continue
+  if [ $fail = 0 ]; then # why: what each side said (the first time only)
+    for log in server pair "$name-host" "$name-view"; do
+      echo "--- $log"
+      grep -v '"type":"\(viewers\|view-stats\)"' "$dir/$log.log" 2>/dev/null | tail -n 30 | cut -c1-300
+    done
+  fi
+  fail=1
 done
 exit $fail
