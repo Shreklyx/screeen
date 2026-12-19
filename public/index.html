@@ -19,8 +19,8 @@
   <script src="direct-web.js" defer></script>
   <script src="room-key.js" defer></script>
   <script src="remote-control.js" defer></script>
-  <script src="app.js" defer></script>
   <script src="account.js" defer></script>
+  <script src="app.js" defer></script>
 </head>
 <body>
   <!-- Liquid Glass: the light behind a glass panel bent a little (style.css, backdrop-filter) -->
@@ -40,12 +40,96 @@
   </header>
 
   <main>
-    <!-- ============ HOME ============ -->
-    <section id="view-home" data-view class="home">
+    <!-- ============ GATE: nothing else of the page shows before there is an account ============ -->
+    <section id="view-gate" data-view class="gate" hidden>
       <div class="hero">
         <h1>Képernyőmegosztás hanggal, akár <em>4K&#8209;ban</em>.</h1>
-        <p class="lead">Oszd meg a képernyődet egy linkkel. A kép és a hang titkosítva érkezik. A kép H.265 vagy veszteségmentes, ezt a megosztó választja. Regisztráció és telepítés nélkül csatlakozhatsz.</p>
+        <p id="gateLead" class="lead">Hozz létre fiókot, vagy lépj be. Utána eléred a gépeidet.</p>
       </div>
+
+      <!-- signed in before: until the server knows us again -->
+      <div id="gateWait" class="card gate-card gate-wait" role="status" hidden>
+        <div class="spinner" aria-hidden="true"></div>
+        <p id="gateWaitText">Belépés a fiókodba…</p>
+        <button id="gateOther" class="btn" type="button">Belépés másik fiókkal</button>
+      </div>
+
+      <div id="gateForm" class="card gate-card">
+        <div class="tabs" role="group" aria-label="Új fiók vagy belépés">
+          <button id="gateNew" type="button" aria-pressed="true">Fiók létrehozása</button>
+          <button id="gateHave" type="button" aria-pressed="false">Van már fiókom</button>
+        </div>
+        <form id="accountForm" class="account-form" novalidate>
+          <div class="field">
+            <label for="accountName">Felhasználónév</label>
+            <input id="accountName" type="text" name="username" autocomplete="username webauthn" autocapitalize="off" spellcheck="false" maxlength="32" placeholder="pl. anna">
+          </div>
+          <div class="field">
+            <label for="accountPassword">Jelszó</label>
+            <input id="accountPassword" type="password" name="password" autocomplete="new-password" maxlength="128" placeholder="legalább 10 karakter">
+          </div>
+          <div id="accountAgainRow" class="field">
+            <label for="accountAgain">Jelszó újra</label>
+            <input id="accountAgain" type="password" autocomplete="new-password" maxlength="128" placeholder="még egyszer">
+          </div>
+          <div id="accountCodeRow" class="field" hidden>
+            <label for="accountCode">Hitelesítő kód</label>
+            <input id="accountCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 számjegy">
+          </div>
+          <p id="accountHint" class="hint"></p>
+          <p id="accountError" class="hint error" role="alert" hidden></p>
+          <div class="account-buttons">
+            <button id="accountSubmit" class="btn btn-primary btn-lg" type="submit">Fiók létrehozása</button>
+            <button id="accountPasskey" class="btn btn-lg" type="button" hidden>Belépés passkey-jel</button>
+          </div>
+        </form>
+      </div>
+
+      <form id="guestForm" class="card gate-card" novalidate autocomplete="off">
+        <h2>Ideiglenes nézés</h2>
+        <div class="link-row">
+          <input id="guestLink" type="text" autocapitalize="off" spellcheck="false" placeholder="ideiglenes meghívó linkje" aria-label="Ideiglenes meghívó linkje">
+          <button class="btn" type="submit">Megnézem</button>
+        </div>
+        <p id="guestError" class="hint error" role="alert" hidden></p>
+        <p class="hint">Fiók nélkül csak az nézhet, akinek a megosztó ideiglenes linket küldött. Irányítani ezzel nem lehet.</p>
+      </form>
+    </section>
+
+    <!-- ============ HOME: the account's computers, sharing, watching ============ -->
+    <section id="view-home" data-view class="home" hidden>
+      <section id="account" class="account box" aria-labelledby="account-title">
+        <h2 id="account-title">Gépeim</h2>
+        <ul id="computerList" class="computer-list"></ul>
+        <p id="computerEmpty" class="computer-empty">Még nincs géped a fiókban.</p>
+        <p class="hint">Egy géped akkor jelenik meg itt, ha azon a Screen Share alkalmazásban belépsz ugyanebbe a fiókba. Irányítani akkor tudod, ha ott be van kapcsolva az állandó elérés, vagy fut a Távoli asztal vagy a Távoli játék megosztás. Az első irányítás előtt a két gépet egyszer párosítani kell.</p>
+        <div class="account-who">
+          <div class="computer-text"><strong id="accountUser"></strong><span id="accountState">belépve</span></div>
+          <button id="accountLogout" class="btn" type="button">Kijelentkezés</button>
+        </div>
+        <details class="account-security">
+          <summary>Biztonság és passkey</summary>
+          <p class="hint">A módosításokhoz add meg a jelszavadat.</p>
+          <input id="securityPassword" type="password" autocomplete="current-password" placeholder="Jelszó" aria-label="Jelszó a módosításokhoz">
+          <h3>Passkey</h3>
+          <ul id="passkeyList" class="passkey-list"></ul>
+          <button id="passkeyAdd" class="btn" type="button">Passkey hozzáadása</button>
+          <p id="passkeyUnsupported" class="hint" hidden>Ez a böngésző vagy ez a cím nem tud passkey-t használni (HTTPS kell).</p>
+          <h3>Hitelesítő alkalmazás</h3>
+          <p id="totpState" class="hint"></p>
+          <div id="totpSetup" hidden>
+            <p class="hint">Add hozzá a hitelesítő alkalmazásodhoz ezt a kulcsot, majd írd be az első kódot. A kulcsot csak most látod.</p>
+            <code id="totpSecret" class="totp-secret"></code>
+            <a id="totpLink" class="hint" href="#">Megnyitás a hitelesítő alkalmazásban</a>
+          </div>
+          <input id="securityCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Hitelesítő kód" aria-label="Hitelesítő kód" hidden>
+          <button id="totpButton" class="btn" type="button">Bekapcsolás</button>
+          <h3>Elveszett eszköz</h3>
+          <p class="hint">Minden eszközön véget ér a belépés, ezen is. Utána a jelszavaddal lépsz be újra.</p>
+          <button id="accountLogoutAll" class="btn" type="button">Kijelentkezés mindenhol</button>
+          <p id="securityError" class="hint error" role="alert" hidden></p>
+        </details>
+      </section>
 
       <div class="cards">
         <article class="card">
@@ -53,12 +137,9 @@
             <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 20.5h8M12 17v3.5"/></svg></span>
             <h2>Megosztok</h2>
           </div>
-          <p>Válaszd ki a képernyőt, kapsz egy linket – küldd el a többieknek.</p>
+          <p>Válaszd ki a képernyőt, kapsz egy linket – küldd el a többieknek. A linkkel az nézheti, akinek van fiókja. Akinek nincs, annak megosztás közben az Ideiglenes nézés résznél készíthetsz lejáró linket.</p>
           <form id="shareForm" class="share-form">
-            <input id="hostPassword" type="password" autocomplete="current-password" placeholder="Megosztási jelszó" aria-label="Megosztási jelszó" required>
-            <label class="check"><input id="rememberPassword" type="checkbox" checked> Jelszó megjegyzése ezen a gépen</label>
             <label class="check"><input id="permanentRoom" type="checkbox"> Állandó szoba – mindig ugyanaz a kód, a szerver újraindulása után is</label>
-            <input id="roomAccess" type="password" autocomplete="new-password" placeholder="Belépési jelszó a nézőknek (nem kötelező)" aria-label="Belépési jelszó a nézőknek">
             <select id="shareFormat" class="share-format" aria-label="Képformátum">
               <option value="hevc">Kép: H.265 (ajánlott, bármilyen hálózaton)</option>
               <option value="lossless">Kép: veszteségmentes RGB (gyors hálózathoz)</option>
@@ -78,61 +159,10 @@
           <p>Írd be a kapott kódot, vagy egyszerűen nyisd meg a linket.</p>
           <form id="joinForm" class="join" autocomplete="off">
             <input id="joinCode" type="text" autocapitalize="off" spellcheck="false" placeholder="Szobakód, pl. k7x2pq" aria-label="Szobakód vagy link" required>
-            <input id="joinAccess" type="password" autocomplete="current-password" placeholder="Jelszó (ha a szobának van)" aria-label="A szoba jelszava">
             <button class="btn btn-secondary btn-lg" type="submit">Csatlakozás</button>
           </form>
         </article>
       </div>
-
-      <section id="account" class="account" aria-labelledby="account-title">
-        <div class="account-head">
-          <h2 id="account-title">Saját gépek</h2>
-          <span id="accountUser" class="account-user" hidden></span>
-        </div>
-        <div id="accountSignedOut">
-          <p class="hint">Jelentkezz be a fiókodba: itt látod a géphez adott számítógépeidet, hogy be vannak-e kapcsolva, és mit osztanak meg éppen.</p>
-          <form id="accountForm" class="account-form">
-            <input id="accountName" type="text" name="username" autocomplete="username webauthn" autocapitalize="off" spellcheck="false" placeholder="Felhasználónév" aria-label="Felhasználónév" required>
-            <input id="accountPassword" type="password" autocomplete="current-password" placeholder="Jelszó" aria-label="Jelszó" required>
-            <input id="accountCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Kód a hitelesítő alkalmazásból" aria-label="Hitelesítő kód" hidden>
-            <input id="accountServerPassword" type="password" autocomplete="off" placeholder="A szerver megosztási jelszava (új fiókhoz)" aria-label="Megosztási jelszó" hidden>
-            <div class="account-buttons">
-              <button id="accountLogin" class="btn btn-secondary" type="submit">Belépés</button>
-              <button id="accountPasskey" class="btn" type="button" hidden>Belépés passkey-jel</button>
-              <button id="accountNew" class="btn btn-ghost" type="button">Új fiók</button>
-            </div>
-            <p id="accountError" class="hint error" role="alert" hidden></p>
-          </form>
-        </div>
-        <div id="accountSignedIn" hidden>
-          <ul id="computerList" class="computer-list"></ul>
-          <p id="computerEmpty" class="hint">Még nincs számítógép a fiókban. Jelentkezz be ugyanezzel a fiókkal az asztali alkalmazásban, és a gép megjelenik itt.</p>
-          <details class="account-security">
-            <summary>Biztonság és passkey</summary>
-            <p class="hint">A módosításokhoz add meg a jelszavadat.</p>
-            <input id="securityPassword" type="password" autocomplete="current-password" placeholder="Jelszó" aria-label="Jelszó a módosításokhoz">
-            <h3>Passkey</h3>
-            <ul id="passkeyList" class="passkey-list"></ul>
-            <button id="passkeyAdd" class="btn" type="button">Passkey hozzáadása</button>
-            <p id="passkeyUnsupported" class="hint" hidden>Ez a böngésző vagy ez a cím nem tud passkey-t használni (HTTPS kell).</p>
-            <h3>Hitelesítő alkalmazás</h3>
-            <p id="totpState" class="hint"></p>
-            <div id="totpSetup" hidden>
-              <p class="hint">Add hozzá a hitelesítő alkalmazásodhoz ezt a kulcsot, majd írd be az első kódot. A kulcsot csak most látod.</p>
-              <code id="totpSecret" class="totp-secret"></code>
-              <a id="totpLink" class="hint" href="#">Megnyitás a hitelesítő alkalmazásban</a>
-            </div>
-            <input id="securityCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Hitelesítő kód" aria-label="Hitelesítő kód" hidden>
-            <button id="totpButton" class="btn" type="button">Bekapcsolás</button>
-            <h3>Kijelentkezés</h3>
-            <div class="account-buttons">
-              <button id="accountLogout" class="btn" type="button">Kijelentkezés</button>
-              <button id="accountLogoutAll" class="btn btn-ghost" type="button">Kijelentkezés mindenhol</button>
-            </div>
-            <p id="securityError" class="hint error" role="alert" hidden></p>
-          </details>
-        </div>
-      </section>
 
       <ul class="features">
         <li><strong>Akár 120 FPS</strong><span>A géptől és a hálózattól függően</span></li>
@@ -214,8 +244,8 @@
         </section>
 
         <section class="box invites-box" aria-labelledby="invitesTitle">
-          <h3 id="invitesTitle">Ideiglenes meghívó</h3>
-          <p class="hint">Csak nézésre szól: a vendég nem irányíthat, és nem kap fájlt vagy vágólapot. Lejár, és bármikor visszavonhatod.</p>
+          <h3 id="invitesTitle">Ideiglenes nézés</h3>
+          <p class="hint">Meghívó annak, akinek nincs fiókja. Csak nézésre szól: a vendég nem irányíthat, és nem kap fájlt vagy vágólapot. Lejár, és bármikor visszavonhatod.</p>
           <form id="inviteForm" class="invite-form" autocomplete="off">
             <div class="field">
               <label for="inviteTtl">Érvényes</label>
@@ -251,7 +281,6 @@
             </div>
             <input id="inviteLabel" type="text" maxlength="40" placeholder="Kinek szól (nem kötelező)" aria-label="Kinek szól a meghívó">
             <label class="check"><input id="inviteNumeric" type="checkbox"> 6 jegyű belépőkóddal (a vendég a link mellé ezt is beírja)</label>
-            <input id="inviteAccess" type="password" autocomplete="new-password" placeholder="Jelszó a meghívóhoz (nem kötelező)" aria-label="Jelszó a meghívóhoz">
             <button id="btnInvite" class="btn btn-primary" type="submit" disabled>Meghívó készítése</button>
           </form>
           <div id="inviteNew" class="link-row" hidden>
@@ -432,6 +461,18 @@
     </section>
   </main>
 
+  <!-- a question over the page (app.js: ask) -->
+  <dialog id="ask" class="ask" aria-labelledby="askTitle">
+    <form method="dialog">
+      <h2 id="askTitle"></h2>
+      <p id="askText" class="hint"></p>
+      <input id="askInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="ask-buttons">
+        <button id="askOk" class="btn btn-primary" type="submit" value="ok"></button>
+        <button id="askCancel" class="btn" type="button">Mégse</button>
+      </div>
+    </form>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <noscript><p class="noscript">Az oldal működéséhez JavaScript szükséges.</p></noscript>
 </body>

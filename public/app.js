@@ -60,7 +60,8 @@ const STANDALONE = Boolean(window.matchMedia?.('(display-mode: standalone)').mat
 const SITE_URL = `${location.origin}${location.pathname}`;
 
 const ERROR_TEXT = {
-  auth: 'Hibás jelszó.',
+  auth: 'Hibás megosztási jelszó.',
+  account: 'A szerver nem fogadta el a belépésedet. Jelentkezz ki a Gépeim résznél, majd lépj be újra.',
   storage: 'A szerver nem tudta menteni a szoba beállításait. A korábbi beállítások maradtak érvényben. Ellenőrizd a szerver adattárát.',
   rate: 'Túl sok próbálkozás. Várj egy kicsit, és próbáld újra.',
   full: 'A szerver vagy a szoba megtelt. Próbáld újra később.',
@@ -122,6 +123,7 @@ function parseCode(input) {
 }
 
 const { base32, unbase32, parseRoomKey, parseInvite, e2eProof, e2eProofOk } = window.RoomKey; // (room-key.js)
+const ACCOUNT = window.ScreenShareAccount; // the gate, the account and its computers (account.js)
 
 // remote control from the browser: paired devices only (remote-control.js – the apps' protocol)
 const REMOTE = window.ScreenShareRemote;
@@ -133,10 +135,12 @@ const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b)
 
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
-function showView(id) {
+/** `then`: run once the view is there (it can take the focus then). */
+function showView(id, then) {
   const apply = () => {
     for (const el of document.querySelectorAll('[data-view]')) el.hidden = el.id !== id;
     document.body.classList.toggle('viewing', id === 'view-viewer');
+    then?.();
   };
   // from one view to another: the browser crosses them over where it can (style.css: view-transition)
   const shown = document.querySelector('[data-view]:not([hidden])');
@@ -182,6 +186,47 @@ function toast(message, kind = 'info', ms = 4000) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.className = 'toast'; }, ms);
 }
+
+/** A question in a box over the page. With `field` (what to type there) it resolves with what was typed, without it
+ *  with true; left (Esc, Mégse): null. */
+function ask({ title, text = '', field = null, secret = false, ok, danger = false }) {
+  const box = $('#ask');
+  if (box.open) return Promise.resolve(null);
+  const input = $('#askInput');
+  $('#askTitle').textContent = title;
+  $('#askText').textContent = text;
+  $('#askText').hidden = !text;
+  input.hidden = field === null;
+  input.required = field !== null;
+  input.type = secret ? 'password' : 'text';
+  input.placeholder = field || '';
+  input.setAttribute('aria-label', field || title);
+  input.value = '';
+  $('#askOk').textContent = ok;
+  $('#askOk').className = `btn ${danger ? 'btn-danger' : 'btn-primary'}`;
+  $('#askCancel').onclick = () => box.close('');
+  return new Promise((resolve) => {
+    box.returnValue = '';
+    box.addEventListener('close', () => {
+      const typed = input.value;
+      input.value = '';
+      resolve(box.returnValue !== 'ok' ? null : field === null ? true : typed);
+    }, { once: true });
+    box.showModal();
+  });
+}
+
+/** The sharing password of a server that does not require accounts (REQUIRE_ACCOUNT) but has one: what an earlier
+ *  version of the page kept, else what was typed in this tab. It goes as soon as a room opens without it. */
+const SHARE_PASSWORD = 'ss-host-password';
+const sharePassword = {
+  get: () => store.get(SHARE_PASSWORD, '', 'session') || store.get(SHARE_PASSWORD, ''),
+  keep: (pw) => store.set(SHARE_PASSWORD, pw, 'session'),
+  drop() {
+    store.remove(SHARE_PASSWORD, 'session');
+    store.remove(SHARE_PASSWORD);
+  },
+};
 
 const nf1 = new Intl.NumberFormat('hu-HU', { maximumFractionDigits: 1 });
 function fmtKbps(kbps) {
@@ -326,12 +371,11 @@ const settings = { ...DEFAULT_SETTINGS, ...(savedSettings.v === SETTINGS_VERSION
 
 const host = {
   signal: null,
-  password: '',
+  password: '', // the server's sharing password, only where an account does not open a room
   code: null,
   token: null,
   key: null, // the room's own key (see room-key.js): in the link, never sent to the server
   permanent: false, // the server keeps the room (its code) for good, also after it starts again
-  access: '', // the room's entry password for viewers ('' none)
   iceServers: [],
   serverDirect: false,
   video: null,
@@ -346,6 +390,7 @@ const host = {
   dims: '',
   previewOn: true,
   active: false,
+  leaving: false, // signed out: the sharing is being ended
   tick: 0,
 };
 
@@ -490,33 +535,66 @@ function hostSignal() {
   return host.signal;
 }
 
-async function openRoom(password) {
+/** Asks for the room on a signed-in connection: the account opens it. Only a server that does not require accounts
+ *  but has a sharing password wants that instead: the kept one, else asked – until it is right, or left. */
+async function requestRoom(signal, room) {
+  const tryWith = (password) => signal.request({ t: 'host', ...(password ? { password } : {}), ...room }, ['hosted']);
+  try {
+    const res = await tryWith('');
+    host.password = '';
+    if (res.code !== room.resume?.code) sharePassword.drop(); // (a room taken back with its token says nothing about that)
+    return res;
+  } catch (err) {
+    if (err.code !== 'auth') throw err;
+  }
+  let password = sharePassword.get();
+  for (let wrong = false; ; wrong = true) {
+    password ||= await ask({
+      title: wrong ? 'Hibás megosztási jelszó' : 'Ehhez a szerverhez még jelszó kell',
+      text: 'Ezen a szerveren böngészőből csak a megosztási jelszavával lehet megosztani.',
+      field: 'megosztási jelszó', secret: true, ok: 'Megosztás',
+    });
+    if (!password) throw Object.assign(new Error('auth'), { code: 'auth', left: true });
+    try {
+      const res = await tryWith(password);
+      host.password = password;
+      sharePassword.keep(password);
+      return res;
+    } catch (err) {
+      if (err.code !== 'auth') throw err;
+      sharePassword.drop();
+      password = '';
+    }
+  }
+}
+
+async function openRoom() {
   const signal = hostSignal();
   await signal.whenOpen(8000);
+  await ACCOUNT.signIn(signal);
   // the last room, if it can still be there (the server keeps one 10 minutes for its sharer): the same
   // code and link again – after a reload, a closed tab, the browser started again
   // a permanent room: always the same one (its code, token and key kept on this computer for good)
   // (unticked: the permanent room is taken back once more and becomes a normal one – it closes as they do)
   const permanent = $('#permanentRoom').checked;
-  const access = $('#roomAccess').value;
   const kept = store.get('ss-permanent-room', null);
   const recent = store.get('ss-host-room', null);
   const saved = kept || (recent && Date.now() - (recent.at || 0) < ROOM_KEEP_MS ? recent : null);
   const resume = saved ? { code: saved.code, token: saved.token } : null;
   host.key = (resume && unbase32(saved.key || '')) || null;
   if (host.key?.length !== 16) host.key = crypto.getRandomValues(new Uint8Array(16));
-  const res = await signal.request({ t: 'host', password, resume: resume || undefined, name: chatName(), permanent, access }, ['hosted']);
+  const res = await requestRoom(signal, { resume: resume || undefined, name: chatName(), permanent, access: '' });
   host.permanent = permanent;
-  host.access = access;
   if (!permanent) store.remove('ss-permanent-room');
   applyHosted(res);
   return Boolean(resume && res.code === resume.code);
 }
 
-// After a lost server connection: take the room back with its token (password as fallback).
+// After a lost server connection: take the room back with its token (the account – or the password – opens a new one if it is gone).
 async function reclaimRoom() {
   try {
-    const res = await host.signal.request({ t: 'host', password: host.password, resume: { code: host.code, token: host.token }, name: chatName(), permanent: host.permanent, access: host.access }, ['hosted']);
+    await ACCOUNT.signIn(host.signal).catch(() => {});
+    const res = await host.signal.request({ t: 'host', ...(host.password ? { password: host.password } : {}), resume: { code: host.code, token: host.token }, name: chatName(), permanent: host.permanent, access: '' }, ['hosted']);
     const changed = res.code !== host.code;
     applyHosted(res);
     if (changed) toast('A korábbi szoba lejárt, új link készült – küldd el újra a nézőknek.', 'warn', 8000);
@@ -547,7 +625,7 @@ function applyHosted(res) {
   $('#roomCode').textContent = res.code;
   $('#roomLink').value = `${SITE_URL}#${res.code}.${base32(host.key)}`;
   $('#btnCopy').disabled = false;
-  setSignalStatus(serverPlays() ? 'Kapcsolódva. A nézők a linkkel vagy a kóddal csatlakozhatnak.' : `A nézők nem kapnak képet: ${WHY_TEXT.server}`, serverPlays() ? 'ok' : 'warn');
+  setSignalStatus(serverPlays() ? 'Kapcsolódva. A linkkel vagy a kóddal az nézheti, akinek van fiókja.' : `A nézők nem kapnak képet: ${WHY_TEXT.server}`, serverPlays() ? 'ok' : 'warn');
   host.signal.send({ t: 'state', live: isLive() });
   const present = new Set((res.viewers || []).map((v) => v.id));
   for (const id of [...host.viewers.keys()]) if (!present.has(id)) dropViewer(id);
@@ -572,7 +650,6 @@ function createInvite(e) {
   e.preventDefault();
   if (!host.signal || !host.code) return;
   const numeric = $('#inviteNumeric').checked;
-  const access = numeric ? '' : $('#inviteAccess').value;
   let ttl = Number($('#inviteTtl').value);
   if ($('#inviteTtl').value === 'custom') {
     const minutes = Math.round(Number($('#inviteCustom').value));
@@ -581,14 +658,12 @@ function createInvite(e) {
   }
   host.signal.send({
     t: 'invite', ttl, uses: Number($('#inviteUses').value), viewers: Number($('#inviteViewers').value),
-    label: $('#inviteLabel').value, ...(numeric ? { numeric: true } : access ? { access } : {}),
+    label: $('#inviteLabel').value, ...(numeric ? { numeric: true } : {}),
   });
-  $('#inviteAccess').value = '';
 }
 
 function inviteFormChanged() {
   $('#inviteCustomField').hidden = $('#inviteTtl').value !== 'custom';
-  $('#inviteAccess').hidden = $('#inviteNumeric').checked; // (a code or a password: not both)
 }
 
 function showNewInvite(msg) {
@@ -629,11 +704,10 @@ function renderInvites(list = [], only = false) {
 
 async function startHosting(e) {
   e?.preventDefault();
-  const password = $('#hostPassword').value;
   $('#shareError').hidden = true;
   ensureAudioCtx(); // must happen inside the click gesture
   const capture = captureScreen(); // the screen picker needs the gesture: start it right away
-  const room = openRoom(password);
+  const room = openRoom();
   // The server can reject the request while the screen picker is still open.
   room.catch(() => {}); // handled below once the picker settles
 
@@ -641,6 +715,7 @@ async function startHosting(e) {
   try {
     tracks = await capture;
   } catch (err) {
+    $('#ask').close(''); // (asking for the sharing password meanwhile: not needed now)
     room.then((resumed) => {
       for (const id of [...host.viewers.keys()]) dropViewer(id);
       if (resumed) return; // viewers of a resumed room keep waiting ("szünetel")
@@ -657,15 +732,12 @@ async function startHosting(e) {
   } catch (err) {
     tracks.video.stop();
     tracks.audio?.stop();
-    showShareError(errorText(err));
-    if (err.code === 'auth') { $('#hostPassword').select(); shake($('#hostPassword')); store.remove('ss-host-password'); }
+    if (err.code === 'account-auth') signInAgain();
+    else if (!err.left) showShareError(errorText(err));
     return;
   }
 
-  host.password = password;
-  if ($('#rememberPassword').checked) store.set('ss-host-password', password);
-  else store.remove('ss-host-password');
-  store.set('ss-room-options', { permanent: host.permanent, access: host.access }); // (kept as the apps keep it)
+  store.set('ss-room-options', { permanent: host.permanent }); // (kept as the apps keep it)
 
   host.active = true;
   showView('view-host');
@@ -714,6 +786,7 @@ function onHostMessage(msg) {
     case 'chat': hostChat().message(msg, 'host'); break;
     case 'chat-limit': chatTooFast(); break;
     case 'viewer-left': dropViewer(msg.id); break;
+    case 'account': if (!msg.user) ACCOUNT.ended(msg); break; // (signed out on another tab or device)
     case 'signal': onViewerSignal(msg.from, msg.data); break;
     case 'direct': onDirectSession(msg); break;
     case 'count': $('#viewerCount').textContent = String(msg.n); break;
@@ -858,10 +931,12 @@ async function switchSource() {
   }
 }
 
-async function closeRoom() {
-  if (host.viewers.size && !confirm(host.permanent
-    ? 'Leállítod a megosztást? Az állandó szoba megmarad.'
-    : 'Biztosan bezárod a szobát? Minden néző kilép.')) return;
+/** The sharing ends, the room with it. `signedOut`: the account it ran with is gone – no question then, and the gate says so. */
+async function closeRoom(signedOut = '') {
+  if (!signedOut && host.viewers.size && !(await ask(host.permanent
+    ? { title: 'Leállítod a megosztást?', text: 'Minden néző kilép. Az állandó szoba megmarad.', ok: 'Leállítás', danger: true }
+    : { title: 'Bezárod a szobát?', text: 'Minden néző kilép.', ok: 'Szoba bezárása', danger: true }))) return;
+  if (signedOut) store.set(GATE_NOTE, signedOut, 'session');
   const button = $('#btnClose');
   button.disabled = true;
   pauseSharing();
@@ -869,6 +944,7 @@ async function closeRoom() {
     try {
       await host.signal.request({ t: 'close', ack: true }, ['close-ok']);
     } catch (err) {
+      if (signedOut) return leaveHost();
       button.disabled = false;
       const why = err.code === 'storage' ? 'A szerver nem tudta menteni a változást.' : errorText(err);
       setSignalStatus('A megosztás leállt, de a szoba bezárását a szerver nem igazolta. ' + why + ' Próbáld újra.', 'warn');
@@ -877,6 +953,10 @@ async function closeRoom() {
   } else {
     host.signal?.send({ t: 'close' });
   }
+  leaveHost();
+}
+
+function leaveHost() {
   host.active = false;
   window.removeEventListener('beforeunload', confirmLeave);
   store.remove('ss-host-room');
@@ -1126,12 +1206,10 @@ async function initHostUi() {
   audio.checked = settings.audio;
   audio.addEventListener('change', () => updateSetting('audio', audio.checked));
 
-  const saved = store.get('ss-host-password', '');
-  if (saved) $('#hostPassword').value = saved;
   const options = store.get('ss-room-options', null);
   if (options) {
     $('#permanentRoom').checked = Boolean(options.permanent);
-    $('#roomAccess').value = options.access || '';
+    if (options.access) store.set('ss-room-options', { permanent: Boolean(options.permanent) }); // (rooms have no password now)
   }
 
   populateAudioSources();
@@ -1154,7 +1232,7 @@ async function initHostUi() {
   $('#btnResume').addEventListener('click', switchSource);
   $('#btnStop').addEventListener('click', pauseSharing);
   $('#btnPreview').addEventListener('click', togglePreview);
-  $('#btnClose').addEventListener('click', closeRoom);
+  $('#btnClose').addEventListener('click', () => closeRoom());
   $('#btnCopy').addEventListener('click', copyLink);
   $('#roomLink').addEventListener('focus', (e) => e.target.select());
   $('#inviteForm').addEventListener('submit', createInvite);
@@ -1633,7 +1711,7 @@ function switchHostFormat() {
     ensureViewer(v.id, v.caps);
   }
   if (direct.kbps) { direct.kbps = Math.min(maxKbps(), directTargetKbps()); DIRECT?.bitrate(direct.kbps * 1000); }
-  setSignalStatus(serverPlays() ? 'Kapcsolódva. A nézők a linkkel vagy a kóddal csatlakozhatnak.' : `A nézők nem kapnak képet: ${WHY_TEXT.server}`, serverPlays() ? 'ok' : 'warn');
+  setSignalStatus(serverPlays() ? 'Kapcsolódva. A linkkel vagy a kóddal az nézheti, akinek van fiókja.' : `A nézők nem kapnak képet: ${WHY_TEXT.server}`, serverPlays() ? 'ok' : 'warn');
   renderViewers();
   renderEncoderStatus();
   updateCaptureInfo();
@@ -1860,7 +1938,7 @@ const viewer = {
   unread: 0, // chat messages that came while the panel was closed
   kind: 'screen', // the room's kind (the server's): remote / gaming – only a paired device, which may control
   device: null, // this browser's device key (remote-control.js), once a control room asked for it
-  accountResume: false, // a computer of an account: this connection signs in to it before joining
+  computer: null, // one of the account's computers (the account's list: name, os), when opened from there
   wantPair: false, // the owner was asked to pair: the next offer brings the pairing request
   pair: null, // the pairing on its way: { host, nonce, session }
   control: { want: false, state: 'off', pads: 0, ctl: null, askTimer: 0 },
@@ -1971,11 +2049,11 @@ const roomAccess = {
   set: (code, pw) => (pw ? store.set(`ss-access-${code}`, pw) : store.remove(`ss-access-${code}`)),
 };
 
-/** `access`: the password typed on the home page (else the one kept for the room). `invite`: a temporary
- *  invitation's token (from the link): it stands in for the room's password; a guest only watches. */
-async function startViewing(code, key = null, access = '', invite = null) {
+/** `invite`: a temporary viewing link's token: no account is needed with it, and a guest only watches.
+ *  `computer`: one of the account's own (its list's entry) – in a control room control is asked for at once. */
+async function startViewing(code, key = null, invite = null, computer = null) {
   showView('view-viewer');
-  $('#viewerRoom').textContent = code;
+  $('#viewerRoom').textContent = computer ? `${computer.name} (${code})` : code;
   // (the key – and an invitation – stay in the address: a reload keeps them)
   const room = (key ? `${code}.${base32(key)}` : code) + (invite ? `~${invite}` : '');
   if (location.hash.slice(1) !== room) history.replaceState(null, '', `#${room}`);
@@ -1984,7 +2062,9 @@ async function startViewing(code, key = null, access = '', invite = null) {
   viewer.invite = invite;
   // a guest's own token (the server's, for this tab): coming back after a reload uses no more of the invitation
   viewer.guest = invite ? store.get(`ss-guest-${invite}`, '', 'session') : '';
-  viewer.access = invite ? access : access || roomAccess.get(code);
+  viewer.access = invite ? '' : roomAccess.get(code);
+  viewer.computer = computer;
+  viewer.control.want = Boolean(computer && CONTROL_KINDS.has(computer.kind));
   setOverlay('Csatlakozás a szobához…');
   await directReady;
   if (!canDirect.ok) {
@@ -2020,11 +2100,8 @@ async function joinRoom() {
     const pass = viewer.invite
       ? { invite: viewer.invite, ...(viewer.guest ? { guest: viewer.guest } : {}), ...(viewer.access ? { inviteAccess: viewer.access } : {}) }
       : (viewer.access ? { access: viewer.access } : {});
-    if (viewer.accountResume) {
-      // (an account's computer: only its own signed-in devices – this connection signs in first, every time)
-      const token = store.get('ss-account-token', null);
-      if (token) await viewer.signal.request({ t: 'account-resume', token }, ['account']).catch(() => {});
-    }
+    // (only accounts watch – this connection signs in first, every time; a guest's invitation stands in for that)
+    if (!viewer.invite) await ACCOUNT.signIn(viewer.signal);
     const device = viewer.device ? { device: viewer.device.pub } : {};
     const res = await viewer.signal.request({ t: 'join', code: viewer.code, caps: viewer.caps, name: chatName(), ...pass, ...device }, ['joined']);
     viewer.kind = typeof res.kind === 'string' ? res.kind : 'screen';
@@ -2045,6 +2122,7 @@ async function joinRoom() {
     watchForOffer();
   } catch (err) {
     if (err.code === 'offline') return; // reconnect will call joinRoom again
+    if (err.code === 'account-auth' || err.code === 'account') return signInAgain(); // (then this room opens)
     if (err.code === 'access' || err.code === 'invite-access') {
       askAccess();
       return;
@@ -2061,18 +2139,13 @@ async function joinRoom() {
       return;
     }
     if (err.code === 'owner') {
-      if (!viewer.accountResume && store.get('ss-account-token', null)) {
-        viewer.accountResume = true;
-        joinRoom();
-        return;
-      }
-      setOverlay('Ez a gép egy fiókhoz tartozik: csak a fiók saját eszközei irányíthatják. Jelentkezz be a főoldalon ugyanabba a fiókba, aztán nyisd meg újra.', {
+      setOverlay('Ez a gép egy másik fiókhoz tartozik: csak annak a fióknak az eszközei irányíthatják.', {
         spinner: false, actions: [{ label: 'Vissza a főoldalra', onClick: goHome, primary: true }],
       });
       return;
     }
     if (err.code === 'invite') { // final: an invitation that is not good (any more) is not tried again
-      setOverlay(viewer.invite ? ERROR_TEXT.invite : 'Ebbe a szobába csak meghívóval lehet belépni.', {
+      setOverlay(viewer.invite ? ERROR_TEXT.invite : 'Ebbe a szobába most csak ideiglenes meghívóval lehet belépni.', {
         spinner: false, actions: [{ label: 'Vissza a főoldalra', onClick: goHome, primary: true }],
       });
       return;
@@ -2089,23 +2162,22 @@ async function joinRoom() {
   }
 }
 
-/** The room asks for its entry password: a field for it in the overlay (kept for this tab's reloads). */
-function askAccess() {
-  const wrong = Boolean(viewer.access);
-  if (wrong && !viewer.invite && roomAccess.get(viewer.code) === viewer.access) roomAccess.set(viewer.code, ''); // (the room's password changed)
-  setOverlay(wrong ? 'Hibás jelszó. Próbáld újra:' : viewer.invite ? 'Ehhez a meghívóhoz jelszó vagy belépőkód tartozik:' : 'Ebbe a szobába jelszóval lehet belépni:', { spinner: false });
+/** A field in the overlay, with its button and the way home. */
+function overlayForm({ field, secret = false, value = '', ok, onSubmit }) {
   const form = document.createElement('form');
   form.className = 'access-form';
   const input = document.createElement('input');
-  input.type = 'password';
-  input.autocomplete = 'current-password';
-  input.placeholder = viewer.invite ? 'A meghívó jelszava vagy belépőkódja' : 'A szoba jelszava';
-  input.setAttribute('aria-label', input.placeholder);
-  input.value = viewer.access; // (a wrong one stays, selected: what is typed now takes its place)
+  input.type = secret ? 'password' : 'text';
+  input.autocomplete = secret ? 'current-password' : 'off';
+  input.autocapitalize = 'off';
+  input.spellcheck = false;
+  input.placeholder = field;
+  input.setAttribute('aria-label', field);
+  input.value = value;
   const button = document.createElement('button');
   button.type = 'submit';
   button.className = 'btn btn-primary';
-  button.textContent = 'Belépés';
+  button.textContent = ok;
   const home = document.createElement('button');
   home.type = 'button';
   home.className = 'btn';
@@ -2114,15 +2186,32 @@ function askAccess() {
   form.append(input, button, home);
   form.addEventListener('submit', (e) => {
     e.preventDefault();
-    if (!input.value) return;
-    viewer.access = input.value;
-    if (!viewer.invite) store.set('ss-join-access', input.value); // (the home page's field shows it too, next time)
-    setOverlay('Belépés…');
-    joinRoom();
+    if (input.value.trim()) onSubmit(input.value, input);
   });
   $('#overlayActions').replaceChildren(form);
   input.focus();
   input.select();
+  return input;
+}
+
+/** The room asks for its password (one shared from an older app), or the invitation for its code: a field in the overlay. */
+function askAccess() {
+  const wrong = Boolean(viewer.access);
+  if (wrong && !viewer.invite && roomAccess.get(viewer.code) === viewer.access) roomAccess.set(viewer.code, ''); // (the room's password changed)
+  setOverlay(viewer.invite
+    ? (wrong ? 'Hibás kód. Próbáld újra:' : 'A meghívóhoz kód tartozik. Írd be, amit a megosztótól kaptál:')
+    : (wrong ? 'Hibás jelszó. Próbáld újra:' : 'A szobához jelszó tartozik. Írd be, amit a megosztótól kaptál:'), { spinner: false });
+  const input = overlayForm({
+    field: viewer.invite ? 'számkód' : 'jelszó',
+    secret: true,
+    value: viewer.access, // (a wrong one stays, selected: what is typed now takes its place)
+    ok: 'Belépés',
+    onSubmit(value) {
+      viewer.access = value;
+      setOverlay('Belépés…');
+      joinRoom();
+    },
+  });
   if (wrong) shake(input);
 }
 
@@ -2170,6 +2259,7 @@ function onViewerMessage(msg) {
       break;
     case 'closed':
       viewer.closed = true;
+      if (msg.reason === 'account' || msg.reason === 'owner') ACCOUNT.forget(); // (signed out, on another tab or device)
       clearTimeout(viewer.retryTimer);
       clearTimeout(viewer.offerTimer);
       closeDirectView();
@@ -2193,6 +2283,7 @@ const CLOSED_TEXT = {
   'invite-only': 'A szobába ezentúl csak meghívóval lehet belépni.',
   kind: 'A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be.',
   owner: 'Kijelentkeztél a fiókból, ezért a gép vezérlése is véget ért.',
+  account: 'Kijelentkeztél a fiókból, ezért a nézés is véget ért.',
 };
 
 function sendToHost(data) {
@@ -2628,31 +2719,53 @@ function rejectViewProfile(why = 'profile') {
 // give (its owner allows it, or allowed it when pairing); a guest never gets it, a watching room never applies it.
 
 const PAIR_TEXT = {
-  closed: 'A gépen most nincs bekapcsolva a párosítás. A gép tulajdonosa engedélyezze az appban, aztán kérd újra.',
-  denied: 'A gép tulajdonosa nem engedélyezte a párosítást.',
+  closed: 'A másik gépen most nincs nyitva a párosítás. Ott válaszd az Eszköz párosítása lehetőséget, majd itt kérd újra a párosítást.',
+  denied: 'A másik gépen nem engedélyezték a párosítást.',
   insecure: 'A párosítás nem igazolta a szoba kulcsát (valaki közbeállhatott), ezért nem párosítottam.',
   unsupported: 'Ez a gép nem fogad párosítást.',
 };
 
-/** Not paired with this computer: how to pair (only with the full link – its key proves the computer). */
+/** How the link that pairs with it is found on the other computer (as the apps say it: control_panel.h). */
+const pairingHelp = (os) => 'Erre csak egyszer van szükség. '
+  + (os === 'mac' ? 'A másik Macen kattints a menüsorban a Screen Share ikonjára, és válaszd az Eszköz párosítása… pontot: ez a linket is kimásolja. '
+    : 'A másik gépen, a Screen Share megosztási ablakában nyomd meg az Eszköz párosítása, majd a Link másolása gombot. ')
+  + 'A linket illeszd be ide, és ott hagyd jóvá a párosítást.';
+
+/** Not paired with this computer: how to pair. Only its full link does it (the key in it proves the computer): the one
+ *  this page was opened with, or one pasted here. */
 function showPairing(text = '') {
-  const home = { label: 'Vissza a főoldalra', onClick: goHome };
-  if (!viewer.key) {
-    setOverlay(text || 'Ezt a gépet csak párosított eszköz irányíthatja. Nyisd meg a gép teljes linkjét (a kulccsal), és kérj párosítást.', { spinner: false, actions: [home] });
+  if (viewer.key) {
+    setOverlay(text || 'Ezt a gépet csak párosított eszköz irányíthatja. Kérj párosítást: a gépnél hagyják jóvá.', {
+      spinner: false,
+      actions: [{ label: 'Párosítás kérése', primary: true, onClick: requestPairing }, { label: 'Vissza a főoldalra', onClick: goHome }],
+    });
     return;
   }
-  setOverlay(text || 'Ezt a gépet csak párosított eszköz irányíthatja. Kérj párosítást: a gép tulajdonosa engedélyezi a gépnél.', {
-    spinner: false,
-    actions: [{
-      label: 'Párosítás kérése',
-      primary: true,
-      onClick: () => {
-        viewer.wantPair = true;
-        setOverlay('Párosítás kérése…');
-        sendToHost({ type: 'recall' }); // (the computer offers again: the request goes with it)
-      },
-    }, home],
+  setOverlay(text || `Ezt a gépet csak párosított eszköz irányíthatja. ${pairingHelp(viewer.computer?.os)}`, { spinner: false });
+  overlayForm({
+    field: 'a szoba teljes linkje',
+    ok: 'Párosítás',
+    onSubmit(link, input) {
+      const code = parseCode(link);
+      const key = parseRoomKey(link);
+      if (!key || code.length < 4) {
+        toast('Ehhez a teljes link kell: a szobakód önmagában nem elég. Másold ki a másik gépen a teljes linket, és azt illeszd be.', 'warn', 8000);
+        shake(input);
+        return;
+      }
+      const room = `#${code}.${base32(key)}`;
+      if (code !== viewer.code) { location.hash = room; return; } // (another room of that computer: it opens there)
+      viewer.key = key;
+      history.replaceState(null, '', room);
+      requestPairing();
+    },
   });
+}
+
+function requestPairing() {
+  viewer.wantPair = true;
+  setOverlay('Párosítás kérése…');
+  sendToHost({ type: 'recall' }); // (the computer offers again: the request goes with it)
 }
 
 function sendPairRequest(c, hostDev) {
@@ -2662,7 +2775,7 @@ function sendPairRequest(c, hostDev) {
   const mac = REMOTE.protocol.pairAsk(c, viewer.key, viewer.session, pub, nonce, name);
   sendToHost({ type: 'pair-request', pub, name, nonce, mac });
   const code = REMOTE.protocol.code(c, hostDev, pub, viewer.session);
-  setOverlay(`Párosítás: a gép tulajdonosa engedélyezi a gépnél. Egyeztessétek a kódot: ${code}`, {
+  setOverlay(`Párosítás: hagyd jóvá a másik gépen. Mindkét képernyőn ugyanennek a kódnak kell állnia: ${code}`, {
     actions: [{ label: 'Mégse', onClick: () => { viewer.pair = null; viewer.wantPair = false; showPairing(); } }],
   });
 }
@@ -3307,6 +3420,52 @@ function popChat(m) {
   setTimeout(() => line.remove(), 7000);
 }
 
+/* ============================ the account ============================ */
+
+const GATE_NOTE = 'ss-gate-note'; // why the gate is shown: said there once, also after a reload
+
+/** Signed in (or the server knows the kept sign-in again): on to the room of the link, else the home page – not while
+ *  something runs here already. */
+function onSignedIn() {
+  if (host.active || viewer.code) return;
+  const code = parseCode(location.hash);
+  if (code) startViewing(code, parseRoomKey(location.hash));
+  else showView('view-home');
+}
+
+/** Signed out – here, in another tab, on another device, or the sign-in ran out: what the account opened ends. */
+function onSignedOut(text) {
+  if (host.active) {
+    if (host.leaving) return; // (each of the page's connections hears it)
+    host.leaving = true;
+    closeRoom(text || 'Kijelentkeztél a fiókból, ezért a megosztás véget ért.');
+  } else if (!viewer.code) showView('view-gate', () => ACCOUNT.open(text)); // (watching: the server ends it, and says so)
+}
+
+/** The server does not take the kept sign-in any more: the gate, then back here (a fresh page: nothing of this one stays). */
+function signInAgain() {
+  ACCOUNT.forget();
+  store.set(GATE_NOTE, 'A belépésed lejárt vagy visszavonták. Lépj be újra.', 'session');
+  location.reload();
+}
+
+function watchAsGuest(e) {
+  e.preventDefault();
+  const link = $('#guestLink').value;
+  const code = parseCode(link);
+  const invite = parseInvite(link);
+  const wrong = code.length < 4 ? 'Illeszd be a teljes linket, amit a megosztótól kaptál.'
+    : !invite ? 'Ez nem ideiglenes meghívó. Szobakóddal vagy sima linkkel csak fiókkal lehet nézni.' : '';
+  $('#guestError').textContent = wrong;
+  $('#guestError').hidden = !wrong;
+  if (wrong) {
+    shake($('#guestForm'));
+    $('#guestLink').focus();
+    return;
+  }
+  startViewing(code, parseRoomKey(link), invite);
+}
+
 /* ============================== boot ============================== */
 
 function init() {
@@ -3324,24 +3483,29 @@ function init() {
   initViewerUi();
   glassLight();
 
-  // the Nézés card keeps what was typed in it (in this browser: after a reload, a restart too)
-  for (const [id, key] of [['#joinCode', 'ss-join-code'], ['#joinAccess', 'ss-join-access']]) {
-    const input = $(id);
-    input.value = store.get(key, '');
-    input.addEventListener('input', () => store.set(key, input.value));
-  }
+  // the Nézek card keeps what was typed in it (in this browser: after a reload, a restart too)
+  $('#joinCode').value = store.get('ss-join-code', '');
+  $('#joinCode').addEventListener('input', () => store.set('ss-join-code', $('#joinCode').value));
+  store.remove('ss-join-access'); // (its password field, of an earlier version)
   $('#joinForm').addEventListener('submit', (e) => {
     e.preventDefault();
     const code = parseCode($('#joinCode').value);
     if (code.length < 4) { toast('Érvénytelen szobakód.', 'warn'); shake($('#joinCode')); return; }
-    startViewing(code, parseRoomKey($('#joinCode').value), $('#joinAccess').value, parseInvite($('#joinCode').value));
+    startViewing(code, parseRoomKey($('#joinCode').value), parseInvite($('#joinCode').value));
   });
+  $('#guestForm').addEventListener('submit', watchAsGuest);
 
   window.addEventListener('hashchange', () => { if (!host.active) location.reload(); });
 
+  // nothing shows before there is an account: the gate (a kept sign-in opens it by itself). A room's link goes straight
+  // there when signed in; a temporary viewing link needs no account
+  ACCOUNT.init({ onSignedIn, onSignedOut, onOpen: (computer) => startViewing(computer.room, null, null, computer) });
   const code = parseCode(location.hash);
-  if (code) startViewing(code, parseRoomKey(location.hash), '', parseInvite(location.hash));
-  else showView('view-home');
+  const invite = parseInvite(location.hash);
+  const note = store.get(GATE_NOTE, '', 'session');
+  store.remove(GATE_NOTE, 'session');
+  if (code && (invite || ACCOUNT.known)) startViewing(code, parseRoomKey(location.hash), invite);
+  else showView('view-gate', () => ACCOUNT.open(note, Boolean(code)));
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

@@ -1,9 +1,11 @@
-"""Loopback HTTP/WS host and viewer. Synthetic lossless BGRA track in a real browser."""
+"""Loopback HTTP/WS host and viewers. Synthetic lossless BGRA track in a real browser.
+
+The server wants accounts (REQUIRE_ACCOUNT): the sharer makes one at the gate, the watcher makes another and lands
+in the room of the link; a guest watches with a temporary link and no account. Signing out ends the sharing."""
 import hashlib
 import os
 import re
 from pathlib import Path
-import secrets
 import shutil
 import socket
 import subprocess
@@ -45,19 +47,51 @@ navigator.mediaDevices.getDisplayMedia = async () => {
 """
 
 
+ACCOUNT_PASSWORD = "hosszu-jelszo-1"
+
+
+def create_account(page, user, password=ACCOUNT_PASSWORD):
+    """A new account at the gate: nothing else of the page shows before it."""
+    expect(page.locator("#view-gate")).to_be_visible(timeout=10000)
+    expect(page.locator("#view-home")).to_be_hidden()
+    page.locator("#gateNew").click()
+    page.locator("#accountName").fill(user)
+    page.locator("#accountPassword").fill(password)
+    page.locator("#accountAgain").fill(password)
+    page.locator("#accountSubmit").click()
+
+
 def port(typ):
     with socket.socket(type=typ) as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
 
 
+def check_picture(page, who):
+    """The picture is there, and every pixel of it is the sharer's."""
+    try:
+        expect(page.locator("#directCanvas")).to_have_attribute("width", str(WIDTH), timeout=20000)
+    except Exception:
+        print(who, "status:", page.locator("#overlayText").all_text_contents(), page.locator("#viewerInfo").all_text_contents())
+        raise
+    result = page.evaluate("""async () => {
+        const canvas = document.querySelector('#directCanvas');
+        const image = canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height);
+        const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', image.data));
+        return {hash:Array.from(hash,x=>x.toString(16).padStart(2,'0')).join(''),
+                cipher: viewer.direct.aead, path: viewer.direct.path};
+    }""")
+    assert result["hash"] == hashlib.sha256(expected).hexdigest(), (who, result)
+    assert result["cipher"] in {"chacha20-poly1305", "aes-128-gcm"}, (who, result)
+    return result
+
+
 def main():
     http, udp = port(socket.SOCK_STREAM), port(socket.SOCK_DGRAM)
     url = f"http://127.0.0.1:{http}"
-    password = secrets.token_hex(16)
     with tempfile.TemporaryDirectory() as state:
         env = dict(os.environ, HOST="127.0.0.1", PORT=str(http), DIRECT_PORT=str(udp),
-                   HOST_PASSWORD=password, DATA_DIR=state)
+                   HOST_PASSWORD="", REQUIRE_ACCOUNT="1", DATA_DIR=state)
         node = subprocess.Popen(["node", "server/server.js"], cwd=ROOT, env=env)
         try:
             for _ in range(100):
@@ -69,32 +103,49 @@ def main():
                     time.sleep(0.1)
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM") or shutil.which("chromium"))
-                host = browser.new_page()
-                viewer = browser.new_page()
+                # (three people: each in a browser of their own)
+                host, viewer, guest = (browser.new_context().new_page() for _ in range(3))
                 host.add_init_script(TRACK)
                 host.goto(url)
-                host.locator("#hostPassword").fill(password)
+                create_account(host, "anna")
+                expect(host.locator("#view-home")).to_be_visible(timeout=10000)
                 # the lossless picture (pixel exact): the sharer's choice ("Kép: veszteségmentes RGB")
                 host.locator("#shareFormat").select_option("lossless")
                 host.locator("#btnShare").click()
                 expect(host.locator("#roomLink")).to_have_value(re.compile(r"http://127\.0\.0\.1:.+#"), timeout=10000)
+                # the room's link: the gate first, then straight into the room
                 viewer.goto(host.locator("#roomLink").input_value())
-                try:
-                    expect(viewer.locator("#directCanvas")).to_have_attribute("width", "257", timeout=20000)
-                except Exception:
-                    print("Host status:", host.locator("#encoderStatus").all_text_contents())
-                    print("Viewer status:", viewer.locator("#viewerInfo").all_text_contents())
-                    raise
-                result = viewer.evaluate("""async () => {
-                    const canvas = document.querySelector('#directCanvas');
-                    const image = canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height);
-                    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', image.data));
-                    return {hash:Array.from(hash,x=>x.toString(16).padStart(2,'0')).join(''),
-                            cipher: viewer.direct.aead, path: viewer.direct.path};
-                }""")
-                assert result["hash"] == hashlib.sha256(expected).hexdigest(), result
-                assert result["cipher"] in {"chacha20-poly1305", "aes-128-gcm"}, result
+                expect(viewer.locator("#gateLead")).to_contain_text("fiókkal nézheted", timeout=10000)
+                create_account(viewer, "bela")
+                result = check_picture(viewer, "Viewer")
                 print(f"Chromium {browser.version} synthetic BGRA host to viewer canvas:", result)
+
+                # a temporary link: no account. The room's own link is not one
+                host.locator("#btnInvite").click()
+                expect(host.locator("#inviteLink")).to_have_value(re.compile("~"), timeout=10000)
+                guest.goto(url)
+                expect(guest.locator("#view-gate")).to_be_visible(timeout=10000)
+                guest.locator("#guestLink").fill(host.locator("#roomLink").input_value())
+                guest.locator("#guestForm button").click()
+                expect(guest.locator("#guestError")).to_contain_text("nem ideiglenes meghívó")
+                guest.locator("#guestLink").fill(host.locator("#inviteLink").input_value())
+                guest.locator("#guestForm button").click()
+                check_picture(guest, "Guest")
+                assert guest.evaluate("() => localStorage.getItem('ss-account-token')") is None
+                expect(host.locator("#viewerList li")).to_have_count(2)
+                print("A temporary link: the same picture with no account")
+
+                # signed out in another tab: the sharing ends there too, for everybody
+                tab = host.context.new_page()
+                tab.goto(url)
+                tab.locator("#accountLogout").click()
+                tab.locator("#askOk").click()
+                expect(tab.locator("#view-gate")).to_be_visible(timeout=10000)
+                expect(host.locator("#view-gate")).to_be_visible(timeout=10000)
+                expect(host.locator("#accountError")).to_contain_text("a megosztás véget ért")
+                for page in (viewer, guest):
+                    expect(page.locator("#overlay")).to_be_visible(timeout=10000)
+                print("Signing out ends the sharing:", viewer.locator("#overlayText").inner_text())
                 browser.close()
         finally:
             node.terminate()

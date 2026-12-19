@@ -1,10 +1,11 @@
 """Remote control from a browser, against the real native sharer (ss-cli: the apps' C++ engine).
 
-A Chromium page opens a remote-desktop room by its full link, asks to pair (the sharer's owner says yes),
-connects as the paired device (its device key proved, mixed into the connection's keys), asks for control and
-sends mouse, wheel, keys and a game controller. The sharer counts what it applied: every press has its
-release, nothing stays held. Then the page comes back as the paired device with no pairing at all, and a
-second browser that is not paired gets no picture and no control.
+The computer is signed in to an account (REQUIRE_ACCOUNT, no password anywhere). A Chromium page signs in to the same
+account, finds the computer under "Gépeim" and opens it to control it: not paired yet, it asks for the computer's full
+link, then to pair (the computer's owner says yes), connects as the paired device (its device key proved, mixed into
+the connection's keys), gets control and sends mouse, wheel, keys and a game controller. The sharer counts what it
+applied: every press has its release, nothing stays held. Then the page comes back as the paired device with no pairing
+at all; a second browser of the account that is not paired gets no picture and no control, another account nothing.
 
 Usage: python test/browser/control_native.py /absolute/path/to/ss-cli
 """
@@ -13,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import signal
 import socket
@@ -23,7 +23,7 @@ import time
 from urllib.request import urlopen
 
 from playwright.sync_api import expect, sync_playwright
-from pixel_session import ROOT, port
+from pixel_session import ACCOUNT_PASSWORD, ROOT, create_account, port
 
 # a game controller the page can see (the Gamepad API's standard layout), moved by the test
 PAD = """
@@ -54,16 +54,23 @@ def wait_line(path, prefix, timeout=15):
     raise AssertionError(f'{prefix} missing in {path}:\n' + Path(path).read_text(errors='replace')[-3000:])
 
 
+def sign_in(page, user):
+    expect(page.locator('#view-gate')).to_be_visible(timeout=10000)
+    page.locator('#gateHave').click()
+    page.locator('#accountName').fill(user)
+    page.locator('#accountPassword').fill(ACCOUNT_PASSWORD)
+    page.locator('#accountSubmit').click()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cli', type=Path)
     args = parser.parse_args()
     http = port(socket.SOCK_STREAM)
     url = f'http://127.0.0.1:{http}'
-    password = secrets.token_hex(16)
     ok = lambda what: print('ok -', what, flush=True)
     with tempfile.TemporaryDirectory() as state:
-        env = dict(os.environ, HOST='127.0.0.1', PORT=str(http), HOST_PASSWORD=password,
+        env = dict(os.environ, HOST='127.0.0.1', PORT=str(http), HOST_PASSWORD='', REQUIRE_ACCOUNT='1',
                    DIRECT_PORT=str(port(socket.SOCK_DGRAM)), DATA_DIR=state)
         node = subprocess.Popen(['node', 'server/server.js'], cwd=ROOT, env=env)
         host = None
@@ -77,12 +84,17 @@ def main():
                     time.sleep(0.1)
             trust = Path(state) / 'trusted.txt'
             trust.write_text('')
-            # the computer: a remote-desktop room, its own device key, one virtual game controller; its owner
-            # says yes to the pairing (--approve-pairing) – control then needs no further yes (as the app's
-            # "allow when paired")
+            # the computer: signed in to the account, a remote-desktop room, its own device key, one virtual game
+            # controller; its owner says yes to the pairing (--approve-pairing) – control then needs no further yes
+            # (as the app's "allow when paired")
+            token = Path(state) / 'pc.token'
+            made = subprocess.run([args.cli.resolve(), 'account', '--server', url, '--register', f'anna:{ACCOUNT_PASSWORD}',
+                                   '--token-file', str(token), '--seconds', '2'], capture_output=True, text=True, timeout=20)
+            assert token.exists() and token.read_text().strip(), made.stdout + made.stderr
             with open(log, 'w') as out:
-                host = subprocess.Popen([args.cli.resolve(), 'host', '--server', url, '--password', password, '--pattern',
-                                         '--seconds', '90', '--kind', 'remote', '--device-key', str(Path(state) / 'host.key'),
+                host = subprocess.Popen([args.cli.resolve(), 'host', '--server', url, '--account-token-file', str(token),
+                                         '--computer', 'Gamer PC:windows', '--pattern',
+                                         '--seconds', '120', '--kind', 'remote', '--device-key', str(Path(state) / 'host.key'),
                                          '--device-name', 'Gamer PC', '--trust-file', str(trust), '--allow-pairing', '60',
                                          '--approve-pairing', '--pads', '1'], stdout=out, stderr=subprocess.STDOUT)
             room = wait_line(log, 'ROOM')
@@ -94,15 +106,27 @@ def main():
                 page = ctx.new_page()
                 page.add_init_script(PAD)
                 page.on('console', lambda m: print('page:', m.text) if m.type in ('error', 'warning') else None)
-                page.goto(f'{url}/#{room}')
+                page.goto(url)
+                sign_in(page, 'anna')
 
-                # 1. not paired: the page offers pairing (the full link: its key proves the computer)
-                pair = page.get_by_role('button', name='Párosítás kérése')
-                expect(pair).to_be_visible(timeout=20000)
+                # 1. the account's computer, opened to control it. Not paired: it takes the computer's full link (the
+                #    key in it proves the computer) – the code alone is not enough
+                item = page.locator('#computerList li', has_text='Gamer PC')
+                expect(item).to_contain_text('távoli asztalt oszt meg', timeout=10000)
+                item.get_by_role('button', name='Irányítás').click()
+                expect(page.locator('#overlayText')).to_contain_text('Erre csak egyszer van szükség', timeout=20000)
                 expect(page.locator('#btnControl')).to_be_hidden()
+                link = page.get_by_label('a szoba teljes linkje')
+                pair = page.get_by_role('button', name='Párosítás', exact=True)
+                link.fill(code)
                 pair.click()
-                page.wait_for_function("() => window.__overlay.some((t) => /kódot: \\d{6}/.test(t))", timeout=10000)
-                shown = re.search(r'kódot: (\d{6})', '\n'.join(page.evaluate('() => window.__overlay'))).group(1)
+                expect(page.locator('#toast')).to_contain_text('a teljes link kell')
+                expect(link).to_be_visible()
+                ok('a computer of the account: found under Gépeim, not opened before it is paired by its full link')
+                link.fill(f'{url}/#{room}')
+                pair.click()
+                page.wait_for_function("() => window.__overlay.some((t) => /állnia: \\d{6}/.test(t))", timeout=10000)
+                shown = re.search(r'állnia: (\d{6})', '\n'.join(page.evaluate('() => window.__overlay'))).group(1)
                 # 2. paired: the computer connects again, to the paired device – picture, and the control button
                 expect(page.locator('#btnControl')).to_be_visible(timeout=20000)
                 events = [json.loads(l[6:]) for l in log.read_text().splitlines() if l.startswith('EVENT ')]
@@ -118,8 +142,7 @@ def main():
                 expect(page.locator('#directCanvas')).to_be_visible(timeout=20000)
                 assert page.evaluate('() => viewer.direct.deviceAuth') is True
 
-                # 3. control: asked, given (unattended for the paired device)
-                page.locator('#btnControl').click()
+                # 3. control: asked for at once (it was opened to control it), given (unattended for the paired device)
                 expect(page.locator('#btnControl')).to_have_attribute('aria-pressed', 'true', timeout=10000)
                 ok('control granted to the paired browser')
                 box = page.locator('#directCanvas').bounding_box()
@@ -151,9 +174,10 @@ def main():
                 ok('the paired browser comes back with no pairing (its device key proved)')
                 page.close()
 
-                # 5. another browser (its own device key, not paired), with the full link: no picture, no control
+                # 5. another browser of the account (its own device key, not paired), with the full link: no picture, no control
                 other = browser.new_context().new_page()
                 other.goto(f'{url}/#{room}')
+                sign_in(other, 'anna')
                 expect(other.get_by_role('button', name='Párosítás kérése')).to_be_visible(timeout=20000)
                 expect(other.locator('#btnControl')).to_be_hidden()
                 assert other.evaluate('() => viewer.direct === null'), 'an unpaired device gets no connection'
@@ -161,8 +185,16 @@ def main():
                 other.close()
                 other = browser.new_context().new_page()
                 other.goto(f'{url}/#{code}')
-                expect(other.locator('#overlayText')).to_contain_text('teljes linkjét', timeout=20000)
+                sign_in(other, 'anna')
+                expect(other.get_by_label('a szoba teljes linkje')).to_be_visible(timeout=20000)
+                assert other.evaluate('() => viewer.direct === null')
                 ok('a browser that is not paired: no picture, no control (and no pairing without the link)')
+                # another account: the computer is not its own
+                stranger = browser.new_context().new_page()
+                stranger.goto(f'{url}/#{room}')
+                create_account(stranger, 'bela')
+                expect(stranger.locator('#overlayText')).to_contain_text('másik fiókhoz tartozik', timeout=20000)
+                ok('another account cannot open it, not even with the full link')
                 browser.close()
 
             host.send_signal(signal.SIGINT)

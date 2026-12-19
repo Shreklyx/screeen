@@ -1,5 +1,8 @@
 """Test a Chromium host against the production C++ session engine and SLP1 decoder.
 
+The server is of the older kind: it has a sharing password and does not require accounts. The gate asks for that
+password once, for the new account – sharing then uses it without asking again.
+
 Usage: python test/browser/to_native.py /absolute/path/to/ss-cli
 Requires the dependencies documented by pixel_session.py and an installed Chromium.
 """
@@ -16,8 +19,8 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-from playwright.sync_api import sync_playwright
-from pixel_session import ROOT, TRACK, WIDTH, HEIGHT, port
+from playwright.sync_api import expect, sync_playwright
+from pixel_session import ROOT, TRACK, WIDTH, HEIGHT, create_account, port
 
 
 def main():
@@ -45,9 +48,15 @@ def main():
                 page = browser.new_page()
                 page.add_init_script(TRACK)
                 page.goto(url)
-                page.locator('#hostPassword').fill(password)
+                create_account(page, 'anna')
+                expect(page.locator('#askTitle')).to_have_text('Ehhez a szerverhez még jelszó kell', timeout=10000)
+                page.locator('#askInput').fill(password)
+                page.locator('#askOk').click()
+                expect(page.locator('#view-home')).to_be_visible(timeout=10000)
+                page.locator('#shareFormat').select_option('lossless')  # (pixel exact: SLP1, not H.265)
                 page.locator('#btnShare').click()
                 page.wait_for_function("document.querySelector('#roomLink').value.startsWith(location.origin)")
+                expect(page.locator('#ask')).to_be_hidden()
                 room = page.locator('#roomLink').input_value().split('#')[1]
                 proc = subprocess.run([args.cli.resolve(), 'view', '--server', url, '--code', room,
                                        '--seconds', '6', '--tcp'], check=True, capture_output=True,
