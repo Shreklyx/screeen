@@ -573,7 +573,7 @@ jobs:
           # the agent: started in the signed-in user's session, or the log says why not (no one signed in at the console)
           for i in $(seq 1 40); do grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|senki nincs bejelentkezve|ügynök nem indult' "C:/ProgramData/Screeen/service.log" && break; sleep 0.5; done
           grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|senki nincs bejelentkezve|ügynök nem indult' "C:/ProgramData/Screeen/service.log" || fail "the log says nothing about the agent"
-          # started in the runner's session: it is not turned on for this user (Fiók tab), so it ends at once (0) and waits for the next logon
+          # started in the runner's session: it is not turned on for this user (under Gépeim), so it ends at once (0) and waits for the next logon
           if grep -q 'ügynök elindítva' "C:/ProgramData/Screeen/service.log"; then
             for i in $(seq 1 30); do grep -q 'ügynök kilépett (0)' "C:/ProgramData/Screeen/service.log" && break; sleep 0.5; done
             grep -q 'ügynök kilépett (0)' "C:/ProgramData/Screeen/service.log" || fail "the agent, not turned on for this user, did not end by itself"

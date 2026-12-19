@@ -1114,9 +1114,7 @@ float accountPane(float x0, float y, float cw) {
     if (!what.empty()) button(B_COMPUTER0 + int(i), {x0 + cw - 12 - bw, row.y + 11, bw, 24}, what, control ? Style::Primary : Style::Secondary);
   }
   y += rowH * float(std::max<size_t>(n, 1)) + 6;
-  y += note(L"Másik géped itt jelenik meg, ha azon is belépsz ugyanebbe a fiókba. Irányítani akkor tudod, ha ott a Távoli asztal vagy a Távoli játék megosztás fut. "
-            L"Az első irányítás előtt a két gépet egyszer párosítani kell.",
-            x0 + 12, y, cw - 24, 11, cMuted) + 20;
+  y += note(toW(panel::computersNote()), x0 + 12, y, cw - 24, 11, cMuted) + 20;
   if (!g.measuring) C().text(L"Ennek a gépnek az állandó elérése", {x0 + 12, y, cw - 24, 18}, 13, Semibold, cText);
   y += 18 + 8;
   y = agentRows(x0, y, cw) + 20;
@@ -2547,11 +2545,11 @@ LRESULT CALLBACK noteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 std::string codeOnly(const std::string& room) { return room.substr(0, std::min(room.find('.'), room.find('~'))); }
 
 /** The other computer's name, where the account's list knows it. */
-std::string remoteName() {
+std::string remoteKnown(const char* what) {
   const std::string code = codeOnly(g.watchRoom);
   if (g.account.isObject() && g.account["computers"].isArray() && !code.empty())
     for (const Json& c : g.account["computers"].items())
-      if (c["room"].str("") == code) return c["name"].str("");
+      if (c["room"].str("") == code) return c[what].str("");
   return "";
 }
 
@@ -2572,7 +2570,7 @@ panel::Input panelInput() {
   panel::Input in;
   in.kind = g.inRoom ? g.viewKind : "";
   in.keys = "bal Ctrl + bal Alt";
-  in.remote = remoteName();
+  in.remote = remoteKnown("name");
   in.picture = g.picture;
   in.pictureText = g.picture ? g.pictureText : narrow(g.overlayText.c_str());
   in.sound = g.audioOut && !g.audioOut->status().empty();
@@ -3324,11 +3322,10 @@ void stopCapture(panel::Stop why) {
 void pairHere() {
   if (g.watchRoom.find('.') != std::string::npos) return g.engine->requestPairing();
   askText(L"Párosítás a másik géppel",
-          L"Erre csak egyszer van szükség. A másik gépen, a Screen Share megosztási ablakában nyomd meg az Eszköz párosítása, majd a Link másolása gombot. A linket illeszd be ide, és ott hagyd jóvá a párosítást.",
-          L"Párosítás", Typed::Text, L"a szoba teljes linkje", L"", [](const std::wstring& typed) {
+          toW(panel::pairingHelp(remoteKnown("os"))), L"Párosítás", Typed::Text, L"a szoba teljes linkje", L"", [](const std::wstring& typed) {
             const std::string room = parseCode(typed);
             if (room.find('.') == std::string::npos) {
-              ask(L"Ehhez a teljes link kell", L"A szobakód önmagában nem elég. A másik gépen a Link másolása gombbal másold ki, és azt illeszd be.", L"Rendben", L"", false, nullptr);
+              ask(L"Ehhez a teljes link kell", L"A szobakód önmagában nem elég. Másold ki a másik gépen a teljes linket, és azt illeszd be.", L"Rendben", L"", false, nullptr);
               return;
             }
             startWatching(room);
@@ -3582,7 +3579,7 @@ void onEngineEvent(const Json& e) {
   } else if (type == "pair-error" && g.screen == Screen::Viewing) {
     const std::string why = e["why"].str();
     g.overlayText = why == "insecure"    ? L"A párosításhoz a szoba teljes linkje kell. Nyomd meg újra a Párosítás gombot, és illeszd be."
-                  : why == "closed"      ? L"A másik gépen nincs nyitva a párosítás. Ott nyomd meg az Eszköz párosítása gombot, majd itt újra a Párosítást."
+                  : why == "closed"      ? L"A másik gépen most nincs nyitva a párosítás. Ott válaszd az Eszköz párosítása lehetőséget, majd itt kérd újra a párosítást."
                   : why == "unsupported" ? L"Ez a szoba nem távoli asztal – itt nincs párosítás."
                                          : L"A gép tulajdonosa nem engedélyezte a párosítást.";
   } else if (type == "control") {

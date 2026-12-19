@@ -227,6 +227,16 @@ static void dropRoomPasswords() {
   });
 }
 
+/** The sharing password, from before the accounts: needed no more once one is signed in to (once – an old server asks again). */
+static void dropSharePassword() {
+  NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+  if ([ud boolForKey:@"sharePasswordDropped"]) return;
+  [ud setBool:YES forKey:@"sharePasswordDropped"];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    savePassword(@"");
+  });
+}
+
 /* ------------------------------------------------ the rooms this app is in: rooms = {code: {host, token, pid, at}} */
 
 // kept in its settings while it is in them: after a crash, an update or the Mac restarting the app goes
@@ -760,11 +770,24 @@ static NSColor* nameColor(const std::string& from) {
 
 static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 green:0x4F / 255.0 blue:0x9F / 255.0 alpha:1]; }
 
+/** A box of the chat. Put the cursor in one, and what is typed is for it – not for the computer driven from this window. */
+@interface SSChatBox : NSTextField
+@property(nonatomic, copy) void (^onFocus)(void);
+@end
+@implementation SSChatBox
+- (BOOL)becomeFirstResponder {
+  const BOOL got = [super becomeFirstResponder];
+  if (got && self.onFocus) self.onFocus();
+  return got;
+}
+@end
+
 /** The chat (sharing and watching): the messages – the newest at the bottom, selectable –, the box to
  *  write in with a send button, the name under it, a note (too fast, not sent…). */
 @interface SSChatView : NSView <NSTextFieldDelegate>
 @property(nonatomic, copy) void (^onSend)(NSString* text);
 @property(nonatomic, copy) void (^onName)(NSString* name);
+@property(nonatomic, copy) void (^onFocus)(void); // (one of its boxes is being written in)
 - (instancetype)initWithEmpty:(NSString*)empty;
 - (void)history:(const Json&)list;
 - (void)add:(const Json&)m;
@@ -780,7 +803,8 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
 @implementation SSChatView {
   NSScrollView* _scroll;
   NSTextView* _list;
-  NSTextField *_input, *_name, *_note, *_empty;
+  SSChatBox *_input, *_name;
+  NSTextField *_note, *_empty;
   std::deque<NSUInteger> _lengths; // each message's characters in the list (the oldest go after 200)
   NSTimer* _noteTimer;
   NSDateFormatter* _clock;
@@ -808,7 +832,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   _scroll.documentView = _list;
   _empty = label(empty, 12.5, NSFontWeightRegular, NSColor.secondaryLabelColor, 250);
   _empty.alignment = NSTextAlignmentCenter;
-  _input = [NSTextField new];
+  _input = [SSChatBox new];
   _input.placeholderString = @"Üzenet…";
   _input.bezelStyle = NSTextFieldRoundedBezel;
   _input.delegate = self;
@@ -817,13 +841,18 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
   NSButton* send = iconButton(@"paperplane.fill", self, @selector(send));
   send.toolTip = @"Küldés (Enter)";
   NSStackView* inputRow = hstack(@[ _input, send ], 8);
-  _name = [NSTextField new];
+  _name = [SSChatBox new];
   _name.placeholderString = @"a neved a chatben";
   _name.bezelStyle = NSTextFieldRoundedBezel;
   _name.controlSize = NSControlSizeSmall;
   _name.font = [NSFont systemFontOfSize:12];
   _name.delegate = self;
   _name.stringValue = [NSUserDefaults.standardUserDefaults stringForKey:@"chatName"] ?: @"";
+  __weak SSChatView* weak = self;
+  _input.onFocus = _name.onFocus = ^{
+    SSChatView* chat = weak;
+    if (chat.onFocus) chat.onFocus();
+  };
   NSStackView* nameRow = hstack(@[ label(@"Neved", 12, NSFontWeightRegular, NSColor.secondaryLabelColor), _name ], 8);
   _note = label(@"", 11.5, NSFontWeightRegular, NSColor.systemOrangeColor, 260);
   _note.hidden = YES;
@@ -1372,7 +1401,7 @@ static void accountEvent(const Json& e) {
       Json kept = Json::object(); // (the token only in the keychain)
       kept.set("user", e["user"]).set("computers", e["computers"]).set("computer", e["computer"]).set("totp", e["totp"]);
       gAccount = kept;
-      if (gAccountFresh) savePassword(@""); // (the sharing password from before the accounts: the sign-in stands for it)
+      dropSharePassword();
     } else {
       gAccount = Json();
       savePassword(@"", nil, @"account-token");
@@ -2209,8 +2238,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (void)makeAccountPane {
   _accWho = [SSGroup new];
   _computers = [SSGroup new];
-  NSTextField* pairing = label(@"Másik géped itt jelenik meg, ha azon is belépsz ugyanebbe a fiókba. Az első irányítás előtt a két gépet egyszer párosítani kell.", 11,
-                               NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
+  NSTextField* pairing = label(S(panel::computersNote()), 11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
   NSTextField* always = label(@"Ennek a Macnek az állandó elérése", 13, NSFontWeightSemibold, NSColor.labelColor);
   _agentGroup = [SSGroup new];
   NSTextField* alwaysNote = label(@"Bekapcsolva ez a Mac ablak nélkül is elérhető, és a menüsorban mutatja, hogy áll. Csak a párosított eszközeid nézhetik és irányíthatják, zárolt képernyőn senki.",
@@ -2525,7 +2553,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _viewer = [SSFlipped new];
   _viewer.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]; // over the picture: always dark
   _video = [[SSVideoView alloc] initWithFrame:NSZeroRect];
-  _video.onDoubleClick = ^{ [weak fullScreen]; };
+  _video.onDoubleClick = ^{ [weak pictureDoubleClicked]; };
   _video.onMouseMove = ^{ [weak moved]; };
   [_viewer addSubview:_video];
   _video.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2721,12 +2749,12 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 
 /* ---- the control panel (Kezelőpult): its words are common/control_panel.h's */
 
-/** The other computer's name, where the account's list knows it. */
-- (std::string)remoteName {
+/** What the account's list knows of the other computer: its "name", its "os" (empty: nothing). */
+- (std::string)remoteKnown:(const char*)what {
   const std::string code = codeOnly(_watchRoom);
   if (gAccount.isObject() && gAccount["computers"].isArray() && !code.empty())
     for (const Json& c : gAccount["computers"].items())
-      if (c["room"].str("") == code) return c["name"].str("");
+      if (c["room"].str("") == code) return c[what].str("");
   return "";
 }
 
@@ -2735,7 +2763,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   panel::Input in;
   in.kind = _inRoom ? _viewKind : "";
   in.keys = "bal Control + bal Option";
-  in.remote = [self remoteName];
+  in.remote = [self remoteKnown:"name"];
   in.picture = _picture;
   in.pictureText = _picture ? _pictureText : U(_overlayText.stringValue);
   in.sound = _audioOut && !_audioOut->status().empty();
@@ -2818,7 +2846,6 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   if (what == "back") return [self stopCapture:panel::Stop::Button];
   if (!_engine) return;
   if (what == "start") {
-    [_window makeFirstResponder:_video];
     [self startCapture];
   } else if (what == "ask") {
     _engine->requestControl(true);
@@ -2837,10 +2864,9 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     _engine->requestPairing();
     return;
   }
-  const std::string code = codeOnly(_watchRoom);
   __weak SSWin* weak = self;
   [self askFor:@"Párosítás a másik géppel"
-              text:@"Erre csak egyszer van szükség. Nyisd meg a másik gépen a Screen Share-t, másold ki a szoba teljes linkjét, és illeszd be ide. A párosítást ott is engedélyezni kell."
+              text:S(panel::pairingHelp([self remoteKnown:"os"]))
        placeholder:@"a szoba teljes linkje"
             secret:NO
                 ok:@"Párosítás"
@@ -2848,8 +2874,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
               SSWin* win = weak;
               if (!win) return;
               const std::string room = parseCode(typed);
-              if (codeOnly(room) != code || room.find('.') == std::string::npos) {
-                [win ask:@"Ez nem ennek a gépnek a linkje" text:@"A teljes linkre van szükség, arról a gépről, amelyiket irányítani szeretnéd." ok:@"Rendben" cancel:nil danger:NO action:nil];
+              if (room.find('.') == std::string::npos) {
+                [win ask:@"Ehhez a teljes link kell" text:@"A szobakód önmagában nem elég. Másold ki a másik gépen a teljes linket, és azt illeszd be." ok:@"Rendben" cancel:nil danger:NO action:nil];
                 return;
               }
               [win watch:room];
@@ -2908,6 +2934,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   __weak SSWin* weak = self;
   chat.onSend = ^(NSString* text) { [weak sendChat:text]; };
   chat.onName = ^(NSString* name) { [weak nameChanged:name]; };
+  chat.onFocus = ^{ [weak stopCapture:panel::Stop::Button]; };
   return chat;
 }
 
@@ -3374,11 +3401,11 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   f.dateFormat = @"MM.dd. HH:mm";
   for (size_t i = 0; i < list.size() && i < 20; i++) {
     const Json& inv = list[i];
-    NSString* until = inv["session"].b(false) ? @"a megosztás végé" // (+ "-ig")
-                                               : [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:inv["expires"].num() / 1000]];
+    NSString* until = inv["session"].b(false) ? @"a megosztás végéig"
+                                               : [NSString stringWithFormat:@"%@-ig", [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:inv["expires"].num() / 1000]]];
     NSString* who = inv["label"].str("").empty() ? @"meghívó" : S(inv["label"].str(""));
     NSString* left = inv["uses"].isNumber() ? [NSString stringWithFormat:@"még %d belépés", int(inv["uses"].num())] : @"korlátlan";
-    NSMenuItem* it = [menu addItemWithTitle:[NSString stringWithFormat:@"Visszavonás: %@ · %@-ig · %@ · %d néz%@", who, until, left, int(inv["watching"].num()),
+    NSMenuItem* it = [menu addItemWithTitle:[NSString stringWithFormat:@"Visszavonás: %@ · %@ · %@ · %d néz%@", who, until, left, int(inv["watching"].num()),
                                                                      inv["numeric"].b(false) ? @" · kóddal" : @""]
                                      action:@selector(inviteChosen:) keyEquivalent:@""];
     it.target = self;
@@ -3446,6 +3473,11 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 
 - (void)fullScreen {
   [_window toggleFullScreen:nil];
+}
+
+/** Full screen – but not while the other computer is driven: the clicks are its. */
+- (void)pictureDoubleClicked {
+  if (!_capturing) [self fullScreen];
 }
 
 - (void)volumeChanged {
@@ -3616,12 +3648,12 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   } else if (type == "pair-error" && _current == _viewer) {
     const std::string why = e["why"].str();
     _overlayText.stringValue = why == "insecure"    ? @"A párosításhoz a szoba teljes linkje kell. Nyomd meg újra a Párosítás gombot, és illeszd be."
+                             : why == "closed"      ? @"A másik gépen most nincs nyitva a párosítás. Ott válaszd az Eszköz párosítása lehetőséget, majd itt kérd újra a párosítást."
                              : why == "unsupported" ? @"Ez a szoba nem távoli asztal – itt nincs párosítás."
                                                     : @"A gép tulajdonosa nem engedélyezte a párosítást.";
   } else if (type == "control" && _current == _viewer) {
     _viewControl = e["state"].str("off");
     if (_viewControl == "granted") _viewPads = int(e["pads"].num(0));
-    if (_viewControl != "granted") [self stopCapture:panel::Stop::Taken];
     const std::string why = e["why"].str("");
     _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
                  : why == "permission"           ? @"A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek, addig nem lehet vezérelni"
@@ -3631,6 +3663,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
                  : _viewControl == "denied"      ? @"A gép tulajdonosa most nem engedte a vezérlést"
                  : _viewControl == "granted"     ? nil
                                                  : _controlNote;
+    if (_viewControl != "granted") [self stopCapture:panel::Stop::Taken]; // (the note before it: the log says why)
     [self updateControl];
     [self tick];
   } else if (type == "join-error" && e["code"].str() == "access") {
@@ -3886,6 +3919,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   if (_capturing || !_picture || _viewControl != "granted" || !_engine || !_window.isKeyWindow) return;
   const bool gaming = _viewKind == "gaming";
   if (!gaming && _viewKind != "remote") return;
+  [_window makeFirstResponder:_video]; // (out of the chat's boxes)
   Engine* engine = _engine.get(); // (stopCapture comes before the engine goes: endSession)
   __weak SSWin* weak = self;
   const uint64_t generation = ++_captureGeneration;

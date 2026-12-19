@@ -102,6 +102,13 @@ static bool within(NSView* v, NSString* text) { // (what can be read there now)
   return false;
 }
 
+static int times(NSView* v, NSString* text) { // (in how many labels it can be read)
+  if (v.hiddenOrHasHiddenAncestor) return 0;
+  int n = [v isKindOfClass:NSTextField.class] && [((NSTextField*)v).stringValue containsString:text] ? 1 : 0;
+  for (NSView* s in v.subviews) n += times(s, text);
+  return n;
+}
+
 static NSButton* named(NSView* v, NSString* title) {
   if (v.hiddenOrHasHiddenAncestor) return nil;
   if ([v isKindOfClass:NSButton.class] && [((NSButton*)v).title isEqualToString:title]) return (NSButton*)v;
@@ -334,6 +341,7 @@ int main(int argc, char** argv) {
     [win updatePanel];
     tell("{\"type\":\"control\",\"state\":\"off\",\"why\":\"locked\"}");
     check(![[win valueForKey:@"capturing"] boolValue] && says(@"a másik gép visszavette") && says(@"zárolva"), "taken back there: the same, with its reason");
+    check(times(view(@"panelView"), @"képernyője zárolva") == 2, "… in the log too");
 
     // a remote desktop: the pointer can leave the picture, so there is a button too
     tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"remote\"}");
@@ -345,8 +353,25 @@ int main(int argc, char** argv) {
     [back performClick:nil];
     check(![[win valueForKey:@"capturing"] boolValue] && says(@"te kapcsoltad ki"), "… and it does");
 
-    // the two side panels, and the picture between them
+    // a double click beside the picture is not for this window while the other computer is driven
+    __block int fullScreens = 0;
+    method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(toggleFullScreen:)), imp_implementationWithBlock(^(id, id) { ++fullScreens; }));
+    auto doubleClick = [&] {
+      [view(@"video") mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(600, 300) modifierFlags:0 timestamp:0 windowNumber:win.window.windowNumber
+                                                    context:nil eventNumber:0 clickCount:2 pressure:1]];
+    };
+    [win setValue:@YES forKey:@"capturing"];
+    doubleClick();
+    const int whileDriving = fullScreens;
+    [win stopCapture:panel::Stop::Button];
+    doubleClick();
+    check(whileDriving == 0 && fullScreens == 1, "a double click: full screen, but not while the other computer is driven");
+
+    // the two side panels, and the picture between them – and what is typed in the chat stays here
+    [win setValue:@YES forKey:@"capturing"];
+    [win updatePanel];
     [win toggleChat];
+    check(![[win valueForKey:@"capturing"] boolValue] && [win.window.firstResponder isKindOfClass:NSText.class], "the cursor in the chat: the keyboard is this Mac's again");
     runFor(0.4);
     check(!view(@"panelView").hidden && !view(@"chatPanel").hidden && view(@"video").bounds.size.width >= 420, "wide enough: the panel and the chat together");
     shot(win, @"mac-13-chat-is");

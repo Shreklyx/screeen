@@ -945,7 +945,7 @@ struct Engine::Impl {
     if (data["type"].str() != "pair-ok") {
       const auto why = data["why"].str("denied");
       emit(Json::object().set("type", "pair-error").set("why", why));
-      viewState(why == "closed" ? "A párosítási időszak lezárult. Kérd meg a gép tulajdonosát, hogy indítsa újra a párosítást."
+      viewState(why == "closed" ? "A másik gépen most nincs nyitva a párosítás. Ott válaszd az Eszköz párosítása lehetőséget, majd itt kérd újra a párosítást."
                                 : "A párosítást a gép nem engedélyezte.");
       return;
     }
