@@ -7,7 +7,7 @@
 #
 # Mit csinál:
 #   1. felteszi a Dockert (ha még nincs),
-#   2. kitölti a .env fájlt (domain, megosztási jelszó, TURN titok, szerver IP),
+#   2. kitölti a .env fájlt (domain, fiókok, TURN titok, szerver IP),
 #   3. ha egy másik Docker alkalmazás (pl. a Sori) foglalja a 80/443-as portot, leállítja –
 #      az adatai és fájljai megmaradnak, semmit nem töröl,
 #   4. megnyitja a szükséges portokat a tűzfalon (ha ufw fut),
@@ -16,7 +16,7 @@
 #      (+ a 3479-es UDP port: az alkalmazások közvetlen, WebRTC nélküli módja).
 # Újrafuttatva frissít: letölti az új kódot és újraindít.
 #
-# Kérdések nélkül (a jelszót ilyenkor generálja, és a végén kiírja):
+# Kérdések nélkül:
 #   sudo DOMAIN=mozizas.hu ASSUME_YES=1 bash deploy/install.sh
 
 set -euo pipefail
@@ -47,16 +47,6 @@ ask() {
     read -r -p "  $prompt: " answer </dev/tty || true
   fi
   printf '%s' "${answer:-$default}"
-}
-
-ask_secret() {
-  local prompt="$1" answer=""
-  if [ "${ASSUME_YES:-}" = "1" ] || [ ! -r /dev/tty ]; then
-    return
-  fi
-  IFS= read -r -s -p "  $prompt: " answer </dev/tty || true
-  printf '\n' >/dev/tty
-  printf '%s' "$answer"
 }
 
 yes_no() {
@@ -129,7 +119,7 @@ fi
 # ---------------------------------------------------------------- frissítés
 
 [ "${ASSUME_YES:-}" = "1" ] && export GIT_TERMINAL_PROMPT=0
-if [ -z "${SS_UPDATED:-}" ] && [ -d .git ] && [ -f .env ] && [ -n "$(env_get HOST_PASSWORD)" ]; then
+if [ -z "${SS_UPDATED:-}" ] && [ -d .git ] && [ -f .env ] && [ -n "$(env_get TURN_SECRET)" ]; then
   say "Már telepítve van – frissítés"
   if git pull --ff-only; then
     ok "Új kód letöltve"
@@ -177,21 +167,15 @@ DOMAIN="${DOMAIN%%/*}"
 [[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || [ "$DOMAIN" = "localhost" ] || die "Érvénytelen domain: $DOMAIN"
 env_set DOMAIN "$DOMAIN"
 
-GENERATED_PASSWORD=""
-HOST_PASSWORD="${HOST_PASSWORD:-$(env_get HOST_PASSWORD)}"
-if [ -n "$HOST_PASSWORD" ] && ! yes_no "$(ask 'Megtartod a jelenlegi megosztási jelszót? (i/n)' i)"; then
-  HOST_PASSWORD=""
-fi
-if [ -z "$HOST_PASSWORD" ]; then
-  echo "  A megosztási jelszóval lehet megosztást indítani. Nézni a linkkel bárki tud."
-  HOST_PASSWORD="$(ask_secret 'Megosztási jelszó (üresen hagyva generálok egyet)')"
-  if [ -z "$HOST_PASSWORD" ]; then
-    HOST_PASSWORD="$(random_secret 12)"
-    GENERATED_PASSWORD="$HOST_PASSWORD"
-  fi
-fi
-[ "${#HOST_PASSWORD}" -ge 6 ] || die "A megosztási jelszó legalább 6 karakter legyen."
-env_set HOST_PASSWORD "$HOST_PASSWORD"
+# Megosztani és nézni fiókkal lehet; fiók nélkül csak ideiglenes meghívóval lehet nézni. A korábbi megosztási
+# jelszó (HOST_PASSWORD), ha volt, megmarad: a még nem frissített appok azzal tudnak megosztani.
+REQUIRE_ACCOUNT="${REQUIRE_ACCOUNT:-$(env_get REQUIRE_ACCOUNT)}"
+REQUIRE_ACCOUNT="${REQUIRE_ACCOUNT:-1}"
+env_set REQUIRE_ACCOUNT "$REQUIRE_ACCOUNT"
+REGISTRATION="${REGISTRATION:-$(env_get REGISTRATION)}"
+REGISTRATION="${REGISTRATION:-open}"
+[ "$REGISTRATION" = "open" ] || [ "$REGISTRATION" = "closed" ] || die "A REGISTRATION értéke open vagy closed lehet."
+env_set REGISTRATION "$REGISTRATION"
 
 TURN_SECRET="$(env_get TURN_SECRET)"
 [[ "$TURN_SECRET" =~ ^[A-Za-z0-9]{20,}$ ]] || TURN_SECRET="$(random_secret 40)"
@@ -408,10 +392,11 @@ elif [ "$DOMAIN" != "localhost" ]; then
   warn "A https://$DOMAIN még nem válaszol. Ha a DNS most állt be, adj neki pár percet."
   warn "Napló: sudo docker compose logs caddy --tail 50"
 fi
-if [ -n "$GENERATED_PASSWORD" ]; then
-  echo "  Generált megosztási jelszó: $GENERATED_PASSWORD   (jegyezd fel; a .env fájlban is megtalálod)"
+if [ "$REGISTRATION" = "open" ]; then
+  echo "  Fiókot most bárki létrehozhat az oldalon vagy az appban. Ha már mindenkinek van, zárd le:"
+  echo "    sudo REGISTRATION=closed bash deploy/install.sh"
 else
-  echo "  A megosztási jelszó a .env fájlban van:  sudo grep HOST_PASSWORD .env"
+  echo "  Új fiók most nem hozható létre. Megnyitás:  sudo REGISTRATION=open bash deploy/install.sh"
 fi
 for entry in "${STOPPED_PROJECTS[@]}"; do
   proj="${entry%%|*}"

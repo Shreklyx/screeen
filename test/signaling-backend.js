@@ -19,6 +19,7 @@ export async function signalingBackend(config) {
   const child = spawn(process.env.SCREEEN_SERVER_BINARY, [], {
     cwd, stdio: ['ignore', 'pipe', 'inherit'],
     env: { HOST: '127.0.0.1', PORT: '0', HOST_PASSWORD: config.hostPassword || '',
+      REQUIRE_ACCOUNT: config.requireAccount ? '1' : '', REGISTRATION: config.registration || '',
       DIRECT_PORT: String(config.directPort || 0), DATA_DIR: config.dataDir || '',
       TURN_HOST: config.turnHost || '', TURN_SECRET: config.turnSecret || '',
       TURN_PORT: String(config.turnPort || 3478) }

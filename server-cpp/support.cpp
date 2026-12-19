@@ -30,11 +30,14 @@ static int readPort(const char* name, int fallback) {
   return result;
 }
 Config Config::load() {
-  auto proxy = lower(env("TRUST_PROXY"));
+  const auto on = [](const char* name) {
+    auto v = lower(env(name));
+    return v=="1" || v=="true" || v=="yes";
+  };
   return {env("HOST","127.0.0.1"), env("HOST_PASSWORD"), env("ROOM_SECRET"),
           env("TURN_HOST", env("DOMAIN").c_str()), env("TURN_SECRET"), readPort("PORT",8080),
-          readPort("DIRECT_PORT",0), readPort("TURN_PORT",3478), proxy=="1" || proxy=="true" || proxy=="yes",
-          env("DATA_DIR"), env("PUBLIC_DIR","public")};
+          readPort("DIRECT_PORT",0), readPort("TURN_PORT",3478), on("TRUST_PROXY"),
+          env("DATA_DIR"), env("PUBLIC_DIR","public"), on("REQUIRE_ACCOUNT"), env("REGISTRATION")=="closed"};
 }
 const json::value& field(const Object& obj, std::string_view k) {
   static const json::value missing;

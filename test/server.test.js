@@ -1399,3 +1399,102 @@ test('passkeys: added with the password from a signed-in page, then a sign-in by
   opt = await options(d, { mode: 'login' });
   await expectAccountError(d, { t: 'passkey-login', ...key.get(opt, origin) }, 'account-auth');
 });
+
+/* ---- accounts required (REQUIRE_ACCOUNT): nothing without one, except a temporary invitation */
+
+async function accountServer(t, extra = {}) {
+  const app = await signalingBackend({ port: 0, requireAccount: true, turnSecret: '', turnHost: '', trustProxy: false, ...extra });
+  const sockets = [];
+  t.after(async () => {
+    for (const c of sockets) c.close();
+    await app.close();
+  });
+  return async () => {
+    const c = await client({}, app.address);
+    sockets.push(c);
+    return c;
+  };
+}
+const person = (user) => ({ user, password: 'hosszu-jelszo-1' });
+
+test('accounts required: without one nobody shares or watches, and the codes are not told apart', async (t) => {
+  const connect = await accountServer(t);
+  const stranger = await connect();
+  await expectError(stranger, { t: 'host' }, 'account');
+  await expectError(stranger, { t: 'join', code: 'nincs1' }, 'account');
+
+  // an account takes a name and a password of its own – no sharing password – and then it shares
+  const h = await connect();
+  h.send({ t: 'account-register', ...person('anna') });
+  assert.equal((await h.next(is('account'))).user, 'anna');
+  h.send({ t: 'host' });
+  const { code } = await h.next(is('hosted'));
+  await expectError(stranger, { t: 'join', code }, 'account');
+
+  // another account watches with the code
+  const v = await connect();
+  v.send({ t: 'account-register', ...person('bela') });
+  await v.next(is('account'));
+  v.send({ t: 'join', code });
+  assert.equal((await v.next(is('joined'))).code, code);
+
+  // signed out, it watches no more and shares no more
+  v.send({ t: 'account-logout' });
+  assert.deepEqual(await v.next(is('closed')), { t: 'closed', reason: 'account' });
+  await expectError(v, { t: 'join', code }, 'account');
+  await expectError(v, { t: 'host' }, 'account');
+});
+
+test('accounts required: a temporary invitation lets a guest watch without an account, while it lasts', async (t) => {
+  const connect = await accountServer(t);
+  const h = await connect();
+  h.send({ t: 'account-register', ...person('anna') });
+  await h.next(is('account'));
+  h.send({ t: 'host' });
+  const { code } = await h.next(is('hosted'));
+  h.send({ t: 'invite', ttl: 600, uses: 1, viewers: 1 });
+  const inv = await h.next(is('invite'));
+
+  const guest = await connect();
+  await expectError(guest, { t: 'join', code, invite: 'A'.repeat(22) }, 'invite');
+  guest.send({ t: 'join', code, invite: inv.token });
+  const joined = await guest.next(is('joined'));
+  assert.ok(joined.inviteExpires > Date.now() && joined.inviteExpires <= Date.now() + 600000);
+  await expectError(guest, { t: 'host' }, 'account'); // (watching is all it gives)
+
+  h.send({ t: 'revoke', id: inv.id });
+  assert.equal((await guest.next(is('closed'))).reason, 'revoked');
+  await expectError(guest, { t: 'join', code, invite: inv.token }, 'invite');
+  await expectError(guest, { t: 'join', code }, 'account');
+});
+
+test('accounts required: an older app still shares with the sharing password, where the server kept one', async (t) => {
+  const connect = await accountServer(t, { hostPassword: 'titok123' });
+  const old = await connect();
+  await expectError(old, { t: 'host', password: '' }, 'auth');
+  await expectError(old, { t: 'host', password: 'nem-ez' }, 'auth');
+  old.send({ t: 'host', password: 'titok123' });
+  assert.match((await old.next(is('hosted'))).code, /^[a-z0-9]{6}$/);
+  // a new account needs no sharing password there either
+  const fresh = await connect();
+  fresh.send({ t: 'account-register', ...person('anna') });
+  assert.equal((await fresh.next(is('account'))).user, 'anna');
+});
+
+test('accounts required: a few new accounts an hour from one address, then no more; signing in still works', async (t) => {
+  const connect = await accountServer(t);
+  const c = await connect();
+  for (const user of ['a-1', 'a-2', 'a-3', 'a-4', 'a-5']) {
+    c.send({ t: 'account-register', ...person(user) });
+    assert.equal((await c.next((m) => ['account', 'error'].includes(m.t) && m.user !== null)).user, user);
+  }
+  await expectAccountError(await connect(), { t: 'account-register', ...person('a-6') }, 'rate');
+  const again = await connect();
+  again.send({ t: 'account-login', ...person('a-1') });
+  assert.equal((await again.next(is('account'))).user, 'a-1');
+});
+
+test('accounts required: with registration closed nobody new comes in', async (t) => {
+  const connect = await accountServer(t, { registration: 'closed' });
+  await expectAccountError(await connect(), { t: 'account-register', ...person('anna') }, 'register-closed');
+});

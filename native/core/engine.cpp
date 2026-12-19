@@ -495,9 +495,10 @@ struct Engine::Impl {
     emit(e);
   }
 
-  void viewState(const std::string& text, bool picture = false) {
+  void viewState(const std::string& text, bool picture = false, bool unpaired = false) {
     Json e = Json::object();
     e.set("type", "view-state").set("text", text).set("picture", picture);
+    if (unpaired) e.set("unpaired", true); // (the app offers pairing first)
     emit(e);
   }
 
@@ -564,11 +565,18 @@ struct Engine::Impl {
     pairHostDev.clear();
     accountConnLost();
     if (!wsWanted) return;
+    if (!accountQueue.empty()) { // (asked for, and the server cannot be reached: the app is told, it asks again if it still wants it)
+      accountQueue.clear();
+      accountError("offline");
+      if (mode.empty() && !signedInHere()) return closeSignal();
+    }
     if (mode == "host") {
       if (!code.empty()) status("Megszakadt a kapcsolat a szerverrel, újracsatlakozás… (a nézők látnak tovább)", "warn");
       else if (hostPending) hostFailed("offline");
     } else if (mode == "viewer" && !(view && view->state == "connected")) {
       viewState("Megszakadt a kapcsolat a szerverrel, újracsatlakozás…");
+    } else if (mode.empty() && accountStay) {
+      status("Nem érem el a szervert. Újrapróbálom…", "warn"); // (the app's sign-in waits for it)
     }
     double delay = std::min(10000.0, 500.0 * std::pow(2, wsAttempt++));
     wsTimer = loop.setTimer(delay, [this] { if (wsWanted && !ws) openSignal(); });
@@ -1277,7 +1285,8 @@ struct Engine::Impl {
     }
     roomAwait = true;
     Json m = Json::object();
-    m.set("t", "host").set("password", password).set("kind", sessionTypeName(cfg.sessionType));
+    m.set("t", "host").set("kind", sessionTypeName(cfg.sessionType));
+    if (!password.empty()) m.set("password", password); // (the sharing password from before the accounts; else the sign-in counts)
     if (!myName.empty()) m.set("name", myName);
     if (!code.empty() && !token.empty()) m.set("resume", Json::object().set("code", code).set("token", token));
     if (roomOptions) m.set("permanent", permanent).set("access", access);
@@ -1927,6 +1936,10 @@ struct Engine::Impl {
                             : "Ez a gép egy fiókhoz tartozik: csak a fiók saját eszközei csatlakozhatnak. Lépj be a fiókba.");
         return;
       }
+      if (c == "account") { // final: this server lets only accounts watch – or a guest with an invitation
+        viewState("A nézéshez lépj be a fiókodba, vagy kérj ideiglenes meghívót a megosztótól.");
+        return;
+      }
       // a room that was there and is not now: its server started again – the sharer brings it back
       std::string text = c == "notfound" && everJoined ? "A szoba épp újraindul (a szerver újraindult) – várakozás a megosztóra…"
                          : c == "notfound"              ? "Nincs ilyen szoba (lejárt vagy elírtad a kódot)."
@@ -1964,6 +1977,7 @@ struct Engine::Impl {
                 : why == "invite-only" ? "A szobába ezentúl csak meghívóval lehet belépni."
                 : why == "kind"        ? "A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be."
                 : why == "owner"       ? "Kijelentkeztél a fiókból, ezért a gép vezérlése is véget ért."
+                : why == "account"     ? "Kijelentkeztél a fiókból, ezért a nézés is véget ért."
                                        : "A megosztó befejezte a megosztást. Köszi, hogy néztél!");
       mode.clear();
       closeUnlessSignedIn();
@@ -2080,7 +2094,7 @@ struct Engine::Impl {
         if (pairWanted && cfg.device && roomKey.size() == 16 && !hostDev.empty()) { sendPairRequest(hostDev); return; }
         sendToHost(Json::object().set("type", "direct-fail").set("why", "device"));
         viewState(want.empty() ? "Ehhez a géphez előbb párosítani kell az eszközödet (a gép tulajdonosa engedélyezi)."
-                               : "Ez nem a párosított géped – nem csatlakozom.");
+                               : "Ez nem a párosított géped – nem csatlakozom.", false, want.empty());
         if (!want.empty() && !hostDev.empty() && !device::equal(hostDev, want)) emit(Json::object().set("type", "pair-error").set("why", "insecure"));
         return;
       }

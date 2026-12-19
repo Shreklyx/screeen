@@ -11,6 +11,7 @@
 #define SecItemAdd(attributes, result) errSecNotAvailable
 #define SecItemUpdate(query, attributes) errSecItemNotFound
 #define SecItemDelete(query) errSecItemNotFound
+#define SS_SECURITY_TOOL @"/usr/bin/false"
 #define main screenShareMain
 #include "main_mac.mm"
 #undef main

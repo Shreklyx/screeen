@@ -933,8 +933,11 @@ static int account(int argc, char** argv) {
   if (!cfg.accountToken.empty()) engine.account(Json::object().set("t", "account-resume").set("token", cfg.accountToken));
   if (!arg(argc, argv, "--register").empty()) {
     auto p = split(arg(argc, argv, "--register"));
-    if (p.size() < 3) return 2;
-    engine.account(Json::object().set("t", "account-register").set("user", p[0]).set("password", p[1]).set("hostPassword", p[2]).set("label", "ss-cli"));
+    if (p.size() < 2) return 2;
+    Json m = Json::object();
+    m.set("t", "account-register").set("user", p[0]).set("password", p[1]).set("label", "ss-cli");
+    if (p.size() > 2) m.set("hostPassword", p[2]); // (a server without REQUIRE_ACCOUNT wants its sharing password)
+    engine.account(m);
   }
   if (!arg(argc, argv, "--login").empty()) {
     auto p = split(arg(argc, argv, "--login"));

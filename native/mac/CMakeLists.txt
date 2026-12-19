@@ -47,9 +47,9 @@ if(SS_TESTS)
     "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox" "-framework ScreenCaptureKit")
   add_test(NAME mac_capture_stop_test COMMAND mac_capture_stop_test)
 
-  # the app itself, compiled into its tests: where a click on the picture lands, and the always-available Mac's
-  # question about a device that wants to be paired (neither shows a window)
-  foreach(t picture_click pairing_alert)
+  # the app itself, compiled into its tests: where a click on the picture lands, the always-available Mac's
+  # question about a device that wants to be paired, the account gate and the control panel (none shows a window)
+  foreach(t picture_click pairing_alert account_panel)
     add_executable(mac_${t}_test ${t}_test.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm
       ../common/pixel_lossless.cpp)
     set_source_files_properties(${t}_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)

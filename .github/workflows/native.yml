@@ -38,6 +38,7 @@ jobs:
           build/keys_test
           build/vinput_test
           build/local_mouse_test
+          build/control_panel_test
           build/opus_test
       # Remote control: who may send input, pairing with the link and the owner's yes, held keys let go
       - name: "Remote control: only a paired device, never a guest"
@@ -404,6 +405,7 @@ jobs:
           build/keys_test.exe
           build/vinput_test.exe
           build/local_mouse_test.exe
+          build/control_panel_test.exe
           build/opus_test.exe
           build/audio_bench.exe 5
           build/crypto_portable_test.exe --expect portable
@@ -747,13 +749,20 @@ jobs:
           build-arm64/keys_test
           build-arm64/vinput_test
           build-arm64/local_mouse_test
+          build-arm64/control_panel_test
           build-arm64/opus_test
           build-arm64/audio_bench 5
           build-arm64/pixel_lossless_bench 3840 2160 15
       # the app's own code, with made-up input: no window shown, no permission asked, no server, no keychain
-      - name: "Mac app: input devices and controllers, the end of a capture, clicks on the picture, the pairing question"
-        timeout-minutes: 3
-        run: for t in capture_devices capture_stop picture_click pairing_alert; do build-arm64/mac/mac_${t}_test || exit 1; done
+      - name: "Mac app: input devices and controllers, the end of a capture, clicks on the picture, the pairing question, the account and the control panel"
+        timeout-minutes: 4
+        run: |
+          for t in capture_devices capture_stop picture_click pairing_alert; do build-arm64/mac/mac_${t}_test || exit 1; done
+          mkdir -p mac-shots
+          build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
+      - name: "Mac app: a new account, the account's computers, pairing and control on a server that wants accounts"
+        timeout-minutes: 4
+        run: bash native/tests/mac_account_session.sh build-arm64 8160 3560 "$PWD/mac-shots"
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         run: native/tests/input_bench.sh build-arm64 8124 3524
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different
@@ -969,16 +978,19 @@ jobs:
             exit 1
           fi
       # Back into the rooms: the app's settings say it shared one room and watched two (one of them closed
-      # since, and one that is too old) – as after a crash or the Mac restarting. Started again it shares
-      # the same room (its token: the same code), watches the other in a window of its own, and says that
-      # the closed one is gone
+      # since, and one that is too old) – as after a crash or the Mac restarting. Started again it signs in
+      # with the kept sign-in (the keychain), shares the same room (its token: the same code), watches the
+      # other in a window of its own, and says that the closed one is gone. Signed out it goes into none of
+      # them: only the sign-in shows
       - name: "UI: back into the rooms (the app started again)"
         run: |
-          PORT=8092 HOST_PASSWORD=ci DIRECT_PORT=3482 node server/server.js &
+          PORT=8092 REQUIRE_ACCOUNT=1 DATA_DIR=$(mktemp -d) DIRECT_PORT=3482 node server/server.js &
           sleep 3
-          build-arm64/ss-cli host --server http://127.0.0.1:8092 --password ci --pattern --seconds 60 > restore-watched.log &
+          build-arm64/ss-cli account --server http://127.0.0.1:8092 --register "anna:jelszo-12345" --token-file restore-pc.token --seconds 2 > /dev/null
+          build-arm64/ss-cli account --server http://127.0.0.1:8092 --login "anna:jelszo-12345" --token-file restore-mac.token --seconds 2 > /dev/null
+          build-arm64/ss-cli host --server http://127.0.0.1:8092 --account-token-file restore-pc.token --pattern --seconds 60 > restore-watched.log &
           # (the room the app shared: its sharer went away, the server keeps it)
-          build-arm64/ss-cli host --server http://127.0.0.1:8092 --password ci --pattern --seconds 3 --keep > restore-shared.log
+          build-arm64/ss-cli host --server http://127.0.0.1:8092 --account-token-file restore-pc.token --pattern --seconds 3 --keep > restore-shared.log
           for i in $(seq 1 80); do grep -q '^CODE' restore-watched.log 2>/dev/null && break; sleep 0.25; done
           watched=$(grep '^CODE' restore-watched.log | awk '{print $2}')
           shared=$(grep '^CODE' restore-shared.log | awk '{print $2}')
@@ -994,7 +1006,17 @@ jobs:
           ' "$shared" "$token" "$watched"
           defaults import hu.mozizas.screenshare.native rooms.plist
           defaults read hu.mozizas.screenshare.native rooms
+          SS_SERVER=http://127.0.0.1:8092 "dist/Screen Share.app/Contents/MacOS/Screen Share" --ui-restore 6 "$PWD/mac-restore-out.log"
+          cat mac-restore-out.log
+          node -e '
+            const windows = require("fs").readFileSync("mac-restore-out.log", "utf8").split("\n").filter((l) => l.startsWith("WINDOW ")).map((l) => JSON.parse(l.slice(7)));
+            if (!windows.length || windows.some((w) => w.screen !== "home" || !w.gate)) { console.error("signed out, yet more than the sign-in shows: " + JSON.stringify(windows)); process.exit(1); }
+            console.log("signed out: only the sign-in shows");
+          '
+          # (as the app keeps it: the hex of the sign-in, through security(1))
+          security add-generic-password -U -s hu.mozizas.screenshare -a account-token -w "$(tr -d '\n' < restore-mac.token | xxd -p | tr -d '\n')"
           SS_SERVER=http://127.0.0.1:8092 "dist/Screen Share.app/Contents/MacOS/Screen Share" --ui-restore 15 "$PWD/mac-restore.log"
+          security delete-generic-password -s hu.mozizas.screenshare -a account-token > /dev/null
           cat mac-restore.log
           node -e '
             const [shared, watched] = process.argv.slice(1);
@@ -1021,6 +1043,8 @@ jobs:
             mac-chat.png
             mac-chat.log
             mac-restore.log
+            mac-restore-out.log
+            mac-shots/*.png
           if-no-files-found: warn
       - name: "Six viewers in one app"
         run: |

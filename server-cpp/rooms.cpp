@@ -366,9 +366,11 @@ void Rooms::host(Client& c,const Object& m) {
   bool resumed=existing!=rooms.end() && Clock::now()<existing->second.expires &&
     equal(tokenFor(existing->second),str(resume,"token"));
   if (!resumed) {
-    // a signed-in account's own computer opens rooms without the sharing password (the account was made with it)
-    bool accountComputer=!c.account.empty() && !c.computer.empty();
-    if (!cfg.hostPassword.empty() && !accountComputer) {
+    // a signed-in account opens rooms: its sign-in is the credential (without REQUIRE_ACCOUNT only its own
+    // computers do so, as before). Older apps still send the sharing password, where the server has one.
+    bool allowed=signedIn(c) && (cfg.requireAccount || !c.computer.empty());
+    if ((cfg.requireAccount || !cfg.hostPassword.empty()) && !allowed) {
+      if (cfg.requireAccount && (cfg.hostPassword.empty() || !m.contains("password"))) return error(c,"account");
       auto pw=str(m,"password");
       if (pw.empty()) return error(c,"auth");
       if (auth.limited(c.wire.ip,false)) return error(c,"rate");
@@ -465,6 +467,8 @@ void Rooms::host(Client& c,const Object& m) {
 }
 void Rooms::join(Client& c,const Object& m) {
   if (joins.limited(c.wire.ip,true)) return error(c,"rate");
+  // (said before the room is looked up: a stranger does not learn which codes exist)
+  if (cfg.requireAccount && !m.contains("invite") && !signedIn(c)) return error(c,"account");
   auto code=lower(str(m,"code")).substr(0,6);
   auto it=rooms.find(code);
   if (it==rooms.end() || it->second.awaitingHost || Clock::now()>=it->second.expires) return error(c,"notfound");
@@ -693,6 +697,7 @@ void Rooms::message(Wire& w,const Object& m,size_t bytes) {
 void Rooms::sweep(Time now) {
   auth.sweep(now);
   joins.sweep(now);
+  registrations.sweep(now);
   for (auto it=rooms.begin(); it!=rooms.end();) {
     auto current=it++;
     if (now>=current->second.expires) {

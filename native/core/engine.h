@@ -99,10 +99,14 @@ struct EngineCallbacks {
    * What the UI shows, as JSON: {"type": …}
    *   status       {text, kind: ok|warn|error|""}         the connection to the server
    *   hosted       {code, link, token, changed}            the room is ready (token: to take it back later)
-   *   host-error   {code: auth|rate|full|offline|…}        sharing could not start
+   *   host-error   {code: account|auth|rate|full|offline|…} sharing could not start (account: sign in first)
    *   viewers      {list: [{id, n, state, path, fps, kbps, rtt, lat, why}], count}
-   *   joined       {code}  view-state {text, picture}      the viewer's overlay text
-   *   join-error   {code: notfound|full|rate|…}            joining failed (it is tried again)
+   *   joined       {code, kind, guest, inviteExpires}      in the room; a guest came with an invitation (0: until
+   *                                                         the sharing ends)
+   *   view-state   {text, picture, unpaired}               the viewer's overlay text (unpaired: that computer lets
+   *                                                         in only paired devices – requestPairing)
+   *   join-error   {code: notfound|full|rate|…}            joining failed (it is tried again; not with account,
+   *                                                         owner or invite: those are final)
    *   view-stats   {fps, kbps, rtt, lat, path, loss, encoder}
    *   closed       {reason}                                the room is over
    *   the room's chat (both sides; viewers' list entries have their names too):
@@ -126,7 +130,8 @@ struct EngineCallbacks {
    *   account-totp {secret, uri}                            a new authenticator secret, to confirm with a code
    *   account-error {code, wrong}                           account-auth (wrong password), account-code (a code is
    *                                                         needed; wrong: it was not right), rate, account-bad,
-   *                                                         account-exists, account-full, storage, offline, timeout
+   *                                                         account-exists, account-full, register-closed, storage,
+   *                                                         offline, timeout
    *   remote control (control sessions, paired devices only; one viewer at a time):
    *   control-request {id, n, name, prompt}                sharer: a viewer asks to control this computer
    *   control {id, on, why}                                sharer: who controls it now (on) or no longer
@@ -255,7 +260,8 @@ class Engine {
   std::string siteUrl() const;
 
   /** The account: one request to the server – {t: "account-login", user, password, code?, label},
-   *  "account-register" {user, password, hostPassword, label}, "account-logout", "account-revoke-sessions"
+   *  "account-register" {user, password, label, hostPassword? (only a server from before open registration asks
+   *  for it: "auth")}, "account-logout", "account-revoke-sessions"
    *  {password}, "account-password" {password, newPassword, label}, "account-delete" {password}, "account-totp",
    *  "account-totp-on" {code}, "account-totp-off" {password, code}, "computer-remove" {id}; and at the app's
    *  start "account-resume" {token}: its kept sign-in (resumed on every connection from then). One at a time, never

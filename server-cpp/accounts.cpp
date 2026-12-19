@@ -10,7 +10,7 @@
 
 namespace sc {
 namespace {
-constexpr size_t kAccounts = 50, kSessions = 20, kComputers = 20, kPasskeys = 10;
+constexpr size_t kAccounts = 500, kSessions = 20, kComputers = 20, kPasskeys = 10;
 constexpr int64_t kSessionMs = 30LL * 24 * 3600 * 1000, kChallengeMs = 120000;
 constexpr unsigned kName = 40;
 
@@ -361,7 +361,7 @@ void Rooms::loadAccounts() {
   dummyPassword = b64(randomBytes(16));
   auto file = cfg.dataDir / "accounts.json";
   if (cfg.dataDir.empty() || !std::filesystem::exists(file)) return;
-  auto db = parse(readFile(file, 8 << 20));
+  auto db = parse(readFile(file, 16 << 20));
   if (!db || field(*db, "version") != 1 || !field(*db, "accounts").is_array() || field(*db, "accounts").as_array().size() > kAccounts)
     bad();
   std::set<std::string> users;
@@ -454,12 +454,14 @@ void Rooms::signIn(Client& c, const std::string& user, const std::string& h) {
 void Rooms::signOut(Client& c) {
   auto user = c.account;
   if (user.empty()) return;
-  // a device in a control room of this account leaves it: it came in as the account's own
+  // a device in a control room of this account leaves it: it came in as the account's own – and so does one
+  // that watches, where only accounts (and invited guests) may
   if (!c.host && !c.room.empty()) {
     auto it = rooms.find(c.room);
-    if (it != rooms.end() && controlKind(it->second.kind) && it->second.owner == user) {
+    const bool own = it != rooms.end() && controlKind(it->second.kind) && it->second.owner == user;
+    if (it != rooms.end() && (own || (cfg.requireAccount && c.invite.empty()))) {
       leave(c);
-      c.wire.message({{"t", "closed"}, {"reason", "owner"}});
+      c.wire.message({{"t", "closed"}, {"reason", own ? "owner" : "account"}});
     }
   }
   if (auto it = accountConns.find(user); it != accountConns.end()) {
@@ -498,19 +500,26 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
   const auto password = [&](const Account& a) { return field(m, "password").is_string() && checkPassword(a.password, str(m, "password")); };
 
   if (t == "account-register") {
-    // a new account: only with the server's sharing password (this is the owner's server, not a public one)
+    // a new account: where an account opens the rooms, anyone makes one (a few an hour from one address), unless
+    // the owner closed it; elsewhere it takes the server's sharing password
+    if (cfg.registrationClosed) return error(c, "register-closed"), true;
     if (auth.limited(ip, false)) return error(c, "rate"), true;
-    if (!cfg.hostPassword.empty() && !equal(hash(str(m, "hostPassword")), hash(cfg.hostPassword))) return authFail("auth"), true;
+    if (!cfg.requireAccount && !cfg.hostPassword.empty() && !equal(hash(str(m, "hostPassword")), hash(cfg.hostPassword))) return authFail("auth"), true;
     auto user = field(m, "user").is_string() ? trimLower(str(m, "user")) : std::string();
     if (!validUser(user) || !validPassword(field(m, "password"))) return error(c, "account-bad"), true;
-    if (accounts.contains(user)) return error(c, "account-exists"), true;
+    if (accounts.contains(user)) {
+      if (cfg.requireAccount) auth.limited(ip, true); // (not a way to list who has an account)
+      return error(c, "account-exists"), true;
+    }
     if (accounts.size() >= kAccounts) return error(c, "account-full"), true;
+    if (cfg.requireAccount && registrations.limited(ip, false)) return error(c, "rate"), true;
     Account a;
     a.user = user;
     a.password = hashPassword(str(m, "password"));
     std::string h;
     auto token = newSession(a, str(m, "label"), h);
     if (!commitAccount(user, &a)) return error(c, "storage"), true;
+    registrations.limited(ip, true);
     signIn(c, user, h);
     c.wire.message(accountInfo(accounts.at(user), c, token));
     return true;

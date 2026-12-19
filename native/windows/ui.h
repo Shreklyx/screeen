@@ -35,7 +35,8 @@ struct Rect {
   float cy() const { return y + h / 2; }
 };
 
-enum class Icon { Monitor, Eye, Play, FullScreen, Volume, Mute, Info, Copy, Check, Back, Pause, Stop, Download, Link, Users, Lock, Sound, Close, Refresh, Bolt, Plus, Chat, Send, Headphones };
+enum class Icon { Monitor, Eye, Play, FullScreen, Volume, Mute, Info, Copy, Check, Back, Pause, Stop, Download, Link, Users, Lock, Sound, Close, Refresh, Bolt, Plus, Chat, Send, Headphones,
+                  Sliders, Laptop, Mouse, Keyboard, Pad, Shield, Picture, User };
 
 enum Align { Left, Center, Right };
 

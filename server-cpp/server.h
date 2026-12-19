@@ -24,6 +24,7 @@ struct Config {
   int port, directPort, turnPort;
   bool trustProxy;
   std::filesystem::path dataDir, publicDir;
+  bool requireAccount = false, registrationClosed = false; // (as in server/server.js: loadConfig)
   static Config load();
 };
 const json::value& field(const Object& obj, std::string_view key);
@@ -173,7 +174,7 @@ class Rooms {
   std::string signing;
   std::map<std::string, Room> rooms;
   std::map<Wire*, Client> clients;
-  Window auth{10, 15min, {}}, joins{30, 1min, {}};
+  Window auth{10, 15min, {}}, joins{30, 1min, {}}, registrations{5, 1h, {}};
   uint64_t seq = 0;
   bool pendingExpirySave = false;
   void host(Client&, const Object&);
@@ -199,6 +200,7 @@ class Rooms {
   std::string newSession(Account&, const std::string& label, std::string& hash);
   void signIn(Client&, const std::string& user, const std::string& hash);
   void signOut(Client&);
+  bool signedIn(const Client& c) const { return !c.account.empty() && accounts.contains(c.account); }
   void signOutAll(const std::string& user, Client* except = nullptr);
   bool accountMessage(Client&, const std::string& t, const Object& m);
 public:

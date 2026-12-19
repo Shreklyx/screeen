@@ -9,7 +9,12 @@ services:
     restart: unless-stopped
     environment:
       DOMAIN: ${DOMAIN:-mozizas.hu}
-      HOST_PASSWORD: ${HOST_PASSWORD:?Állítsd be a HOST_PASSWORD-öt a .env fájlban (sudo bash deploy/install.sh)}
+      # megosztani és nézni fiókkal lehet; fiók nélkül csak ideiglenes meghívóval lehet nézni
+      REQUIRE_ACCOUNT: ${REQUIRE_ACCOUNT:-1}
+      # open: bárki létrehozhat fiókot; closed: új fiók nem jöhet létre, a meglévők működnek
+      REGISTRATION: ${REGISTRATION:-open}
+      # a fiókok előtti megosztási jelszó: csak a régebbi appok küldik, üresen nem kell
+      HOST_PASSWORD: ${HOST_PASSWORD:-}
       TURN_SECRET: ${TURN_SECRET:?Hiányzik a TURN_SECRET a .env fájlból (sudo bash deploy/install.sh)}
       TURN_PORT: "3478"
       # alkalmazás → alkalmazás közvetlen mód (WebRTC nélkül): címfelderítés és relé UDP-n

@@ -4,15 +4,15 @@ A **Távoli játék** móddal párosított Macről vezérelheted a Windows-gépe
 
 A Macen a **Távoli játék → Egér** menüben választhatsz helyi egeret. A Windowsban megosztás előtt az **Eszközlista → Próba indítása** mutatja, melyik egér küld jelet. A távoli mozgás a Windows SendInput függvényén át érkezik. A Windowsra kötött egér saját bemenetét a fizikai eszköz adja.
 
-A Screeen saját szerveren fut. Böngészőből, Windowsról és Macről oszthatsz meg képernyőt. A nézők meghívólinkkel csatlakoznak, regisztráció nélkül. A szobában beszélgetni is lehet.
+A Screeen saját szerveren fut. Böngészőből, Windowsról és Macről oszthatsz meg képernyőt. A megosztáshoz, a nézéshez és a saját gépeid irányításához fiók kell. Fiók nélkül csak az nézhet, akinek a megosztó **ideiglenes nézésre** szóló linket küld. A szobában beszélgetni is lehet.
 
 Ez a verzió **H.265 (HEVC) videót és veszteségmentesen kódolt hangot** használ. Kiadás előtt érdemes a tényleges eszközökön kipróbálni a megosztást és a lejátszást. A korábbi mérések körülményeit a [kiadási tesztjegyzőkönyv](RELEASE_VALIDATION.md) részletezi.
 
 ## Megosztás és nézés
 
-1. Nyisd meg a weboldalt HTTPS-en vagy helyi teszthez a `localhost` címen. A **Megosztok** részen add meg a szerver megosztási jelszavát. Ha korlátozni szeretnéd, ki nézheti a közvetítést, állíts be külön **belépési jelszót**.
+1. Nyisd meg az appot, vagy a weboldalt HTTPS-en, helyi teszthez a `localhost` címen. Hozz létre **fiókot**, vagy lépj be. Belépés előtt az app csak ezt a képernyőt és az ideiglenes nézést mutatja.
 2. Kattints a **Képernyő megosztása** gombra. Válaszd ki a forrást, és ha a böngésző felajánlja, engedélyezd a lap vagy a rendszer hangjának megosztását.
-3. Küldd el a teljes meghívólinket a nézőknek. A **Nézek** mezőbe a link vagy a hatkarakteres szobakód is beírható. A megosztási jelszót tartsd meg magadnak.
+3. Akinek van fiókja, annak küldd el a szoba teljes linkjét. A **Nézés** mezőjébe a link vagy a hatkarakteres szobakód is beírható. Akinek nincs, annak az **Ideiglenes nézés** gombbal készíts linket. Ez a beállított idő után magától lejár, és bármikor visszavonhatod. Távoli vezérlésű szobába nem készíthető.
 4. A néző az **S** billentyűvel nyithatja meg a statisztikát. Az **F** a teljes képernyőt, az **M** a némítást, a **C** a csevegést, a **H** a fejhallgatós térhatást kapcsolja.
 
 ### Melyik eszközzel?
@@ -38,9 +38,9 @@ A natív kliensekben a szerver és a meghívók alapértelmezett címe `mozizas.
 
 Két asztali kliens közvetlenül is kommunikálhat UDP-n. Ha ez nem sikerül, szerveres relé, TURN vagy WebSocket segíthet. Böngésző esetén a titkosított média a szerver `/direct` WebSocket-kapcsolatán halad át. A szerver továbbítja a csomagokat, átkódolás nélkül. A kapcsolatfelépítés és a szobakezelés a `/ws` végponton történik. A rendszer saját átviteli protokollt használ, WebRTC nélkül.
 
-- A teljes meghívó `#` utáni része a szobakód mellett kulcsot is tartalmaz. Ezzel a felek ellenőrizhetik a kulcs ismeretét. A puszta kóddal ez az ellenőrzés kimarad. A linket bizalmasan kezeld. Ha a belépést is védenéd, adj meg külön nézői jelszót.
+- A teljes meghívó `#` utáni része a szobakód mellett kulcsot is tartalmaz. Ezzel a felek ellenőrizhetik a kulcs ismeretét. A puszta kóddal ez az ellenőrzés kimarad. A linket bizalmasan kezeld: akinek fiókja van a szerveren, az a szobakóddal is beléphet egy nézős szobába. Ha ezt nem szeretnéd, kapcsold be, hogy csak ideiglenes meghívóval lehessen belépni.
 - A média titkosítása saját implementációt használ X25519-alapú kulcscserével. A böngésző a webhelyről betöltött kódot futtatja, ezért a kiszolgáló megbízhatósága is számít. A kriptográfiai tesztek mellett független biztonsági felülvizsgálat is indokolt.
-- A szerver látja a szoba adatait és a csevegést. A legutóbbi 50 üzenetet a memóriában tartja az újonnan érkezőknek. A nézői jelszóból sózott scrypt-kivonat kerül a szerver szobafájljába. A böngésző helyben megjegyezhet jelszavakat, meghívókat és megosztói hozzáférést. Közös gépen használj elkülönített profilt.
+- A szerver látja a szoba adatait és a csevegést. A legutóbbi 50 üzenetet a memóriában tartja az újonnan érkezőknek. A fiókok jelszavából sózott scrypt-kivonat kerül a szerver fiókfájljába. A böngésző helyben megjegyezheti a belépést, a meghívókat és a megosztói hozzáférést. Közös gépen használj elkülönített profilt.
 
 ## Szobák és újraindítás
 
@@ -52,14 +52,14 @@ Két asztali kliens közvetlenül is kommunikálhat UDP-n. Ha ez nem sikerül, s
 | A szerver végleg törli a szobát | A régi megosztói token többé nem nyitja újra. Az állandó szoba elhagyása önmagában nem törli a szobát. |
 | Nincs `DATA_DIR` | Csak memóriában élő ideiglenes szobák használhatók. Újraindításkor elvesznek. |
 
-A megosztói token önmagában is jogosít a szoba folytatására. A szerver megosztási jelszavának cseréje után a meglévő tokenek továbbra is érvényesek lehetnek. Ha tárolási hibát kapsz, ellenőrizd a szabad helyet, a könyvtár jogosultságait és a naplót. Sikertelen jelszócsere esetén a korábbi hozzáférés marad érvényben.
+A megosztói token önmagában is jogosít a szoba folytatására, a fiók jelszavának cseréje után is. Ha tárolási hibát kapsz, ellenőrizd a szabad helyet, a könyvtár jogosultságait és a naplót. Sikertelen jelszócsere esetén a korábbi hozzáférés marad érvényben.
 
 ### Frissítés a 2-es szobaformátumra
 
 1. Állítsd le a szobafájl írását, és készíts védett, visszaállítható mentést a teljes adatkönyvtárról, a `.env` fájlról és az aláírókulcsról (`room-secret` vagy külön megadott `ROOM_SECRET`). A Compose alapbeállításában az `app_data` kötet tartalmazza a `/data` könyvtárat.
 2. Az új Node.js- és C++-szerver ugyanazt a 2-es `rooms.json` formátumot használja. Egyszerre egy szerver írjon a könyvtárba. Régi verziót ne indíts az új fájllal. Visszaálláskor az összetartozó mentést és verziót használd. Egy korábbi mentés visszahozhat időközben visszavont hozzáféréseket.
 3. Az érvényes régi fájlban szereplő állandó szobák ugyanazzal az aláírókulccsal megtartják a tokenjüket. A korábban csak memóriában tárolt ideiglenes szobákhoz indíts új megosztást, és küldj új meghívót.
-4. Frissítés után ellenőrizd a visszacsatlakozást és a nézői jelszót újraindítás után is. Sérült szobafájlnál állíts helyre ellenőrzött mentést. A régi weboldalt töltsd újra, és mindkét végponton használj HEVC-kompatibilis klienst.
+4. Frissítés után ellenőrizd a visszacsatlakozást és a fiókos belépést újraindítás után is. Sérült szobafájlnál állíts helyre ellenőrzött mentést. A régi weboldalt töltsd újra, és mindkét végponton használj HEVC-kompatibilis klienst.
 
 ## Helyi indítás és tesztek
 
@@ -68,13 +68,10 @@ A projekt gyökerében Node.js 22 vagy újabb és npm szükséges. Az alábbi pa
 ```bash
 npm ci
 npm test
-read -rs -p 'Add meg a helyi megosztási jelszót ' password
-echo
-HOST_PASSWORD="${password:?Adj meg jelszót}" HOST=127.0.0.1 DATA_DIR="$HOME/.local/share/screeen-dev" npm start
-unset password
+REQUIRE_ACCOUNT=1 HOST=127.0.0.1 DATA_DIR="$HOME/.local/share/screeen-dev" npm start
 ```
 
-Nyisd meg a [helyi oldalt](http://localhost:8080). Önálló indításkor az üres `HOST_PASSWORD` nyitott szobalétrehozást enged. A TURN-integrációs teszthez telepített `turnserver` kell.
+Nyisd meg a [helyi oldalt](http://localhost:8080). `REQUIRE_ACCOUNT=1` nélkül és üres `HOST_PASSWORD` mellett bárki indíthat megosztást, fiók nélkül is. A TURN-integrációs teszthez telepített `turnserver` kell.
 
 A natív alkalmazásokhoz CMake 3.20+ és C++17 fordító kell. Windowson MSVC-vel, Macen az Apple SDK-val dolgozz. Linuxon a közös mag, a tesztek és az `ss-cli` tesztkliens épül.
 
@@ -100,7 +97,7 @@ python3 test/release/security_smoke.py build-server/screeen-server
 Az alap [Compose-konfiguráció](docker-compose.yml) a Node.js-szervert, a HTTPS-t kezelő Caddyt és a coturn relét indítja. A [külön C++ tesztkörnyezet](server-cpp/stage.compose.yml) saját kötetet és külön titkokat használjon.
 
 1. Irányítsd a saját domained DNS A rekordját a szerver nyilvános IPv4-címére. A mellékelt Caddy-beállítás a `www` nevet is kezeli. Ellenőrizd a DNS-t, a tűzfalat és a portütközéseket. Cloudflare esetén ehhez a felálláshoz közvetlen DNS-feloldást használj.
-2. Új telepítéskor készíts `.env` fájlt a [.env.example](.env.example) alapján. Állítsd be a `DOMAIN`, `HOST_PASSWORD`, `TURN_SECRET` és `TURN_EXTERNAL_IP` értékét. Használj külön erős titkokat, korlátozd a fájl olvasását, és tartsd távol a verziókezeléstől.
+2. Új telepítéskor készíts `.env` fájlt a [.env.example](.env.example) alapján. Állítsd be a `DOMAIN`, `TURN_SECRET` és `TURN_EXTERNAL_IP` értékét. Megosztani és nézni fiókkal lehet (`REQUIRE_ACCOUNT=1`), fiókot pedig bárki létrehozhat, amíg a `REGISTRATION` értéke `open`. Ha már mindenkinek van fiókja, állítsd `closed` értékre. Használj külön erős titkokat, korlátozd a fájl olvasását, és tartsd távol a verziókezeléstől.
 3. Indítsd a szolgáltatásokat a kiválasztott forrásverzió könyvtárából. Frissítés előtt kövesd a fenti mentési lépéseket. Jelszócserekor módosítsd a védett konfigurációt, majd hozd újra létre az érintett konténert.
 
 ```bash

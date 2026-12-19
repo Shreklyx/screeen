@@ -83,6 +83,8 @@ const LIMITS = {
   authWindowMs: 15 * 60 * 1000, // … per 15 minutes
   joins: 30, // join attempts per IP …
   joinWindowMs: 60 * 1000, // … per minute
+  registrations: 5, // new accounts per IP …
+  registerWindowMs: 60 * 60 * 1000, // … per hour
   hostBurst: 600, // messages a host may send in a burst (every viewer's connection set up at once)
   hostPerSec: 120,
   viewerBurst: 100, // everyone else (viewers, sockets that have not joined yet)
@@ -128,6 +130,11 @@ export function loadConfig(env = process.env) {
   return {
     port: Number(env.PORT) || 8080,
     host: env.HOST || undefined,
+    // only signed-in accounts open rooms and watch them; without one, a temporary invitation is the way in
+    requireAccount: /^(1|true|yes)$/i.test(env.REQUIRE_ACCOUNT || ''),
+    // who may make an account there: anyone, or (closed) nobody new
+    registration: env.REGISTRATION === 'closed' ? 'closed' : 'open',
+    // the sharing password from before the accounts: with REQUIRE_ACCOUNT only older apps still send it
     hostPassword: env.HOST_PASSWORD || '',
     turnSecret: env.TURN_SECRET || '',
     turnHost: env.TURN_HOST || env.DOMAIN || '',
@@ -555,6 +562,7 @@ export function createApp(config = loadConfig()) {
   }) : Promise.resolve(null);
   const authLimiter = new RateLimiter(LIMITS.authFailures, LIMITS.authWindowMs);
   const joinLimiter = new RateLimiter(LIMITS.joins, LIMITS.joinWindowMs);
+  const registerLimiter = new RateLimiter(LIMITS.registrations, LIMITS.registerWindowMs);
   let nextId = 1;
 
   /* ---------------------------------------------------------- accounts and their computers */
@@ -566,6 +574,7 @@ export function createApp(config = loadConfig()) {
   const accountStore = openAccountStore(config);
   const accounts = new Map(accountStore.accounts.map((a) => [a.user, a]));
   const accountConns = new Map(); // user → Set of connections signed in to it
+  const signedIn = (conn) => Boolean(conn.account && accounts.has(conn.account));
   if (!accountStore.persistent) console.warn('[screenshare] DATA_DIR nincs beállítva – a fiókok csak a szerver futásáig élnek.');
 
   // Change one account: the whole set is written first; memory changes only when that worked.
@@ -628,10 +637,14 @@ export function createApp(config = loadConfig()) {
   function signOut(conn) {
     const user = conn.account;
     if (!user) return;
-    // a device in a control room of this account leaves it: it came in as the account's own
-    if (conn.role === 'viewer' && conn.room && CONTROL_KINDS.has(conn.room.kind) && conn.room.owner === user) {
-      leave(conn);
-      send(conn, { t: 'closed', reason: 'owner' });
+    // a device in a control room of this account leaves it: it came in as the account's own – and so does one
+    // that watches, where only accounts (and invited guests) may
+    if (conn.role === 'viewer' && conn.room) {
+      const own = CONTROL_KINDS.has(conn.room.kind) && conn.room.owner === user;
+      if (own || (config.requireAccount && !conn.invite)) {
+        leave(conn);
+        send(conn, { t: 'closed', reason: own ? 'owner' : 'account' });
+      }
     }
     accountConns.get(user)?.delete(conn);
     if (!accountConns.get(user)?.size) accountConns.delete(user);
@@ -659,19 +672,26 @@ export function createApp(config = loadConfig()) {
   const DUMMY_PASSWORD = hashAccess(crypto.randomBytes(16).toString('hex'));
 
   const accountHandlers = {
-    // a new account: only with the server's sharing password (this is the owner's server, not a public one)
+    // a new account: where an account opens the rooms, anyone makes one (a few an hour from one address), unless
+    // the owner closed it; elsewhere it takes the server's sharing password
     'account-register'(conn, msg) {
+      if (config.registration === 'closed') return send(conn, { t: 'error', code: 'register-closed' });
       if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
-      if (config.hostPassword && !passwordMatches(msg.hostPassword ?? '', config.hostPassword)) {
+      if (!config.requireAccount && config.hostPassword && !passwordMatches(msg.hostPassword ?? '', config.hostPassword)) {
         authLimiter.hit(conn.ip);
         return send(conn, { t: 'error', code: 'auth' });
       }
       const user = typeof msg.user === 'string' ? msg.user.trim().toLowerCase() : '';
       if (!validUser(user) || !validPassword(msg.password)) return send(conn, { t: 'error', code: 'account-bad' });
-      if (accounts.has(user)) return send(conn, { t: 'error', code: 'account-exists' });
+      if (accounts.has(user)) {
+        if (config.requireAccount) authLimiter.hit(conn.ip); // (not a way to list who has an account)
+        return send(conn, { t: 'error', code: 'account-exists' });
+      }
       if (accounts.size >= ACCOUNT_LIMITS.accounts) return send(conn, { t: 'error', code: 'account-full' });
+      if (config.requireAccount && registerLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
       const { account, token, hash } = newSession({ user, password: hashAccess(msg.password), totp: null, totpLast: 0, sessions: [], computers: [], passkeys: [] }, msg.label);
       if (!commitAccount(user, account)) return send(conn, { t: 'error', code: 'storage' });
+      registerLimiter.hit(conn.ip);
       signIn(conn, user, hash);
       send(conn, accountInfo(account, conn, token));
     },
@@ -929,7 +949,7 @@ export function createApp(config = loadConfig()) {
     },
   };
 
-  if (!config.hostPassword) console.warn('[screenshare] HOST_PASSWORD nincs beállítva – bárki indíthat megosztást.');
+  if (!config.requireAccount && !config.hostPassword) console.warn('[screenshare] Sem REQUIRE_ACCOUNT, sem HOST_PASSWORD nincs beállítva – bárki indíthat megosztást.');
   if (!config.turnSecret) console.warn('[screenshare] TURN_SECRET nincs beállítva – TURN relé nélkül fut.');
 
   const server = http.createServer(serveStatic);
@@ -1114,10 +1134,11 @@ export function createApp(config = loadConfig()) {
         const room = rooms.get(resume.code.toLowerCase());
         if (room && passwordMatches(resume.token, room.token)) return registerHost(conn, room, msg);
       }
-      // a signed-in account's own computer opens rooms without the sharing password: the account was made with
-      // it, and its sign-in is a credential of its own (the always-available host, signed in, keeps no password)
-      const accountComputer = Boolean(conn.account && conn.computer && accounts.get(conn.account));
-      if (config.hostPassword && !accountComputer) {
+      // a signed-in account opens rooms: its sign-in is the credential (without REQUIRE_ACCOUNT only its own
+      // computers do so, as before). Older apps still send the sharing password, where the server has one.
+      const allowed = signedIn(conn) && (config.requireAccount || conn.computer);
+      if ((config.requireAccount || config.hostPassword) && !allowed) {
+        if (config.requireAccount && (!config.hostPassword || msg.password === undefined)) return send(conn, { t: 'error', code: 'account' });
         if (typeof msg.password !== 'string' || !msg.password) return send(conn, { t: 'error', code: 'auth' });
         if (authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
         if (!passwordMatches(msg.password, config.hostPassword)) {
@@ -1134,6 +1155,8 @@ export function createApp(config = loadConfig()) {
     join(conn, msg) {
       if (joinLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
       joinLimiter.hit(conn.ip);
+      // (said before the room is looked up: a stranger does not learn which codes exist)
+      if (config.requireAccount && msg.invite === undefined && !signedIn(conn)) return send(conn, { t: 'error', code: 'account' });
       // (an older app sends a new link's code and key run together: the code is its first 6 letters – the
       // key itself is not looked at, nor kept)
       const code = String(msg.code || '').toLowerCase().slice(0, 6);
@@ -1427,6 +1450,7 @@ export function createApp(config = loadConfig()) {
     if (dirty) persist(rooms.values());
     authLimiter.sweep();
     joinLimiter.sweep();
+    registerLimiter.sweep();
   }, 30000);
   heartbeat.unref();
 

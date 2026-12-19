@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { readOptional, writeExclusive, syncDirectory, validBase64 } from './room-store.js';
 
 export const ACCOUNT_LIMITS = {
-  accounts: 50,
+  accounts: 500,
   sessions: 20, // signed-in devices per account (the oldest goes)
   computers: 20,
   passkeys: 10,
@@ -91,7 +91,7 @@ export function openAccountStore(config) {
   const dir = config.dataDir;
   const file = dir && path.join(dir, 'accounts.json');
   if (dir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const raw = file && readOptional(file, 8 << 20);
+  const raw = file && readOptional(file, 16 << 20);
   return {
     accounts: raw ? decodeAccounts(raw) : [],
     persistent: Boolean(file),

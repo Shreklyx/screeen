@@ -47,7 +47,8 @@ class MacInputCapture {
    *  events stand in for it in automatic mode). No capture starts if a required mouse is unavailable. */
   std::string start(const Options& o);
   void stop();
-  bool mouseLost() const;
+  bool mouseLost() const;  // (the chosen mouse went away)
+  bool deviceLost() const; // (a keyboard or a mouse did: the capture ended with it)
 
   /** Input Monitoring: "granted", "denied" or "unknown" (not asked yet). */
   static std::string keyboardAccess();

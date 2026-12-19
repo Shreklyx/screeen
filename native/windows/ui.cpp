@@ -440,6 +440,47 @@ void Canvas::icon(Icon i, float cx, float cy, float size, const Color& c, float 
       poly({{3.5f, 13.5f}, {7.5f, 13.5f}, {7.5f, 20}, {3.5f, 20}}, true, true);
       poly({{16.5f, 13.5f}, {20.5f, 13.5f}, {20.5f, 20}, {16.5f, 20}}, true, true);
       break;
+    case Icon::Sliders: // the control panel: three sliders
+      L(4, 6.5f, 20, 6.5f);
+      L(4, 12, 20, 12);
+      L(4, 17.5f, 20, 17.5f);
+      fillCircle(X(15.5f), Y(6.5f), 2.5f * s, c);
+      fillCircle(X(8.5f), Y(12), 2.5f * s, c);
+      fillCircle(X(14), Y(17.5f), 2.5f * s, c);
+      break;
+    case Icon::Laptop: // this computer
+      box(5, 5, 14, 10, 1.8f, false);
+      L(2.5f, 18.8f, 21.5f, 18.8f);
+      break;
+    case Icon::Mouse:
+      box(7, 3, 10, 18, 5, false);
+      L(12, 6.5f, 12, 10);
+      break;
+    case Icon::Keyboard:
+      box(2.5f, 6, 19, 12, 2.2f, false);
+      for (float x : {6.4f, 10.1f, 13.9f, 17.6f}) fillCircle(X(x), Y(10), 1 * s, c);
+      L(8, 14.2f, 16, 14.2f);
+      break;
+    case Icon::Pad: // a game controller: the cross, the buttons
+      box(2.5f, 6.5f, 19, 11, 5.5f, false);
+      L(8, 10, 8, 14);
+      L(6, 12, 10, 12);
+      fillCircle(X(15), Y(13.4f), 1.2f * s, c);
+      fillCircle(X(17.6f), Y(10.6f), 1.2f * s, c);
+      break;
+    case Icon::Shield: // allowed
+      poly({{12, 2.8f}, {19.5f, 5.6f}, {19.5f, 11.5f}, {17.4f, 16.6f}, {12, 21.2f}, {6.6f, 16.6f}, {4.5f, 11.5f}, {4.5f, 5.6f}}, false, true);
+      poly({{8.6f, 11.8f}, {11, 14.2f}, {15.4f, 9.4f}}, false, false);
+      break;
+    case Icon::Picture:
+      box(3, 5, 18, 14, 2.2f, false);
+      fillCircle(X(8), Y(9.6f), 1.5f * s, c);
+      poly({{4.6f, 16.8f}, {9.4f, 12.6f}, {12.4f, 15.2f}, {15.8f, 11.6f}, {19.4f, 15.2f}}, false, false);
+      break;
+    case Icon::User:
+      strokeCircle(X(12), Y(8), 3.9f * s, c, stroke);
+      arc(X(12), Y(21), 7.4f * s, 180, 180, c, stroke);
+      break;
   }
 }
 

@@ -136,7 +136,7 @@ struct MacInputCapture::Impl {
   std::function<void(const input::Event&)> send;
   std::function<void()> release;
   uint64_t selectedMouse = 0;
-  std::atomic<bool> mouseLost{false};
+  std::atomic<bool> mouseLost{false}, deviceLost{false};
   struct Group {
     Impl* owner;
     bool keys;
@@ -258,6 +258,7 @@ struct MacInputCapture::Impl {
     Group& group = *static_cast<Group*>(ctx);
     if (!group.devices.count(device)) return;
     if (group.owner->selectedMouse && group.owner->mouse.devices.count(device)) group.owner->mouseLost = true;
+    group.owner->deviceLost = true;
     group.owner->endCapture();
   }
   static void callback(void* ctx, IOReturn status, void*, IOHIDValueRef value) {
@@ -295,6 +296,7 @@ void MacInputCapture::requestKeyboardAccess() { IOHIDRequestAccess(kIOHIDRequest
 
 long long MacInputCapture::sent() const { return impl_->count.load(); }
 bool MacInputCapture::mouseLost() const { return impl_->mouseLost.load(); }
+bool MacInputCapture::deviceLost() const { return impl_->deviceLost.load(); }
 
 std::string MacInputCapture::start(const Options& o) {
   stop();
@@ -302,7 +304,7 @@ std::string MacInputCapture::start(const Options& o) {
   d->stopping = false;
   d->released = false;
   d->selectedMouse = o.mouseToken;
-  d->mouseLost = false;
+  d->mouseLost = d->deviceLost = false;
   d->hasX = d->hasY = false;
   d->pendX = d->pendY = 0;
   d->pendMouse = nullptr;

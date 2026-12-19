@@ -23,7 +23,7 @@ namespace {
 const wchar_t* kDisplayName = L"Screeen – állandó elérés";
 const wchar_t* kDescription =
     L"Elindítja a Screeen háttérben futó megosztóját annak a felhasználónak, aki bekapcsolta az állandó elérést, "
-    L"hogy a gép a fiókja Saját gépei között elérhető legyen. Kikapcsolható a Screeen appban (Fiók fül).";
+    L"hogy a gép a fiókja többi gépéről elérhető legyen. Kikapcsolható a Screeen appban (Gépeim lap).";
 
 std::wstring selfPath() {
   wchar_t p[MAX_PATH * 2] = {};

@@ -2,10 +2,13 @@
 //
 // A Mac app like the system's own: its standard controls (Liquid Glass on macOS 26), settings in
 // rounded groups as in System Settings, questions in sheets, the standard About panel.
-// Home: share the screen (password, display, quality, system sound) or watch a room (code or
-// link). Sharing: the room code and link, the viewers with their connection and latency.
-// Watching: the window grows, the picture fills it, a floating glass bar over it that fades away
-// (F / double click: full screen, S: statistics, M: mute). The server is always mozizas.hu.
+// First the account: until one is made or signed in to, nothing else shows – but the field for a temporary
+// invitation, which lets a guest watch. Home: the account's computers (Gépeim), sharing the screen (display,
+// quality, system sound), watching a room (code or link). Sharing: the room code and link, the viewers with
+// their connection and latency. Watching: the window grows, the picture fills it, a floating glass bar over it
+// that fades away (F / double click: full screen, S: statistics, M: mute), the control panel at its left
+// (K: which computer the mouse and keyboard drive, what is on, what was switched off, when and why) and the
+// chat at its right (C). The server is always mozizas.hu.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
@@ -39,6 +42,7 @@
 #include "clock.h"
 #include "engine.h"
 #include "host_mac.h"
+#include "../common/control_panel.h"
 #include "../common/hid_keys.h"
 #include "capture_mac.h"
 #include "inject_mac.h"
@@ -116,14 +120,21 @@ static BOOL savedLossless() {
 // "partition" is the code's hash, so after every update macOS asked for the login password. The item
 // is saved and read by Apple's security tool instead – one and the same program for every version of
 // this app, and so never asked about. (In it: the password's UTF-8 as hex – printable, no quoting.)
-static NSString* const kKeychainService = @"hu.mozizas.screenshare";
+// A copy of the app with another bundle id (a trial beside the installed one) keeps its own; the tests none.
+#ifndef SS_SECURITY_TOOL
+#define SS_SECURITY_TOOL @"/usr/bin/security"
+#endif
+static NSString* keychainService() {
+  NSString* app = NSBundle.mainBundle.bundleIdentifier;
+  return [app isEqualToString:@"hu.mozizas.screenshare.native"] ? @"hu.mozizas.screenshare" : app ?: @"hu.mozizas.screenshare.test";
+}
 
 /** /usr/bin/security with `args` (and `input` on its standard input): what it printed, its exit
  *  status in `status`, and in `errors` what it printed as errors. */
 static NSString* runSecurity(NSArray<NSString*>* args, NSString* input, int* status, NSString** errors = nullptr) {
   *status = -1;
   NSTask* t = [NSTask new];
-  t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/security"];
+  t.executableURL = [NSURL fileURLWithPath:SS_SECURITY_TOOL];
   t.arguments = args;
   NSPipe* out = [NSPipe pipe];
   NSPipe* err = [NSPipe pipe];
@@ -132,6 +143,11 @@ static NSString* runSecurity(NSArray<NSString*>* args, NSString* input, int* sta
   t.standardError = err;
   if (in) t.standardInput = in;
   else t.standardInput = NSFileHandle.fileHandleWithNullDevice;
+  // (not waitUntilExit: that runs the run loop meanwhile – events came in, and changed what the caller was working with)
+  dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+  t.terminationHandler = ^(NSTask*) {
+    dispatch_semaphore_signal(ended);
+  };
   if (![t launchAndReturnError:nil]) return @"";
   if (in) {
     [in.fileHandleForWriting writeData:[input dataUsingEncoding:NSUTF8StringEncoding]];
@@ -145,7 +161,7 @@ static NSString* runSecurity(NSArray<NSString*>* args, NSString* input, int* sta
   });
   NSData* data = [out.fileHandleForReading readDataToEndOfFile];
   dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
-  [t waitUntilExit];
+  dispatch_semaphore_wait(ended, DISPATCH_TIME_FOREVER);
   *status = t.terminationStatus;
   if (errors) *errors = [[NSString alloc] initWithData:errData ?: [NSData data] encoding:NSUTF8StringEncoding] ?: @"";
   return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
@@ -158,8 +174,8 @@ static bool savePassword(NSString* pw, NSString** why = nullptr, NSString* accou
   for (NSUInteger i = 0; i < utf8.length; i++) [hex appendFormat:@"%02x", ((const uint8_t*)utf8.bytes)[i]];
   // on its standard input (`-i`), not on the command line, where other programs could see it. (No -T:
   // the item's access stays the tool's own – setting it on an existing item is what asks.)
-  NSString* cmd = pw.length ? [NSString stringWithFormat:@"add-generic-password -U -s %@ -a %@ -w %@\n", kKeychainService, account, hex]
-                            : [NSString stringWithFormat:@"delete-generic-password -s %@ -a %@\n", kKeychainService, account];
+  NSString* cmd = pw.length ? [NSString stringWithFormat:@"add-generic-password -U -s %@ -a %@ -w %@\n", keychainService(), account, hex]
+                            : [NSString stringWithFormat:@"delete-generic-password -s %@ -a %@\n", keychainService(), account];
   int status = 0;
   NSString* errors = @"";
   runSecurity(@[ @"-i" ], cmd, &status, &errors);
@@ -169,10 +185,11 @@ static bool savePassword(NSString* pw, NSString** why = nullptr, NSString* accou
   return ok;
 }
 
-/** The sharing password ("share") – or the room's entry password ("room-access"). */
+/** What is kept there: the account's sign-in ("account-token"), this Mac's own key ("device-key"), the agent's
+ *  room – and from before the accounts the sharing password ("share": see accountEvent). */
 static NSString* loadPassword(NSString* account = @"share") {
   int status = 0;
-  NSString* hex = [runSecurity(@[ @"find-generic-password", @"-s", kKeychainService, @"-a", account, @"-w" ], nil, &status)
+  NSString* hex = [runSecurity(@[ @"find-generic-password", @"-s", keychainService(), @"-a", account, @"-w" ], nil, &status)
       stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
   if (status != 0 || hex.length % 2) return @"";
   NSMutableData* utf8 = [NSMutableData dataWithLength:hex.length / 2];
@@ -199,39 +216,14 @@ static void dropOldPassword() {
 #pragma clang diagnostic pop
 }
 
-/* ------------------------------------------------ the Nézés tab: what was typed in it, kept */
-
-// The room (code or link) in the settings, its password in the keychain – read once (every window shows
-// them), saved a moment after the typing stops, away from the main thread (the tool takes a few ms), and
-// at quit what is still waiting.
-static NSString *gWatchAccess, *gWatchAccessSaved;
-static int gWatchAccessGen = 0;
-
-static dispatch_queue_t keychainQueue() {
-  static dispatch_queue_t q = dispatch_queue_create("hu.mozizas.screenshare.keychain", DISPATCH_QUEUE_SERIAL);
-  return q;
-}
-
-static NSString* watchAccess() {
-  if (!gWatchAccess) gWatchAccess = gWatchAccessSaved = loadPassword(@"watch-access");
-  return gWatchAccess;
-}
-
-/** Into the keychain if it changed (`now`: before returning – the app quits). */
-static void saveWatchAccess(bool now) {
-  NSString* pw = [watchAccess() copy];
-  if ([pw isEqualToString:gWatchAccessSaved ?: @""]) return;
-  gWatchAccessSaved = pw;
-  if (now) dispatch_sync(keychainQueue(), ^{ savePassword(pw, nullptr, @"watch-access"); });
-  else dispatch_async(keychainQueue(), ^{ savePassword(pw, nullptr, @"watch-access"); });
-}
-
-static void setWatchAccess(NSString* pw) {
-  watchAccess();
-  gWatchAccess = [pw copy] ?: @"";
-  int gen = ++gWatchAccessGen;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-    if (gen == gWatchAccessGen) saveWatchAccess(false);
+/** The passwords of rooms, from before the accounts: not used any more, so not kept either (once). */
+static void dropRoomPasswords() {
+  NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+  if ([ud boolForKey:@"roomPasswordsDropped"]) return;
+  [ud setBool:YES forKey:@"roomPasswordsDropped"];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    savePassword(@"", nullptr, @"room-access");
+    savePassword(@"", nullptr, @"watch-access");
   });
 }
 
@@ -960,6 +952,256 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
 }
 @end
 
+/* ------------------------------------------------ the control panel (Kezelőpult), left of the picture */
+
+static const CGFloat kPanelWidth = 292, kChatWidth = 300;
+
+static NSColor* toneColor(panel::Tone t) {
+  switch (t) {
+    case panel::Tone::On: return NSColor.systemGreenColor;
+    case panel::Tone::Remote: return NSColor.systemOrangeColor;
+    case panel::Tone::Warn: return NSColor.systemYellowColor;
+    case panel::Tone::Off: break;
+  }
+  return NSColor.secondaryLabelColor;
+}
+
+static void setText(NSTextField* l, const std::string& text) {
+  NSString* s = S(text);
+  if (![l.stringValue isEqualToString:s]) l.stringValue = s;
+  l.hidden = !s.length;
+}
+
+/** One line of the panel: what it is, how it is (in its state's colour), and a few words under it. */
+@interface SSPanelRow : NSView
+- (instancetype)initWithId:(const std::string&)which;
+- (void)show:(const panel::Row&)r;
+@end
+
+@implementation SSPanelRow {
+  NSImageView* _icon;
+  NSTextField *_title, *_state, *_detail;
+  NSLayoutConstraint *_low, *_tall; // (its height: without and with the words under it)
+}
+- (instancetype)initWithId:(const std::string&)which {
+  if (!(self = [super initWithFrame:NSZeroRect])) return nil;
+  static const std::map<std::string, NSString*> symbols = {
+      {"remote", @"desktopcomputer"}, {"mouse", @"computermouse.fill"}, {"keyboard", @"keyboard.fill"}, {"pad", @"gamecontroller.fill"},
+      {"control", @"checkmark.shield.fill"}, {"picture", @"photo.fill"}, {"sound", @"speaker.wave.2.fill"}, {"access", @"person.crop.circle.fill"}};
+  auto it = symbols.find(which);
+  self.translatesAutoresizingMaskIntoConstraints = NO;
+  _icon = [NSImageView imageViewWithImage:symbol(it == symbols.end() ? @"circle.fill" : it->second, 13)];
+  sizeTo(_icon, 22, 16);
+  _title = label(@"", 12.5, NSFontWeightSemibold, NSColor.labelColor);
+  _state = label(@"", 12, NSFontWeightSemibold, NSColor.labelColor);
+  _state.alignment = NSTextAlignmentRight;
+  [_title setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [_state setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  _detail = label(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor, kPanelWidth - 24 - 42 - 12);
+  for (NSView* v in @[ _icon, _title, _state, _detail ]) [self addSubview:v];
+  _low = [self.bottomAnchor constraintEqualToAnchor:_title.bottomAnchor constant:8];
+  _tall = [self.bottomAnchor constraintEqualToAnchor:_detail.bottomAnchor constant:8];
+  [NSLayoutConstraint activateConstraints:@[
+    [_icon.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12], [_icon.centerYAnchor constraintEqualToAnchor:_title.centerYAnchor],
+    [_title.leadingAnchor constraintEqualToAnchor:_icon.trailingAnchor constant:8], [_title.topAnchor constraintEqualToAnchor:self.topAnchor constant:8],
+    [_state.leadingAnchor constraintGreaterThanOrEqualToAnchor:_title.trailingAnchor constant:8], [_state.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12],
+    [_state.firstBaselineAnchor constraintEqualToAnchor:_title.firstBaselineAnchor],
+    [_detail.leadingAnchor constraintEqualToAnchor:_title.leadingAnchor], [_detail.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-12],
+    [_detail.topAnchor constraintEqualToAnchor:_title.bottomAnchor constant:2], _low
+  ]];
+  return self;
+}
+- (void)show:(const panel::Row&)r {
+  setText(_title, r.title);
+  setText(_state, r.state);
+  setText(_detail, r.detail);
+  (_detail.hidden ? _tall : _low).active = NO; // (never both at once)
+  (_detail.hidden ? _low : _tall).active = YES;
+  NSColor* c = toneColor(r.tone);
+  _state.textColor = c;
+  _icon.contentTintColor = c;
+  self.accessibilityElement = YES;
+  self.accessibilityRole = NSAccessibilityStaticTextRole;
+  self.accessibilityLabel = S(r.title + ": " + r.state + (r.detail.empty() ? "" : ", " + r.detail));
+}
+@end
+
+/** Its scroll bar lies over the content, always: macOS' "always show" one (with a mouse) would take its width from the text. */
+@interface SSThinScroll : NSScrollView
+@end
+@implementation SSThinScroll
+- (void)setScrollerStyle:(NSScrollerStyle)style {
+  [super setScrollerStyle:NSScrollerStyleOverlay];
+}
+@end
+
+/** Which computer is driven, what is on, the switch back, the log – and the ways out. Its words and its log come
+ *  from common/control_panel.h, the same as on Windows. */
+@interface SSControlPanel : NSView
+@property(nonatomic, copy) void (^onAction)(NSString* what); // back, start, ask, cancel, pair, give-up – close, leave, quit
+- (void)show:(const panel::View&)v log:(const panel::Panel&)p;
+@end
+
+@implementation SSControlPanel {
+  NSView* _card;
+  NSImageView* _cardIcon;
+  NSTextField *_title, *_sub, *_last, *_log;
+  SSGroup* _group;
+  std::vector<std::string> _ids;
+  std::map<std::string, SSPanelRow*> _rows;
+  NSButton *_main, *_second;
+  std::string _mainId, _secondId;
+  int _revision;
+}
+
+- (instancetype)init {
+  if (!(self = [super initWithFrame:NSZeroRect])) return nil;
+  self.translatesAutoresizingMaskIntoConstraints = NO;
+  self.wantsLayer = YES;
+  self.layer.backgroundColor = [NSColor colorWithWhite:0.115 alpha:1].CGColor;
+  _revision = -1;
+  const CGFloat wide = kPanelWidth - 24;
+  NSView* edge = [NSView new];
+  edge.translatesAutoresizingMaskIntoConstraints = NO;
+  edge.wantsLayer = YES;
+  edge.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.09].CGColor;
+  NSButton* close = iconButton(@"xmark", self, @selector(close));
+  close.toolTip = @"Kezelőpult bezárása (K)";
+  NSStackView* head = hstack(@[ label(@"Kezelőpult", 13, NSFontWeightSemibold, NSColor.labelColor), spacer(), close ], 8);
+  head.edgeInsets = NSEdgeInsetsMake(0, 16, 0, 10);
+
+  // which computer is driven
+  _cardIcon = [NSImageView new];
+  sizeTo(_cardIcon, 26, 26);
+  _title = label(@"", 15, NSFontWeightBold, NSColor.labelColor, wide - 24 - 34);
+  _sub = label(@"", 12, NSFontWeightRegular, NSColor.labelColor, wide - 24);
+  _last = label(@"", 11.5, NSFontWeightRegular, NSColor.secondaryLabelColor, wide - 24);
+  NSStackView* top = hstack(@[ _cardIcon, _title, spacer() ], 8);
+  NSStackView* card = vstack(@[ top, _sub, _last ], 6);
+  card.alignment = NSLayoutAttributeLeading;
+  card.edgeInsets = NSEdgeInsetsMake(12, 12, 12, 12);
+  _card = [NSView new];
+  _card.translatesAutoresizingMaskIntoConstraints = NO;
+  _card.wantsLayer = YES;
+  _card.layer.cornerRadius = 12;
+  _card.layer.borderWidth = 1;
+  [_card addSubview:card];
+  pin(card, _card);
+
+  _main = button(@"", nil, self, @selector(main));
+  _main.controlSize = NSControlSizeLarge;
+  _second = button(@"", nil, self, @selector(second));
+  _group = [SSGroup new];
+  NSTextField* logHead = label(@"Napló", 12, NSFontWeightSemibold, NSColor.secondaryLabelColor);
+  _log = label(@"", 11.5, NSFontWeightRegular, NSColor.labelColor, wide - 8);
+  NSStackView* all = vstack(@[ _card, _main, _second, _group, logHead, _log ], 10);
+  all.alignment = NSLayoutAttributeLeading;
+  all.detachesHiddenViews = YES;
+  [all setCustomSpacing:4 afterView:logHead];
+  for (NSView* v in @[ _card, _main, _second, _group ]) stretch(v, all);
+  NSView* page = [SSFlipped new];
+  page.translatesAutoresizingMaskIntoConstraints = NO;
+  [page addSubview:all];
+  NSScrollView* scroll = [SSThinScroll new];
+  scroll.translatesAutoresizingMaskIntoConstraints = NO;
+  scroll.drawsBackground = NO;
+  scroll.hasVerticalScroller = YES;
+  scroll.autohidesScrollers = YES;
+  scroll.scrollerStyle = NSScrollerStyleOverlay;
+  scroll.documentView = page;
+
+  // the ways out: the room, the app
+  NSButton* leave = button(@"Kilépés a szobából", nil, self, @selector(leave));
+  NSButton* quit = button(@"Kilépés az appból", nil, self, @selector(quit));
+  quit.hasDestructiveAction = YES;
+  NSStackView* ways = vstack(@[ leave, quit ], 8);
+  stretch(leave, ways);
+  stretch(quit, ways);
+
+  for (NSView* v in @[ edge, head, scroll, ways ]) [self addSubview:v];
+  [NSLayoutConstraint activateConstraints:@[
+    [edge.trailingAnchor constraintEqualToAnchor:self.trailingAnchor], [edge.topAnchor constraintEqualToAnchor:self.topAnchor],
+    [edge.bottomAnchor constraintEqualToAnchor:self.bottomAnchor], [edge.widthAnchor constraintEqualToConstant:1],
+    [head.topAnchor constraintEqualToAnchor:self.topAnchor constant:30], [head.heightAnchor constraintEqualToConstant:34],
+    [head.leadingAnchor constraintEqualToAnchor:self.leadingAnchor], [head.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+    [scroll.topAnchor constraintEqualToAnchor:head.bottomAnchor constant:4], [scroll.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+    [scroll.trailingAnchor constraintEqualToAnchor:self.trailingAnchor], [scroll.bottomAnchor constraintEqualToAnchor:ways.topAnchor constant:-10],
+    [page.topAnchor constraintEqualToAnchor:scroll.contentView.topAnchor], [page.leadingAnchor constraintEqualToAnchor:scroll.contentView.leadingAnchor],
+    [page.widthAnchor constraintEqualToConstant:kPanelWidth],
+    [all.topAnchor constraintEqualToAnchor:page.topAnchor], [all.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:12],
+    [all.widthAnchor constraintEqualToConstant:wide], [all.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-8],
+    [ways.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12], [ways.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12],
+    [ways.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-14]
+  ]];
+  return self;
+}
+
+- (void)tell:(const std::string&)what {
+  if (self.onAction && !what.empty()) self.onAction(S(what));
+}
+- (void)close { [self tell:"close"]; }
+- (void)leave { [self tell:"leave"]; }
+- (void)quit { [self tell:"quit"]; }
+- (void)main { [self tell:_mainId]; }
+- (void)second { [self tell:_secondId]; }
+
+- (void)show:(const panel::View&)v log:(const panel::Panel&)p {
+  const bool remote = v.tone == panel::Tone::Remote;
+  NSColor* c = toneColor(v.tone);
+  _card.layer.backgroundColor = [c colorWithAlphaComponent:remote ? 0.24 : 0.14].CGColor;
+  _card.layer.borderColor = [c colorWithAlphaComponent:remote ? 0.9 : 0.35].CGColor;
+  NSString* sym = remote ? @"desktopcomputer" : @"laptopcomputer";
+  if (![_cardIcon.identifier isEqualToString:sym]) {
+    _cardIcon.identifier = sym;
+    _cardIcon.image = symbol(sym, 19, NSFontWeightSemibold);
+  }
+  _cardIcon.contentTintColor = c;
+  setText(_title, v.title);
+  setText(_sub, v.sub);
+  setText(_last, v.last);
+
+  std::vector<std::string> ids;
+  for (const panel::Row& r : v.rows) ids.push_back(r.id);
+  if (ids != _ids) { // (another kind of room: other lines)
+    _ids = ids;
+    NSMutableArray<NSView*>* rows = [NSMutableArray array];
+    for (const std::string& id : ids) {
+      if (!_rows.count(id)) _rows[id] = [[SSPanelRow alloc] initWithId:id];
+      [rows addObject:_rows[id]];
+    }
+    [_group setRows:rows];
+  }
+  for (const panel::Row& r : v.rows) [_rows[r.id] show:r];
+
+  _mainId = v.main.id;
+  _main.hidden = v.main.id.empty();
+  _main.title = S(v.main.label);
+  _main.bezelColor = v.main.id == "back" ? NSColor.systemOrangeColor : v.main.id == "cancel" ? nil : NSColor.controlAccentColor;
+  _secondId = v.second.id;
+  _second.hidden = v.second.id.empty();
+  _second.title = S(v.second.label);
+
+  if (_revision == p.revision()) return;
+  _revision = p.revision();
+  NSMutableParagraphStyle* para = [NSMutableParagraphStyle new];
+  para.tabStops = @[ [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:58 options:@{}] ];
+  para.headIndent = 58;
+  para.paragraphSpacing = 5;
+  NSMutableAttributedString* s = [NSMutableAttributedString new];
+  auto add = [&](const std::string& text, NSFont* font, NSColor* color) {
+    [s appendAttributedString:[[NSAttributedString alloc] initWithString:S(text)
+                                                              attributes:@{NSFontAttributeName : font, NSForegroundColorAttributeName : color, NSParagraphStyleAttributeName : para}]];
+  };
+  for (const panel::Entry& e : p.log()) {
+    if (s.length) add("\n", [NSFont systemFontOfSize:11.5], NSColor.labelColor);
+    add(panel::clockText(e.at) + "\t", [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium], NSColor.secondaryLabelColor);
+    add(e.text, [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold], e.tone == panel::Tone::Off ? NSColor.labelColor : toneColor(e.tone));
+    if (!e.detail.empty()) add(" · " + e.detail, [NSFont systemFontOfSize:11.5], NSColor.secondaryLabelColor);
+  }
+  _log.attributedStringValue = s;
+}
+@end
+
 /* ------------------------------------------------ the app */
 
 @class SSWin;
@@ -972,6 +1214,7 @@ static NSColor* chatAccent() { return [NSColor colorWithSRGBRed:0xF7 / 255.0 gre
 - (void)windowClosed:(SSWin*)w;
 - (void)installUpdate;
 - (void)openWindows;
+- (SSWin*)front; // (where questions go)
 @end
 
 /** One window: home, sharing, watching. */
@@ -1018,17 +1261,24 @@ static const InviteLifetime kInviteLifetimes[] = {
 };
 static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 4100;
 
-/* ------------------------------------------------ the account (the Fiók tab): the app's own sign-in */
+/* ------------------------------------------------ the account: the app's own sign-in */
 
-// One for the app (every window shows it): its token in the keychain (as the passwords), resumed on every
-// connection; this Mac is then in the account's "Saját gépek", the rooms it shares are the account's.
+// Without one the windows show only the gate (make an account, sign in, or watch as a guest with a temporary
+// invitation). One for the app (every window shows it): its token in the keychain, resumed on every connection;
+// this Mac is then in the account's "Gépeim", the rooms it shares are the account's.
 static NSString* const kAccountChanged = @"SSAccountChanged";
 static std::unique_ptr<Engine> gAccountEngine;
 static Json gAccount;                 // signed in: {user, computers, computer, totp}; null: signed out
 static bool gAccountBusy = false, gAccountCodeNeeded = false;
-static NSString* gAccountError = @"";
+static bool gAccountResuming = false; // the sign-in kept from last time: the server has not answered yet
+static bool gAccountFresh = false;    // (while kAccountChanged is told) signed in just now, with the form
+static NSString *gAccountError = @"", *gAccountWait = @""; // (… and why the resuming still waits)
+// A new account, as asked for (in memory only, until it is answered). A server from before open registration
+// wants its sharing password with it: the one this app kept from then is tried first, else it is asked for.
+static Json gRegistration;
+static bool gServerPasswordTried = false, gServerPasswordWanted = false;
 
-/** This Mac's own key (made once, kept in the keychain): its id in Saját gépek, and what proves it to the account's
+/** This Mac's own key (made once, kept in the keychain): its id in Gépeim, and what proves it to the account's
  *  devices in its remote-desktop room. */
 static const X25519& macDeviceKey() {
   static X25519 k;
@@ -1059,7 +1309,7 @@ static std::string macComputerName() {
 /* ---- always available: the login item (SMAppService, macOS 13+) and the permissions it needs ---- */
 
 // Contents/Library/LaunchAgents in the app: launchd starts the app with --agent at login (only once the owner
-// turned it on in the Fiók tab, and only for this user) and again if it crashes; quitting it ends it until the
+// turned it on under Gépeim, and only for this user) and again if it crashes; quitting it ends it until the
 // next login. The owner can see and switch it off in Rendszerbeállítások › Általános › Bejelentkezési elemek.
 static NSString* const kAgentPlist = @"hu.mozizas.screenshare.agent.plist";
 
@@ -1109,19 +1359,23 @@ static void openPrivacyPane(NSString* which) { // "ScreenCapture" | "Accessibili
 
 static void accountEvent(const Json& e) {
   const std::string type = e["type"].str();
-  if (type == "account") {
-    gAccountBusy = false;
+  if (type == "status") { // (the server cannot be reached: said while the sign-in waits for it)
+    if (!gAccountResuming) return;
+    gAccountWait = S(e["text"].str(""));
+  } else if (type == "account") {
+    gAccountFresh = gAccountBusy && e["user"].isString();
+    gAccountBusy = gAccountResuming = gAccountCodeNeeded = false;
+    gAccountError = gAccountWait = @"";
+    gRegistration = Json();
     if (e["user"].isString()) {
       if (e["token"].isString()) savePassword(S(e["token"].str()), nil, @"account-token");
       Json kept = Json::object(); // (the token only in the keychain)
       kept.set("user", e["user"]).set("computers", e["computers"]).set("computer", e["computer"]).set("totp", e["totp"]);
       gAccount = kept;
-      gAccountCodeNeeded = false;
-      gAccountError = @"";
+      if (gAccountFresh) savePassword(@""); // (the sharing password from before the accounts: the sign-in stands for it)
     } else {
       gAccount = Json();
       savePassword(@"", nil, @"account-token");
-      gAccountCodeNeeded = false;
       const std::string why = e["reason"].str("");
       gAccountError = why == "expired" ? @"A belépésed lejárt vagy visszavonták. Lépj be újra."
                       : why == "signed-out" ? @"A fiókodból mindenhol kijelentkeztél."
@@ -1130,25 +1384,48 @@ static void accountEvent(const Json& e) {
   } else if (type == "computers") {
     if (gAccount.isObject()) gAccount.set("computers", e["list"]);
   } else if (type == "account-error") {
-    gAccountBusy = false;
     const std::string c = e["code"].str("");
-    const bool wrong = e["wrong"].b(false);
-    if (c == "account-code" && !wrong) {
-      gAccountCodeNeeded = true;
-      gAccountError = @"";
+    const bool wrong = e["wrong"].b(false), registering = gRegistration.isObject();
+    if (c == "offline" && gAccountResuming) {
+      gAccountWait = @"Nem érem el a szervert. Újrapróbálom…"; // (the engine connects and resumes again by itself)
+    } else if (c == "auth" && registering) {
+      NSString* kept = gServerPasswordTried ? @"" : loadPassword();
+      gServerPasswordTried = true;
+      if (kept.length) {
+        Json again = gRegistration;
+        gAccountEngine->account(again.set("hostPassword", U(kept)));
+        return;
+      }
+      gAccountBusy = false;
+      gAccountError = gRegistration["hostPassword"].isString() ? @"Hibás megosztási jelszó." : @"";
+      gServerPasswordWanted = true;
     } else {
-      gAccountError = c == "account-auth"   ? @"Hibás fióknév vagy jelszó."
-                      : c == "account-code" ? @"Hibás kód – nézd meg újra a hitelesítő alkalmazásban."
-                      : c == "rate"         ? @"Túl sok próbálkozás. Várj egy kicsit, és próbáld újra."
-                      : c == "offline"      ? @"Nem érem el a szervert. Nézd meg az internetkapcsolatot."
-                      : c == "timeout"      ? @"A szerver nem válaszolt. Lehet, hogy még nem tud fiókokat kezelni (frissíteni kell)."
-                      : c == "storage"      ? @"A szerver nem tudta elmenteni. Próbáld újra később."
-                      : c == "account-full" ? @"A fiókban nincs több hely (túl sok gép vagy belépés)."
-                                            : S("Nem sikerült (" + c + ").");
+      gAccountBusy = gAccountResuming = false;
+      gRegistration = Json();
+      if (c == "account-code" && !wrong) {
+        gAccountCodeNeeded = true;
+        gAccountError = @"";
+      } else {
+        gAccountError = c == "account-auth"      ? @"Hibás felhasználónév vagy jelszó."
+                        : c == "account-code"    ? @"Hibás kód. Nézd meg újra a hitelesítő alkalmazásban."
+                        : c == "account-exists"  ? @"Ez a név már foglalt. Válassz másikat, vagy ha a tiéd, lépj be vele."
+                        : c == "account-bad"     ? @"A név 3–32 jel lehet (kis angol betű, szám, pont, kötőjel, aláhúzás), a jelszó legalább 10 karakter."
+                        : c == "register-closed" ? @"Ezen a szerveren most nem lehet új fiókot létrehozni."
+                        : c == "rate"            ? (registering ? @"Innen most nem hozható létre több fiók. Várj egy kicsit, és próbáld újra."
+                                                                : @"Túl sok próbálkozás. Várj egy kicsit, és próbáld újra.")
+                        : c == "offline"         ? @"Nem érem el a szervert. Nézd meg az internetkapcsolatot."
+                        : c == "timeout"         ? @"A szerver nem válaszolt. Lehet, hogy még nem tud fiókokat kezelni (frissíteni kell)."
+                        : c == "storage"         ? @"A szerver nem tudta elmenteni. Próbáld újra később."
+                        : c == "account-full"    ? (registering ? @"A szerveren nincs több hely új fióknak." : @"A fiókban nincs több hely (túl sok gép vagy belépés).")
+                                                 : S("Nem sikerült (" + c + ").");
+      }
     }
   }
   [NSNotificationCenter.defaultCenter postNotificationName:kAccountChanged object:nil];
+  gAccountFresh = false;
 }
+
+static int gAccountRun = 0; // (an engine let go is not heard any more)
 
 static void startAccount(const std::string& server) {
   if (gAccountEngine) return;
@@ -1159,13 +1436,24 @@ static void startAccount(const std::string& server) {
   cfg.computerName = macComputerName();
   cfg.computerOs = "mac";
   EngineCallbacks cb;
-  cb.event = [](const Json& e) {
+  const int run = ++gAccountRun;
+  cb.event = [run](const Json& e) {
     std::string text = e.dump();
     dispatch_async(dispatch_get_main_queue(), ^{
-      accountEvent(Json::parse(text));
+      if (run == gAccountRun) accountEvent(Json::parse(text));
     });
   };
   gAccountEngine.reset(new Engine(cfg, cb));
+}
+
+/** Another account instead of the sign-in kept (its server may not even answer): that one is forgotten here. */
+static void dropKeptAccount() {
+  ++gAccountRun;
+  gAccountEngine.reset();
+  gAccountResuming = false;
+  gAccountWait = gAccountError = @"";
+  savePassword(@"", nil, @"account-token");
+  [NSNotificationCenter.defaultCenter postNotificationName:kAccountChanged object:nil];
 }
 
 /** At the start: the sign-in kept. */
@@ -1175,8 +1463,18 @@ static void resumeAccount(const std::string& server) {
   done = true;
   std::string token = U(loadPassword(@"account-token"));
   if (token.empty()) return;
+  gAccountResuming = true;
   startAccount(server);
   gAccountEngine->account(Json::object().set("t", "account-resume").set("token", token));
+}
+
+/** Signing in, a new account: the server's answer comes as an event. */
+static void askAccount(const std::string& server, const Json& m) {
+  startAccount(server);
+  gAccountBusy = true;
+  gAccountError = @"";
+  gAccountEngine->account(m);
+  [NSNotificationCenter.defaultCenter postNotificationName:kAccountChanged object:nil];
 }
 
 /** What a computer of the account is doing, in words. */
@@ -1187,6 +1485,37 @@ static NSString* computerState(const Json& c) {
   return k == "remote" ? @"távoli asztalt oszt meg" : k == "gaming" ? @"játékot oszt meg" : k == "cinema" ? @"mozit vetít" : @"képernyőt oszt meg";
 }
 
+/** The room in what was typed or pasted: its code – and from a link its own key ("abc123.<26 letters>"),
+ *  which stays with it (the engine sends only the code to the server; the key proves the sharer). */
+static std::string parseCode(NSString* text) {
+  std::string s = U(text);
+  size_t hash = s.find('#');
+  if (hash != std::string::npos) s = s.substr(hash + 1);
+  std::string code, key, invite;
+  // a temporary invitation's token after "~" (as it is: its letters' case counts)
+  size_t tilde = s.find('~');
+  if (tilde != std::string::npos) {
+    for (char ch : s.substr(tilde + 1))
+      if (isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_') invite += ch;
+    s = s.substr(0, tilde);
+    if (invite.size() != 22) invite.clear();
+  }
+  bool inKey = false;
+  for (char ch : s) {
+    if (ch == '.' && !inKey) {
+      inKey = true;
+      continue;
+    }
+    char c = char(tolower(static_cast<unsigned char>(ch)));
+    if (!inKey && isalnum(static_cast<unsigned char>(c))) code += c;
+    else if (inKey && ((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7'))) key += c;
+  }
+  return (key.size() == 26 ? code + "." + key : code) + (invite.empty() ? "" : "~" + invite);
+}
+
+/** The code alone, as shown (without the key or an invitation). */
+static std::string codeOnly(const std::string& room) { return room.substr(0, std::min(room.find('.'), room.find('~'))); }
+
 @implementation SSWin {
   NSWindow* _window;
   NSView *_stage, *_current;
@@ -1194,25 +1523,34 @@ static NSString* computerState(const Json& c) {
   NSStackView *_homeContent, *_hostContent;
   NSPoint _anchor; // where the compact window's top centre goes back to after watching
   bool _anchored, _homeAfterFullScreen;
-  // home
+  // home: the gate (no account yet), then the tabs – Megosztás, Nézés, Gépeim
+  NSImageView* _homeIcon;
+  NSTextField *_homeTitle, *_homeSub;
   NSSegmentedControl* _tabs;
   NSStackView *_sharePane, *_watchPane, *_accountPane;
-  // the account (Fiók): signed out – name, password, the code if asked; signed in – who, Saját gépek
-  NSStackView *_accSignedOut, *_accSignedIn;
-  NSTextField *_accUser, *_accCode, *_accHint, *_accError;
-  NSSecureTextField* _accPass;
-  SSGroup *_accForm, *_accWho, *_computers;
+  bool _signedIn; // (what the home screen shows now)
+  // the gate: a new account or signing in (name, password, the code if asked), or a guest's invitation
+  NSStackView *_gatePane, *_gateForm, *_gateWait;
+  NSSegmentedControl* _gateTabs;
+  int _gateShape; // which fields are up: 0 new account, 1 sign-in, 2 with a code
+  NSProgressIndicator* _gateSpinner;
+  NSTextField *_gateWaitText, *_accUser, *_accCode, *_accHint, *_accError;
+  NSSecureTextField *_accPass, *_accAgain;
+  SSGroup* _accForm;
+  NSView *_accUserRow, *_accPassRow, *_accAgainRow, *_accCodeRow;
+  NSButton* _accButton;
+  NSStackView* _guestPane;
+  NSTextField *_guestLink, *_guestError;
+  NSButton* _guestButton;
+  // signed in (Gépeim): the account's computers, who is signed in, this Mac always available
+  SSGroup *_accWho, *_computers;
   SSGroup* _agentGroup; // always available: the login item, and the permissions it needs
-  NSView *_accUserRow, *_accPassRow, *_accCodeRow;
-  NSButton *_accButton;
-  NSSecureTextField* _password;
+  NSTextField* _accNote;
   NSTextField* _code;
-  NSSwitch *_remember, *_audio;
-  NSSwitch* _lossless;                          // the picture: lossless (SLP1) instead of H.265
-  NSSwitch* _permanent;                         // a permanent room: always the same code
-  NSSecureTextField *_roomAccess, *_joinAccess; // the room's entry password: to set (sharing) / to give (watching)
-  NSString* _savedAccess;                       // (as the keychain has it: saved only when it changes)
-  std::string _watchRoom;                       // the room being watched, as given (code.key)
+  NSSwitch* _audio;
+  NSSwitch* _lossless;  // the picture: lossless (SLP1) instead of H.265
+  NSSwitch* _permanent; // a permanent room: always the same code
+  std::string _watchRoom; // the room being watched, as given (code.key~invitation)
   NSPopUpButton *_displayPopup, *_qualityPopup;
   NSTextField *_qualityHint, *_shareError, *_joinError;
   NSButton *_shareButton, *_joinButton, *_updateButton;
@@ -1245,6 +1583,18 @@ static NSString* computerState(const Json& c) {
   NSTextField *_chatBadgeText, *_popText;
   NSLayoutConstraint* _chatShift;
   bool _chatOpen;
+  // the control panel at the left: which computer is driven, what is on, what was switched off and why
+  panel::Panel _panel;
+  SSControlPanel* _panelView;
+  NSLayoutConstraint* _panelShift;
+  NSButton* _panelButton;
+  bool _panelOpen;
+  NSView* _frame; // the orange frame around the picture while the other computer is driven
+  NSView* _note;  // after each switch, for a few seconds: which computer is driven now
+  NSImageView* _noteIcon;
+  NSTextField *_noteTitle, *_noteSub;
+  NSTimer* _noteTimer;
+  int _noteAt; // (the switch it was about)
   int _unread;
   NSString* _chatPending;
   NSTimer* _popTimer;
@@ -1265,11 +1615,17 @@ static NSString* computerState(const Json& c) {
   bool _live, _picture, _stats, _muted, _barHidden;
   std::string _roomLink, _statusKind;
   Json _viewStats;
-  NSString *_savedPassword, *_passwordToSave;
+  std::string _pictureText; // the picture in numbers, for the panel
   NSTimer *_tickTimer, *_barTimer;
   // remote control from this Mac (a control room): pairing, then control; this Mac's keyboard and mouse there
   // while the picture was clicked (capture_mac: read raw where macOS allows it)
   std::string _viewKind, _viewControl;
+  bool _inRoom;          // (the server let us in)
+  bool _guest;           // … with a temporary invitation, which lasts until
+  double _guestUntil;    // (0: the sharing ends)
+  bool _unpaired;        // that computer lets in only paired devices, and this Mac is not one yet
+  bool _pairWhenIn;      // (its link was given for that)
+  bool _accessAsked;     // (the room's password, or the invitation's code, was asked for once)
   NSString* _controlNote;
   NSButton *_controlButton, *_mouseButton;
   uint64_t _mouseToken, _captureGeneration;
@@ -1309,6 +1665,8 @@ static NSString* computerState(const Json& c) {
   pin(_stage, root);
   _live = true;
   if (const char* e = getenv("SS_SERVER")) _server = e; // (tests, troubleshooting: another server)
+  _viewKind = "screen";
+  _viewControl = "off";
   [self makeHome];
   [self makeHost];
   [self makeViewer];
@@ -1326,7 +1684,8 @@ static NSString* computerState(const Json& c) {
     [_window center];
   }
   [_window makeKeyAndOrderFront:nil];
-  if (watch) [_window makeFirstResponder:_code];
+  if (watch && _signedIn) [_window makeFirstResponder:_code];
+  else if (!_signedIn) [self focusGate];
   __weak SSWin* weak = self;
   _tickTimer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer*) { [weak tick]; }];
   _barTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer*) { [weak barTick]; }];
@@ -1348,6 +1707,7 @@ static NSString* computerState(const Json& c) {
   if ([_window.firstResponder isKindOfClass:NSText.class]) return e; // (typing in the chat)
   NSString* k = e.charactersIgnoringModifiers.lowercaseString;
   if ([k isEqualToString:@"c"]) [self setChatOpen:!_chatOpen focus:YES];
+  else if ([k isEqualToString:@"k"]) [self setPanelOpen:!_panelOpen];
   else if ([k isEqualToString:@"f"]) [_window toggleFullScreen:nil];
   else if ([k isEqualToString:@"s"]) {
     _stats = !_stats;
@@ -1494,31 +1854,50 @@ static NSString* computerState(const Json& c) {
             }];
 }
 
+/** A question with a field to type in (a password: `secret`). */
+- (void)askFor:(NSString*)title
+          text:(NSString*)text
+   placeholder:(NSString*)placeholder
+        secret:(BOOL)secret
+            ok:(NSString*)ok
+        action:(void (^)(NSString* typed))action
+     otherwise:(void (^)(void))otherwise {
+  NSAlert* a = [NSAlert new];
+  a.messageText = title;
+  a.informativeText = text;
+  [a addButtonWithTitle:ok];
+  [a addButtonWithTitle:@"Mégse"].keyEquivalent = @"\033";
+  NSTextField* field = secret ? [NSSecureTextField new] : [NSTextField new];
+  field.frame = NSMakeRect(0, 0, 280, 24);
+  field.placeholderString = placeholder;
+  a.accessoryView = field;
+  a.window.initialFirstResponder = field;
+  [self moved];
+  [a beginSheetModalForWindow:_window
+            completionHandler:^(NSModalResponse r) {
+              NSString* typed = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+              if (r == NSAlertFirstButtonReturn && typed.length) action(typed);
+              else if (otherwise) otherwise();
+            }];
+}
+
 /* ---- home */
 
 - (void)makeHome {
   NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
-  NSImageView* icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
-  icon.imageScaling = NSImageScaleProportionallyUpOrDown;
-  sizeTo(icon, 84, 84);
-  NSTextField* title = label(@"Screen Share", 22, NSFontWeightBold, NSColor.labelColor);
-  NSTextField* sub = label(@"Képernyőmegosztás hanggal, a lehető legkisebb késéssel.", 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
-  _tabs = [NSSegmentedControl segmentedControlWithLabels:@[ @"Megosztás", @"Nézés", @"Fiók" ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(tabChanged)];
+  _homeIcon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
+  _homeIcon.imageScaling = NSImageScaleProportionallyUpOrDown;
+  sizeTo(_homeIcon, 84, 84);
+  _homeTitle = label(@"Screen Share", 22, NSFontWeightBold, NSColor.labelColor);
+  _homeSub = label(@"", 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
+  _tabs = [NSSegmentedControl segmentedControlWithLabels:@[ @"Megosztás", @"Nézés", @"Gépeim" ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(tabChanged)];
   _tabs.translatesAutoresizingMaskIntoConstraints = NO;
   _tabs.controlSize = NSControlSizeLarge;
   for (NSInteger i = 0; i < 3; i++) [_tabs setWidth:110 forSegment:i];
+  dropOldPassword();
+  dropRoomPasswords();
 
   // sharing
-  _password = [NSSecureTextField new];
-  _password.placeholderString = @"megosztási jelszó";
-  _password.bezelStyle = NSTextFieldRoundedBezel;
-  dropOldPassword();
-  _savedPassword = loadPassword();
-  _password.stringValue = _savedPassword;
-  sizeTo(_password, 210, 0);
-  _remember = makeSwitch([ud objectForKey:@"rememberPassword"] ? [ud boolForKey:@"rememberPassword"] : YES);
-  SSGroup* access = [SSGroup new];
-  [access setRows:@[ formRow(@"Jelszó", nil, _password), formRow(@"Jelszó megjegyzése", nil, _remember) ]];
   _displays = listDisplays();
   _displayPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
   _displayPopup.autoenablesItems = NO;
@@ -1537,49 +1916,38 @@ static NSString* computerState(const Json& c) {
   _lossless.target = self;
   _lossless.action = @selector(qualityChanged);
   _audio = makeSwitch(!([ud objectForKey:@"audio"] && ![ud boolForKey:@"audio"]));
+  _permanent = makeSwitch([ud boolForKey:@"permanentRoom"]);
   SSGroup* picture = [SSGroup new];
   [picture setRows:@[ formRow(@"Képernyő", nil, _displayPopup), formRow(@"Veszteségmentes kép", @"ki: H.265 (HEVC) · be: minden képpont pontos", _lossless), formRow(@"Minőség", nil, _qualityPopup), formRow(@"A gép hangja", @"macOS 13-tól", _audio) ]];
   _qualityHint = label(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
-  // the room: permanent (always the same code) and an entry password for viewers
-  _permanent = makeSwitch([ud boolForKey:@"permanentRoom"]);
-  _roomAccess = [NSSecureTextField new];
-  _roomAccess.placeholderString = @"nem kötelező";
-  _roomAccess.bezelStyle = NSTextFieldRoundedBezel;
-  _savedAccess = loadPassword(@"room-access");
-  _roomAccess.stringValue = _savedAccess;
-  sizeTo(_roomAccess, 210, 0);
-  SSGroup* roomOptions = [SSGroup new];
-  [roomOptions setRows:@[ formRow(@"Állandó szoba", @"mindig ugyanaz a kód – a szerver újraindulása után is", _permanent), formRow(@"Belépési jelszó", nil, _roomAccess) ]];
+  SSGroup* room = [SSGroup new];
+  [room setRows:@[ formRow(@"Állandó szoba", @"mindig ugyanaz a kód, a szerver újraindulása után is", _permanent) ]];
+  NSTextField* who = label(@"A linkkel az nézheti, akinek van fiókja. Akinek nincs, annak megosztás közben az Ideiglenes nézés gombbal készíthetsz lejáró linket.", 11, NSFontWeightRegular,
+                           NSColor.secondaryLabelColor, kHomeWidth - 24);
   _shareButton = button(@"Megosztás indítása", nil, self, @selector(share));
   _shareButton.controlSize = NSControlSizeLarge;
   [_shareButton.widthAnchor constraintGreaterThanOrEqualToConstant:230].active = YES;
   _shareError = label(@"", 12, NSFontWeightRegular, NSColor.systemRedColor, kHomeWidth);
   _shareError.alignment = NSTextAlignmentCenter;
   _shareError.hidden = YES;
-  _sharePane = vstack(@[ access, picture, _qualityHint, roomOptions, _shareButton, _shareError ], 14);
+  _sharePane = vstack(@[ picture, _qualityHint, room, who, _shareButton, _shareError ], 14);
   [_sharePane setCustomSpacing:6 afterView:picture];
-  [_sharePane setCustomSpacing:22 afterView:roomOptions];
-  stretch(access, _sharePane);
+  [_sharePane setCustomSpacing:6 afterView:room];
+  [_sharePane setCustomSpacing:22 afterView:who];
   stretch(picture, _sharePane);
-  stretch(roomOptions, _sharePane);
+  stretch(room, _sharePane);
   stretch(_qualityHint, _sharePane, 12);
+  stretch(who, _sharePane, 12);
 
-  // watching
-  // (both keep what was typed in them – after a restart too: see watchAccess)
+  // watching (the field keeps what was typed in it – after a restart too)
   _code = [NSTextField new];
   _code.placeholderString = @"abc123 vagy link";
   _code.bezelStyle = NSTextFieldRoundedBezel;
   _code.delegate = self;
   _code.stringValue = [ud stringForKey:@"watchCode"] ?: @"";
   sizeTo(_code, 220, 0);
-  _joinAccess = [NSSecureTextField new];
-  _joinAccess.placeholderString = @"ha a szobának van";
-  _joinAccess.bezelStyle = NSTextFieldRoundedBezel;
-  _joinAccess.delegate = self;
-  _joinAccess.stringValue = watchAccess();
-  sizeTo(_joinAccess, 220, 0);
-  SSGroup* room = [SSGroup new];
-  [room setRows:@[ formRow(@"Szobakód vagy link", nil, _code), formRow(@"Jelszó", nil, _joinAccess) ]];
+  SSGroup* watched = [SSGroup new];
+  [watched setRows:@[ formRow(@"Szobakód vagy link", nil, _code) ]];
   NSTextField* hint = label(@"A megosztótól kapott 6 jelű kód, vagy a teljes link (pl. mozizas.hu/#abc123).", 11, NSFontWeightRegular,
                             NSColor.secondaryLabelColor, kHomeWidth - 24);
   _joinButton = button(@"Csatlakozás", nil, self, @selector(join));
@@ -1588,31 +1956,36 @@ static NSString* computerState(const Json& c) {
   _joinError = label(@"", 12, NSFontWeightRegular, NSColor.systemRedColor, kHomeWidth);
   _joinError.alignment = NSTextAlignmentCenter;
   _joinError.hidden = YES;
-  _watchPane = vstack(@[ room, hint, _joinButton, _joinError ], 14);
-  [_watchPane setCustomSpacing:6 afterView:room];
+  _watchPane = vstack(@[ watched, hint, _joinButton, _joinError ], 14);
+  [_watchPane setCustomSpacing:6 afterView:watched];
   [_watchPane setCustomSpacing:22 afterView:hint];
-  stretch(room, _watchPane);
+  stretch(watched, _watchPane);
   stretch(hint, _watchPane, 12);
 
+  [self makeGate];
   [self makeAccountPane];
 
   _updateButton = button(@"", @"arrow.down.circle", self, @selector(installUpdateClicked));
   _updateButton.controlSize = NSControlSizeSmall;
   _updateButton.hidden = YES;
-  _homeContent = vstack(@[ icon, title, sub, _tabs, _sharePane, _watchPane, _accountPane, _updateButton ], 4);
-  [_homeContent setCustomSpacing:12 afterView:icon];
-  [_homeContent setCustomSpacing:24 afterView:sub];
+  _homeContent = vstack(@[ _homeIcon, _homeTitle, _homeSub, _gatePane, _tabs, _sharePane, _watchPane, _accountPane, _updateButton ], 4);
+  [_homeContent setCustomSpacing:12 afterView:_homeIcon];
+  [_homeContent setCustomSpacing:24 afterView:_homeSub];
   [_homeContent setCustomSpacing:22 afterView:_tabs];
-  [_homeContent setCustomSpacing:20 afterView:_sharePane];
-  [_homeContent setCustomSpacing:20 afterView:_watchPane];
-  [_homeContent setCustomSpacing:20 afterView:_accountPane];
-  stretch(_sharePane, _homeContent);
-  stretch(_watchPane, _homeContent);
-  stretch(_accountPane, _homeContent);
+  for (NSView* v in @[ _gatePane, _sharePane, _watchPane, _accountPane ]) {
+    [_homeContent setCustomSpacing:20 afterView:v];
+    stretch(v, _homeContent);
+  }
   _home = [self screenWith:_homeContent width:kHomeWidth];
-  _tabs.selectedSegment = std::clamp<NSInteger>([ud integerForKey:@"tab"], 0, 2);
+  _tabs.selectedSegment = [ud objectForKey:@"tab"] ? std::clamp<NSInteger>([ud integerForKey:@"tab"], 0, 2) : 2;
   [self qualityChanged];
-  [self applyTab];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountChanged) name:kAccountChanged object:nil];
+  resumeAccount([self server]);
+  [self accountChanged];
+}
+
+- (std::string)server {
+  return _server.empty() ? kServer : _server;
 }
 
 /** A compact screen: the content at a fixed width, centred, below the title bar. */
@@ -1626,120 +1999,308 @@ static NSString* computerState(const Json& c) {
   return screen;
 }
 
+/** What the home screen shows: the gate until there is an account, then the chosen tab. */
 - (void)applyTab {
-  const NSInteger tab = _tabs.selectedSegment;
+  const NSInteger tab = _signedIn ? _tabs.selectedSegment : -1;
+  _homeIcon.hidden = _signedIn;
+  _homeSub.hidden = _signedIn;
+  [_homeContent setCustomSpacing:_signedIn ? 16 : 4 afterView:_homeTitle];
+  _homeSub.stringValue = gAccountResuming ? @"Képernyőmegosztás hanggal, a lehető legkisebb késéssel."
+                                          : @"Hozz létre fiókot, vagy lépj be. Utána eléred a gépeidet.";
+  _gatePane.hidden = _signedIn;
+  _tabs.hidden = !_signedIn;
   _sharePane.hidden = tab != 0;
   _watchPane.hidden = tab != 1;
   _accountPane.hidden = tab != 2;
   _shareButton.keyEquivalent = tab == 0 ? @"\r" : @""; // Return: the button of the pane shown
   _joinButton.keyEquivalent = tab == 1 ? @"\r" : @"";
-  _accButton.keyEquivalent = tab == 2 ? @"\r" : @"";
+  _accButton.keyEquivalent = !_signedIn && !gAccountResuming ? @"\r" : @"";
 }
 
-/* ---- the account (Fiók) */
+/* ---- the gate: an account first */
 
-- (void)makeAccountPane {
+- (void)makeGate {
+  NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+  _gateTabs = [NSSegmentedControl segmentedControlWithLabels:@[ @"Fiók létrehozása", @"Van már fiókom" ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(gateTabChanged)];
+  _gateTabs.translatesAutoresizingMaskIntoConstraints = NO;
+  _gateTabs.controlSize = NSControlSizeLarge;
+  for (NSInteger i = 0; i < 2; i++) [_gateTabs setWidth:160 forSegment:i];
+  _gateTabs.selectedSegment = [ud stringForKey:@"accountUser"].length ? 1 : 0;
+  auto field = [](NSTextField* f, NSString* placeholder) {
+    f.placeholderString = placeholder;
+    f.bezelStyle = NSTextFieldRoundedBezel;
+    sizeTo(f, 220, 0);
+  };
   _accUser = [NSTextField new];
-  _accUser.placeholderString = @"fiók neve";
-  _accUser.bezelStyle = NSTextFieldRoundedBezel;
-  _accUser.stringValue = [NSUserDefaults.standardUserDefaults stringForKey:@"accountUser"] ?: @"";
-  sizeTo(_accUser, 220, 0);
+  field(_accUser, @"pl. anna");
+  _accUser.stringValue = [ud stringForKey:@"accountUser"] ?: @"";
   _accPass = [NSSecureTextField new];
-  _accPass.placeholderString = @"jelszó";
-  _accPass.bezelStyle = NSTextFieldRoundedBezel;
-  sizeTo(_accPass, 220, 0);
+  field(_accPass, @"legalább 10 karakter");
+  _accAgain = [NSSecureTextField new];
+  field(_accAgain, @"még egyszer");
   _accCode = [NSTextField new];
-  _accCode.placeholderString = @"6 számjegy";
-  _accCode.bezelStyle = NSTextFieldRoundedBezel;
-  sizeTo(_accCode, 220, 0);
+  field(_accCode, @"6 számjegy");
   _accUserRow = formRow(@"Felhasználónév", nil, _accUser);
   _accPassRow = formRow(@"Jelszó", nil, _accPass);
+  _accAgainRow = formRow(@"Jelszó újra", nil, _accAgain);
   _accCodeRow = formRow(@"Hitelesítő kód", nil, _accCode);
   _accForm = [SSGroup new];
   _accHint = label(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
-  _accButton = button(@"Belépés", nil, self, @selector(accountSignIn));
+  _accButton = button(@"Belépés", nil, self, @selector(accountSubmit));
   _accButton.controlSize = NSControlSizeLarge;
   [_accButton.widthAnchor constraintGreaterThanOrEqualToConstant:230].active = YES;
-  _accSignedOut = vstack(@[ _accForm, _accHint, _accButton ], 14);
-  [_accSignedOut setCustomSpacing:6 afterView:_accForm];
-  [_accSignedOut setCustomSpacing:22 afterView:_accHint];
-  stretch(_accForm, _accSignedOut);
-  stretch(_accHint, _accSignedOut, 12);
-
-  _accWho = [SSGroup new];
-  NSTextField* heading = label(@"Saját gépek", 13, NSFontWeightSemibold, NSColor.labelColor);
-  _computers = [SSGroup new];
-  NSTextField* pairing = label(@"A távoli asztalhoz és a játékhoz ezt az eszközt egyszer párosítani kell a géppel (a gépen: Párosítás).", 11,
-                               NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
-  NSTextField* always = label(@"Állandó elérés", 13, NSFontWeightSemibold, NSColor.labelColor);
-  _agentGroup = [SSGroup new];
-  NSTextField* alwaysNote = label(@"Bekapcsolva ez a Mac bejelentkezés után, ablak nélkül is elérhető: a menüsorban mutatja, hogy áll, ott párosíthatod hozzá az eszközeidet, és ott ki is kapcsolhatod. Csak a párosított eszközeid nézhetik és irányíthatják. A vezérléshez a Kisegítő hozzáférés engedélye kell; zárolt képernyőn senki nem vezérelheti.",
-                                  11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
-  _accSignedIn = vstack(@[ _accWho, heading, _computers, pairing, always, _agentGroup, alwaysNote ], 8);
-  [_accSignedIn setCustomSpacing:14 afterView:_accWho];
-  [_accSignedIn setCustomSpacing:18 afterView:pairing];
-  stretch(_accWho, _accSignedIn);
-  stretch(heading, _accSignedIn, 12);
-  stretch(_computers, _accSignedIn);
-  stretch(pairing, _accSignedIn, 12);
-  stretch(always, _accSignedIn, 12);
-  stretch(_agentGroup, _accSignedIn);
-  stretch(alwaysNote, _accSignedIn, 12);
-  // (the permissions and the login item change in System Settings: shown again when we come back)
-  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshAgent) name:NSApplicationDidBecomeActiveNotification object:nil];
-
   _accError = label(@"", 12, NSFontWeightRegular, NSColor.systemRedColor, kHomeWidth);
   _accError.alignment = NSTextAlignmentCenter;
-  _accountPane = vstack(@[ _accSignedOut, _accSignedIn, _accError ], 12);
-  stretch(_accSignedOut, _accountPane);
-  stretch(_accSignedIn, _accountPane);
-  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountChanged) name:kAccountChanged object:nil];
-  resumeAccount(_server.empty() ? kServer : _server);
-  [self accountChanged];
+  _gateForm = vstack(@[ _gateTabs, _accForm, _accHint, _accButton, _accError ], 14);
+  [_gateForm setCustomSpacing:18 afterView:_gateTabs];
+  [_gateForm setCustomSpacing:6 afterView:_accForm];
+  [_gateForm setCustomSpacing:20 afterView:_accHint];
+  stretch(_accForm, _gateForm);
+  stretch(_accHint, _gateForm, 12);
+  _gateShape = -1;
+
+  // the sign-in kept from last time: while the server answers
+  _gateSpinner = [NSProgressIndicator new];
+  _gateSpinner.style = NSProgressIndicatorStyleSpinning;
+  _gateSpinner.controlSize = NSControlSizeSmall;
+  sizeTo(_gateSpinner, 16, 16);
+  _gateWaitText = label(@"", 13, NSFontWeightRegular, NSColor.labelColor);
+  NSButton* other = button(@"Belépés másik fiókkal", nil, self, @selector(stopResuming));
+  _gateWait = vstack(@[ hstack(@[ _gateSpinner, _gateWaitText ], 9), other ], 14);
+
+  // a guest, without an account: only with a temporary invitation
+  _guestLink = [NSTextField new];
+  _guestLink.placeholderString = @"ideiglenes meghívó linkje";
+  _guestLink.bezelStyle = NSTextFieldRoundedBezel;
+  _guestLink.delegate = self;
+  _guestLink.target = self;
+  _guestLink.action = @selector(guestReturn);
+  _guestButton = button(@"Megnézem", nil, self, @selector(watchAsGuest));
+  NSStackView* guestRow = hstack(@[ _guestLink, _guestButton ], 10);
+  guestRow.edgeInsets = NSEdgeInsetsMake(0, 12, 0, 12);
+  [guestRow.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+  SSGroup* guest = [SSGroup new];
+  [guest setRows:@[ guestRow ]];
+  NSTextField* guestHead = label(@"Ideiglenes nézés", 13, NSFontWeightSemibold, NSColor.labelColor);
+  NSTextField* guestHint = label(@"Fiók nélkül csak az nézhet, akinek a megosztó ideiglenes linket küldött. Irányítani ezzel nem lehet.", 11, NSFontWeightRegular,
+                                 NSColor.secondaryLabelColor, kHomeWidth - 24);
+  _guestError = label(@"", 12, NSFontWeightRegular, NSColor.systemRedColor, kHomeWidth);
+  _guestError.alignment = NSTextAlignmentCenter;
+  _guestError.hidden = YES;
+  _guestPane = vstack(@[ guestHead, guest, guestHint, _guestError ], 8);
+  stretch(guestHead, _guestPane, 12);
+  stretch(guest, _guestPane);
+  stretch(guestHint, _guestPane, 12);
+
+  _gatePane = vstack(@[ _gateForm, _gateWait, _guestPane ], 28);
+  stretch(_gateForm, _gatePane);
+  stretch(_guestPane, _gatePane);
 }
 
-- (void)accountChanged {
-  const bool signedIn = gAccount.isObject();
-  _accSignedOut.hidden = signedIn;
-  _accSignedIn.hidden = !signedIn;
+/** The gate as it stands: which fields, what the button says, what went wrong. */
+- (void)showGate {
+  _gateForm.hidden = gAccountResuming;
+  _gateWait.hidden = !gAccountResuming;
+  if (gAccountResuming) [_gateSpinner startAnimation:nil];
+  else [_gateSpinner stopAnimation:nil];
+  _gateWaitText.stringValue = gAccountWait.length ? gAccountWait : @"Belépés a fiókodba…";
+  if (gAccountCodeNeeded) _gateTabs.selectedSegment = 1;
+  const bool create = _gateTabs.selectedSegment == 0;
+  const int shape = create ? 0 : gAccountCodeNeeded ? 2 : 1;
+  if (shape != _gateShape) { // (only then: a field being typed in stays)
+    _gateShape = shape;
+    [_accForm setRows:create ? @[ _accUserRow, _accPassRow, _accAgainRow ] : shape == 2 ? @[ _accUserRow, _accPassRow, _accCodeRow ] : @[ _accUserRow, _accPassRow ]];
+    _accPass.placeholderString = create ? @"legalább 10 karakter" : @"jelszó";
+    if (shape == 2 && _current == _home) [_window makeFirstResponder:_accCode];
+  }
+  _accHint.stringValue = create ? @"A név 3–32 jel lehet: kis angol betű, szám, pont, kötőjel, aláhúzás."
+                         : shape == 2 ? @"Írd be a kódot a hitelesítő alkalmazásból."
+                                      : @"Lépj be ugyanezzel a fiókkal a másik gépeiden is: így innen irányíthatod őket.";
+  _accButton.enabled = !gAccountBusy;
+  _accButton.title = create ? (gAccountBusy ? @"Létrehozás…" : @"Fiók létrehozása") : (gAccountBusy ? @"Belépés…" : @"Belépés");
+  _gateTabs.enabled = !gAccountBusy;
   _accError.stringValue = gAccountError;
   _accError.hidden = !gAccountError.length;
-  _accButton.enabled = !gAccountBusy;
-  _accButton.title = gAccountBusy ? @"Belépés…" : @"Belépés";
-  if (!signedIn) {
-    [_accForm setRows:gAccountCodeNeeded ? @[ _accUserRow, _accPassRow, _accCodeRow ] : @[ _accUserRow, _accPassRow ]];
-    _accHint.stringValue = gAccountCodeNeeded ? @"Írd be a kódot a hitelesítő alkalmazásból."
-                                              : @"Belépve ez a Mac a Saját gépeid közé kerül: a fiókodból látod, mit csinál, és a távoli vezérlését csak a fiókod eszközei kérhetik. Fiókot és passkey-t a weboldalon is beállíthatsz.";
-    if (gAccountCodeNeeded && _tabs.selectedSegment == 2 && _current == _home) [_window makeFirstResponder:_accCode];
-  } else {
-    _accPass.stringValue = @"";
-    _accCode.stringValue = @"";
-    NSButton* logout = button(@"Kijelentkezés", nil, self, @selector(accountLogout));
-    [_accWho setRows:@[ formRow(S(gAccount["user"].str()), gAccount["totp"].b(false) ? @"belépés kóddal is védve" : @"bejelentkezve", logout) ]];
-    NSMutableArray<NSView*>* rows = [NSMutableArray array];
-    const Json& list = gAccount["computers"];
-    if (list.isArray()) {
-      NSInteger i = 0;
-      for (const Json& c : list.items()) {
-        const bool self_ = c["id"].str() == gAccount["computer"].str("");
-        const std::string kind = c["kind"].str("");
-        NSView* control = [NSView new];
-        sizeTo(control, 1, 1);
-        if (!self_ && c["room"].isString()) {
-          NSButton* b = button(kind == "remote" || kind == "gaming" ? @"Csatlakozás" : @"Megnézem", nil, self, @selector(watchComputer:));
-          b.tag = i;
-          control = b;
-        }
-        NSString* name = [S(c["name"].str()) stringByAppendingString:self_ ? @" (ez a gép)" : @""];
-        NSString* state = [(c["online"].b(false) ? @"● " : @"○ ") stringByAppendingString:computerState(c)];
-        [rows addObject:formRow(name, state, control)];
-        if (++i >= 20) break;
-      }
-    }
-    if (!rows.count) [rows addObject:formRow(@"Még nincs géped a fiókban.", nil, [NSView new])];
-    [_computers setRows:rows];
-    [self agentRows];
+}
+
+- (void)focusGate {
+  if (gAccountResuming) return;
+  [_window makeFirstResponder:!_accUser.stringValue.length ? _accUser : _accPass];
+}
+
+- (void)gateTabChanged {
+  gAccountCodeNeeded = false;
+  gAccountError = @"";
+  fade(_home, 0.2);
+  [self accountChanged];
+  [self focusGate];
+}
+
+- (void)stopResuming {
+  _gateTabs.selectedSegment = 1;
+  dropKeptAccount();
+  [self focusGate];
+}
+
+- (void)gateError:(NSString*)text at:(NSTextField*)field {
+  gAccountError = text;
+  [self accountChanged];
+  [_window makeFirstResponder:field];
+  shake(_accForm);
+}
+
+- (void)accountSubmit {
+  if (gAccountBusy) return;
+  const bool create = _gateTabs.selectedSegment == 0;
+  NSString* user = [_accUser.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+  if (!user.length) return [self gateError:@"Add meg a felhasználónevet." at:_accUser];
+  if (create && [user rangeOfString:@"^[a-z0-9._-]{3,32}$" options:NSRegularExpressionSearch].location == NSNotFound)
+    return [self gateError:@"A név 3–32 jel lehet: kis angol betű, szám, pont, kötőjel, aláhúzás." at:_accUser];
+  if (!_accPass.stringValue.length) return [self gateError:@"Add meg a jelszót." at:_accPass];
+  if (create && (_accPass.stringValue.length < 10 || _accPass.stringValue.length > 128)) return [self gateError:@"A jelszó legalább 10 karakter legyen." at:_accPass];
+  if (create && ![_accPass.stringValue isEqualToString:_accAgain.stringValue]) return [self gateError:@"A két jelszó nem egyezik." at:_accAgain];
+  if (!create && gAccountCodeNeeded && _accCode.stringValue.length != 6) return [self gateError:@"A kód 6 számjegy a hitelesítő alkalmazásból." at:_accCode];
+  _accUser.stringValue = user;
+  [NSUserDefaults.standardUserDefaults setObject:user forKey:@"accountUser"];
+  Json m = Json::object();
+  m.set("t", create ? "account-register" : "account-login").set("user", U(user)).set("password", U(_accPass.stringValue)).set("label", "Mac – " + macComputerName());
+  if (!create && gAccountCodeNeeded) m.set("code", U(_accCode.stringValue));
+  gRegistration = create ? m : Json();
+  gServerPasswordTried = gServerPasswordWanted = false;
+  askAccount([self server], m);
+}
+
+/** A server from before open registration: a new account there still takes its sharing password. */
+- (void)askServerPassword {
+  [self askFor:@"Ehhez a szerverhez még jelszó kell"
+              text:@"A szerver régebbi: új fiókot csak a megosztási jelszavával enged létrehozni. Ezt most egyszer kell megadnod, utána a fiókoddal lépsz be."
+       placeholder:@"megosztási jelszó"
+            secret:YES
+                ok:@"Fiók létrehozása"
+            action:^(NSString* typed) {
+              if (!gRegistration.isObject()) return;
+              gRegistration.set("hostPassword", U(typed));
+              askAccount([self server], gRegistration);
+            }
+         otherwise:^{
+           gRegistration = Json();
+         }];
+}
+
+/** Return in the guest's field. (Leaving the field also sends its action: that is not Return.) */
+- (void)guestReturn {
+  if (NSApp.currentEvent.type == NSEventTypeKeyDown && (NSApp.currentEvent.keyCode == 36 || NSApp.currentEvent.keyCode == 76)) [self watchAsGuest];
+}
+
+- (void)watchAsGuest {
+  const std::string room = parseCode(_guestLink.stringValue);
+  if (room.find('~') == std::string::npos) {
+    [self setError:_guestError text:room.size() < 4 ? @"Illeszd be a teljes linket, amit a megosztótól kaptál."
+                                                    : @"Ez nem ideiglenes meghívó. Szobakóddal vagy sima linkkel csak fiókkal lehet nézni."];
+    [_window makeFirstResponder:_guestLink];
+    shake(_guestPane);
+    return;
   }
+  [self watch:room];
+}
+
+/* ---- the account (Gépeim) */
+
+- (void)makeAccountPane {
+  _accWho = [SSGroup new];
+  _computers = [SSGroup new];
+  NSTextField* pairing = label(@"Másik géped itt jelenik meg, ha azon is belépsz ugyanebbe a fiókba. Az első irányítás előtt a két gépet egyszer párosítani kell.", 11,
+                               NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
+  NSTextField* always = label(@"Ennek a Macnek az állandó elérése", 13, NSFontWeightSemibold, NSColor.labelColor);
+  _agentGroup = [SSGroup new];
+  NSTextField* alwaysNote = label(@"Bekapcsolva ez a Mac ablak nélkül is elérhető, és a menüsorban mutatja, hogy áll. Csak a párosított eszközeid nézhetik és irányíthatják, zárolt képernyőn senki.",
+                                  11, NSFontWeightRegular, NSColor.secondaryLabelColor, kHomeWidth - 24);
+  _accNote = label(@"", 12, NSFontWeightRegular, NSColor.systemRedColor, kHomeWidth);
+  _accNote.alignment = NSTextAlignmentCenter;
+  _accNote.hidden = YES;
+  _accountPane = vstack(@[ _computers, pairing, always, _agentGroup, alwaysNote, _accWho, _accNote ], 8);
+  [_accountPane setCustomSpacing:20 afterView:pairing];
+  [_accountPane setCustomSpacing:20 afterView:alwaysNote];
+  stretch(_computers, _accountPane);
+  stretch(pairing, _accountPane, 12);
+  stretch(always, _accountPane, 12);
+  stretch(_agentGroup, _accountPane);
+  stretch(alwaysNote, _accountPane, 12);
+  stretch(_accWho, _accountPane);
+  // (the permissions and the login item change in System Settings: shown again when we come back)
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshAgent) name:NSApplicationDidBecomeActiveNotification object:nil];
+}
+
+/** Signed in, or out, or the account's computers changed. */
+- (void)accountChanged {
+  const bool in = gAccount.isObject(), opened = in && !_signedIn, closed = !in && _signedIn;
+  _signedIn = in;
+  if (opened) {
+    if (gAccountFresh) _tabs.selectedSegment = 2; // (just signed in: the account's computers)
+    for (NSTextField* f in @[ _accPass, _accAgain, _accCode ]) f.stringValue = @"";
+    [self setError:_guestError text:@""];
+    if (_current == _home) {
+      fade(_home, 0.24);
+      [_window makeFirstResponder:nil];
+    }
+  }
+  if (closed) {
+    _gateTabs.selectedSegment = 1;
+    if (_engine && !_guest) [self stopToHome]; // (what the account opened ends with it; a guest's invitation does not)
+  }
+  if (in) [self accountRows];
+  [self showGate];
+  [self applyTab];
+  [self fitWindow:YES];
+  [self updatePanel];
+  if (gServerPasswordWanted && ([(SSApp*)NSApp.delegate front] ?: self) == self) {
+    gServerPasswordWanted = false;
+    [self askServerPassword];
+  }
+}
+
+/** One of the account's computers: whether it can be reached, its name, what it does – and the button for it. */
+- (NSView*)computerRow:(const Json&)c own:(bool)own tag:(NSInteger)tag {
+  const bool online = c["online"].b(false), sharing = c["room"].isString();
+  NSView* dot = makeDot(!online ? NSColor.tertiaryLabelColor : sharing ? NSColor.systemGreenColor : NSColor.systemGrayColor);
+  NSTextField* name = label([S(c["name"].str()) stringByAppendingString:own ? @" (ez a gép)" : @""], 13, NSFontWeightSemibold, NSColor.labelColor);
+  NSTextField* state = label(computerState(c), 11, NSFontWeightRegular, NSColor.secondaryLabelColor);
+  for (NSTextField* l in @[ name, state ]) [l setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSStackView* text = vstack(@[ name, state ], 1);
+  text.alignment = NSLayoutAttributeLeading;
+  NSStackView* row = hstack(@[ dot, text, spacer() ], 10);
+  if (!own && sharing) {
+    const bool control = panel::controlKind(c["kind"].str(""));
+    NSButton* b = button(control ? @"Irányítás" : @"Megnézem", nil, self, @selector(watchComputer:));
+    if (control) b.bezelColor = NSColor.controlAccentColor;
+    b.tag = tag;
+    [row addArrangedSubview:b];
+  }
+  row.edgeInsets = NSEdgeInsetsMake(8, 12, 8, 12);
+  [row.heightAnchor constraintGreaterThanOrEqualToConstant:46].active = YES;
+  return row;
+}
+
+- (void)accountRows {
+  NSMutableArray<NSView*>* rows = [NSMutableArray array];
+  const Json& list = gAccount["computers"];
+  if (list.isArray()) {
+    NSInteger i = 0;
+    for (const Json& c : list.items()) {
+      [rows addObject:[self computerRow:c own:c["id"].str() == gAccount["computer"].str("") tag:i]];
+      if (++i >= 20) break;
+    }
+  }
+  if (!rows.count) [rows addObject:formRow(@"Még nincs géped a fiókban.", nil, [NSView new])];
+  [_computers setRows:rows];
+  NSButton* logout = button(@"Kijelentkezés", nil, self, @selector(accountLogout));
+  [_accWho setRows:@[ formRow(S(gAccount["user"].str()), gAccount["totp"].b(false) ? @"belépve, kóddal is védve" : @"belépve", logout) ]];
+  [self agentRows];
+}
+
+- (void)accountNote:(NSString*)text {
+  _accNote.stringValue = text;
+  _accNote.hidden = !text.length;
   [self fitWindow:YES];
 }
 
@@ -1780,9 +2341,9 @@ static NSString* computerState(const Json& c) {
   const bool on = state != LoginItem::On;
   if (on && !screenRecordingAllowed()) CGRequestScreenCaptureAccess(); // (asked once; without it: no picture)
   if (!setLoginItem(on, &why)) {
-    gAccountError = [(on ? @"Nem sikerült bekapcsolni: " : @"Nem sikerült kikapcsolni: ") stringByAppendingString:why];
+    [self accountNote:[(on ? @"Nem sikerült bekapcsolni: " : @"Nem sikerült kikapcsolni: ") stringByAppendingString:why]];
   } else {
-    gAccountError = @"";
+    [self accountNote:@""];
     if (@available(macOS 13.0, *))
       if (on && loginItemState() == LoginItem::NeedsApproval) [SMAppService openSystemSettingsLoginItems];
   }
@@ -1800,46 +2361,23 @@ static NSString* computerState(const Json& c) {
   openPrivacyPane(@"Accessibility");
 }
 
-- (void)accountSignIn {
-  if (gAccountBusy) return;
-  NSString* user = [_accUser.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-  if (!user.length || !_accPass.stringValue.length) {
-    gAccountError = @"Add meg a fiók nevét és a jelszavát.";
-    [self accountChanged];
-    return;
-  }
-  if (gAccountCodeNeeded && _accCode.stringValue.length != 6) {
-    gAccountError = @"A kód 6 számjegy a hitelesítő alkalmazásból.";
-    [self accountChanged];
-    return;
-  }
-  [NSUserDefaults.standardUserDefaults setObject:user forKey:@"accountUser"];
-  Json m = Json::object();
-  m.set("t", "account-login").set("user", U(user)).set("password", U(_accPass.stringValue)).set("label", "Mac – " + macComputerName());
-  if (gAccountCodeNeeded) m.set("code", U(_accCode.stringValue));
-  startAccount(_server.empty() ? kServer : _server);
-  gAccountBusy = true;
-  gAccountError = @"";
-  gAccountEngine->account(m);
-  [NSNotificationCenter.defaultCenter postNotificationName:kAccountChanged object:nil];
-}
-
 - (void)accountLogout {
-  [self ask:@"Kijelentkezel a fiókból?" text:@"Ez a Mac lekerül a fiókod elérhető gépei közül, amíg újra be nem lépsz." ok:@"Kijelentkezés" cancel:@"Mégse"
+  [self ask:@"Kijelentkezel a fiókból?" text:@"Amíg újra be nem lépsz, innen nem oszthatsz meg, nem nézhetsz és nem irányíthatsz semmit. Ami most fut, az véget ér." ok:@"Kijelentkezés" cancel:@"Mégse"
       danger:NO
       action:^{
         if (gAccountEngine) gAccountEngine->account(Json::object().set("t", "account-logout"));
       }];
 }
 
+/** Gépeim: a computer to control (asked for at once, its yes is that computer's) or to watch. */
 - (void)watchComputer:(NSButton*)sender {
   const Json& list = gAccount["computers"];
   if (!list.isArray() || sender.tag < 0 || size_t(sender.tag) >= list.items().size()) return;
   const Json& c = list.items()[size_t(sender.tag)];
   if (!c["room"].isString()) return;
-  _code.stringValue = S(c["room"].str());
-  _joinAccess.stringValue = @"";
-  [self join];
+  const bool control = panel::controlKind(c["kind"].str(""));
+  [self watch:c["room"].str()];
+  if (control && _engine) _engine->requestControl(true);
 }
 
 - (void)tabChanged {
@@ -1849,9 +2387,7 @@ static NSString* computerState(const Json& c) {
   springIn(tab == 0 ? _sharePane : tab == 1 ? _watchPane : _accountPane, tab == 0 ? -28 : 28, 0, 0.45, 0.86); // (in from its side)
   [NSUserDefaults.standardUserDefaults setInteger:tab forKey:@"tab"];
   [self fitWindow:YES];
-  if (tab == 1) [_window makeFirstResponder:_code];
-  else if (tab == 2) [_window makeFirstResponder:gAccount.isObject() ? nil : !_accUser.stringValue.length ? _accUser : _accPass];
-  else if (!_password.stringValue.length) [_window makeFirstResponder:_password];
+  [_window makeFirstResponder:tab == 1 ? _code : nil];
 }
 
 /** What the sharer chose: the lossless picture, or the chosen H.265 quality. */
@@ -1880,9 +2416,20 @@ static NSString* computerState(const Json& c) {
 }
 
 - (void)controlTextDidChange:(NSNotification*)n {
-  if ((n.object == _code || n.object == _joinAccess) && !_joinError.hidden) [self setError:_joinError text:@""];
-  if (n.object == _code) [NSUserDefaults.standardUserDefaults setObject:_code.stringValue forKey:@"watchCode"];
-  if (n.object == _joinAccess) setWatchAccess(_joinAccess.stringValue);
+  if (n.object == _guestLink && !_guestError.hidden) [self setError:_guestError text:@""];
+  if (n.object != _code) return;
+  if (!_joinError.hidden) [self setError:_joinError text:@""];
+  [NSUserDefaults.standardUserDefaults setObject:_code.stringValue forKey:@"watchCode"];
+}
+
+/** Home, with what went wrong under the field it is about. */
+- (void)homeWith:(NSString*)text {
+  [self stopToHome];
+  if (_signedIn) {
+    _tabs.selectedSegment = 1;
+    [self applyTab];
+  }
+  [self setError:_signedIn ? _joinError : _guestError text:text];
 }
 
 /* ---- sharing */
@@ -1907,7 +2454,7 @@ static NSString* computerState(const Json& c) {
   _copyButton.controlSize = NSControlSizeLarge;
   [_copyButton.widthAnchor constraintGreaterThanOrEqualToConstant:200].active = YES;
   // temporary read-only invitations: a new one (its link to the clipboard), invite-only, revoking one
-  _inviteButton = button(@"Ideiglenes meghívó…", @"person.badge.plus", self, @selector(inviteMenu:));
+  _inviteButton = button(@"Ideiglenes nézés…", @"person.badge.plus", self, @selector(inviteMenu:));
   _inviteButton.controlSize = NSControlSizeLarge;
   _inviteButton.enabled = NO;
   _invites = Json::array();
@@ -2000,13 +2547,21 @@ static NSString* computerState(const Json& c) {
   [_viewer addSubview:panel];
   _chatPanel = panel;
   _chatOpen = ![NSUserDefaults.standardUserDefaults objectForKey:@"chatOpen"] || [NSUserDefaults.standardUserDefaults boolForKey:@"chatOpen"];
-  _chatShift = [panel.trailingAnchor constraintEqualToAnchor:_viewer.trailingAnchor constant:_chatOpen ? 0 : 300];
+  _chatShift = [panel.trailingAnchor constraintEqualToAnchor:_viewer.trailingAnchor constant:_chatOpen ? 0 : kChatWidth];
   panel.hidden = !_chatOpen;
+  // the control panel at the left, the same way
+  _panelView = [SSControlPanel new];
+  _panelView.onAction = ^(NSString* what) { [weak panelAction:U(what)]; };
+  _panelView.hidden = YES;
+  [_viewer addSubview:_panelView];
+  _panelShift = [_panelView.leadingAnchor constraintEqualToAnchor:_viewer.leadingAnchor constant:-kPanelWidth];
   [NSLayoutConstraint activateConstraints:@[
-    [_video.leadingAnchor constraintEqualToAnchor:_viewer.leadingAnchor], [_video.topAnchor constraintEqualToAnchor:_viewer.topAnchor],
+    [_panelView.topAnchor constraintEqualToAnchor:_viewer.topAnchor], [_panelView.bottomAnchor constraintEqualToAnchor:_viewer.bottomAnchor],
+    [_panelView.widthAnchor constraintEqualToConstant:kPanelWidth], _panelShift,
+    [_video.leadingAnchor constraintEqualToAnchor:_panelView.trailingAnchor], [_video.topAnchor constraintEqualToAnchor:_viewer.topAnchor],
     [_video.bottomAnchor constraintEqualToAnchor:_viewer.bottomAnchor], [_video.trailingAnchor constraintEqualToAnchor:panel.leadingAnchor],
     [panel.topAnchor constraintEqualToAnchor:_viewer.topAnchor], [panel.bottomAnchor constraintEqualToAnchor:_viewer.bottomAnchor],
-    [panel.widthAnchor constraintEqualToConstant:300], _chatShift,
+    [panel.widthAnchor constraintEqualToConstant:kChatWidth], _chatShift,
     [edge.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor], [edge.topAnchor constraintEqualToAnchor:panel.topAnchor],
     [edge.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor], [edge.widthAnchor constraintEqualToConstant:1],
     [head.topAnchor constraintEqualToAnchor:panel.topAnchor constant:30], [head.heightAnchor constraintEqualToConstant:34],
@@ -2014,6 +2569,14 @@ static NSString* computerState(const Json& c) {
     [_viewChat.topAnchor constraintEqualToAnchor:head.bottomAnchor constant:4], [_viewChat.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor],
     [_viewChat.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor], [_viewChat.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor]
   ]];
+  // the other computer is driven: a frame around its picture
+  _frame = [SSPassThrough new];
+  _frame.wantsLayer = YES;
+  _frame.layer.borderWidth = 3;
+  _frame.layer.borderColor = NSColor.systemOrangeColor.CGColor;
+  _frame.hidden = YES;
+  [_viewer addSubview:_frame];
+  pin(_frame, _video);
   // while there is no picture: a spinner and what is happening
   _overlaySpinner = [NSProgressIndicator new];
   _overlaySpinner.style = NSProgressIndicatorStyleSpinning;
@@ -2051,6 +2614,10 @@ static NSString* computerState(const Json& c) {
   more.toolTip = @"Új ablak – még egy szoba nézése (⌘N)";
   NSButton* leave = button(@"Kilépés", nil, self, @selector(stopToHome));
   leave.hasDestructiveAction = YES;
+  leave.toolTip = @"Kilépés a szobából";
+  _panelButton = iconButton(@"switch.2", self, @selector(togglePanel:));
+  _panelButton.toolTip = @"Kezelőpult: melyik gépet irányítod, mi van bekapcsolva (K)";
+  [_panelButton setAccessibilityLabel:@"Kezelőpult"];
   // the chat's button, with the count of what came while the panel was closed
   NSButton* chat = iconButton(@"bubble.left.and.bubble.right", self, @selector(toggleChat));
   chat.toolTip = @"Chat (C)";
@@ -2075,23 +2642,26 @@ static NSString* computerState(const Json& c) {
     [_chatBadgeText.centerXAnchor constraintEqualToAnchor:_chatBadge.centerXAnchor], [_chatBadgeText.centerYAnchor constraintEqualToAnchor:_chatBadge.centerYAnchor]
   ]];
   _controlButton = button(@"Irányítás", nil, self, @selector(controlPressed));
-  _controlButton.toolTip = @"Az egér és a billentyűzet a távoli gépre megy, ha a képre kattintasz. Vissza: bal Control + bal Option";
   _controlButton.hidden = YES;
   _mouseButton = button(@"Egér", nil, self, @selector(mouseMenu:));
   _mouseButton.hidden = YES;
   [_mouseButton setAccessibilityLabel:@"Egér kiválasztása ezen a Macen"];
-  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _mouseButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
-  // a narrow picture (the chat beside it): the less needed ones step aside first
+  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _mouseButton, _panelButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
+  // a narrow picture (a panel beside it): the less needed ones step aside first
   [row setVisibilityPriority:600 forView:_viewInfo];
   [row setVisibilityPriority:700 forView:_volume];
   [row setVisibilityPriority:800 forView:more];
   [row setVisibilityPriority:750 forView:_spatialButton];
   [row setVisibilityPriority:900 forView:_viewTitle];
-  // At minimum width with chat open, keep the control, mouse and leave buttons reachable.
+  // At minimum width with a panel open, keep the mouse and leave buttons reachable (the control panel has the control one).
   [row setVisibilityPriority:910 forView:_viewDot];
   [row setVisibilityPriority:920 forView:full];
   [row setVisibilityPriority:930 forView:_muteButton];
   [row setVisibilityPriority:940 forView:chatBox];
+  [row setVisibilityPriority:950 forView:_panelButton];
+  [row setVisibilityPriority:960 forView:_controlButton];
+  // (below the window's own size, 500: without it none steps aside, the window grows instead)
+  [row setClippingResistancePriority:490 forOrientation:NSLayoutConstraintOrientationHorizontal];
   [row setCustomSpacing:14 afterView:_viewInfo];
   [row setCustomSpacing:4 afterView:_muteButton];
   [row setCustomSpacing:14 afterView:full];
@@ -2110,7 +2680,11 @@ static NSString* computerState(const Json& c) {
   [_popText setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
   NSStackView* popRow = hstack(@[ _popText ], 0);
   popRow.edgeInsets = NSEdgeInsetsMake(9, 14, 9, 14);
-  _pop = glassCapsule(popRow, 14);
+  NSView* pop = glassCapsule(popRow, 14);
+  _pop = [NSView new]; // (around the glass: hidden, nothing of it is drawn)
+  _pop.translatesAutoresizingMaskIntoConstraints = NO;
+  [_pop addSubview:pop];
+  pin(pop, _pop);
   _pop.alphaValue = 0;
   _pop.hidden = YES;
   [_pop addGestureRecognizer:[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(openChat)]];
@@ -2119,6 +2693,212 @@ static NSString* computerState(const Json& c) {
     [_pop.leadingAnchor constraintEqualToAnchor:_video.leadingAnchor constant:22], [_pop.bottomAnchor constraintEqualToAnchor:_bar.topAnchor constant:-12],
     [_pop.widthAnchor constraintLessThanOrEqualToConstant:440], [_pop.heightAnchor constraintEqualToAnchor:_popText.heightAnchor constant:18]
   ]];
+  // after a switch, at the top of the picture for a few seconds: which computer is driven now, and why
+  _noteIcon = [NSImageView new];
+  sizeTo(_noteIcon, 26, 24);
+  _noteTitle = label(@"", 14, NSFontWeightBold, NSColor.labelColor);
+  _noteSub = label(@"", 12, NSFontWeightRegular, NSColor.secondaryLabelColor, 440);
+  for (NSTextField* l in @[ _noteTitle, _noteSub ]) // (a narrow picture: the words wrap, the window does not grow)
+    [l setContentCompressionResistancePriority:400 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSStackView* noteText = vstack(@[ _noteTitle, _noteSub ], 2);
+  noteText.alignment = NSLayoutAttributeLeading;
+  NSStackView* noteRow = hstack(@[ _noteIcon, noteText ], 12);
+  noteRow.edgeInsets = NSEdgeInsetsMake(0, 16, 0, 20);
+  [noteRow.heightAnchor constraintEqualToAnchor:noteText.heightAnchor constant:20].active = YES;
+  NSView* note = glassCapsule(noteRow, 18);
+  _note = [SSPassThrough new]; // (to read only: the clicks are the picture's)
+  _note.translatesAutoresizingMaskIntoConstraints = NO;
+  [_note addSubview:note];
+  pin(note, _note);
+  _note.alphaValue = 0;
+  _note.hidden = YES;
+  [_viewer addSubview:_note];
+  [NSLayoutConstraint activateConstraints:@[
+    [_note.centerXAnchor constraintEqualToAnchor:_video.centerXAnchor], [_note.topAnchor constraintEqualToAnchor:_viewer.topAnchor constant:44],
+    [_note.widthAnchor constraintLessThanOrEqualToAnchor:_video.widthAnchor constant:-24]
+  ]];
+}
+
+/* ---- the control panel (Kezelőpult): its words are common/control_panel.h's */
+
+/** The other computer's name, where the account's list knows it. */
+- (std::string)remoteName {
+  const std::string code = codeOnly(_watchRoom);
+  if (gAccount.isObject() && gAccount["computers"].isArray() && !code.empty())
+    for (const Json& c : gAccount["computers"].items())
+      if (c["room"].str("") == code) return c["name"].str("");
+  return "";
+}
+
+- (panel::Input)panelInput {
+  const bool gaming = _viewKind == "gaming";
+  panel::Input in;
+  in.kind = _inRoom ? _viewKind : "";
+  in.keys = "bal Control + bal Option";
+  in.remote = [self remoteName];
+  in.picture = _picture;
+  in.pictureText = _picture ? _pictureText : U(_overlayText.stringValue);
+  in.sound = _audioOut && !_audioOut->status().empty();
+  in.muted = _muted || _volume.doubleValue <= 0;
+  in.unpaired = _unpaired;
+  in.control = _viewControl;
+  in.note = U(_controlNote);
+  in.capturing = _capturing;
+  in.mouseText = !gaming                  ? "A mutató helye a képen"
+                 : !_rawMouse             ? "A macOS gyorsításával, mert a nyers egér nem olvasható"
+                 : _mouseToken            ? "Nyers jel: " + U(_mouseName)
+                                          : "Nyers jel, gyorsítás nélkül";
+  in.keyboardText = _rawKeys ? "Nyers jel" : "Az ablakon át (nyers jelhez: Bemenetfigyelés engedély)";
+  in.mouseMissing = gaming && _mouseUnavailable;
+  in.pad = _pads ? _pads->connected() > 0 : MacPadReader::any();
+  in.remotePads = _viewPads;
+  in.guest = _guest;
+  in.guestUntil = _guestUntil;
+  in.user = gAccount.isObject() ? gAccount["user"].str("") : "";
+  return in;
+}
+
+/** What changed goes into the panel (and its log), the bar's button, the frame, the note over the picture. */
+- (void)updatePanel {
+  if (_current != _viewer) return;
+  const int64_t now = int64_t(NSDate.date.timeIntervalSince1970 * 1000);
+  const panel::Input in = [self panelInput];
+  if (_inRoom) _panel.update(in, now);
+  const panel::View v = _inRoom ? _panel.view() : _panel.describe(in, now);
+  if (_panelOpen) [_panelView show:v log:_panel];
+  // the bar's button does what the panel's first one does
+  const panel::Action& a = v.main.id.empty() ? v.second : v.main;
+  _controlButton.hidden = !_inRoom || a.id.empty();
+  _controlButton.title = S(a.label);
+  _controlButton.bezelColor = a.id == "back" ? NSColor.systemOrangeColor : a.id == "start" || a.id == "ask" ? NSColor.controlAccentColor : nil;
+  _controlButton.toolTip = a.id == "pair" ? @"Ezt a Macet párosítja a géppel (a gép tulajdonosa engedélyezi; a szoba linkjével)"
+                                          : @"Vissza a saját gépedre bármikor: bal Control + bal Option";
+  // (in full screen a game's picture may go straight to the display: nothing is laid over it there)
+  _frame.hidden = !_capturing || (_viewKind == "gaming" && (_window.styleMask & NSWindowStyleMaskFullScreen));
+  if (_panel.switches() != _noteAt) {
+    _noteAt = _panel.switches();
+    if (_noteAt) [self showNote:v];
+  }
+}
+
+- (void)showNote:(const panel::View&)v {
+  const bool remote = v.tone == panel::Tone::Remote;
+  _noteIcon.image = symbol(remote ? @"desktopcomputer" : @"laptopcomputer", 19, NSFontWeightSemibold);
+  _noteIcon.contentTintColor = toneColor(v.tone);
+  _noteTitle.stringValue = S(v.title);
+  _noteTitle.textColor = toneColor(v.tone);
+  _noteSub.stringValue = S(_panel.switchText());
+  _noteSub.preferredMaxLayoutWidth = std::clamp<CGFloat>(_video.bounds.size.width - 110, 120, 440);
+  _note.hidden = NO;
+  animateAlpha(_note, 1, 0.15);
+  [_noteTimer invalidate];
+  __weak SSWin* weak = self;
+  _noteTimer = [NSTimer scheduledTimerWithTimeInterval:6 repeats:NO block:^(NSTimer*) { [weak hideNote]; }];
+  NSAccessibilityPostNotificationWithUserInfo(_window, NSAccessibilityAnnouncementRequestedNotification,
+                                              @{NSAccessibilityAnnouncementKey : [NSString stringWithFormat:@"%@. %@", _noteTitle.stringValue, _noteSub.stringValue],
+                                                NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh)});
+}
+
+- (void)hideNote {
+  [_noteTimer invalidate];
+  _noteTimer = nil;
+  if (_note.hidden) return;
+  __weak SSWin* weak = self;
+  animateAlpha(_note, 0, 0.4, ^{
+    SSWin* win = weak;
+    if (win && !win->_noteTimer) win->_note.hidden = YES;
+  });
+}
+
+/** The panel's buttons – and the bar's. */
+- (void)panelAction:(const std::string&)what {
+  if (what == "close") return [self setPanelOpen:false];
+  if (what == "leave") return [self stopToHome];
+  if (what == "quit") return [NSApp terminate:nil];
+  if (what == "back") return [self stopCapture:panel::Stop::Button];
+  if (!_engine) return;
+  if (what == "start") {
+    [_window makeFirstResponder:_video];
+    [self startCapture];
+  } else if (what == "ask") {
+    _engine->requestControl(true);
+  } else if (what == "cancel" || what == "give-up") {
+    [self stopCapture:panel::Stop::Button];
+    _panel.givingUp();
+    _engine->requestControl(false);
+  } else if (what == "pair") {
+    [self pair];
+  }
+}
+
+/** Pairing proves both sides with the room's link: come in with the code alone (from Gépeim), it is asked for. */
+- (void)pair {
+  if (_watchRoom.find('.') != std::string::npos) {
+    _engine->requestPairing();
+    return;
+  }
+  const std::string code = codeOnly(_watchRoom);
+  __weak SSWin* weak = self;
+  [self askFor:@"Párosítás a másik géppel"
+              text:@"Erre csak egyszer van szükség. Nyisd meg a másik gépen a Screen Share-t, másold ki a szoba teljes linkjét, és illeszd be ide. A párosítást ott is engedélyezni kell."
+       placeholder:@"a szoba teljes linkje"
+            secret:NO
+                ok:@"Párosítás"
+            action:^(NSString* typed) {
+              SSWin* win = weak;
+              if (!win) return;
+              const std::string room = parseCode(typed);
+              if (codeOnly(room) != code || room.find('.') == std::string::npos) {
+                [win ask:@"Ez nem ennek a gépnek a linkje" text:@"A teljes linkre van szükség, arról a gépről, amelyiket irányítani szeretnéd." ok:@"Rendben" cancel:nil danger:NO action:nil];
+                return;
+              }
+              [win watch:room];
+              win->_pairWhenIn = true;
+            }
+         otherwise:nil];
+}
+
+- (void)setPanelOpen:(bool)open {
+  [NSUserDefaults.standardUserDefaults setBool:open forKey:panel::controlKind(_viewKind) ? @"panelOpenControl" : @"panelOpenWatch"];
+  [self slidePanel:open];
+  if (open) [self keepPictureWide:true];
+}
+
+- (void)slidePanel:(bool)open {
+  if (_panelOpen == open) return;
+  _panelOpen = open;
+  if (open) {
+    [self updatePanel];
+    _panelView.hidden = NO;
+  }
+  SSControlPanel* panel = _panelView;
+  [NSAnimationContext
+      runAnimationGroup:^(NSAnimationContext* ctx) {
+        ctx.duration = 0.22;
+        ctx.allowsImplicitAnimation = YES;
+        self->_panelShift.animator.constant = open ? 0 : -kPanelWidth;
+        [self->_viewer layoutSubtreeIfNeeded];
+      }
+      completionHandler:^{
+        if (!self->_panelOpen) panel.hidden = YES;
+      }];
+}
+
+/** Both side panels only where the picture keeps a usable width: the one just opened stays. */
+- (void)keepPictureWide:(bool)panelStays {
+  if (!_panelOpen || !_chatOpen || _viewer.bounds.size.width - kPanelWidth - kChatWidth >= 420) return;
+  if (panelStays) [self slideChat:false];
+  else [self slidePanel:false];
+}
+
+- (void)togglePanel:(id)sender {
+  if (_current == _viewer) [self setPanelOpen:!_panelOpen];
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem*)item {
+  if (item.action != @selector(togglePanel:)) return YES;
+  item.state = _panelOpen ? NSControlStateValueOn : NSControlStateValueOff;
+  return _current == _viewer;
 }
 
 /* ---- the room's chat */
@@ -2151,8 +2931,15 @@ static NSString* computerState(const Json& c) {
 }
 
 - (void)setChatOpen:(bool)open focus:(bool)focus {
-  _chatOpen = open;
   [NSUserDefaults.standardUserDefaults setBool:open forKey:@"chatOpen"];
+  [self slideChat:open];
+  if (open) [self keepPictureWide:false];
+  if (open && focus) [_viewChat focusInput];
+  else if (!open) [_window makeFirstResponder:_window.contentView];
+}
+
+- (void)slideChat:(bool)open {
+  _chatOpen = open;
   if (open) {
     _unread = 0;
     [self updateUnread];
@@ -2164,14 +2951,12 @@ static NSString* computerState(const Json& c) {
       runAnimationGroup:^(NSAnimationContext* ctx) {
         ctx.duration = 0.22;
         ctx.allowsImplicitAnimation = YES;
-        self->_chatShift.animator.constant = open ? 0 : 300;
+        self->_chatShift.animator.constant = open ? 0 : kChatWidth;
         [self->_viewer layoutSubtreeIfNeeded];
       }
       completionHandler:^{
         if (!self->_chatOpen) panel.hidden = YES;
       }];
-  if (open && focus) [_viewChat focusInput];
-  else if (!open) [_window makeFirstResponder:_window.contentView];
 }
 
 - (void)toggleChat {
@@ -2290,7 +3075,13 @@ static NSString* computerState(const Json& c) {
 
 - (void)endSession {
   _session++;
-  [self stopCapture];
+  [self stopCapture:panel::Stop::Left];
+  _inRoom = _guest = _unpaired = _pairWhenIn = _accessAsked = false;
+  _guestUntil = 0;
+  _panel.clear();
+  _pictureText.clear();
+  _noteAt = 0;
+  [self hideNote];
   _viewKind = "screen";
   _viewControl = "off";
   _viewPads = 0;
@@ -2313,16 +3104,11 @@ static NSString* computerState(const Json& c) {
   [self share:"" token:""];
 }
 
-/** Sharing; `resumeCode` / `resumeToken`: going back into that room (kept by the server for its sharer:
- *  the same code and link – the token does, no password needed). */
-- (void)share:(const std::string&)resumeCode token:(const std::string&)resumeToken {
-  NSString* pw = _password.stringValue;
+/** Sharing, as the account that is signed in; `resumeCode` / `resumeToken`: going back into that room (kept by
+ *  the server for its sharer: the same code and link). */
+- (void)share:(std::string)resumeCode token:(std::string)resumeToken { // (copies, as in watch:)
+  if (!_signedIn) return; // (the gate)
   bool resume = !resumeCode.empty();
-  if (!pw.length && !resume) {
-    [self setError:_shareError text:@"Add meg a megosztási jelszót."];
-    [_window makeFirstResponder:_password];
-    return;
-  }
   if (_displays.empty()) {
     if (resume) [self forgetSaved];
     [self setError:_shareError text:@"Nem találok képernyőt."];
@@ -2334,14 +3120,8 @@ static NSString* computerState(const Json& c) {
   [ud setInteger:quality forKey:@"quality4"];
   [ud setBool:_lossless.state == NSControlStateValueOn forKey:@"lossless"];
   [ud setBool:_audio.state == NSControlStateValueOn forKey:@"audio"];
-  [ud setBool:_remember.state == NSControlStateValueOn forKey:@"rememberPassword"];
   bool permanent = _permanent.state == NSControlStateValueOn;
   [ud setBool:permanent forKey:@"permanentRoom"];
-  NSString* access = _roomAccess.stringValue ?: @"";
-  if (![access isEqualToString:_savedAccess ?: @""]) {
-    savePassword(access, nullptr, @"room-access");
-    _savedAccess = access;
-  }
   // the permanent room this Mac made: taken back (unticked: once more, and it becomes a normal room)
   std::string resumeAt = resumeCode, resumeWith = resumeToken;
   NSDictionary* kept = [ud dictionaryForKey:@"permanentRoomCode"];
@@ -2350,23 +3130,17 @@ static NSString* computerState(const Json& c) {
     resumeWith = U(kept[@"token"]);
   }
   if (!permanent) [ud removeObjectForKey:@"permanentRoomCode"];
-  // into the keychain once the server took it (a mistyped one is not remembered), only when it changes
-  // (going back into a room: the token let us in, the password field says nothing)
-  _passwordToSave = resume ? nil : _remember.state == NSControlStateValueOn ? pw : @"";
-  if (_passwordToSave && !_passwordToSave.length) [self savePasswordNow];
   _shareError.hidden = YES;
   [self endSession];
   int session = ++_session;
   EngineConfig cfg;
-  cfg.server = _server.empty() ? kServer : _server;
+  cfg.server = [self server];
   cfg.webSocket = openMacWebSocket;
-  // signed in: the room is the account's – this Mac's, listed in Saját gépek with it
+  // the room is the account's – this Mac's, listed in Gépeim with it
   cfg.accountToken = U(loadPassword(@"account-token"));
-  if (!cfg.accountToken.empty()) {
-    cfg.computerId = macComputerId();
-    cfg.computerName = macComputerName();
-    cfg.computerOs = "mac";
-  }
+  cfg.computerId = macComputerId();
+  cfg.computerName = macComputerName();
+  cfg.computerOs = "mac";
   const Quality& q = *[self chosenQuality];
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
   cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
@@ -2409,46 +3183,15 @@ static NSString* computerState(const Json& c) {
   _window.title = @"Megosztás";
   [self show:_host];
   [self startChat];
-  _engine->setRoomOptions(permanent, U(access));
-  _engine->host(U(pw), resumeAt, resumeWith);
+  _engine->setRoomOptions(permanent, ""); // (no entry password – and the one from before goes: accounts and invitations now)
+  _engine->host("", resumeAt, resumeWith);
 }
-
-/** The room in what was typed or pasted: its code – and from a link its own key ("abc123.<26 letters>"),
- *  which stays with it (the engine sends only the code to the server; the key proves the sharer). */
-static std::string parseCode(NSString* text) {
-  std::string s = U(text);
-  size_t hash = s.find('#');
-  if (hash != std::string::npos) s = s.substr(hash + 1);
-  std::string code, key, invite;
-  // a temporary invitation's token after "~" (as it is: its letters' case counts)
-  size_t tilde = s.find('~');
-  if (tilde != std::string::npos) {
-    for (char ch : s.substr(tilde + 1))
-      if (isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_') invite += ch;
-    s = s.substr(0, tilde);
-    if (invite.size() != 22) invite.clear();
-  }
-  bool inKey = false;
-  for (char ch : s) {
-    if (ch == '.' && !inKey) {
-      inKey = true;
-      continue;
-    }
-    char c = char(tolower(static_cast<unsigned char>(ch)));
-    if (!inKey && isalnum(static_cast<unsigned char>(c))) code += c;
-    else if (inKey && ((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7'))) key += c;
-  }
-  return (key.size() == 26 ? code + "." + key : code) + (invite.empty() ? "" : "~" + invite);
-}
-
-/** The code alone, as shown (without the key or an invitation). */
-static std::string codeOnly(const std::string& room) { return room.substr(0, std::min(room.find('.'), room.find('~'))); }
 
 - (void)join {
   [self watch:parseCode(_code.stringValue)];
 }
 
-- (void)watch:(const std::string&)code {
+- (void)watch:(std::string)code { // (a copy: ending the session before may change where it came from)
   if (code.size() < 4) {
     [self setError:_joinError text:@"Érvénytelen szobakód – írd be a 6 jelű kódot, vagy illeszd be a teljes linket."];
     [_window makeFirstResponder:_code];
@@ -2459,7 +3202,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [self endSession];
   int session = ++_session;
   EngineConfig cfg;
-  cfg.server = _server.empty() ? kServer : _server;
+  cfg.server = [self server];
   cfg.webSocket = openMacWebSocket;
   cfg.accountToken = U(loadPassword(@"account-token")); // (an account's control room lets in its own devices)
   cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
@@ -2488,6 +3231,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   player->clockOffset = [engine] { return engine->clockOffset(); };
   player->needKeyframe = [engine] { engine->requestKeyframe(); };
   _picture = false;
+  _guest = code.find('~') != std::string::npos;
   _overlayText.stringValue = @"Csatlakozás a szobához…";
   _overlay.alphaValue = 1;
   [_overlaySpinner startAnimation:nil];
@@ -2495,10 +3239,10 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _window.title = S("Szoba " + codeOnly(code)); // (the Window menu, Mission Control: which room this window shows)
   _viewInfo.stringValue = @"";
   setDotColor(_viewDot, NSColor.systemOrangeColor);
+  _watchRoom = code;
   [self show:_viewer];
   [self startChat];
-  _watchRoom = code;
-  if (_joinAccess.stringValue.length) engine->setAccess(U(_joinAccess.stringValue));
+  [self updatePanel];
   engine->join(code);
 }
 
@@ -2571,10 +3315,11 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (std::string)describe {
-  NSTextField* note = !_joinError.hidden ? _joinError : !_shareError.hidden ? _shareError : nil;
+  NSTextField* note = !_signedIn ? (!_guestError.hidden ? _guestError : !_accError.hidden ? _accError : nil)
+                      : !_joinError.hidden ? _joinError : !_shareError.hidden ? _shareError : nil;
   Json d = Json::object();
   d.set("screen", _current == _host ? "host" : _current == _viewer ? "viewer" : "home").set("room", _savedCode).set("link", _roomLink);
-  d.set("picture", _picture).set("title", U(_window.title)).set("note", note ? U(note.stringValue) : "").set("tab", int(_tabs.selectedSegment));
+  d.set("picture", _picture).set("title", U(_window.title)).set("note", note ? U(note.stringValue) : "").set("tab", int(_tabs.selectedSegment)).set("gate", !_signedIn);
   return d.dump();
 }
 
@@ -2781,20 +3526,11 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _viewerCount.stringValue = items.empty() ? @"" : [NSString stringWithFormat:@"%d", int(items.size())];
 }
 
-- (void)savePasswordNow {
-  NSString* keep = _passwordToSave;
-  _passwordToSave = nil;
-  if (!keep || [keep isEqualToString:_savedPassword]) return;
-  savePassword(keep);
-  _savedPassword = keep;
-}
-
 - (void)onEvent:(const Json&)e {
   const std::string& type = e["type"].str();
   if (type == "status") {
     [self setStatus:S(e["text"].str()) kind:e["kind"].str()];
   } else if (type == "hosted") {
-    [self savePasswordNow];
     _roomCode.attributedStringValue = [[NSAttributedString alloc] initWithString:S(e["code"].str()) attributes:@{
       NSFontAttributeName : [NSFont monospacedSystemFontOfSize:40 weight:NSFontWeightBold],
       NSForegroundColorAttributeName : NSColor.labelColor,
@@ -2812,26 +3548,25 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
       [self ask:@"Új link készült" text:@"A korábbi szoba lejárt, ezért új kód és link készült – küldd el újra a nézőknek." ok:@"Rendben" cancel:nil danger:NO action:nil];
   } else if (type == "host-error") {
     std::string c = e["code"].str();
-    NSString* text = c == "auth" ? @"Hibás megosztási jelszó." : c == "rate" ? @"Túl sok próbálkozás, várj egy kicsit." : c == "full" ? @"A szerver megtelt, próbáld később."
-                                                                                                                                      : S("Nem érem el a szervert (" + c + ").");
-    if (_restoring && c == "auth") text = @"A korábbi szoba közben bezárult – indítsd újra a megosztást.";
-    if (c == "storage") text = @"A szerver nem tudta menteni a szoba beállításait. A korábbi beállítások maradtak érvényben. Ellenőrizd a szerver adattárát.";
-    else [self forgetSaved];
+    const bool refused = c == "account" || c == "auth"; // (auth: a server from before open registration)
+    NSString* text = refused             ? @"A szerver nem fogadta el a belépésedet. Jelentkezz ki a Gépeim lapon, majd lépj be újra."
+                     : c == "rate"       ? @"Túl sok próbálkozás, várj egy kicsit."
+                     : c == "full"       ? @"A szerver megtelt, próbáld később."
+                     : c == "storage"    ? @"A szerver nem tudta menteni a szoba beállításait. A korábbi beállítások maradtak érvényben. Ellenőrizd a szerver adattárát."
+                                         : S("Nem érem el a szervert (" + c + ").");
+    if (_restoring && refused) text = @"A korábbi szoba közben bezárult. Indítsd újra a megosztást.";
+    if (c != "storage") [self forgetSaved];
     [self endSession];
     _window.title = @"Screen Share";
     [self show:_home];
     [self setError:_shareError text:text];
-    if (c == "auth" && !_restoring) {
-      NSView* pane = _sharePane;
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ shake(pane); });
-    }
   } else if (type == "invite") {
     // a new temporary invitation: its link (shown only now – the server keeps only its hash) to the clipboard
     [NSPasteboard.generalPasteboard clearContents];
     [NSPasteboard.generalPasteboard setString:S(e["link"].str()) forType:NSPasteboardTypeString];
     _inviteButton.title = @"Meghívó kimásolva";
     __weak NSButton* b = _inviteButton;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ b.title = @"Ideiglenes meghívó…"; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ b.title = @"Ideiglenes nézés…"; });
     if (e["code"].isString()) // its numeric access code: shown once, here (the guest types it after the link)
       [self ask:@"Kész a meghívó"
            text:[NSString stringWithFormat:@"A link a vágólapon. A vendég belépőkódja:\n\n%@\n\nKüldd el külön a linktől. Most látod utoljára; öt hibás kód után a meghívó megszűnik.",
@@ -2855,9 +3590,23 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   } else if (type == "joined") {
     [self rememberRoom:e["code"].str() host:false token:""];
     _restoring = false;
-    if (_viewKind != e["kind"].str("screen")) [self stopCapture];
-    _viewKind = e["kind"].str("screen");
+    const bool first = !_inRoom;
+    const std::string kind = e["kind"].str("screen");
+    if (_viewKind != kind) [self stopCapture:panel::Stop::None];
+    _inRoom = true;
+    _guest = e["guest"].b(false);
+    _guestUntil = e["inviteExpires"].num(0);
+    if (first || panel::controlKind(_viewKind) != panel::controlKind(kind)) { // (open where there is something to control)
+      const bool control = panel::controlKind(kind);
+      NSNumber* open = [NSUserDefaults.standardUserDefaults objectForKey:control ? @"panelOpenControl" : @"panelOpenWatch"];
+      _viewKind = kind;
+      [self slidePanel:open ? open.boolValue : control];
+      [self keepPictureWide:control];
+    }
+    _viewKind = kind;
     [self updateControl];
+    if (_pairWhenIn && _engine) _engine->requestPairing();
+    _pairWhenIn = false;
   } else if (type == "paired" && _current == _viewer) {
     // a computer this Mac may control from now on (its key; the owner said yes, both showed the same code)
     NSMutableDictionary* d = [[NSUserDefaults.standardUserDefaults dictionaryForKey:@"computers"] mutableCopy] ?: [NSMutableDictionary dictionary];
@@ -2866,13 +3615,13 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     _overlayText.stringValue = S("Párosítva ezzel: " + e["name"].str("Számítógép") + " (kód: " + e["code"].str() + "). Csatlakozás…");
   } else if (type == "pair-error" && _current == _viewer) {
     const std::string why = e["why"].str();
-    _overlayText.stringValue = why == "insecure"    ? @"A párosításhoz a szoba teljes linkje kell (a kód önmagában nem elég)."
+    _overlayText.stringValue = why == "insecure"    ? @"A párosításhoz a szoba teljes linkje kell. Nyomd meg újra a Párosítás gombot, és illeszd be."
                              : why == "unsupported" ? @"Ez a szoba nem távoli asztal – itt nincs párosítás."
                                                     : @"A gép tulajdonosa nem engedélyezte a párosítást.";
   } else if (type == "control" && _current == _viewer) {
     _viewControl = e["state"].str("off");
     if (_viewControl == "granted") _viewPads = int(e["pads"].num(0));
-    if (_viewControl != "granted") [self stopCapture];
+    if (_viewControl != "granted") [self stopCapture:panel::Stop::Taken];
     const std::string why = e["why"].str("");
     _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
                  : why == "permission"           ? @"A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek, addig nem lehet vezérelni"
@@ -2885,39 +3634,35 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     [self updateControl];
     [self tick];
   } else if (type == "join-error" && e["code"].str() == "access") {
-    // the room has an entry password: back to the Nézés tab, the room in its field, the password asked
-    // (a wrong one stays, selected: what is typed now takes its place)
-    std::string room = _watchRoom;
-    bool wrong = _joinAccess.stringValue.length > 0;
-    [self stopToHome];
-    _tabs.selectedSegment = 1;
-    [self applyTab];
-    if (parseCode(_code.stringValue) != room) _code.stringValue = S(room); // (the link typed stays as it was)
-    [self setError:_joinError text:wrong ? @"Hibás jelszó – próbáld újra." : @"Ebbe a szobába jelszóval lehet belépni – írd be a jelszót."];
-    [_window makeFirstResponder:_joinAccess];
-    [_joinAccess selectText:nil];
-    if (wrong) {
-      NSView* pane = _watchPane;
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ shake(pane); });
-    }
+    // an older app's room with an entry password, or an invitation with a number code: asked here
+    const bool invited = e["invite"].b(false), wrong = _accessAsked;
+    _accessAsked = true;
+    const int session = _session;
+    [self askFor:wrong ? (invited ? @"Hibás kód" : @"Hibás jelszó") : invited ? @"A meghívóhoz kód tartozik" : @"A szobához jelszó tartozik"
+                text:invited ? @"Írd be a számkódot, amit a megosztótól kaptál." : @"Írd be a jelszót, amit a megosztótól kaptál."
+         placeholder:invited ? @"számkód" : @"jelszó"
+              secret:!invited
+                  ok:@"Belépés"
+              action:^(NSString* typed) {
+                if (session == self->_session && self->_engine) self->_engine->setAccess(U(typed));
+              }
+           otherwise:^{
+             if (session == self->_session) [self stopToHome];
+           }];
   } else if (type == "join-error" && e["code"].str() == "invite") {
-    // an invitation that is not good (any more): not tried again
-    [self forgetSaved];
-    [self stopToHome];
-    _tabs.selectedSegment = 1;
-    [self applyTab];
-    [self setError:_joinError text:@"Ez a meghívó lejárt, elfogyott vagy visszavonták – kérj újat a megosztótól."];
+    // an invitation that is not good (any more), or a room that takes only those: not tried again
+    [self homeWith:_guest ? @"Ez a meghívó lejárt, elfogyott vagy visszavonták. Kérj újat a megosztótól." : @"Ebbe a szobába most csak ideiglenes meghívóval lehet belépni."];
+  } else if (type == "join-error" && e["code"].str() == "account") {
+    [self homeWith:@"A szerver nem fogadta el a belépésedet. Jelentkezz ki a Gépeim lapon, majd lépj be újra."];
   } else if (type == "join-error" && _restoring && e["code"].str() == "notfound") {
-    std::string code = codeOnly(_savedCode);
-    [self stopToHome];
-    _tabs.selectedSegment = 1; // (the note is on the Nézés tab)
-    [self applyTab];
-    [self setError:_joinError text:S("A szoba (" + code + "), amit néztél, közben bezárult.")];
+    [self homeWith:S("A szoba (" + codeOnly(_savedCode) + "), amit néztél, közben bezárult.")];
   } else if (type == "view-state" && _current == _viewer) {
     bool picture = e["picture"].b();
+    if (!picture) _overlayText.stringValue = S(e["text"].str());
+    _unpaired = e["unpaired"].b(false);
     if (picture != _picture) {
+      if (!picture) [self stopCapture:panel::Stop::Picture];
       _picture = picture;
-      if (!picture) [self stopCapture];
       [self updateControl];
       setDotColor(_viewDot, picture ? NSColor.systemGreenColor : NSColor.systemOrangeColor);
       if (picture) {
@@ -2931,7 +3676,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
         [self moved];
       }
     }
-    if (!picture) _overlayText.stringValue = S(e["text"].str());
+    [self updatePanel];
   } else if (type == "view-stats") {
     _viewStats = e;
   } else if (type == "chat-history") {
@@ -3003,6 +3748,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     MacPlayer::Stats st = _player->stats();
     if (_engine && st.latencyMs >= 0) _engine->reportLatency(st.latencyMs, st.fps);
     std::string s;
+    _pictureText.clear();
     if (_picture && st.width) {
       char b[200];
       snprintf(b, sizeof b, "%d×%d · %.0f FPS", st.width, st.height, st.fps);
@@ -3010,6 +3756,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
       if (st.latencyMs >= 0) s += " · késés " + std::to_string(int(std::lround(st.latencyMs))) + " ms";
       const Json& v = _viewStats;
       if (v["path"].isString()) s += " · " + U(pathName(v["path"].str()));
+      _pictureText = s; // (the control panel's)
       if (_stats) {
         if (_audioOut) s += " · " + _audioOut->status();
         if (v["kbps"].isNumber()) {
@@ -3029,26 +3776,13 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     }
     if (st.dropped) s += " · kihagyott kép: " + std::to_string(st.dropped);
     if (st.rejected) s += " · elutasított kép: " + std::to_string(st.rejected);
-    if (_capturing) {
-      std::string c = "Irányítod · bal Control + bal Option a kilépéshez";
-      if (_rawMouse && _rawKeys) c += " · HID-egér és billentyűzet";
-      else if (_rawMouse) c += " · HID-egér";
-      else if (_rawKeys) c += " · HID-billentyűzet";
-      if (_rawMouse && _mouseToken) c += " · " + U(_mouseName);
-      if (!_rawKeys) c += " · billentyűzet az ablakon át (a nyers olvasáshoz: Bemenetfigyelés engedély)";
-      if (_viewKind == "gaming" && !_rawMouse) c += " · egér gyorsítással (nincs nyers egér)";
-      if (_pads && _pads->connected()) c += " · kontroller is";
-      else if (_viewPads == 0 && MacPadReader::any()) c += " · kontroller nem megy át (a gépen nincs virtuális kontroller)";
-      s = c + " · " + s;
-    } else if (_viewKind == "gaming" && _mouseUnavailable && _picture) {
-      s = "A kiválasztott egér nem érhető el. Válassz az Egér menüben. · " + s;
-    } else if (_viewControl == "granted") {
-      s = "Irányítás: kattints a képre · " + s;
-    } else if (_picture && _viewStats["localGaming"].b(false)) {
-      s = "Helyi játék · csak nézés · " + s;
-    } else if (_controlNote.length) {
-      s = U(_controlNote) + " · " + s;
-    }
+    // which computer is driven, first; how the mouse and the keyboard are read is in the control panel
+    if (_capturing) s = "A távoli gépet irányítod · vissza: bal Control + bal Option · " + s;
+    else if (_viewKind == "gaming" && _mouseUnavailable && _picture) s = "A kiválasztott egér nem érhető el. Válassz az Egér menüben. · " + s;
+    else if (_viewControl == "granted" && _picture) s = "Irányítás: kattints a képre · " + s;
+    else if (_picture && _viewStats["localGaming"].b(false)) s = "Helyi játék · csak nézés · " + s;
+    else if (_controlNote.length) s = U(_controlNote) + " · " + s;
+    [self updatePanel];
     _viewInfo.stringValue = S(s);
   }
 }
@@ -3061,28 +3795,17 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 // whole system: macOS' own keys (⌘Tab, Mission Control, the lock screen) stay this Mac's.
 
 - (void)updateControl {
-  const bool control = _viewKind == "remote" || _viewKind == "gaming";
-  _controlButton.hidden = !control;
   _mouseButton.hidden = _viewKind != "gaming" || !_picture;
   _mouseButton.title = _mouseUnavailable ? @"Egér ⚠" : @"Egér";
   _mouseButton.toolTip = _mouseUnavailable ? @"A kiválasztott egér nem érhető el. Válassz újra."
                          : _mouseToken ? [@"Csak ez az egér vezérel a Macről · " stringByAppendingString:_mouseName]
                                        : @"Egér kiválasztása ezen a Macen · Automatikus";
-  if (!control) return;
-  if (!_picture) {
-    _controlButton.title = @"Párosítás";
-    _controlButton.toolTip = @"Ezt a Macet párosítja a géppel (a gép tulajdonosa engedélyezi; a szoba linkjével)";
-    _controlButton.bezelColor = nil;
-  } else {
-    _controlButton.title = _viewControl == "granted" ? @"Irányítás ki" : _viewControl == "asked" ? @"Kérve…" : @"Irányítás";
-    _controlButton.toolTip = @"Az egér és a billentyűzet a távoli gépre megy, ha a képre kattintasz. Vissza: bal Control + bal Option";
-    _controlButton.bezelColor = _viewControl == "granted" || _viewControl == "asked" ? NSColor.controlAccentColor : nil;
-  }
+  [self updatePanel]; // (the bar's control button is the panel's first one)
 }
 
 - (void)mouseChosen:(NSMenuItem*)item {
   if (item.tag != _session || _viewKind != "gaming" || !_picture) return;
-  [self stopCapture];
+  [self stopCapture:panel::Stop::Button];
   _mouseToken = [item.representedObject unsignedLongLongValue];
   _mouseName = _mouseToken ? item.title : nil;
   _mouseUnavailable = false;
@@ -3125,18 +3848,11 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height + 4) inView:sender];
 }
 
+/** The bar's button: what the control panel's first one does. */
 - (void)controlPressed {
-  if (!_engine) return;
-  if (!_picture) {
-    _engine->requestPairing();
-    return;
-  }
-  if (_viewControl == "granted" || _viewControl == "asked") {
-    [self stopCapture];
-    _engine->requestControl(false);
-  } else {
-    _engine->requestControl(true);
-  }
+  if (!_inRoom) return;
+  const panel::View v = _panel.view(); // (a copy: what it does may change it)
+  [self panelAction:(v.main.id.empty() ? v.second : v.main).id];
 }
 
 /** The picture inside the video view (letterboxed as the player draws it), in the view's points. */
@@ -3177,7 +3893,10 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
                                      [weak, generation] {
     dispatch_async(dispatch_get_main_queue(), ^{
       SSWin* win = weak;
-      if (win && generation == win->_captureGeneration) [win stopCapture];
+      if (!win || generation != win->_captureGeneration || !win->_capture) return;
+      [win stopCapture:win->_capture->mouseLost()    ? panel::Stop::Mouse
+                       : win->_capture->deviceLost() ? panel::Stop::Device
+                                                     : panel::Stop::Keys];
     });
   }));
   if (MacInputCapture::keyboardAccess() == "unknown") MacInputCapture::requestKeyboardAccess(); // (macOS asks once)
@@ -3216,8 +3935,10 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [self tick];
 }
 
-- (void)stopCapture {
+/** The mouse and the keyboard are this Mac's again; `why` is said in the control panel. */
+- (void)stopCapture:(panel::Stop)why {
   if (!_capturing) return;
+  _panel.stopping(why);
   _capturing = false;
   if (_capture) {
     _capture->stop();
@@ -3262,7 +3983,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     const bool down = (flags & m.mask) != 0;
     if (bool(_heldFlags & m.mask) == down) return;
     _heldFlags = down ? (_heldFlags | m.mask) : (_heldFlags & ~m.mask);
-    if ((_heldFlags & 0x0001) && (_heldFlags & 0x0020)) return [self stopCapture]; // (both left: back to this Mac)
+    if ((_heldFlags & 0x0001) && (_heldFlags & 0x0020)) return [self stopCapture:panel::Stop::Keys]; // (both left: back to this Mac)
     k.a = m.usage;
     k.b = down;
     return [self sendRemote:k];
@@ -3273,7 +3994,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   if (e.window != _window || _current != _viewer) return e;
   const NSEventType t = e.type;
   if (_capturing && _capture && _capture->mouseLost()) {
-    [self stopCapture];
+    [self stopCapture:panel::Stop::Mouse];
     return e;
   }
   if (!_capturing) {
@@ -3401,7 +4122,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (void)windowDidResignKey:(NSNotification*)n {
-  [self stopCapture]; // (another window or app: the keyboard and mouse are this Mac's again)
+  [self stopCapture:panel::Stop::Window]; // (another window or app: the keyboard and mouse are this Mac's again)
 }
 
 - (void)windowWillClose:(NSNotification*)n {
@@ -3451,6 +4172,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   NSString *_updateFile, *_updateVersion;
   bool _checking;
   bool _keepRooms; // the app goes away for a while (an update, the Mac restarting): every room stays
+  bool _restored;  // (the account's rooms: once it is signed in)
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)n {
@@ -3486,11 +4208,22 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [self makeMenu];
   [self newWindowFrom:nil watch:NO];
   [self restoreRooms:_windows.firstObject];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountChanged) name:kAccountChanged object:nil];
+}
+
+/** Signed in (the sign-in kept, or the form): back into the rooms the app was in. */
+- (void)accountChanged {
+  if (_restored || !gAccount.isObject()) return;
+  _restored = true;
+  dispatch_async(dispatch_get_main_queue(), ^{ // (once every window knows)
+    if (gAccount.isObject()) [self restoreRooms:[self front]];
+  });
 }
 
 /** The rooms this app was in when it went away – a crash, an update, the Mac restarting, the sharer's
  *  window closed (each kept 10 minutes by the server): back into them, the sharing in `first` (a window
- *  on its home screen), each room watched in a window of its own. Not the ones a window is in. */
+ *  on its home screen), each room watched in a window of its own. Not the ones a window is in; and without
+ *  an account only those watched as a guest (the others wait for the sign-in: accountChanged). */
 - (void)restoreRooms:(SSWin*)first {
   double now = NSDate.date.timeIntervalSince1970;
   std::vector<SavedRoom> todo;
@@ -3499,6 +4232,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
       forgetRoom(r.code);
       continue;
     }
+    if (!gAccount.isObject() && (r.host || r.code.find('~') == std::string::npos)) continue;
     bool held = otherCopy(r.pid);
     for (SSWin* w in _windows) held = held || [w holds:r.code];
     if (!held) todo.push_back(r);
@@ -3541,7 +4275,6 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   });
 }
 
-/** The window in front (where questions go). */
 - (SSWin*)front {
   for (SSWin* w in _windows)
     if (w.window.isKeyWindow) return w;
@@ -3604,7 +4337,6 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (void)applicationWillTerminate:(NSNotification*)n {
-  saveWatchAccess(true); // (the Nézés tab's password, if it still waits to be saved)
   for (SSWin* w in [_windows copy]) [w goAway:_keepRooms];
 }
 
@@ -3643,6 +4375,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   NSMenuItem* viewItem = [NSMenuItem new];
   [bar addItem:viewItem];
   NSMenu* view = [[NSMenu alloc] initWithTitle:@"Nézet"];
+  [view addItemWithTitle:@"Kezelőpult" action:@selector(togglePanel:) keyEquivalent:@"k"]; // (the window in front's)
   [view addItemWithTitle:@"Teljes képernyő" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask =
       NSEventModifierFlagCommand | NSEventModifierFlagControl;
   viewItem.submenu = view;
@@ -4020,8 +4753,8 @@ static Json tcpTo(int port) {
 
 /* ------------------------------------------------ always available (--agent): the menu-bar agent */
 
-// launchd starts it at login (the login item, turned on in the Fiók tab) – or CI with --smoke-agent. It keeps this
-// Mac in the account's Saját gépek as a permanent remote-desktop room that only the account's own devices may enter
+// launchd starts it at login (the login item, turned on under Gépeim) – or CI with --smoke-agent. It keeps this
+// Mac in the account's Gépeim as a permanent remote-desktop room that only the account's own devices may enter
 // (no sharing password: the account's sign-in is the credential; the server lets in no one else). The engine
 // reconnects by itself and takes the same room back. As in every remote-desktop room, only devices paired with this
 // Mac get anything (the owner pairs one from the menu: the room's link and a yes here, with the code both show).
@@ -4143,7 +4876,7 @@ static std::mutex gAgentPairedMu;
   if (_locked) return @"Elérhető, a képernyő zárolva";
   if (!_controller.empty()) return [NSString stringWithFormat:@"%@ irányítja ezt a Macet", _controllerName ?: @"Egy eszköz"];
   if (_watching > 0) return [NSString stringWithFormat:@"Elérhető – most %d eszköz nézi", _watching];
-  return @"Elérhető a Saját gépeid között";
+  return @"Elérhető: a Gépeim között a fiókod eszközei látják";
 }
 
 - (void)menuNeedsUpdate:(NSMenu*)menu {
@@ -4177,7 +4910,7 @@ static std::mutex gAgentPairedMu;
   [self stop];
   if (!_smoke) _token = U(loadPassword(@"account-token"));
   _signedOut = _token.empty();
-  if (_token.empty()) return [self setState:@"Szünetel: lépj be a Screen Share appban (Fiók fül)"];
+  if (_token.empty()) return [self setState:@"Szünetel: lépj be a fiókodba a Screen Share appban"];
   std::vector<MacDisplay> displays = listDisplays();
   int session = ++_session;
   EngineConfig cfg;
@@ -4263,7 +4996,7 @@ static std::mutex gAgentPairedMu;
   } else if (type == "host-error") {
     const std::string c = e["code"].str();
     [self log:"HOST-ERROR " + c];
-    if (c == "auth") return [self signedOut];
+    if (c == "auth" || c == "account") return [self signedOut];
     // (a room that cannot be taken back: a new one next time)
     if (!_smoke) savePassword(@"", nil, @"agent-room");
     _smokeRoom.clear();
@@ -4512,7 +5245,7 @@ static int runAgent(NSArray<NSString*>* args) {
   return agent.exitCode;
 }
 
-/** CI: --login-item status|on|off – the login item's state, as the Fiók tab shows it. */
+/** CI: --login-item status|on|off – the login item's state, as Gépeim shows it. */
 static int loginItemCommand(NSString* what) {
   NSString* why = @"";
   if ([what isEqualToString:@"on"] || [what isEqualToString:@"off"]) {
