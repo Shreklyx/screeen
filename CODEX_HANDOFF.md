@@ -789,8 +789,64 @@ macos-26 show white boxes where Liquid Glass is: that runner cannot draw it off 
 **Released** on 2026-12-20 at the user's request: `main` moved forward to 5fa58ff, Native apps 139 and Server and website 75
 green, `desktop-latest` is 2.2.139. Installed apps offer it, the user clicks to install.
 
-**The live server is not updated.** On 2026-12-20 mozizas.hu still served the website of 4ec09e1 (2026-12-16). Until it is
-updated a new account still needs the sharing password, so viewers who never had it can only use temporary links.
-`deploy/install.sh` pulls the branch its folder is on, and that folder was most likely cloned before `main` existed
-(created 2026-12-16). On the old release branch, `claude/elegant-gauss-mi4rl5`, it says "Already up to date" and keeps the
-old version. So there, with the owner's approval: `git fetch origin && git checkout main`, then `deploy/install.sh`.
+**The live server**: its owner updated it on 2026-12-20, it serves 2.2.0's website. For the next time: `deploy/install.sh`
+pulls the branch its folder is on. On the old release branch, `claude/elegant-gauss-mi4rl5`, it says "Already up to date"
+and keeps the old version, so there first `git fetch origin && git checkout main`.
+
+## 2026-12-20, Claude: less delay (after 2.2.139)
+
+What the user asked for: less delay, "zero". Zero there is not: the picture is captured, encoded, sent, decoded, and a 60 Hz
+display changes it every 16.7 ms only. What was needless is gone.
+
+**What held the picture up** (measured on a Mac with an M4 unless it says else; sender, engine and viewer real, one computer)
+- The pace was counted from the last picture's start ("not sooner than a frame after it"), so one late picture made all that
+  followed wait. Played through in a simulation (60 Hz screen, 60 FPS, not a real PC): on Windows 8.5 ms on average before
+  the encoder and 57 pictures a second, on the Mac 4.4 ms; with the new rule 0.05 ms and 60.
+- The Mac used VideoToolbox's low-latency rate control. For HEVC it is the slower one: 8 ms a picture against 5.7 in 1080p,
+  in 4K 20 against 11, which is more than a frame's time at 60 FPS (47–53 pictures a second came out).
+- A keyframe every 2 s is ten times as big as the others: on a 15 Mbit/s line everything behind it waits about 200 ms.
+- On a still screen the Mac sent the same picture again with the time it was captured first. The viewer took the rest for a
+  queue on the line, the bitrate fell to the least there is (1 Mbit/s), and after the rest only keyframes went for a while.
+
+**What changed**
+- `native/common/frame_pacer.h`, for both apps, no system calls in it (`frame_pacer_test` plays screens of 30–240 Hz, slow
+  encoders, games that stutter, a 1000 Hz mouse): a picture that comes at its time goes at once, only the average is kept.
+- Mac (`host_mac.mm`): the capture has a queue of its own and leaves the newest picture where the video queue finds it. The
+  usual real-time mode; `SS_VT_LOW_LATENCY=1` opens the other one, to compare. Keyframes only when a viewer asks.
+- The encoder's clock goes on by a frame's time at most from picture to picture. With the real times it took its slower way
+  after seconds at one picture a second, and in 4K needed 24 ms instead of 11 for three seconds when the screen moved again.
+- Sharpening: in the usual mode a page that appears at once starts blurry and one picture a second hardly made it sharper. So
+  a still picture goes again at the full pace for 90 pictures (15 with a processor's encoder), between the screen's own.
+  They are a few hundred bytes each. They carry the present time, and the mark of a packet sent again (flag 2): the viewer does
+  not measure the line by them. Without it the estimate fell to a fifth now and then.
+- Windows (`host.cpp`, class `Turns`): the same pace; a move of the pointer alone never holds up the screen's next picture.
+- No keyframe by the clock from the website either (`public/app.js`; it takes effect with the next update of the server).
+- `engine.cpp` asks for a keyframe itself when four pictures wait and one is dropped (nothing else would, now).
+- `direct.cpp`, `drain()`: a big picture goes on in the loop's next round, not after a timer. `net.cpp`: that thread has a
+  higher priority than a game's.
+- The control panel says "teljes képernyőn (F) gyorsabb lehet" when the picture is in a window and has been over 35 ms late
+  here, the way there not counted, for five seconds.
+
+**Measured** (capture to arrival at a viewer on the same Mac, released against new, in turns)
+- 1080p, 60 FPS: 8–20 ms and 20–23 at the 95th percentile, now 6–8 and 7–10. After four seconds of a still screen the released
+  one gave 2, 11, then 30 pictures a second, all keyframes; now 60 from the first second.
+- 4K, 60 FPS: 48 pictures a second and 33 ms, now 60 and 12–14.
+- A still page full of 12 px text, sharpness in dB: 1080p at 12 Mbit/s 41.2 after half a second (released: 38.4, and 42.4 after
+  4 s); at 5 Mbit/s 37.1 after a second (27.7, 30.6). In 4K at 50 Mbit/s 39.3 (40.9, 45.4 after 4 s): less sharp there.
+- From the viewer's finished picture to the screen: 5–6 ms in a window on one display, 40–42 on another one on the same Mac,
+  8.5 over that whole screen. That is the window system's, not ours: hence the hint.
+
+- GitHub's Mac with its real screen (macos-26, the app shares, `ss-cli` watches), runs 139 and 141: H.265 at the 95th and
+  99th percentile 27 and 114 ms, now 17 and 21; 175 pictures in 8 s, now 242; 6 keyframes, now 2. The pictures sent again
+  are in these numbers (they carry the present time, so they make the median look better than it is).
+
+**Verified**: 25 of 25 native tests here, `npm test` 110 passed, 0 failed, 1 skipped (no coturn); the new Mac app watched a test
+picture without a window; the Windows app compiles here. On GitHub, before it went to `main`: Server and website 76 (3fdee6e),
+the Windows app (3fdee6e), the Mac app (24131fa) and the core with its slow and stalled lines, all green.
+
+**Not verified**: H.265 from the Windows app on a real PC. GitHub's Windows has no H.265 encoder, so the new pace ran there with
+the lossless format only, and the longer run without a keyframe (NVENC: without end, Media Foundation: 3000 pictures) not at
+all. Two real computers; a person's eyes on a still page; displays over 60 Hz (played through in the test only).
+
+Not worth trying again: the glass bar over the picture is not what slows it; a keyframe, `MaxAllowedFrameQP`, `Quality` and
+`SpatialAdaptiveQPLevel` do not make a still page sharper; `MaximumRealTimeFrameRate` does not keep the encoder quick.

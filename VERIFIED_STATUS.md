@@ -19,6 +19,19 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a páro
 
 A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
+## Kisebb késés (a 2.2.0 csomag után, 2026. december 20.)
+
+- **A küldő nem várakoztatja a kész képet.** Eddig egyetlen késő kép az összes utána jövőt megvárakoztatta. Szimulációval számolva ez Windowson átlagosan 8,5 ms volt, valódi PC-n nem mértük. A Mac kódolója a gyorsabb módjában megy.
+- **Álló kép után is azonnal teljes sebesség.** Eddig a néző a mozdulatlan képernyőt torlódásnak vette, ezért a bitráta a legkisebbre esett, és utána másodpercekig akadozott.
+- **Nincs több óra szerinti teljes kép.** Kétmásodpercenként egy tízszer akkora kép ment, és lassú vonalon minden mögötte várt. Most csak kérésre megy.
+- **Mérve egy M4-es Macen, a rögzítéstől a nézőig:** 1080p-ben 8–20 ms helyett 6–8, 4K-ban 33 ms és 48 kép/mp helyett 12–14 ms és 60 kép/mp.
+- **GitHub Mac-gépén, valódi képernyővel:** a leglassabb öt százalék 27 ms helyett 17 ms alatt ért a nézőhöz, és 8 másodperc alatt 175 helyett 242 kép ment át.
+- **Nincs kipróbálva:** a H.265-ös megosztás valódi windowsos PC-ről. A GitHub Windows-gépében nincs hozzá kódoló, ott az új ütemezés csak a veszteségmentes képpel futott.
+- **Kezelőpult.** Szól, ha a kép ablakban késik, és teljes képernyőn gyorsabb lehet.
+- **Ára.** 4K-ban egy apró betűs, álló oldal valamivel kevésbé lesz éles, mint eddig. 1080p-ben ugyanolyan éles vagy élesebb, és hamarabb.
+
+A csomagban lévő két lefordított app (`macOS`, `Windows`) még a 2.2.0. A kiadott alkalmazások a GitHubról frissülnek.
+
 ## Új a 2.2.0-ban
 
 - **Fiók a megosztási jelszó helyett.** Megosztáshoz, nézéshez és irányításhoz be kell lépni. Az új fiókhoz egy név és egy legalább 10 karakteres jelszó kell. Egy címről óránként 5 új fiók hozható létre, a szerveren összesen 500 lehet. A REGISTRATION=closed beállítás lezárja a regisztrációt.
