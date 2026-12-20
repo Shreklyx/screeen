@@ -375,9 +375,10 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     startTimer();
   }
 
-  /** The timer of the video queue: set by turn() to when the next picture goes. */
+  /** The timer of the video queue: set by turn() to when the next picture goes (strict: macOS is not to put it off to
+   *  save power). */
   void startTimer() {
-    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, videoQueue);
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, videoQueue);
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, DISPATCH_TIME_FOREVER, 0);
     std::weak_ptr<Impl> weak = shared_from_this();
     dispatch_source_set_event_handler(timer, ^{
