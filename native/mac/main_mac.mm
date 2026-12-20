@@ -1645,6 +1645,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   std::string _roomLink, _statusKind;
   Json _viewStats;
   std::string _pictureText; // the picture in numbers, for the panel
+  double _pictureDelay, _pictureWay; // ms from the other screen to this one (below 0: not known), and of it the network
   NSTimer *_tickTimer, *_barTimer;
   // remote control from this Mac (a control room): pairing, then control; this Mac's keyboard and mouse there
   // while the picture was clicked (capture_mac: read raw where macOS allows it)
@@ -2766,6 +2767,9 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   in.remote = [self remoteKnown:"name"];
   in.picture = _picture;
   in.pictureText = _picture ? _pictureText : U(_overlayText.stringValue);
+  in.delayMs = _pictureDelay;
+  in.wayMs = _pictureWay;
+  in.window = !(_window.styleMask & NSWindowStyleMaskFullScreen);
   in.sound = _audioOut && !_audioOut->status().empty();
   in.muted = _muted || _volume.doubleValue <= 0;
   in.unpaired = _unpaired;
@@ -3107,6 +3111,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _guestUntil = 0;
   _panel.clear();
   _pictureText.clear();
+  _pictureDelay = -1;
   _noteAt = 0;
   [self hideNote];
   _viewKind = "screen";
@@ -3782,6 +3787,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     if (_engine && st.latencyMs >= 0) _engine->reportLatency(st.latencyMs, st.fps);
     std::string s;
     _pictureText.clear();
+    _pictureDelay = _picture ? st.latencyMs : -1;
+    _pictureWay = _viewStats["rtt"].num(0) / 2;
     if (_picture && st.width) {
       char b[200];
       snprintf(b, sizeof b, "%d×%d · %.0f FPS", st.width, st.height, st.fps);

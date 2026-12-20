@@ -25,6 +25,9 @@ struct Input {
   std::string remote;          // the other computer's name, where the account's list knows it
   bool picture = false;
   std::string pictureText;     // "1920×1080 · 60 FPS · késés 21 ms" – or why there is none
+  double delayMs = -1;         // from the other screen to this one (below 0: not known),
+  double wayMs = 0;            // of it the network
+  bool window = false;         // the picture is in a window, not over the whole screen
   bool sound = false, muted = false;
   bool unpaired = false;       // the other computer lets in only paired devices, and this one is not
   std::string control = "off"; // off, asked, granted, denied
@@ -134,6 +137,7 @@ class Panel {
     } else {
       compare(was_, now, at);
     }
+    watchDelay(now, at);
     was_ = now;
     why_ = Stop::None;
     view_ = describe(now, at);
@@ -183,7 +187,9 @@ class Panel {
                        : in.control == "denied"   ? Row{"control", "Engedély", "Nem kaptad meg", in.note, Tone::Warn}
                                                   : Row{"control", "Engedély", "Nincs", "", Tone::Off});
     }
-    v.rows.push_back(Row{"picture", "Kép", in.picture ? "Látszik" : "Nincs kép", in.pictureText, in.picture ? Tone::On : Tone::Off});
+    const std::string quicker = !slow_ || !in.picture || !in.window ? "" // (while it is driven, F is the other computer's)
+                                : in.capturing ? " · teljes képernyőn gyorsabb lehet" : " · teljes képernyőn (F) gyorsabb lehet";
+    v.rows.push_back(Row{"picture", "Kép", in.picture ? "Látszik" : "Nincs kép", in.pictureText + quicker, in.picture ? Tone::On : Tone::Off});
     v.rows.push_back(in.muted   ? Row{"sound", "Hang", "Némítva", "", Tone::Off}
                      : in.sound ? Row{"sound", "Hang", "Bekapcsolva", "", Tone::On}
                                 : Row{"sound", "Hang", "Nincs hang", "", Tone::Off});
@@ -227,6 +233,20 @@ class Panel {
     return {"access", "Belépés", "Fiókkal", in.user, Tone::On};
   }
 
+  /** In a window, and late here, not on the way: over the whole screen it may be quicker (a window's picture waits
+   *  for the system to put the windows together). Said once it has been so for some seconds, until it is clearly better. */
+  void watchDelay(const Input& now, int64_t at) {
+    const double here = now.picture && now.window && now.delayMs >= 0 ? now.delayMs - now.wayMs : 0;
+    if (here < (slow_ ? 25 : 35)) {
+      slow_ = false;
+      slowSince_ = 0;
+    } else if (!slowSince_) {
+      slowSince_ = at;
+    } else if (at - slowSince_ >= 5000) {
+      slow_ = true;
+    }
+  }
+
   void compare(const Input& was, const Input& now, int64_t at) {
     if (now.picture != was.picture) {
       if (now.picture) add(at, "Megjött a kép", "", Tone::On);
@@ -268,6 +288,8 @@ class Panel {
   int switches_ = 0, revision_ = 0;
   Stop why_ = Stop::None;
   bool gaveUp_ = false, first_ = true;
+  bool slow_ = false;      // late in a window (see watchDelay),
+  int64_t slowSince_ = 0;  // since then (0: it is not)
 };
 
 }  // namespace ss::panel

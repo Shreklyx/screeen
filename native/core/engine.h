@@ -187,8 +187,9 @@ class Engine {
   /** Sharer: the picture's format – lossless (true) or H.265 (false). The viewers are connected again in
    *  it (the one that cannot play it is shown why); the frames of the other format are not sent. */
   void setLossless(bool lossless);
-  /** Sharer, H.265: one access unit (Annex B; key: an IRAP picture with its VPS/SPS/PPS) – any thread. */
-  void sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs);
+  /** Sharer, H.265: one access unit (Annex B; key: an IRAP picture with its VPS/SPS/PPS; again: the same picture
+   *  as before, to get it sharp) – any thread. */
+  void sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs, bool again = false);
   /** Sharer, lossless: independent SLP1 frame or one tile of the negotiated SLP2 format. */
   void sendLosslessVideo(std::vector<uint8_t> data, double captureMs, double tsUs);
   /** Sharer: one sound packet (FLAC) of channel pair `pair` (of `channels`) – any thread. Only the viewers

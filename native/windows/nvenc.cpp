@@ -63,11 +63,11 @@ class Nvenc : public VideoEncoder {
     config_ = preset.presetCfg;
     config_.version = NV_ENC_CONFIG_VER;
     config_.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
-    config_.gopLength = uint32_t(fps * 2); // keyframes only when a viewer needs one
+    config_.gopLength = NVENC_INFINITE_GOPLENGTH;  // keyframes only when a viewer needs one
     config_.frameIntervalP = 1;                    // no B-frames
     setRate(uint32_t(bps));
     NV_ENC_CONFIG_HEVC& hevc = config_.encodeCodecConfig.hevcConfig;
-    hevc.idrPeriod = uint32_t(fps * 2);
+    hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
     hevc.repeatSPSPPS = 1;
     hevc.chromaFormatIDC = 1;
     NV_ENC_CONFIG_HEVC_VUI_PARAMETERS& vui = hevc.hevcVUIParameters; // BT.709, as the decoders assume for HD

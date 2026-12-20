@@ -234,7 +234,7 @@ int ScreenCapture::acquire(unsigned timeoutMs, double& captureMs) {
     s.pointer.update(s.dev.Get(), s.dupl.Get(), fi);
     if (s.haveImage && !got) {
       captureMs = nowMs();
-      got = 1;
+      got = 2;
     }
   }
   res.Reset();

@@ -303,6 +303,7 @@ struct App {
   bool unpaired = false;   // that computer lets in only paired devices, and this one is not
   bool accessAsked = false, pairWhenIn = false;
   std::string pictureText; // the picture's numbers, in words
+  double pictureDelay = -1, pictureWay = 0; // ms from the other screen to this one (below 0: not known), and of it the network
   // each switch is said over the picture for a few seconds, and while the other computer is driven a frame is round it
   Over note;
   int noteSwitch = 0;      // the switch it told last
@@ -2577,6 +2578,9 @@ panel::Input panelInput() {
   in.remote = remoteKnown("name");
   in.picture = g.picture;
   in.pictureText = g.picture ? g.pictureText : narrow(g.overlayText.c_str());
+  in.delayMs = g.pictureDelay;
+  in.wayMs = g.pictureWay;
+  in.window = !g.fullscreen;
   in.sound = g.audioOut && !g.audioOut->status().empty();
   in.muted = g.muted || g.volume <= 0;
   in.unpaired = g.unpaired;
@@ -2774,6 +2778,7 @@ void endSession() {
   g.inRoom = g.guest = g.unpaired = g.pairWhenIn = g.accessAsked = false;
   g.guestUntil = 0;
   g.pictureText.clear();
+  g.pictureDelay = -1;
   g.panelState.clear();
   g.noteSwitch = 0;
   g.panelScroll = g.panelScrollTarget = 0;
@@ -3691,6 +3696,8 @@ void tick() {
     const Json& v = g.viewStats;
     std::string s;
     g.pictureText.clear();
+    g.pictureDelay = g.picture ? st.latencyMs : -1;
+    g.pictureWay = v["rtt"].num(0) / 2;
     if (g.picture && st.width) {
       char b[200];
       std::snprintf(b, sizeof b, "%d×%d · %.0f FPS", st.width, st.height, st.fps);

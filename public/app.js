@@ -1641,7 +1641,9 @@ async function encodeDirectFrame(pipe, frame) {
     if (pipe.encoder.encodeQueueSize >= 2 || pipe.captured.size >= 8 || start < (pipe.nextAt || 0)) { pipe.skipped++; return; }
     // a viewer's request is served at most every 250 ms (each keyframe is big; several viewers ask at once)
     const sinceKey = start - (pipe.lastKeyAt || -Infinity);
-    const key = direct.forceKey || (direct.wantKey && sinceKey >= 250) || sinceKey >= 2000;
+    // – and not by the clock: it is ten times as big as the others, and the pictures behind it wait until the line
+    // has carried it
+    const key = direct.forceKey || (direct.wantKey && sinceKey >= 250);
     pipe.captured.set(frame.timestamp, { start, capture: clockNow() });
     pipe.encoder.encode(frame, { keyFrame: key });
     if (key) { pipe.lastKeyAt = start; direct.forceKey = direct.wantKey = false; }

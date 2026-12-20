@@ -80,6 +80,7 @@ struct MediaMeta {
   int stream = 0; // 0 video, 1 audio
   bool key = false;
   bool independent = false;
+  bool again = false; // the same picture once more (to get it sharp): what it looks like on the way says little of the line
   int sub = 0; // audio: pair | channels << 4
   bool hevc = false; // video given to the app: H.265 (else the lossless format) – the session's, see Engine
   double ts = 0;

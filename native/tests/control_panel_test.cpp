@@ -149,6 +149,31 @@ int main() {
   CHECK(p.log()[0].text == "A kiválasztott egér nem érhető el" && p.log()[1].text == "Kontroller lekapcsolódott" && p.log()[2].text == "Hang be");
   CHECK(row(p.view(), "mouse").tone == Tone::Warn && row(p.view(), "pad").state == "Nincs csatlakoztatva");
 
+  // late in a window, and not on the way: the whole screen may be quicker – said after some seconds, and until it is
+  // clearly better (the numbers move all the time)
+  const std::string numbers = in.pictureText, whole = " · teljes képernyőn (F) gyorsabb lehet";
+  auto late = [&](double seconds, double delay, double way) {
+    in.delayMs = delay;
+    in.wayMs = way;
+    p.update(in, at + 10000 + int64_t(seconds * 1000));
+    const std::string& said = row(p.view(), "picture").detail;
+    CHECK(said == numbers || said == numbers + whole);
+    return said != numbers;
+  };
+  in.picture = in.window = true;
+  CHECK(!late(0, 60, 0) && !late(3, 60, 0) && !late(4, 20, 0)); // (a hiccup)
+  CHECK(!late(5, 60, 0) && !late(9, 60, 0) && late(10, 60, 0) && late(11, 30, 0) && !late(12, 20, 0) && !late(20, 34, 0));
+  CHECK(!late(30, 120, 100) && !late(40, 120, 100)); // (the way takes it: the whole screen would not help)
+  CHECK(!late(50, 50, 4) && late(55, 50, 4));
+  in.capturing = true; // (F goes to the other computer now)
+  p.update(in, at + 66000);
+  CHECK(row(p.view(), "picture").detail == numbers + " · teljes képernyőn gyorsabb lehet");
+  in.capturing = false;
+  in.window = false;
+  CHECK(!late(57, 50, 4) && !late(70, 50, 4));
+  in.window = true;
+  CHECK(!late(71, -1, 0) && !late(80, -1, 0)); // (not known)
+
   // a watching room: nothing about control, no buttons for it
   const int before = p.revision();
   p.clear();

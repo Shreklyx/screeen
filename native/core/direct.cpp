@@ -1911,7 +1911,8 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
     auto p = std::make_shared<Bytes>(kMediaHeader + len);
     Bytes& b = *p;
     b[0] = video ? 0 : 1;
-    b[1] = uint8_t((meta.key ? 1 : 0) | (meta.independent ? INDEPENDENT : 0));
+    // (2: marked as a packet sent again is, not to be measured – a few packets tell the line's speed badly)
+    b[1] = uint8_t((meta.key ? 1 : 0) | (meta.again ? 2 : 0) | (meta.independent ? INDEPENDENT : 0));
     b[2] = uint8_t(meta.sub);
     b[3] = 0;
     uint32_t seq = video ? videoSeq_++ : audioSeq_++;
@@ -2233,15 +2234,19 @@ void DirectEndpoint::drain() {
       wait = wait < 0 ? w : std::min(wait, w);
     }
   }
-  // the rest when its turn comes – a timer, not the loop spinning until then (a core at full load)
+  // the rest when its turn comes – a timer, not the loop spinning until then (a core at full load). Only this round's
+  // share was used up: on as soon as the sockets had their turn (a timer is a millisecond on Windows, and a big
+  // picture takes many rounds)
   if (wait >= 0 && !draining_) {
     draining_ = true;
     std::weak_ptr<bool> alive = alive_;
-    loop_.setTimer(std::max(0.2, wait), [this, alive] {
+    auto on = [this, alive] {
       if (alive.expired() || !*alive.lock()) return;
       draining_ = false;
       drain();
-    });
+    };
+    if (wait > 0) loop_.setTimer(std::max(0.2, wait), on);
+    else loop_.post(on);
   }
 }
 

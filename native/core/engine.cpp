@@ -2322,19 +2322,22 @@ void Engine::setLossless(bool lossless) {
   impl->loop.post([impl, lossless] { impl->switchFormat(lossless); });
 }
 
-void Engine::sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs) {
+void Engine::sendVideo(const uint8_t* data, size_t n, bool key, double captureMs, double tsUs, bool again) {
   if (!annexBHevc(data, n)) return;
   Impl* impl = impl_.get();
   if (impl->hevcNeedsKey.load() && !key) { ++impl->captureSkips; return; }
   if (impl->hevcPending.fetch_add(1) >= 4) {
-    --impl->hevcPending; ++impl->captureSkips; impl->hevcNeedsKey = true;
-    return; // bounded capture-to-network queue; periodic/requested keyframe restarts the stream
+    // bounded capture-to-network queue: nothing more goes until a keyframe starts the stream again. It is asked for
+    // here (it does not come by itself), also when this one was it: the loop asks once it is through with the four
+    --impl->hevcPending; ++impl->captureSkips;
+    if (!impl->hevcNeedsKey.exchange(true) || key) impl->loop.post([impl] { impl->encoderKeyframe(); });
+    return;
   }
   if (key) impl->hevcNeedsKey = false;
   auto copy = std::make_shared<Bytes>(data, data + n);
-  impl->loop.post([impl, copy, key, captureMs, tsUs] {
+  impl->loop.post([impl, copy, key, captureMs, tsUs, again] {
     if (impl->ep && impl->mode == "host" && !impl->lossless) {
-      MediaMeta m; m.stream = 0; m.key = key; m.ts = tsUs; m.capture = captureMs;
+      MediaMeta m; m.stream = 0; m.key = key; m.ts = tsUs; m.capture = captureMs; m.again = again && !key;
       impl->ep->sendMedia(m, copy->data(), copy->size());
     }
     --impl->hevcPending;

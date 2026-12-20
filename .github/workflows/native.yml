@@ -931,6 +931,7 @@ jobs:
           "
       # The H.265 encoder's two modes side by side on the same runner, in turns (a shared machine: one run of each
       # tells little): capture to arrival at a native viewer, median and p95 of each run. Reported, not a failure.
+      # The app uses the usual one (see host_mac.mm): the quicker one for H.265, and it keeps 60 pictures a second.
       - name: "Latency: H.265 encoder, low-latency rate control or the usual one"
         run: |
           PORT=8087 HOST_PASSWORD=ci DIRECT_PORT=3477 node server/server.js &
@@ -938,7 +939,7 @@ jobs:
           app="dist/Screen Share.app/Contents/MacOS/Screen Share"
           cli=build-arm64/ss-cli
           one() { # mode, round
-            if [ "$1" = usual ]; then export SS_VT_NO_LOW_LATENCY=1; else unset SS_VT_NO_LOW_LATENCY; fi
+            if [ "$1" = low ]; then export SS_VT_LOW_LATENCY=1; else unset SS_VT_LOW_LATENCY; fi
             rm -f ab-host.log ab-view.log # a round must not read the previous round's code
             "$app" --smoke-host http://127.0.0.1:8087 ci 14 ab-host.log &
             appPid=$!
@@ -949,7 +950,7 @@ jobs:
             echo "$1|$(grep '^RESULT' ab-host.log | cut -c8-)|$(grep '^RESULT' ab-view.log | cut -c8-)" >> ab.txt
           }
           for round in 1 2 3; do one low $round; one usual $round; done
-          unset SS_VT_NO_LOW_LATENCY
+          unset SS_VT_LOW_LATENCY
           node -e "
             const fs = require('fs');
             const rows = fs.readFileSync('ab.txt', 'utf8').trim().split('\n').map((l) => l.split('|'));

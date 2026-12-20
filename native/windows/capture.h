@@ -29,7 +29,7 @@ class ScreenCapture {
   /** "" or why not: display-not-found, d3d11, access-denied, busy, duplication-failed, rotated-display, shaders. */
   std::string open(const RECT& monitor, int maxW, int maxH);
   void close();
-  /** Waits up to timeoutMs: 1 a new image (or pointer move), 0 nothing new, -1 lost (open again), -2 error. */
+  /** Waits up to timeoutMs: 1 a new image, 2 only the pointer moved, 0 nothing new, -1 lost (open again), -2 error. */
   int acquire(unsigned timeoutMs, double& captureMs);
   /** Draws the last image (scaled, with the pointer) into frame(). */
   void render();

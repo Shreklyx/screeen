@@ -26,6 +26,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 namespace ss {
 
@@ -222,8 +225,19 @@ void Loop::watch(SocketHandle s, std::function<void()> readable) { watched_[s] =
 
 void Loop::unwatch(SocketHandle s) { watched_.erase(s); }
 
+/** The thread that hands the picture, the sound and the control on: on a busy computer (a game takes every core) it
+ *  would get its turn late – it needs little of it. */
+static void aheadOfOthers() {
+#ifdef _WIN32
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#elif defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
+
 void Loop::run() {
   threadId_ = std::this_thread::get_id();
+  aheadOfOthers();
   std::vector<uint8_t> drain(64);
   while (running_) {
     // what other threads handed over

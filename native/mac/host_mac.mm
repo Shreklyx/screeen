@@ -10,6 +10,7 @@
 #include <mach/mach_time.h>
 
 #include "flac_sender.h"
+#include "frame_pacer.h"
 #include "opus_audio.h"
 #include "hevc_annexb.h"
 #include "pixel_lossless.h"
@@ -66,7 +67,14 @@ std::pair<int, int> pixelSize(CGDirectDisplayID id) {
   return s;
 }
 
-
+/** How many pictures a second the screen shows (0: it does not say). */
+double refreshRate(CGDirectDisplayID id) {
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
+  if (!mode) return 0;
+  const double hz = CGDisplayModeGetRefreshRate(mode);
+  CGDisplayModeRelease(mode);
+  return std::isfinite(hz) ? hz : 0;
+}
 
 }  // namespace
 
@@ -120,6 +128,7 @@ namespace ss {
 struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Impl> {
   Engine& engine;
   Options opts;
+  dispatch_queue_t captureQueue = dispatch_queue_create("ss.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
   dispatch_queue_t videoQueue = dispatch_queue_create("ss.video", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
   dispatch_queue_t audioQueue = dispatch_queue_create("ss.audio", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
   SCStream* stream = nil;
@@ -130,17 +139,21 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   int restarts = 0;
   double restartsSince = 0;
   std::atomic<double> bitrate{20e6};
-  double nextSend = 0;
+  // the newest picture of the screen, from the capture's queue to the video queue: never a line of them – while the
+  // encoder works the next one waits here, and a newer one takes its place
+  std::mutex freshMu;
+  CVPixelBufferRef fresh = nullptr;
+  double freshCapture = 0, freshCame = 0;
   // on the video queue
   VTCompressionSessionRef encoder = nullptr;
   double appliedBitrate = 0;
   bool lowLatency = false; // the encoder runs in VideoToolbox's low-latency rate control
+  FramePacer pacer;        // when a picture goes to the encoder
   CVPixelBufferRef lastImage = nullptr;
-  bool pendingImage = false;
-  double pendingCapture = 0;
+  double lastCapture = 0; // when the screen showed it
   size_t captureWidth = 0, captureHeight = 0;
-  double lastEncode = -1e9, lastKey = -1e9, interval = 1000.0 / 60;
   int64_t lastPts = 0;
+  double encoderTime = 0; // the encoder's own clock, in µs (see encode)
   int encoded = 0;
   double encSum = 0, statsAt = 0;
   // sound
@@ -158,6 +171,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   ~Impl() override {
     closeEncoder();
     if (lastImage) CVPixelBufferRelease(lastImage);
+    if (fresh) CVPixelBufferRelease(fresh);
   }
 
   void setInfo(const std::function<void(Info&)>& fn) {
@@ -167,7 +181,6 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
 
   void start(const Options& o) {
     opts = o;
-    interval = 1000.0 / o.fps;
     if (!running) return; // a pending retry cannot restart a stopped capture
     auto self = shared_from_this();
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
@@ -189,12 +202,14 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     setInfo([&](Info& i) { i.error = why; });
   }
 
-  struct FrameContext { double capture, pts; };
+  struct FrameContext { double capture, pts; bool again = false; };
   static void encodedFrame(void* ref, void* source, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
     auto* self = static_cast<Impl*>(ref);
     std::unique_ptr<FrameContext> context(static_cast<FrameContext*>(source));
+    // left out by the encoder (no sample comes with it): never a reference, the stream goes on without it. A keyframe
+    // for it would make the rate overshoot more, the next picture be left out for that, and so on without end
+    if (status == noErr && (flags & kVTEncodeInfo_FrameDropped)) return;
     if (!context || status != noErr || !sample) { self->wantKey = true; return; }
-    if (flags & kVTEncodeInfo_FrameDropped) return; // (never encoded, never a reference: the stream goes on without it – a keyframe here would only make the rate overshoot more)
     auto* attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
     bool key = attachments && CFArrayGetCount(attachments) && !CFDictionaryContainsKey((CFDictionaryRef)CFArrayGetValueAtIndex(attachments,0), kCMSampleAttachmentKey_NotSync);
     auto fmt = CMSampleBufferGetFormatDescription(sample);
@@ -218,7 +233,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       if (!len || len>size-i) { self->wantKey = true; return; }
       hevc::appendAnnexB(out,bytes.data()+i,len); i+=len;
     }
-    if (self->running && self->streaming) self->engine.sendVideo(out.data(),out.size(),key,context->capture,context->pts);
+    if (self->running && self->streaming) self->engine.sendVideo(out.data(),out.size(),key,context->capture,context->pts,context->again);
   }
   void closeEncoder() {
     if (!encoder) return;
@@ -242,12 +257,12 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     if (opts.hdr) return lowLatency ? "VideoToolbox HEVC Main10 / PQ (experimental) · low latency" : "VideoToolbox HEVC Main10 / PQ (experimental)";
     return lowLatency ? "VideoToolbox HEVC Main / NV12 · low latency" : "VideoToolbox HEVC Main / NV12";
   }
-  /** The HEVC session, in VideoToolbox's low-latency rate control first (made for real-time video: no frame
-   *  waits in the encoder, the frame sizes kept even, so a big one does not hold up the line) where this
-   *  Mac's encoder has it for HEVC, else the usual real-time session (SS_VT_NO_LOW_LATENCY=1: the usual one,
-   *  to compare). */
+  /** The HEVC session: the usual real-time one. VideoToolbox's low-latency rate control is the slower one for HEVC
+   *  (measured on an M4: 8 ms a picture against 5.7 in 1080p; in 4K 20 against 11, more than a frame's time at
+   *  60 FPS), and on a slow line it leaves pictures out and lets a sudden change grow bigger. SS_VT_LOW_LATENCY=1
+   *  opens it where this Mac has it, to compare. */
   bool openEncoder(int w,int h) {
-    if (!getenv("SS_VT_NO_LOW_LATENCY") && openEncoder(w,h,true)) return true;
+    if (getenv("SS_VT_LOW_LATENCY") && openEncoder(w,h,true)) return true;
     return openEncoder(w,h,false);
   }
   bool openEncoder(int w,int h,bool fast) {
@@ -258,7 +273,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     if (VTCompressionSessionCreate(nullptr,w,h,kCMVideoCodecType_HEVC,(__bridge CFDictionaryRef)spec,(__bridge CFDictionaryRef)attrs,nullptr,encodedFrame,this,&encoder)!=noErr) { encoder=nullptr; return false; }
     // no frame held back in the encoder (best effort: an encoder that does not take it keeps its own)
     VTSessionSetProperty(encoder,kVTCompressionPropertyKey_MaxFrameDelayCount,(__bridge CFNumberRef)@0);
-    NSDictionary* props=@{(__bridge NSString*)kVTCompressionPropertyKey_RealTime:@YES, (__bridge NSString*)kVTCompressionPropertyKey_AllowFrameReordering:@NO, (__bridge NSString*)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString*)(opts.hdr ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel), (__bridge NSString*)kVTCompressionPropertyKey_ExpectedFrameRate:@(opts.fps), (__bridge NSString*)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(opts.fps*2)};
+    NSDictionary* props=@{(__bridge NSString*)kVTCompressionPropertyKey_RealTime:@YES, (__bridge NSString*)kVTCompressionPropertyKey_AllowFrameReordering:@NO, (__bridge NSString*)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString*)(opts.hdr ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel), (__bridge NSString*)kVTCompressionPropertyKey_ExpectedFrameRate:@(opts.fps), (__bridge NSString*)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(opts.fps*3600)}; // (keyframes only when we ask for one: see FramePacer)
     if (opts.hdr) {
       NSDictionary* color=@{(__bridge NSString*)kVTCompressionPropertyKey_ColorPrimaries:(__bridge NSString*)kCVImageBufferColorPrimaries_ITU_R_2020, (__bridge NSString*)kVTCompressionPropertyKey_TransferFunction:(__bridge NSString*)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, (__bridge NSString*)kVTCompressionPropertyKey_YCbCrMatrix:(__bridge NSString*)kCVImageBufferYCbCrMatrix_ITU_R_2020};
       if (VTSessionSetProperties(encoder,(__bridge CFDictionaryRef)color)!=noErr) { closeEncoder(); return false; }
@@ -302,9 +317,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     captureHeight = size_t(h);
     cfg.width = captureWidth;
     cfg.height = captureHeight;
-    // a bit under the frame time, so that a screen frame that comes a hair early (timing jitter) is
-    // not left out – that would be a gap, and the next image a frame late
-    cfg.minimumFrameInterval = CMTimeMake(9, opts.fps * 10);
+    cfg.minimumFrameInterval = CMTimeMake(int64_t(captureInterval(refreshRate(display.displayID), opts.fps) * 1000), 1000000);
     cfg.pixelFormat = pixelFormat();
     if (opts.lossless) {
       cfg.colorSpaceName = kCGColorSpaceSRGB;
@@ -316,7 +329,9 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
 #endif
     }
     cfg.showsCursor = YES;
-    cfg.queueDepth = 3;
+    // the surfaces there are: the one in the encoder, the last one, the newest one waiting, and two for the system to
+    // go on with (fewer: while the encoder works the capture would have none, and leave the screen's next picture out)
+    cfg.queueDepth = 5;
     bool audio = false;
     if (@available(macOS 13.0, *)) {
       if (opts.audio && outputMixFormat(captureRate, captureChannels)) {
@@ -332,7 +347,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
     stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
     NSError* err = nil;
-    if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:videoQueue error:&err]) return fail("capture-failed");
+    if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:captureQueue error:&err]) return fail("capture-failed");
     if (audio) {
       if (@available(macOS 13.0, *)) audio = [stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audioQueue error:&err];
       if (audio) {
@@ -355,25 +370,50 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       if (self->restarts > 0) return dispatch_async(self->videoQueue, ^{ self->retry(); });
       self->fail("capture-failed");
     }];
-    startRepeatTimer();
+    pacer.setFps(opts.fps);
+    pacer.setSharpen(opts.lossless ? 0 : FramePacer::kSharpen);
+    startTimer();
   }
 
-  void startRepeatTimer() {
-    // the screen stands still (ScreenCaptureKit sends no new image): the last one again at its turn – a
-    // steady frame rate (the viewers' FPS does not fall to 0; a still picture costs a few hundred bytes a
-    // frame), a keyframe asked for goes at once
+  /** The timer of the video queue: set by turn() to when the next picture goes. */
+  void startTimer() {
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, videoQueue);
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), uint64_t(interval / 3 * NSEC_PER_MSEC), NSEC_PER_MSEC);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, DISPATCH_TIME_FOREVER, 0);
     std::weak_ptr<Impl> weak = shared_from_this();
     dispatch_source_set_event_handler(timer, ^{
-      auto s = weak.lock();
-      if (!s || !s->running || !s->streaming || !s->lastImage) return;
-      double since = nowMs() - s->lastEncode;
-      if (s->pendingImage || since >= 1000 || s->wantKey) s->encode(s->lastImage, s->pendingCapture);
+      if (auto s = weak.lock()) s->turn();
     });
     dispatch_resume(timer);
   }
 
+  /** From any thread: something changed (a viewer came, a keyframe is asked for) – the video queue looks at once. */
+  void nudge() {
+    auto self = shared_from_this();
+    dispatch_async(videoQueue, ^{ self->turn(); });
+  }
+
+  struct Going { CVPixelBufferRef image; double capture, started; bool key, again; }; // (again: not a new one)
+
+  /** On the video queue: the picture whose turn it is goes – the newest one, or, while the screen stands still
+   *  (ScreenCaptureKit sends nothing then), the last one again (see FramePacer), for a keyframe at once. Then the
+   *  timer waits for the next one's turn. */
+  void turn() {
+    if (!streaming) pacer.reset(); // (what waited is old by the time somebody watches again)
+    if (!running || !streaming || !lastImage) return;
+    double now = nowMs();
+    if (pacer.wait(now, wantKey) <= 0) {
+      // (the same one again: the screen shows it now. With the time it was captured first, the viewer would take the
+      // rest for a queue on the line, and the bitrate would fall to the least there is)
+      const bool again = !pacer.fresh();
+      const Going going{lastImage, again ? now : lastCapture, now, wantKey.exchange(false), again};
+      const double line = encode(going), done = nowMs();
+      pacer.went(now, done, going.key, line); // (also when it failed: the next try at the next turn)
+      now = done;
+    }
+    if (timer) dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, int64_t(pacer.wait(now, wantKey) * NSEC_PER_MSEC)), DISPATCH_TIME_FOREVER, 0);
+  }
+
+  /** On the capture's queue: the picture is put where the video queue finds it – nothing here waits for the encoder. */
   void onVideo(CMSampleBufferRef sample) override {
     if (!running) return;
     CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sample, false);
@@ -383,67 +423,104 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     if (!status || status.integerValue != SCFrameStatusComplete) return; // idle / blank frames carry no image
     CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
     if (!image) return;
-    if (CVPixelBufferGetPixelFormatType(image) != pixelFormat() ||
-        !CVPixelBufferGetIOSurface(image) ||
-        CVPixelBufferGetWidth(image) != captureWidth || CVPixelBufferGetHeight(image) != captureHeight) {
-      // The captured format changed. Never reuse an earlier image as a new capture.
-      if (lastImage) { CVPixelBufferRelease(lastImage); lastImage = nullptr; }
-      pendingImage = false;
-      fail("unexpected-capture-raster-or-format");
+    NSNumber* shown = info[SCStreamFrameInfoDisplayTime];
+    const double came = nowMs(), capture = shown ? machToNowMs(shown.unsignedLongLongValue) : came;
+    CVPixelBufferRef older;
+    {
+      std::lock_guard<std::mutex> l(freshMu);
+      older = fresh;
+      fresh = CVPixelBufferRetain(image);
+      freshCapture = capture;
+      freshCame = came;
+    }
+    if (older) { // (the video queue has been told of it already, and finds this one)
+      CVPixelBufferRelease(older);
+      if (streaming) setInfo([](Info& i) { ++i.dropped; });
       return;
     }
-    if (streaming && pendingImage) setInfo([](Info& i) { ++i.dropped; });
-    NSNumber* shown = info[SCStreamFrameInfoDisplayTime];
-    double capture = shown ? machToNowMs(shown.unsignedLongLongValue) : nowMs();
+    auto self = shared_from_this();
+    dispatch_async(videoQueue, ^{ self->takeFresh(); });
+  }
+
+  /** On the video queue: the newest picture is the one to go. */
+  void takeFresh() {
+    CVPixelBufferRef image;
+    double capture, came;
+    {
+      std::lock_guard<std::mutex> l(freshMu);
+      image = fresh;
+      fresh = nullptr;
+      capture = freshCapture;
+      came = freshCame;
+    }
+    if (!image) return;
+    if (!running) return CVPixelBufferRelease(image);
     if (lastImage) CVPixelBufferRelease(lastImage);
-    lastImage = CVPixelBufferRetain(image);
-    pendingImage = true; pendingCapture = capture;
-    if (streaming) encode(image, capture);
+    lastImage = nullptr;
+    if (CVPixelBufferGetPixelFormatType(image) != pixelFormat() || !CVPixelBufferGetIOSurface(image) ||
+        CVPixelBufferGetWidth(image) != captureWidth || CVPixelBufferGetHeight(image) != captureHeight) {
+      // The captured format changed. Never reuse an earlier image as a new capture.
+      CVPixelBufferRelease(image);
+      return fail("unexpected-capture-raster-or-format");
+    }
+    lastImage = image;
+    lastCapture = capture;
+    if (!streaming) return pacer.reset(); // (nobody watches: it is kept, and goes when somebody comes)
+    if (pacer.fresh()) setInfo([](Info& i) { ++i.dropped; });
+    pacer.came(came);
+    turn();
   }
 
   /** The lossless picture (SLP1): the BGRA image as it is. Its pace is the frame rate or the line,
    *  whichever is slower (a lossless frame is never made smaller). */
-  void encodeLossless(CVPixelBufferRef image, double capture, double started) {
-    if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return fail("capture-surface-unavailable");
+  double encodeLossless(const Going& p) {
+    CVPixelBufferRef image = p.image;
+    if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return failed("capture-surface-unavailable");
     auto data = pixel::encode(static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(image)),
                               uint32_t(CVPixelBufferGetWidth(image)), uint32_t(CVPixelBufferGetHeight(image)), CVPixelBufferGetBytesPerRow(image));
     CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-    if (data.empty()) { fail("lossless-encode-failed"); return; }
-    wantKey = false; pendingImage = false;
-    lastEncode = started;
-    const double budget = std::max(1e6, bitrate.load());
-    nextSend = started + std::max(interval, data.size() * 8000.0 / budget);
-    int64_t pts = std::max(lastPts + 1, int64_t(started * 1000));
+    if (data.empty()) return failed("lossless-encode-failed");
+    const double line = data.size() * 8000.0 / std::max(1e6, bitrate.load());
+    int64_t pts = std::max(lastPts + 1, int64_t(p.started * 1000));
     lastPts = pts;
-    const double encodeMs = nowMs() - started;
-    if (!running || !streaming) return;
-    engine.sendLosslessVideo(std::move(data), capture, double(pts));
+    const double encodeMs = nowMs() - p.started;
+    if (!running || !streaming) return line;
+    engine.sendLosslessVideo(std::move(data), p.capture, double(pts));
     stats(encodeMs);
+    return line;
   }
 
-  void encode(CVPixelBufferRef image, double capture) {
-    if (!running || !streaming) return;
-    const double started = nowMs();
-    if (started < nextSend || started - lastEncode < interval * 0.90) return;
-    if (CVPixelBufferGetPixelFormatType(image) != pixelFormat()) return;
-    if (opts.lossless) return encodeLossless(image, capture, started);
+  double failed(const char* why) {
+    wantKey = true;
+    fail(why);
+    return 0;
+  }
+
+  /** On the video queue: the picture goes through the encoder to the engine. Returns how long the line takes to carry
+   *  it, in ms, where its size could not be chosen. (Virtual: the test looks on.) */
+  virtual double encode(const Going& p) {
+    if (opts.lossless) return encodeLossless(p);
+    CVPixelBufferRef image=p.image;
     if (opts.hdr) {
       CFTypeRef tf=CVBufferGetAttachment(image,kCVImageBufferTransferFunctionKey,nullptr);
       CFTypeRef cp=CVBufferGetAttachment(image,kCVImageBufferColorPrimariesKey,nullptr);
       CFTypeRef mx=CVBufferGetAttachment(image,kCVImageBufferYCbCrMatrixKey,nullptr);
-      if (!tf || !cp || !mx || !CFEqual(tf,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) || !CFEqual(cp,kCVImageBufferColorPrimaries_ITU_R_2020) || !CFEqual(mx,kCVImageBufferYCbCrMatrix_ITU_R_2020)) { fail("HDR capture color tags missing or incompatible"); return; }
+      if (!tf || !cp || !mx || !CFEqual(tf,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) || !CFEqual(cp,kCVImageBufferColorPrimaries_ITU_R_2020) || !CFEqual(mx,kCVImageBufferYCbCrMatrix_ITU_R_2020)) return failed("HDR capture color tags missing or incompatible");
     }
-    if (!encoder || !updateEncoderRate()) { fail("hevc-rate-unsupported"); return; }
-    const bool key = wantKey.exchange(false) || started-lastKey>=2000;
-    if (key) lastKey=started;
-    pendingImage=false; lastEncode=started; nextSend=started+interval*0.90;
-    int64_t pts=std::max(lastPts+1,int64_t(started*1000)); lastPts=pts;
-    auto* context=new FrameContext{capture,double(pts)};
-    NSDictionary* options=key?@{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES}:nil;
-    OSStatus status=VTCompressionSessionEncodeFrame(encoder,image,CMTimeMake(pts,1000000),CMTimeMake(1,opts.fps),(__bridge CFDictionaryRef)options,context,nullptr);
-    if(status!=noErr){ delete context; wantKey=true; fail("hevc-encode-failed"); return; }
+    if (!encoder || !updateEncoderRate()) return failed("hevc-rate-unsupported");
+    // The encoder judges from the times it gets how fast it has to be. After seconds of one picture a second it took
+    // its slower way, and when the screen moved again it needed 24 ms for a picture in 4K instead of 11 for the next
+    // three seconds. So its clock goes on by no more than a frame's time from picture to picture
+    const double since=lastPts?p.started*1000-double(lastPts):0;
+    encoderTime+=std::clamp(since,1.0,1e6/opts.fps);
+    int64_t pts=std::max(lastPts+1,int64_t(p.started*1000)); lastPts=pts;
+    auto* context=new FrameContext{p.capture,double(pts),p.again};
+    NSDictionary* options=p.key?@{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES}:nil;
+    OSStatus status=VTCompressionSessionEncodeFrame(encoder,image,CMTimeMake(int64_t(encoderTime),1000000),CMTimeMake(1,opts.fps),(__bridge CFDictionaryRef)options,context,nullptr);
+    if(status!=noErr){ delete context; return failed("hevc-encode-failed"); }
     VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid);
-    stats(nowMs()-started);
+    stats(nowMs()-p.started);
+    return 0;
   }
 
   void stats(double ms) {
@@ -528,8 +605,9 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     timer = nil;
     closeEncoder();
     if (lastImage) { CVPixelBufferRelease(lastImage); lastImage = nullptr; }
-    pendingImage = false;
-    pendingCapture = 0;
+    pacer.reset();
+    std::lock_guard<std::mutex> l(freshMu);
+    if (fresh) { CVPixelBufferRelease(fresh); fresh = nullptr; }
   }
 
   bool terminalError(NSError* error) {
@@ -584,7 +662,6 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       if (!self->running) return;
       self->stream = nil;
       self->discardVideo();
-      self->nextSend = 0;
       dispatch_sync(self->audioQueue, ^{ // (the sound's encoder is used there)
         self->flac.reset();
         self->pending.clear();
@@ -622,10 +699,13 @@ void MacHost::stop() { impl_->stop(); }
 
 void MacHost::setStreaming(bool on) {
   impl_->streaming = on && impl_->running;
-  if (impl_->streaming) impl_->wantKey = true;
+  if (impl_->streaming) keyframe();
 }
 
-void MacHost::keyframe() { impl_->wantKey = true; }
+void MacHost::keyframe() {
+  impl_->wantKey = true;
+  impl_->nudge();
+}
 void MacHost::setBitrate(double bps) { impl_->bitrate = bps; }
 
 MacHost::Info MacHost::info() const {
