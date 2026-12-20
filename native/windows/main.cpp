@@ -2048,10 +2048,11 @@ void placeChild(int id, HWND h, bool visible) {
   if ((IsWindowVisible(h) != FALSE) != visible) ShowWindow(h, visible ? SW_SHOWNA : SW_HIDE);
 }
 
-/** A window of ours over the picture: right above the app's window, wherever that one is – not in front of another app's. */
+/** A window of ours over the picture, shown: right above the app's window, wherever that one is – not in front of another
+ *  app's. (Not with ShowWindow: that orders it anew, and while another app is the active one, behind ours too.) */
 void placeOver(HWND h, int x, int y, int w, int tall) {
   const HWND above = GetWindow(g.wnd, GW_HWNDPREV);
-  SetWindowPos(h, above && above != h ? above : HWND_TOP, x, y, w, tall, SWP_NOACTIVATE | SWP_NOOWNERZORDER | (above == h ? SWP_NOZORDER : 0));
+  SetWindowPos(h, above && above != h ? above : HWND_TOP, x, y, w, tall, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | (above == h ? SWP_NOZORDER : 0));
 }
 
 const float kOverAlpha = 240;
@@ -2064,7 +2065,6 @@ void showOver(HWND h, POINT at, int w, int tall, int round, void (*draw)()) {
   SetLayeredWindowAttributes(h, 0, 1, LWA_ALPHA); // (as good as unseen until it is drawn)
   placeOver(h, at.x, at.y, w, tall);
   SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, tall + 1, round, round), TRUE);
-  ShowWindow(h, SW_SHOWNOACTIVATE);
   draw();
   SetLayeredWindowAttributes(h, 0, BYTE(kOverAlpha), LWA_ALPHA);
   SetTimer(h, 1, 16, nullptr);
@@ -2099,8 +2099,7 @@ void placeFrame() {
   }
   RECT at;
   GetWindowRect(g.video, &at);
-  const bool moved = !EqualRect(&at, &g.framed), hidden = !IsWindowVisible(g.frame);
-  if (moved) {
+  if (!EqualRect(&at, &g.framed) || !IsWindowVisible(g.frame)) {
     g.framed = at;
     const int w = at.right - at.left, h = at.bottom - at.top, t = px(3);
     const int r = g.fullscreen || IsZoomed(g.wnd) ? 0 : px(16); // (Windows 11 rounds the window's corners)
@@ -2109,12 +2108,8 @@ void placeFrame() {
     DeleteObject(hole);
     SetWindowRgn(g.frame, ring, TRUE); // (the window's own from now on)
     placeOver(g.frame, at.left, at.top, w, h);
-  }
-  if (hidden) ShowWindow(g.frame, SW_SHOWNOACTIVATE);
-  if (moved || hidden) { // its colour now (as showOver)
-    RECT all;
-    GetClientRect(g.frame, &all);
-    HDC dc = GetDC(g.frame);
+    const RECT all{0, 0, w, h};
+    HDC dc = GetDC(g.frame); // (its colour now, as showOver)
     FillRect(dc, &all, HBRUSH(GetClassLongPtrW(g.frame, GCLP_HBRBACKGROUND)));
     ReleaseDC(g.frame, dc);
   }
