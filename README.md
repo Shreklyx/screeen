@@ -131,4 +131,4 @@ docker compose logs -f app
 
 A belső alkalmazásportot tartsd a proxy mögött. A `TRUST_PROXY` beállítást csak akkor engedélyezd, ha a kliens IP-címét megbízható proxy adja át. A nyilvános elérés előtt ellenőrizd a TLS-t, az IP-alapú korlátozásokat és az üzemeltetési végpontok hozzáférését.
 
-A Debianra és Ubuntura készült [telepítő](deploy/install.sh) rendszerszintű változtatásokat is végezhet. Docker-szolgáltatásokat állíthat le a 80/443-as port felszabadításához, módosíthatja a tűzfalat és bekapcsolhatja a BBR-t. Megosztott szerveren futtatás előtt nézd át a szkriptet és a meglévő szolgáltatásokat.
+A Debianra és Ubuntura készült [telepítő](deploy/install.sh) rendszerszintű változtatásokat is végezhet. Docker-szolgáltatásokat állíthat le a 80/443-as port felszabadításához, módosíthatja a tűzfalat és bekapcsolhatja a BBR-t. Megosztott szerveren futtatás előtt nézd át a szkriptet és a meglévő szolgáltatásokat. Újrafuttatva frissít, de mindig azt az ágat, amelyen a mappa áll. Régebben klónozott mappában előbb válts a `main` ágra: `git fetch origin && git checkout main`.

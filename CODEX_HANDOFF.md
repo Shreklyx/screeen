@@ -786,6 +786,11 @@ the website in Safari, Firefox or on a real phone; H.265 from the Windows app (t
 Windows exe in `Windows/` (never started); `deploy/install.sh` as a whole; the live server. Off-screen pictures of the Mac app on
 macos-26 show white boxes where Liquid Glass is: that runner cannot draw it off screen, the same test is right on macOS 27.
 
-**Release order**: a push to `main` publishes the apps to everybody by itself. The live server has to be updated too
-(`deploy/install.sh` there pulls `main`): until then a new account still needs the sharing password, so viewers who never
-had it can only use temporary links.
+**Released** on 2026-12-20 at the user's request: `main` moved forward to 5fa58ff, Native apps 139 and Server and website 75
+green, `desktop-latest` is 2.2.139. Installed apps offer it, the user clicks to install.
+
+**The live server is not updated.** On 2026-12-20 mozizas.hu still served the website of 4ec09e1 (2026-12-16). Until it is
+updated a new account still needs the sharing password, so viewers who never had it can only use temporary links.
+`deploy/install.sh` pulls the branch its folder is on, and that folder was most likely cloned before `main` existed
+(created 2026-12-16). On the old release branch, `claude/elegant-gauss-mi4rl5`, it says "Already up to date" and keeps the
+old version. So there, with the owner's approval: `git fetch origin && git checkout main`, then `deploy/install.sh`.
