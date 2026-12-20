@@ -2054,6 +2054,34 @@ void placeOver(HWND h, int x, int y, int w, int tall) {
   SetWindowPos(h, above && above != h ? above : HWND_TOP, x, y, w, tall, SWP_NOACTIVATE | SWP_NOOWNERZORDER | (above == h ? SWP_NOZORDER : 0));
 }
 
+const float kOverAlpha = 240;
+
+/** A small window over the picture (the chat's newest message, the last switch): placed, drawn and shown now. Its own
+ *  WM_PAINT and its timer get no turn while the app's window moves something, and a window that clicks go through is
+ *  painted only after every one below it: until then it would tell what it told before. */
+void showOver(HWND h, POINT at, int w, int tall, int round, void (*draw)()) {
+  ClientToScreen(g.wnd, &at);
+  SetLayeredWindowAttributes(h, 0, 1, LWA_ALPHA); // (as good as unseen until it is drawn)
+  placeOver(h, at.x, at.y, w, tall);
+  SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, tall + 1, round, round), TRUE);
+  ShowWindow(h, SW_SHOWNOACTIVATE);
+  draw();
+  SetLayeredWindowAttributes(h, 0, BYTE(kOverAlpha), LWA_ALPHA);
+  SetTimer(h, 1, 16, nullptr);
+}
+
+/** Up for six seconds, then out over half a second: asked by its timer and by paint() (see above). */
+void fadeOver(HWND h, double& shownAt) {
+  if (!h || shownAt == 0 || nowMs() - shownAt < 6000) return;
+  const double left = 1 - (nowMs() - shownAt - 6000) / 500;
+  if (left > 0) {
+    SetLayeredWindowAttributes(h, 0, BYTE(kOverAlpha * left), LWA_ALPHA);
+    return;
+  }
+  shownAt = 0;
+  ShowWindow(h, SW_HIDE);
+}
+
 /** The orange frame round the picture while the other computer is driven: a window of its own that lets every click
  *  through, so the picture is neither covered nor drawn smaller. Not over a game in full screen: there the picture
  *  may go to the display without Windows putting it together first, and anything over it would end that. */
@@ -2071,7 +2099,8 @@ void placeFrame() {
   }
   RECT at;
   GetWindowRect(g.video, &at);
-  if (!EqualRect(&at, &g.framed)) {
+  const bool moved = !EqualRect(&at, &g.framed), hidden = !IsWindowVisible(g.frame);
+  if (moved) {
     g.framed = at;
     const int w = at.right - at.left, h = at.bottom - at.top, t = px(3);
     const int r = g.fullscreen || IsZoomed(g.wnd) ? 0 : px(16); // (Windows 11 rounds the window's corners)
@@ -2081,7 +2110,14 @@ void placeFrame() {
     SetWindowRgn(g.frame, ring, TRUE); // (the window's own from now on)
     placeOver(g.frame, at.left, at.top, w, h);
   }
-  if (!IsWindowVisible(g.frame)) ShowWindow(g.frame, SW_SHOWNOACTIVATE);
+  if (hidden) ShowWindow(g.frame, SW_SHOWNOACTIVATE);
+  if (moved || hidden) { // its colour now (as showOver)
+    RECT all;
+    GetClientRect(g.frame, &all);
+    HDC dc = GetDC(g.frame);
+    FillRect(dc, &all, HBRUSH(GetClassLongPtrW(g.frame, GCLP_HBRBACKGROUND)));
+    ReleaseDC(g.frame, dc);
+  }
 }
 
 void updateChildren() {
@@ -2176,6 +2212,8 @@ void paint() {
     KillTimer(g.wnd, TIMER_ANIM);
     g.animTimer = false;
   }
+  fadeOver(g.pop, g.popAt);
+  fadeOver(g.note, g.noteShownAt);
 }
 
 void show(Screen s) {
@@ -2428,6 +2466,8 @@ void hidePop() {
   if (g.pop) ShowWindow(g.pop, SW_HIDE);
 }
 
+void paintPop();
+
 void showPop(const ChatLine& m) {
   if (IsIconic(g.wnd)) return;
   if (!g.pop) g.pop = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"SSChatPop", L"", WS_POPUP, 0, 0, 10, 10, g.wnd, nullptr, g.inst, nullptr);
@@ -2440,16 +2480,8 @@ void showPop(const ChatLine& m) {
   RECT rc;
   GetClientRect(g.wnd, &rc);
   int pw = px(w), ph = px(th + 40);
-  POINT at{(g.panelOpen ? px(kPanelW) : 0) + px(16), rc.bottom - px(18) - ph};
-  ClientToScreen(g.wnd, &at);
-  SetLayeredWindowAttributes(g.pop, 0, 0, LWA_ALPHA); // (not seen until it is drawn: the message before may be up, in another size)
-  placeOver(g.pop, at.x, at.y, pw, ph);
-  SetWindowRgn(g.pop, CreateRoundRectRgn(0, 0, pw + 1, ph + 1, px(20), px(20)), TRUE);
   g.popAt = nowMs();
-  ShowWindow(g.pop, SW_SHOWNOACTIVATE);
-  InvalidateRect(g.pop, nullptr, FALSE);
-  UpdateWindow(g.pop);
-  SetTimer(g.pop, 1, 16, nullptr);
+  showOver(g.pop, {(g.panelOpen ? px(kPanelW) : 0) + px(16), rc.bottom - px(18) - ph}, pw, ph, px(20), paintPop);
 }
 
 void paintPop() {
@@ -2474,6 +2506,8 @@ void hideNote() {
   if (g.note) ShowWindow(g.note, SW_HIDE);
 }
 
+void paintNote();
+
 void showNote() {
   if (IsIconic(g.wnd) || g.screen != Screen::Viewing) return;
   if (!g.note)
@@ -2490,17 +2524,8 @@ void showNote() {
   float th = 0, sh = 0;
   const float tw = c.measure(g.noteTitle, 14, Semibold, most, &th), sw = c.measure(g.noteSub, 12, Regular, most, &sh);
   const int w = px(std::ceil(std::min(most, std::max(tw, sw))) + 72), h = px(std::ceil(th + sh) + 2 + 22);
-  POINT at{px(left + room / 2) - w / 2, (g.fullscreen ? 0 : px(kBarH)) + px(16)};
-  ClientToScreen(g.wnd, &at);
-  // not seen until it is drawn: the switch before may still be told there, in another size
-  SetLayeredWindowAttributes(g.note, 0, 0, LWA_ALPHA);
-  placeOver(g.note, at.x, at.y, w, h);
-  SetWindowRgn(g.note, CreateRoundRectRgn(0, 0, w + 1, h + 1, px(32), px(32)), TRUE);
   g.noteShownAt = nowMs();
-  ShowWindow(g.note, SW_SHOWNOACTIVATE);
-  InvalidateRect(g.note, nullptr, FALSE);
-  UpdateWindow(g.note); // (at once: painting waits while other messages come)
-  SetTimer(g.note, 1, 16, nullptr);
+  showOver(g.note, {px(left + room / 2) - w / 2, (g.fullscreen ? 0 : px(kBarH)) + px(16)}, w, h, px(32), paintNote);
 }
 
 void paintNote() {
@@ -2518,7 +2543,6 @@ void paintNote() {
   c.end();
 }
 
-/** In quickly, six seconds, out over half a second. */
 LRESULT CALLBACK noteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_PAINT: {
@@ -2529,17 +2553,10 @@ LRESULT CALLBACK noteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_ERASEBKGND: return 1;
-    case WM_TIMER: {
-      const double t = nowMs() - g.noteShownAt;
-      const float a = g.noteShownAt == 0 ? 0 : t < 150 ? float(t / 150) : t < 6000 ? 1.0f : float(1 - (t - 6000) / 500);
-      if (a <= 0) {
-        KillTimer(h, 1);
-        hideNote();
-        return 0;
-      }
-      SetLayeredWindowAttributes(h, 0, BYTE(240 * a), LWA_ALPHA);
+    case WM_TIMER:
+      fadeOver(h, g.noteShownAt);
+      if (g.noteShownAt == 0) KillTimer(h, 1);
       return 0;
-    }
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     default: return DefWindowProcW(h, msg, wp, lp);
   }
@@ -4273,7 +4290,7 @@ void createControls() {
   g.tab = int(std::min<DWORD>(loadDword(L"Tab", 2), 2));
 }
 
-/** The bubble over the picture: in quickly, six seconds, out over half a second; a click opens the chat. */
+/** The bubble over the picture; a click opens the chat. */
 LRESULT CALLBACK popProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_PAINT: {
@@ -4284,17 +4301,10 @@ LRESULT CALLBACK popProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_ERASEBKGND: return 1;
-    case WM_TIMER: {
-      double t = nowMs() - g.popAt;
-      float a = g.popAt == 0 ? 0 : t < 150 ? float(t / 150) : t < 6000 ? 1.0f : float(1 - (t - 6000) / 500);
-      if (a <= 0) {
-        KillTimer(h, 1);
-        ShowWindow(h, SW_HIDE);
-        return 0;
-      }
-      SetLayeredWindowAttributes(h, 0, BYTE(240 * a), LWA_ALPHA);
+    case WM_TIMER:
+      fadeOver(h, g.popAt);
+      if (g.popAt == 0) KillTimer(h, 1);
       return 0;
-    }
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_LBUTTONDOWN:
       hidePop();
@@ -4753,6 +4763,21 @@ void pressKeys(std::initializer_list<int> keys) {
   }
 }
 
+bool grabScreen(const RECT& r, std::vector<BYTE>& pixels);
+
+/** Is there something in this colour in a small window over the picture, on the screen, now? (No message is handled
+ *  meanwhile: what its WM_PAINT or a timer would do later does not count.) */
+bool overShows(HWND h, const Color& want) {
+  Sleep(100); // (Windows puts the screen together at its next frame)
+  RECT r;
+  std::vector<BYTE> p;
+  if (!h || !IsWindowVisible(h) || !GetWindowRect(h, &r) || !grabScreen(r, p)) return false;
+  int n = 0;
+  for (size_t i = 0; i + 3 < p.size(); i += 4) // B, G, R, A
+    if (std::abs(p[i + 2] - want.r * 255) < 40 && std::abs(p[i + 1] - want.g * 255) < 40 && std::abs(p[i] - want.b * 255) < 40) n++;
+  return n > 60;
+}
+
 /** --ui-shot <folder>: each screen as it looks with made-up content, saved as a PNG, and whether
  *  Direct2D drew it (a frame it refuses – a resource of another factory, say – fails: exit 1) – and what
  *  has to hold on them: without an account only the gate, what is typed goes where it is typed. */
@@ -4906,15 +4931,14 @@ int uiShots(const std::wstring& dir) {
   updatePanel();
   snap(L"9b-panel-here", g.wnd);
   check("control given: the switch to the other computer", g.panelView.main.id == "start" && g.panelView.second.id == "give-up");
-  auto noted = [](const wchar_t* title) { return g.note && IsWindowVisible(g.note) && !GetUpdateRect(g.note, nullptr, FALSE) && g.noteTitle == title; }; // (up, and drawn already)
   g.capturing = true;
   updatePanel();
-  const bool toldThere = noted(L"A távoli gépet irányítod");
+  const bool toldThere = overShows(g.note, cRemote) && !overShows(g.note, cOk);
   pumpFor(600);
   shootScreen(dir + L"\\9c-panel-there.png"); // (with the note over the picture)
   check("driven: the way back first, the note over the picture", g.panelView.main.id == "back" && shown(B_PANEL_MAIN) && shown(B_PANEL_SECOND) && toldThere);
   stopCapture(panel::Stop::Keys);
-  check("back: the note tells it at once", noted(L"A saját gépedet irányítod"));
+  check("back: the note tells it at once", overShows(g.note, cOk) && !overShows(g.note, cRemote));
   snap(L"9d-panel-back", g.wnd);
   check("back: the log tells why", !g.capturing && g.panelLog.size() >= 3 && g.panelLog.front().detail.find(L"megnyomtad") != std::wstring::npos);
   // what is typed in the chat is not a shortcut of the viewer's; without a text box it is
@@ -4973,6 +4997,7 @@ int uiShots(const std::wstring& dir) {
   setChatOpen(false);
   g.unread = 2;
   showPop(g.chat.back());
+  check("a new message shows over the picture at once", overShows(g.pop, cText));
   snap(L"13b-viewing-chat-closed", g.wnd);
   if (g.pop) shoot(g.pop, dir + L"\\13c-chat-bubble.png");
   hidePop();
@@ -5118,21 +5143,22 @@ int uiWatch(const std::string& server, const std::string& code, const std::wstri
   const int before = framedEdges();
   auto barSays = [](const wchar_t* text) { return g.viewInfo.rfind(text, 0) == 0; };
   startCapture();
-  const bool captured = g.capturing, barThere = barSays(L"A távoli gépet irányítod");
+  const bool captured = g.capturing, barThere = barSays(L"A távoli gépet irányítod"), noteThere = overShows(g.note, cRemote);
+  const int atOnce = framedEdges();
   pumpFor(700);
   const int during = framedEdges();
   shootScreen(dir + L"\\watch-panel-there.png");
   stopCapture(panel::Stop::Button);
-  const bool barBack = barSays(L"Irányítás: kattints a képre");
+  const bool barBack = barSays(L"Irányítás: kattints a képre"), noteBack = overShows(g.note, cOk) && !overShows(g.note, cRemote);
   pumpFor(300);
   const int after = framedEdges();
   shootScreen(dir + L"\\watch-panel-back.png");
-  const bool paneled = captured && before == 0 && during == 4 && after == 0 && barThere && barBack;
+  const bool paneled = captured && before == 0 && atOnce == 4 && during == 4 && after == 0 && barThere && barBack && noteThere && noteBack;
   VideoPlayer::Stats st = g.player ? g.player->stats() : VideoPlayer::Stats{};
   char report[500];
   std::snprintf(report, sizeof report,
-                "picture %d, shown %d, grabbed %d, bright %.3f, bars %d/6, chat %d, typed %d, driven %d with the frame at %d/%d/%d edges and the bar saying so %d/%d, %dx%d, %.0f FPS, decoding %s, latency %.1f ms\n",
-                g.picture ? 1 : 0, pictured ? 1 : 0, grabbed ? 1 : 0, share, bars, chatted ? 1 : 0, typed ? 1 : 0, captured ? 1 : 0, before, during, after, barThere ? 1 : 0, barBack ? 1 : 0, st.width, st.height, st.fps,
+                "picture %d, shown %d, grabbed %d, bright %.3f, bars %d/6, chat %d, typed %d, driven %d with the frame at %d/%d/%d/%d edges, the bar %d/%d and the note %d/%d telling it at once, %dx%d, %.0f FPS, decoding %s, latency %.1f ms\n",
+                g.picture ? 1 : 0, pictured ? 1 : 0, grabbed ? 1 : 0, share, bars, chatted ? 1 : 0, typed ? 1 : 0, captured ? 1 : 0, before, atOnce, during, after, barThere ? 1 : 0, barBack ? 1 : 0, noteThere ? 1 : 0, noteBack ? 1 : 0, st.width, st.height, st.fps,
                 st.hardware ? "GPU" : "CPU", st.latencyMs);
   if (FILE* f = _wfopen((dir + L"\\ui-watch.txt").c_str(), L"w")) {
     std::fputs(report, f);
