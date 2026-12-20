@@ -835,14 +835,17 @@ display changes it every 16.7 ms only. What was needless is gone.
   4 s); at 5 Mbit/s 37.1 after a second (27.7, 30.6). In 4K at 50 Mbit/s 39.3 (40.9, 45.4 after 4 s): less sharp there.
 - From the viewer's finished picture to the screen: 5–6 ms in a window on one display, 40–42 on another one on the same Mac,
   8.5 over that whole screen. That is the window system's, not ours: hence the hint.
-
-- GitHub's Mac with its real screen (macos-26, the app shares, `ss-cli` watches), runs 139 and 141: H.265 at the 95th and
-  99th percentile 27 and 114 ms, now 17 and 21; 175 pictures in 8 s, now 242; 6 keyframes, now 2. The pictures sent again
-  are in these numbers (they carry the present time, so they make the median look better than it is).
+- GitHub's Mac with its real screen (macos-26, the app shares, `ss-cli` watches), H.265 at the 95th and 99th percentile:
+  released 27 and 114 ms (run 139), now 17 and 21 (141), 23 and 42 (142); 175 pictures in 8 s, now 242 and 232; 6 keyframes,
+  now 2. The pictures sent again are in these numbers (they carry the present time, so they make the median look better than
+  it is).
 
 **Verified**: 25 of 25 native tests here, `npm test` 110 passed, 0 failed, 1 skipped (no coturn); the new Mac app watched a test
-picture without a window; the Windows app compiles here. On GitHub, before it went to `main`: Server and website 76 (3fdee6e),
-the Windows app (3fdee6e), the Mac app (24131fa) and the core with its slow and stalled lines, all green.
+picture without a window; the Windows app compiles here. On GitHub, on the branch `claude/less-delay-2026-12-20` (started by
+hand, so nothing was published): Server and website 76 (3fdee6e), Native apps 141 (24131fa) and 142 (583ab9a, the last change
+of the code) all green, each with the core, Windows and Mac.
+Native apps 140 failed on the Mac only: the new check in `mac_capture_stop_test` was too strict for that slow machine.
+The core's "WebSocket, 1% lost" varies by chance: 265, 262 and 131 ms in runs 140 to 142, 123 to 324 in the 32 runs before.
 
 **Not verified**: H.265 from the Windows app on a real PC. GitHub's Windows has no H.265 encoder, so the new pace ran there with
 the lossless format only, and the longer run without a keyframe (NVENC: without end, Media Foundation: 3000 pictures) not at

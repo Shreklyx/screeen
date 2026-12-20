@@ -25,10 +25,10 @@ A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két val
 - **Álló kép után is azonnal teljes sebesség.** Eddig a néző a mozdulatlan képernyőt torlódásnak vette, ezért a bitráta a legkisebbre esett, és utána másodpercekig akadozott.
 - **Nincs több óra szerinti teljes kép.** Kétmásodpercenként egy tízszer akkora kép ment, és lassú vonalon minden mögötte várt. Most csak kérésre megy.
 - **Mérve egy M4-es Macen, a rögzítéstől a nézőig:** 1080p-ben 8–20 ms helyett 6–8, 4K-ban 33 ms és 48 kép/mp helyett 12–14 ms és 60 kép/mp.
-- **GitHub Mac-gépén, valódi képernyővel:** a leglassabb öt százalék 27 ms helyett 17 ms alatt ért a nézőhöz, és 8 másodperc alatt 175 helyett 242 kép ment át.
+- **GitHub Mac-gépén, valódi képernyővel:** a képek 95 százaléka 27 ms helyett 17, illetve 23 ms-on belül ért a nézőhöz (két próba), és 8 másodperc alatt 175 helyett 242, illetve 232 kép ment át.
 - **Nincs kipróbálva:** a H.265-ös megosztás valódi windowsos PC-ről. A GitHub Windows-gépében nincs hozzá kódoló, ott az új ütemezés csak a veszteségmentes képpel futott.
 - **Kezelőpult.** Szól, ha a kép ablakban késik, és teljes képernyőn gyorsabb lehet.
-- **Ára.** 4K-ban egy apró betűs, álló oldal valamivel kevésbé lesz éles, mint eddig. 1080p-ben ugyanolyan éles vagy élesebb, és hamarabb.
+- **Ára.** 4K-ban egy apró betűs, álló oldal kevésbé lesz éles, mint eddig (39,3 dB, eddig négy másodperc után 45,4). 1080p-ben fél másodperc alatt éles, eddig három kellett hozzá. Gyenge vonalon (5 Mbit/s) élesebb, mint eddig, erősebb vonalon (12 Mbit/s) négy másodperc után egy hajszállal kevésbé (41,2 és 42,4 dB).
 
 A csomagban lévő két lefordított app (`macOS`, `Windows`) még a 2.2.0. A kiadott alkalmazások a GitHubról frissülnek.
 
