@@ -4778,6 +4778,26 @@ bool overShows(HWND h, const Color& want) {
   return n > 60;
 }
 
+/** Where a small window over the picture stands, for the report: its place among all windows, the first one 0. */
+std::string overState(HWND h, HRESULT drawn) {
+  const HWND front = GetForegroundWindow();
+  int n = 0, at = -1, app = -1, first = -1;
+  for (HWND w = GetTopWindow(nullptr); w && n < 5000; w = GetWindow(w, GW_HWNDNEXT), n++) {
+    if (w == h) at = n;
+    if (w == g.wnd) app = n;
+    if (w == front) first = n;
+  }
+  BYTE alpha = 0;
+  DWORD flags = 0;
+  wchar_t name[80] = L"";
+  if (h) GetLayeredWindowAttributes(h, nullptr, &alpha, &flags);
+  if (front) GetClassNameW(front, name, 80);
+  char line[300];
+  std::snprintf(line, sizeof line, "visible %d, alpha %d, drawn 0x%08lX; place %d of %d, the app's window %d, the active one %d (%s)", h && IsWindowVisible(h) ? 1 : 0, alpha,
+                static_cast<unsigned long>(drawn), at, n, app, first, front == g.wnd ? "the app's" : narrow(name).c_str());
+  return line;
+}
+
 /** --ui-shot <folder>: each screen as it looks with made-up content, saved as a PNG, and whether
  *  Direct2D drew it (a frame it refuses – a resource of another factory, say – fails: exit 1) – and what
  *  has to hold on them: without an account only the gate, what is typed goes where it is typed. */
@@ -4934,11 +4954,14 @@ int uiShots(const std::wstring& dir) {
   g.capturing = true;
   updatePanel();
   const bool toldThere = overShows(g.note, cRemote) && !overShows(g.note, cOk);
+  report += "the note there: " + overState(g.note, g.noteCanvas.lastResult()) + "\n";
+  shoot(g.note, dir + L"\\9c-note.png");
   pumpFor(600);
   shootScreen(dir + L"\\9c-panel-there.png"); // (with the note over the picture)
   check("driven: the way back first, the note over the picture", g.panelView.main.id == "back" && shown(B_PANEL_MAIN) && shown(B_PANEL_SECOND) && toldThere);
   stopCapture(panel::Stop::Keys);
   check("back: the note tells it at once", overShows(g.note, cOk) && !overShows(g.note, cRemote));
+  report += "the note back: " + overState(g.note, g.noteCanvas.lastResult()) + "\n";
   snap(L"9d-panel-back", g.wnd);
   check("back: the log tells why", !g.capturing && g.panelLog.size() >= 3 && g.panelLog.front().detail.find(L"megnyomtad") != std::wstring::npos);
   // what is typed in the chat is not a shortcut of the viewer's; without a text box it is
@@ -4998,6 +5021,7 @@ int uiShots(const std::wstring& dir) {
   g.unread = 2;
   showPop(g.chat.back());
   check("a new message shows over the picture at once", overShows(g.pop, cText));
+  report += "the message: " + overState(g.pop, g.popCanvas.lastResult()) + "\n";
   snap(L"13b-viewing-chat-closed", g.wnd);
   if (g.pop) shoot(g.pop, dir + L"\\13c-chat-bubble.png");
   hidePop();
