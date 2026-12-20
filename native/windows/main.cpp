@@ -4968,6 +4968,15 @@ int uiShots(const std::wstring& dir) {
   showNote();
   check("another window active: the note is over the picture", overShows(g.note, cOk));
   report += "the note then: " + overState(g.note, g.noteCanvas.lastResult()) + "\n";
+  int seen = 0;
+  for (int i = 0; i < 10; i++) { // a new window each time: its very first picture
+    DestroyWindow(g.note);
+    g.note = nullptr;
+    showNote();
+    if (overShows(g.note, cOk)) seen++;
+    pumpFor(50);
+  }
+  check(("a new window's first picture is seen: " + std::to_string(seen) + " of 10").c_str(), seen == 10);
   check("back: the log tells why", !g.capturing && g.panelLog.size() >= 3 && g.panelLog.front().detail.find(L"megnyomtad") != std::wstring::npos);
   // what is typed in the chat is not a shortcut of the viewer's; without a text box it is
   setChatOpen(true);
