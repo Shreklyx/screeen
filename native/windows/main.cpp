@@ -207,6 +207,15 @@ struct ChatLine {
   float h = 0, hw = 0; // its height at the width hw (measured once)
 };
 
+/** A small window over the picture for a few seconds: the chat's newest message, the last switch (showOver). */
+struct Over {
+  HWND wnd = nullptr;
+  Canvas canvas;
+  HDC dc = nullptr; // what it shows is in this
+  SIZE size{};
+  double shownAt = 0; // 0: not up
+};
+
 struct App {
   HINSTANCE inst = nullptr;
   HWND wnd = nullptr;
@@ -295,12 +304,9 @@ struct App {
   bool accessAsked = false, pairWhenIn = false;
   std::string pictureText; // the picture's numbers, in words
   // each switch is said over the picture for a few seconds, and while the other computer is driven a frame is round it
-  HWND note = nullptr, frame = nullptr;
-  Canvas noteCanvas;
-  std::wstring noteTitle, noteSub;
-  panel::Tone noteTone = panel::Tone::On;
-  double noteShownAt = 0;
+  Over note;
   int noteSwitch = 0;      // the switch it told last
+  HWND frame = nullptr;
   RECT framed{};           // where the frame is now (on the screen)
 
   // the room's chat (sharing and watching): what was said, the box to write in and the name under it
@@ -335,10 +341,7 @@ struct App {
   float chatBackTarget = 0; // scrolled back from the newest (DIPs)
   Rect chatList;        // where the messages are on the window (for the wheel)
   // with the panel closed, the newest message over the picture for a few seconds (in full screen too)
-  HWND pop = nullptr;
-  Canvas popCanvas;
-  ChatLine popLine;
-  double popAt = 0;
+  Over pop;
 
   std::wstring shareErr, joinErr, statusText, roomCode, info, overlayText, viewInfo;
   std::string statusKind, roomLink;
@@ -2048,38 +2051,59 @@ void placeChild(int id, HWND h, bool visible) {
   if ((IsWindowVisible(h) != FALSE) != visible) ShowWindow(h, visible ? SW_SHOWNA : SW_HIDE);
 }
 
-/** A window of ours over the picture, shown: right above the app's window, wherever that one is – not in front of another
- *  app's. (Not with ShowWindow: that orders it anew, and while another app is the active one, behind ours too.) */
+/** A window of ours over the picture, shown: right above the app's window, wherever that one is – not in front of another app's. */
 void placeOver(HWND h, int x, int y, int w, int tall) {
   const HWND above = GetWindow(g.wnd, GW_HWNDPREV);
   SetWindowPos(h, above && above != h ? above : HWND_TOP, x, y, w, tall, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | (above == h ? SWP_NOZORDER : 0));
 }
 
-const float kOverAlpha = 240;
-
-/** A small window over the picture (the chat's newest message, the last switch): placed, drawn and shown now. Its own
- *  WM_PAINT and its timer get no turn while the app's window moves something, and a window that clicks go through is
- *  painted only after every one below it: until then it would tell what it told before. */
-void showOver(HWND h, POINT at, int w, int tall, int round, void (*draw)()) {
-  ClientToScreen(g.wnd, &at);
-  SetLayeredWindowAttributes(h, 0, 1, LWA_ALPHA); // (as good as unseen until it is drawn)
-  placeOver(h, at.x, at.y, w, tall);
-  SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, tall + 1, round, round), TRUE);
-  draw();
-  SetLayeredWindowAttributes(h, 0, BYTE(kOverAlpha), LWA_ALPHA);
-  SetTimer(h, 1, 16, nullptr);
+/** What it shows, its place (where that changes) and how much of it is seen, to Windows in one call. */
+void updateOver(Over& o, POINT* at, double seen) {
+  POINT from{};
+  BLENDFUNCTION blend{AC_SRC_OVER, 0, BYTE(240 * seen), AC_SRC_ALPHA};
+  UpdateLayeredWindow(o.wnd, nullptr, at, &o.size, o.dc, &from, 0, &blend, ULW_ALPHA);
 }
 
-/** Up for six seconds, then out over half a second: asked by its timer and by paint() (see above). */
-void fadeOver(HWND h, double& shownAt) {
-  if (!h || shownAt == 0 || nowMs() - shownAt < 6000) return;
-  const double left = 1 - (nowMs() - shownAt - 6000) / 500;
-  if (left > 0) {
-    SetLayeredWindowAttributes(h, 0, BYTE(kOverAlpha * left), LWA_ALPHA);
-    return;
-  }
-  shownAt = 0;
-  ShowWindow(h, SW_HIDE);
+/** Puts one up at a point of the app's window, drawn into a bitmap first. (Drawn onto the window itself, the first picture
+ *  of a new one was lost now and then, and a black box stayed there; its WM_PAINT, like a timer, gets no turn while the app's
+ *  window moves something: until then it told what it had told before.) */
+void showOver(Over& o, POINT at, int w, int tall, const std::function<void(Canvas&)>& draw) {
+  if (!o.dc) o.dc = CreateCompatibleDC(nullptr);
+  BITMAPINFO bi{};
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = -tall;
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  void* pixels = nullptr;
+  const HBITMAP picture = CreateDIBSection(o.dc, &bi, DIB_RGB_COLORS, &pixels, nullptr, 0);
+  if (!picture) return;
+  DeleteObject(SelectObject(o.dc, picture)); // (the one before)
+  o.size = {w, tall};
+  if (!o.canvas.begin(o.dc, w, tall, float(g.dpi))) return;
+  draw(o.canvas);
+  o.canvas.end();
+  ClientToScreen(g.wnd, &at);
+  updateOver(o, &at, 1);
+  placeOver(o.wnd, at.x, at.y, w, tall);
+  o.shownAt = nowMs();
+  SetTimer(o.wnd, 1, 16, nullptr);
+}
+
+void hideOver(Over& o) {
+  o.shownAt = 0;
+  if (!o.wnd) return;
+  KillTimer(o.wnd, 1);
+  ShowWindow(o.wnd, SW_HIDE);
+}
+
+/** Up for six seconds, then out over half a second: asked by its timer, and by paint() (see showOver). */
+void fadeOver(Over& o) {
+  const double t = nowMs() - o.shownAt;
+  if (o.shownAt == 0 || t < 6000) return;
+  if (t < 6500) updateOver(o, nullptr, 1 - (t - 6000) / 500);
+  else hideOver(o);
 }
 
 /** The orange frame round the picture while the other computer is driven: a window of its own that lets every click
@@ -2207,8 +2231,8 @@ void paint() {
     KillTimer(g.wnd, TIMER_ANIM);
     g.animTimer = false;
   }
-  fadeOver(g.pop, g.popAt);
-  fadeOver(g.note, g.noteShownAt);
+  fadeOver(g.pop);
+  fadeOver(g.note);
 }
 
 void show(Screen s) {
@@ -2456,39 +2480,26 @@ void setChatNote(const std::wstring& text, bool lasting = false) {
 }
 
 /** With the panel closed: the newest message over the picture's bottom left for a few seconds. */
-void hidePop() {
-  g.popAt = 0;
-  if (g.pop) ShowWindow(g.pop, SW_HIDE);
-}
-
-void paintPop();
+void hidePop() { hideOver(g.pop); }
 
 void showPop(const ChatLine& m) {
   if (IsIconic(g.wnd)) return;
-  if (!g.pop) g.pop = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"SSChatPop", L"", WS_POPUP, 0, 0, 10, 10, g.wnd, nullptr, g.inst, nullptr);
-  if (!g.pop) return;
-  g.popLine = m;
+  if (!g.pop.wnd) g.pop.wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"SSChatPop", L"", WS_POPUP, 0, 0, 10, 10, g.wnd, nullptr, g.inst, nullptr);
+  if (!g.pop.wnd) return;
   // as wide as it needs (at most 380), the text wrapped under the name
-  Canvas& c = g.popCanvas;
-  float w = std::min(380.0f, std::max(c.measure(m.text, 13.5f, Regular), c.measure(m.name, 12.5f, Semibold)) + 30), th = 0;
-  c.measure(m.text, 13.5f, Regular, w - 28, &th);
+  Canvas& fonts = g.pop.canvas;
+  float w = std::min(380.0f, std::max(fonts.measure(m.text, 13.5f, Regular), fonts.measure(m.name, 12.5f, Semibold)) + 30), th = 0;
+  fonts.measure(m.text, 13.5f, Regular, w - 28, &th);
   RECT rc;
   GetClientRect(g.wnd, &rc);
   int pw = px(w), ph = px(th + 40);
-  g.popAt = nowMs();
-  showOver(g.pop, {(g.panelOpen ? px(kPanelW) : 0) + px(16), rc.bottom - px(18) - ph}, pw, ph, px(20), paintPop);
-}
-
-void paintPop() {
-  Canvas& c = g.popCanvas;
-  if (!c.begin(g.pop, float(g.dpi))) return;
-  float W = c.width(), H = c.height();
-  const ChatLine& m = g.popLine;
-  c.clear(rgb(0x1E1E23));
-  c.strokeRound({0.5f, 0.5f, W - 1, H - 1}, 10, rgb(0xFFFFFF, 0.14f), 1);
-  c.text(m.name, {14, 9, W - 28, 18}, 12.5f, Semibold, m.host ? cAccent : nameColor(m.from));
-  c.text(m.text, {14, 28, W - 28, H - 34}, 13.5f, Regular, cText, Left, false, true);
-  c.end();
+  showOver(g.pop, {(g.panelOpen ? px(kPanelW) : 0) + px(16), rc.bottom - px(18) - ph}, pw, ph, [&m](Canvas& c) {
+    const float W = c.width(), H = c.height();
+    c.fillRound({0, 0, W, H}, 10, rgb(0x1E1E23));
+    c.strokeRound({0, 0, W, H}, 10, rgb(0xFFFFFF, 0.14f), 1);
+    c.text(m.name, {14, 9, W - 28, 18}, 12.5f, Semibold, m.host ? cAccent : nameColor(m.from));
+    c.text(m.text, {14, 28, W - 28, H - 34}, 13.5f, Regular, cText, Left, false, true);
+  });
 }
 
 LRESULT CALLBACK popProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
@@ -2496,61 +2507,38 @@ LRESULT CALLBACK popProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 /* ------------------------------------------------ the control panel (what it does) */
 
 /** The last switch, over the top of the picture for a few seconds (only to read: the clicks go through it). */
-void hideNote() {
-  g.noteShownAt = 0;
-  if (g.note) ShowWindow(g.note, SW_HIDE);
-}
-
-void paintNote();
+void hideNote() { hideOver(g.note); }
 
 void showNote() {
   if (IsIconic(g.wnd) || g.screen != Screen::Viewing) return;
-  if (!g.note)
-    g.note = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"SSNote", L"", WS_POPUP, 0, 0, 10, 10, g.wnd, nullptr, g.inst, nullptr);
-  if (!g.note) return;
-  g.noteTitle = toW(g.panelView.title);
-  g.noteSub = toW(g.panelState.switchText());
-  g.noteTone = g.panelView.tone;
+  if (!g.note.wnd)
+    g.note.wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"SSNote", L"", WS_POPUP, 0, 0, 10, 10, g.wnd, nullptr, g.inst, nullptr);
+  if (!g.note.wnd) return;
+  const std::wstring title = toW(g.panelView.title), sub = toW(g.panelState.switchText());
+  const panel::Tone tone = g.panelView.tone;
   RECT rc;
   GetClientRect(g.wnd, &rc);
   const float left = g.panelOpen ? kPanelW : 0, room = dip(rc.right) - left - (g.chatOpen ? kChatW : 0);
-  Canvas& c = g.noteCanvas;
+  Canvas& fonts = g.note.canvas;
   const float most = std::clamp(room - 24 - 72, 120.0f, 440.0f);
   float th = 0, sh = 0;
-  const float tw = c.measure(g.noteTitle, 14, Semibold, most, &th), sw = c.measure(g.noteSub, 12, Regular, most, &sh);
+  const float tw = fonts.measure(title, 14, Semibold, most, &th), sw = fonts.measure(sub, 12, Regular, most, &sh);
   const int w = px(std::ceil(std::min(most, std::max(tw, sw))) + 72), h = px(std::ceil(th + sh) + 2 + 22);
-  g.noteShownAt = nowMs();
-  showOver(g.note, {px(left + room / 2) - w / 2, (g.fullscreen ? 0 : px(kBarH)) + px(16)}, w, h, px(32), paintNote);
-}
-
-void paintNote() {
-  Canvas& c = g.noteCanvas;
-  if (!c.begin(g.note, float(g.dpi))) return;
-  const float W = c.width(), H = c.height();
-  const Color tone = toneColor(g.noteTone);
-  c.clear(rgb(0x1E1E23));
-  c.strokeRound({0.5f, 0.5f, W - 1, H - 1}, 16, withAlpha(tone, 0.6f), 1);
-  c.icon(g.noteTone == panel::Tone::Remote ? Icon::Monitor : Icon::Laptop, 28, H / 2, 24, tone, 1.9f);
-  float th = 0;
-  c.measure(g.noteTitle, 14, Semibold, W - 70, &th);
-  c.text(g.noteTitle, {50, 11, W - 70, th + 2}, 14, Semibold, tone, Left, false, true);
-  c.text(g.noteSub, {50, 11 + th + 2, W - 70, H - th - 20}, 12, Regular, cText, Left, false, true);
-  c.end();
+  showOver(g.note, {px(left + room / 2) - w / 2, (g.fullscreen ? 0 : px(kBarH)) + px(16)}, w, h, [&](Canvas& c) {
+    const float W = c.width(), H = c.height();
+    const Color ink = toneColor(tone);
+    c.fillRound({0, 0, W, H}, 16, rgb(0x1E1E23));
+    c.strokeRound({0, 0, W, H}, 16, withAlpha(ink, 0.6f), 1);
+    c.icon(tone == panel::Tone::Remote ? Icon::Monitor : Icon::Laptop, 28, H / 2, 24, ink, 1.9f);
+    c.text(title, {50, 11, W - 70, th + 2}, 14, Semibold, ink, Left, false, true);
+    c.text(sub, {50, 11 + th + 2, W - 70, H - th - 20}, 12, Regular, cText, Left, false, true);
+  });
 }
 
 LRESULT CALLBACK noteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
-    case WM_PAINT: {
-      PAINTSTRUCT ps;
-      BeginPaint(h, &ps);
-      paintNote();
-      EndPaint(h, &ps);
-      return 0;
-    }
-    case WM_ERASEBKGND: return 1;
     case WM_TIMER:
-      fadeOver(h, g.noteShownAt);
-      if (g.noteShownAt == 0) KillTimer(h, 1);
+      fadeOver(g.note);
       return 0;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     default: return DefWindowProcW(h, msg, wp, lp);
@@ -4288,17 +4276,8 @@ void createControls() {
 /** The bubble over the picture; a click opens the chat. */
 LRESULT CALLBACK popProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
-    case WM_PAINT: {
-      PAINTSTRUCT ps;
-      BeginPaint(h, &ps);
-      paintPop();
-      EndPaint(h, &ps);
-      return 0;
-    }
-    case WM_ERASEBKGND: return 1;
     case WM_TIMER:
-      fadeOver(h, g.popAt);
-      if (g.popAt == 0) KillTimer(h, 1);
+      fadeOver(g.pop);
       return 0;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_LBUTTONDOWN:
@@ -4762,35 +4741,15 @@ bool grabScreen(const RECT& r, std::vector<BYTE>& pixels);
 
 /** Is there something in this colour in a small window over the picture, on the screen, now? (No message is handled
  *  meanwhile: what its WM_PAINT or a timer would do later does not count.) */
-bool overShows(HWND h, const Color& want) {
+bool overShows(const Over& o, const Color& want) {
   Sleep(100); // (Windows puts the screen together at its next frame)
   RECT r;
   std::vector<BYTE> p;
-  if (!h || !IsWindowVisible(h) || !GetWindowRect(h, &r) || !grabScreen(r, p)) return false;
+  if (!o.wnd || !IsWindowVisible(o.wnd) || !GetWindowRect(o.wnd, &r) || !grabScreen(r, p)) return false;
   int n = 0;
   for (size_t i = 0; i + 3 < p.size(); i += 4) // B, G, R, A
     if (std::abs(p[i + 2] - want.r * 255) < 40 && std::abs(p[i + 1] - want.g * 255) < 40 && std::abs(p[i] - want.b * 255) < 40) n++;
   return n > 60;
-}
-
-/** Where a small window over the picture stands, for the report: its place among all windows, the first one 0. */
-std::string overState(HWND h, HRESULT drawn) {
-  const HWND front = GetForegroundWindow();
-  int n = 0, at = -1, app = -1, first = -1;
-  for (HWND w = GetTopWindow(nullptr); w && n < 5000; w = GetWindow(w, GW_HWNDNEXT), n++) {
-    if (w == h) at = n;
-    if (w == g.wnd) app = n;
-    if (w == front) first = n;
-  }
-  BYTE alpha = 0;
-  DWORD flags = 0;
-  wchar_t name[80] = L"";
-  if (h) GetLayeredWindowAttributes(h, nullptr, &alpha, &flags);
-  if (front) GetClassNameW(front, name, 80);
-  char line[300];
-  std::snprintf(line, sizeof line, "visible %d, alpha %d, drawn 0x%08lX; place %d of %d, the app's window %d, the active one %d (%s)", h && IsWindowVisible(h) ? 1 : 0, alpha,
-                static_cast<unsigned long>(drawn), at, n, app, first, front == g.wnd ? "the app's" : narrow(name).c_str());
-  return line;
 }
 
 /** --ui-shot <folder>: each screen as it looks with made-up content, saved as a PNG, and whether
@@ -4949,14 +4908,11 @@ int uiShots(const std::wstring& dir) {
   g.capturing = true;
   updatePanel();
   const bool toldThere = overShows(g.note, cRemote) && !overShows(g.note, cOk);
-  report += "the note there: " + overState(g.note, g.noteCanvas.lastResult()) + "\n";
-  shoot(g.note, dir + L"\\9c-note.png");
   pumpFor(600);
   shootScreen(dir + L"\\9c-panel-there.png"); // (with the note over the picture)
   check("driven: the way back first, the note over the picture", g.panelView.main.id == "back" && shown(B_PANEL_MAIN) && shown(B_PANEL_SECOND) && toldThere);
   stopCapture(panel::Stop::Keys);
   check("back: the note tells it at once", overShows(g.note, cOk) && !overShows(g.note, cRemote));
-  report += "the note back: " + overState(g.note, g.noteCanvas.lastResult()) + "\n";
   snap(L"9d-panel-back", g.wnd);
   // the desktop active (a click on it), the app's window still in sight: the switch back is told over the picture then too
   auto leaveApp = [] {
@@ -4967,11 +4923,10 @@ int uiShots(const std::wstring& dir) {
   leaveApp();
   showNote();
   check("another window active: the note is over the picture", overShows(g.note, cOk));
-  report += "the note then: " + overState(g.note, g.noteCanvas.lastResult()) + "\n";
   int seen = 0;
   for (int i = 0; i < 10; i++) { // a new window each time: its very first picture
-    DestroyWindow(g.note);
-    g.note = nullptr;
+    DestroyWindow(g.note.wnd);
+    g.note.wnd = nullptr;
     showNote();
     if (overShows(g.note, cOk)) seen++;
     pumpFor(50);
@@ -5036,9 +4991,8 @@ int uiShots(const std::wstring& dir) {
   leaveApp();
   showPop(g.chat.back());
   check("another window active: a new message shows over the picture at once", overShows(g.pop, cText));
-  report += "the message: " + overState(g.pop, g.popCanvas.lastResult()) + "\n";
   snap(L"13b-viewing-chat-closed", g.wnd);
-  if (g.pop) shoot(g.pop, dir + L"\\13c-chat-bubble.png");
+  shootScreen(dir + L"\\13c-chat-bubble.png"); // (with the message over the picture)
   hidePop();
   g.unread = 0;
   g.chat.clear();

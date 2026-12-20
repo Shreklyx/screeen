@@ -49,6 +49,8 @@ class Canvas {
   ~Canvas();
   /** Starts a frame for the window (creates / resizes the target as needed). */
   bool begin(HWND wnd, float dpi);
+  /** Starts one in a device context with a 32-bit bitmap of w × h pixels: clear (premultiplied alpha) where nothing is drawn. */
+  bool begin(HDC dc, int w, int h, float dpi);
   /** Ends it (a lost target: the next begin makes a new one). */
   void end();
   void resized();
@@ -103,9 +105,13 @@ class Canvas {
   ID2D1SolidColorBrush* brush(const Color& c);
   IDWriteTextFormat* format(float size, int weight, bool mono = false);
   void applyTransform();
+  void start(D2D1_SIZE_U size, float dpi);
+  void lose();
   Microsoft::WRL::ComPtr<ID2D1Factory> factory_;
   Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
-  Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
+  Microsoft::WRL::ComPtr<ID2D1RenderTarget> target_; // one of these two
+  Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> window_;
+  Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> bitmap_;
   Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
   // (made by this canvas' factory: Direct2D refuses one from another factory – the whole frame)
   Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_;

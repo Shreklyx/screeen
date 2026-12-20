@@ -63,19 +63,39 @@ bool Canvas::begin(HWND wnd, float dpi) {
   if (!factory_) return false;
   RECT rc;
   GetClientRect(wnd, &rc);
-  D2D1_SIZE_U size = D2D1::SizeU(UINT32(std::max<LONG>(1, rc.right)), UINT32(std::max<LONG>(1, rc.bottom)));
-  if (!target_ || wnd != wnd_) {
+  const D2D1_SIZE_U size = D2D1::SizeU(UINT32(std::max<LONG>(1, rc.right)), UINT32(std::max<LONG>(1, rc.bottom)));
+  if (!window_ || wnd != wnd_) {
+    lose();
     wnd_ = wnd;
-    target_.Reset();
-    brush_.Reset();
-    icons_.clear();
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
-    if (FAILED(factory_->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(wnd, size, D2D1_PRESENT_OPTIONS_NONE), target_.GetAddressOf()))) return false;
+    if (FAILED(factory_->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(wnd, size, D2D1_PRESENT_OPTIONS_NONE), window_.GetAddressOf()))) return false;
+    target_ = window_.Get();
     target_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), brush_.GetAddressOf());
   } else {
-    D2D1_SIZE_U now = target_->GetPixelSize();
-    if (now.width != size.width || now.height != size.height) target_->Resize(size);
+    D2D1_SIZE_U now = window_->GetPixelSize();
+    if (now.width != size.width || now.height != size.height) window_->Resize(size);
   }
+  start(size, dpi);
+  return true;
+}
+
+bool Canvas::begin(HDC dc, int w, int h, float dpi) {
+  if (!factory_) return false;
+  if (!bitmap_) {
+    lose();
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi, dpi);
+    if (FAILED(factory_->CreateDCRenderTarget(&props, bitmap_.GetAddressOf()))) return false;
+    target_ = bitmap_.Get();
+    target_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), brush_.GetAddressOf());
+  }
+  const RECT all{0, 0, w, h};
+  if (FAILED(bitmap_->BindDC(dc, &all))) return false;
+  start(D2D1::SizeU(UINT32(w), UINT32(h)), dpi);
+  target_->Clear(D2D1::ColorF(0, 0, 0, 0));
+  return true;
+}
+
+void Canvas::start(D2D1_SIZE_U size, float dpi) {
   dpi_ = dpi;
   target_->SetDpi(dpi, dpi);
   width_ = float(size.width) * 96.0f / dpi;
@@ -84,24 +104,27 @@ bool Canvas::begin(HWND wnd, float dpi) {
   transforms_.assign(1, D2D1::Matrix3x2F::Identity());
   target_->BeginDraw();
   target_->SetTransform(D2D1::Matrix3x2F::Identity());
-  return true;
+}
+
+void Canvas::lose() {
+  target_.Reset();
+  window_.Reset();
+  bitmap_.Reset();
+  brush_.Reset();
+  icons_.clear();
 }
 
 void Canvas::end() {
   if (!target_) return;
   last_ = target_->EndDraw();
-  if (last_ == HRESULT(D2DERR_RECREATE_TARGET)) {
-    target_.Reset();
-    brush_.Reset();
-    icons_.clear();
-  }
+  if (last_ == HRESULT(D2DERR_RECREATE_TARGET)) lose();
 }
 
 void Canvas::resized() {
-  if (!target_ || !wnd_) return;
+  if (!window_ || !wnd_) return;
   RECT rc;
   GetClientRect(wnd_, &rc);
-  target_->Resize(D2D1::SizeU(UINT32(std::max<LONG>(1, rc.right)), UINT32(std::max<LONG>(1, rc.bottom))));
+  window_->Resize(D2D1::SizeU(UINT32(std::max<LONG>(1, rc.right)), UINT32(std::max<LONG>(1, rc.bottom))));
 }
 
 ID2D1SolidColorBrush* Canvas::brush(const Color& c) {
