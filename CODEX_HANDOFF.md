@@ -728,3 +728,64 @@ pressed 205 of 205 events. Chromium against ss-cli: every check of `control_nati
 encoder), the cross-compiled Windows exe in `Windows/` (never started), the live server. **Not done:** the live server was
 not updated, so browser control is not on the website until `deploy/install.sh` is run there with the owner's approval.
 The virtual input driver is still unbuilt, so controllers reach no PC yet.
+
+## 2026-12-20, Claude: 2.2.0, accounts instead of the sharing password, and the control panel
+
+What the user decided: no sharing password any more, one makes an account; without one only temporary viewing;
+nothing of the app shows before that; then one's own computers can be controlled; and a tidy control panel, the same on
+the Mac and on Windows, that shows what is on, when and why everything switched off, and from which one can quit.
+
+**Server** (Node and `server-cpp` alike)
+- `REQUIRE_ACCOUNT` (off in the code, on in `docker-compose.yml` and the installer) and `REGISTRATION` (`open` / `closed`).
+  With it: `host` and `join` need a signed-in connection (error `account`), an invitation's token still lets a guest watch,
+  `account-register` takes no sharing password (5 new accounts an hour from one address, 500 in all). A signed-out viewer is
+  closed (`closed account`, in the account's own control room `closed owner`).
+- Without it everything works as before. An older app's `password` still opens a room where `HOST_PASSWORD` is kept.
+- An older server refuses an `accounts.json` with more than 50 accounts: see the README before going back.
+
+**Apps**
+- `native/common/control_panel.h` makes every word of the panel (and the pairing help) for both apps; they only draw it.
+  Test: `control_panel_test`. Key: K, on the Mac ⌘K. Open by itself in control rooms, closed in watching rooms, each kept.
+- The gate: a new account, signing in, a temporary link. Then three tabs: Megosztás, Nézés, Gépeim (the old Fiók tab).
+  "Irányítás" joins and asks for control at once; not paired yet, it asks for the room's full link.
+- An old server (no `REQUIRE_ACCOUNT`) answers `auth` to a new account: the app tries the password an earlier version kept,
+  then asks for it once.
+- Fixed on the way, Windows: typing in the chat while watching, Enter and Escape (`IsDialogMessageW` took them), a double
+  click no longer toggles full screen while driving, the invitations menu opens. Mac: "Nincs ilyen szoba" after Irányítás
+  (the keychain helper ran the run loop and let events in), the bar gives way instead of widening the window.
+- Windows, the small windows over the picture (`showOver`: the note about a switch, the chat's newest message): drawn into
+  a bitmap and given to Windows with their place and size in one call (`UpdateLayeredWindow`). Drawn with Direct2D onto a
+  new layered window, the first picture was lost now and then (a black box, no error); and while the app's window moves
+  something it is always due for painting, so neither a timer nor a click-through window's WM_PAINT gets a turn.
+  `--ui-shot` looks for them on the screen's pixels, ten new windows in a row, also with the desktop active.
+
+**Website**
+- `account.js` is the gate and "Gépeim", `app.js` the rest: every sharing and watching connection signs in by itself
+  (`ACCOUNT.signIn`), `ask()` is the page's own question box, `showPairing()` takes the pasted link. Nothing is shown until
+  there is an account or a temporary link. Passkeys and the authenticator code moved under "Biztonság és passkey".
+- On a server of the older kind a browser still needs the sharing password at every sharing: asked once a tab.
+- On a phone held sideways nothing showed before the first picture (the player had no height): fixed.
+
+**Version**: 2.2.0 for a local build, 2.2.<run> in CI: above the published 2.1.129, which lacks all this.
+
+**A test's own fault**: `input_bench.sh` passed the sharer's key on the command line; Git Bash on Windows takes an argument
+that begins with "/" for a path and changes it, and one key in 64 does. That fits run 130, where the viewer never got in (0
+events in all three loads); its log did not show the key, so it is the likely reason, not a proven one. The viewer now
+takes the key from the pairing's file, and the test prints what each side said when an event is lost.
+
+**Verified** here (Mac, Apple silicon): 24 of 24 native tests; control 26, pairing 4, audio 6, invite 14, account 17, the Mac
+window on a server that wants accounts 18, control from Chromium 12, all ok; local gaming 229 HEVC frames and 1997 Opus
+packets; `npm test` 110 passed, 0 failed, 1 skipped (no coturn); `account_session.py`, `pixel_session.py`, `to_native.py`.
+CI on the working branch: Native apps 138 (f44cd4b: core, windows, mac) and Server and website 74 (7a014f7, the same server and
+website) green. On windows-latest all 25 UI checks passed (they look at the screen before any message is handled), the app
+shared bit for bit and watched (674 frames), the service and the agent came back; 2005 of 2005 input events under each load. On
+macos-26 the app shared with sound, also H.265, watched (253 frames), and the controlled Mac pressed 205 of 205 events.
+
+**Not verified:** two real computers, a real mouse, touchpad or controller with this version; the new screens used by a person;
+the website in Safari, Firefox or on a real phone; H.265 from the Windows app (that runner has no encoder); the cross-compiled
+Windows exe in `Windows/` (never started); `deploy/install.sh` as a whole; the live server. Off-screen pictures of the Mac app on
+macos-26 show white boxes where Liquid Glass is: that runner cannot draw it off screen, the same test is right on macOS 27.
+
+**Release order**: a push to `main` publishes the apps to everybody by itself. The live server has to be updated too
+(`deploy/install.sh` there pulls `main`): until then a new account still needs the sharing password, so viewers who never
+had it can only use temporary links.

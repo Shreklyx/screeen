@@ -1,53 +1,75 @@
 SCREEEN • WINDOWS VEZÉRLÉSE MACRŐL
-2026. december 17. • 2.1.0, javított változat
+2026. december 20. • 2.2.0
 
 Csomagold ki a ZIP-et mindkét gépen. A Windows mappában az x64-es
 ScreenShare.exe, a macOS mappában az Apple Silicon gépekhez készült
-Screen Share.app található. Az src mappában a javított forráskód van.
+Screen Share.app található. Az src mappában a forráskód van.
 
-MI VÁLTOZOTT A 2.1.0-BAN
+MI VÁLTOZOTT A 2.2.0-BAN
 
-• Macen a kép közepére kattintva is elindul az irányítás.
-• Macen az ablak bezáró gombja a kép fölött is az ablakot zárja be.
-• Macen a chatértesítés a teljes üzenetet mutatja.
-• A verziószám magasabb a korábban kiadott 2.0.x számoknál, ezért a
-  frissítés gomb nem cseréli le régebbi változatra. A kiadott 2.1.129
-  ugyanebből a forrásból készült, nyugodtan elfogadhatod.
-• A Helyi egér elsőbbsége az érintőpad kattintását is figyeli.
-• A párosítási kérdésre két perc után már nem lehet igent mondani, és
-  Windowson az Enter sem hagyja jóvá.
-• Böngészőből is irányítható a párosított gép. Ehhez a weboldalt
-  kiszolgáló szervert is frissíteni kell, addig a weboldal a régi.
-• Az app beolvassa a játékkontrollert, de az még nem jut át a másik
-  gépre. Lásd a KONTROLLER részt.
+• Fiók kell az apphoz és a weboldalhoz is. Amíg nem lépsz be, csak a
+  belépés és az ideiglenes nézés látszik.
+• Nincs többé megosztási jelszó. A fiókoddal oszthatsz meg, nézhetsz,
+  és irányíthatod a saját gépeidet.
+• Ideiglenes nézés: fiók nélkül az nézhet, akinek lejáró linket
+  küldesz. Irányítani ezzel nem lehet.
+• A Gépeim fülön látszanak a fiókodba belépett gépek. Innen indul az
+  irányítás is.
+• Kezelőpult van a kép mellett, Macen és Windowson ugyanaz. Lásd a
+  KEZELŐPULT részt.
+• Windowson nézés közben is lehet a csevegésbe írni, az Enter elküldi
+  az üzenetet, és megnyílik a meghívók menüje. Irányítás közben a
+  dupla kattintás a távoli gépé, nem vált teljes képernyőre. Az új
+  csevegőüzenet várakozás közben is azonnal megjelenik a kép fölött.
+• A weboldal elfektetett telefonon is mutatja, mire vár.
 
 MACRŐL SZERETNÉD IRÁNYÍTANI A WINDOWST
 
-1. Windows alatt indítsd el a ScreenShare.exe fájlt. A Megosztás fülön
-   a Mód menüben válaszd a Távoli játék lehetőséget. Ablakok és az
-   asztal kezeléséhez a Távoli asztal mód kényelmesebb lehet.
-2. Válaszd ki a képernyőt, add meg a szerver megosztási jelszavát,
-   majd kattints a Megosztás indítása gombra. A két app alapértelmezett
-   szervere a mozizas.hu. A szerverhez hozzáférés kell, jelszót a ZIP
-   nem tartalmaz. Ha a szoba fiókhoz tartozik, mindkét eszközzel
-   ugyanabba a fiókba jelentkezz be.
-3. Első alkalommal a Windows gépen válaszd az Eszköz párosítása
-   gombot. A párosítás 2 percig nyitott. A Link másolása gombbal
-   másold ki a teljes szobalinket, majd juttasd el a saját Macedre.
-   A linket kezeld bizalmasan.
-4. Macen a Screen Share app Nézés fülén illeszd be a teljes linket,
-   csatlakozz, majd kattints a Párosítás gombra. Windows alatt akkor
-   kattints a kérdésben a Párosítás gombra, ha a két kód megegyezik.
-   A párosított eszköz később újabb kérdés nélkül irányíthatja a gépet.
-5. Amikor már látod a képet, Macen a Távoli játék nézet Egér
-   menüjében válaszd ki a Machez csatlakoztatott egeret. Az
-   Automatikus opciót is használhatod. Kattints az Irányítás gombra,
-   majd a videóra. A párosított Mac azonnal megkapja az irányítást,
-   a PC-n nem jelenik meg külön kérdés.
-   Első próbának egy üres Jegyzettömb-ablakot javaslok.
-6. A bal Control + bal Option kombinációval visszatérhetsz a Macre.
-   A Windows gépen az Irányítás vissza gombbal bármikor leállíthatod
-   a másik gép vezérlését.
+1. Mindkét gépen indítsd el az appot. Az egyiken hozz létre fiókot, a
+   másikon lépj be ugyanabba a fiókba. A jelszó legalább 10 karakter.
+   Az app szervere a mozizas.hu. Ha fiók létrehozásakor egy jelszót is
+   kér a szerverhez, akkor ott még a régi változat fut. Ilyenkor a
+   korábbi megosztási jelszót add meg, egyszer.
+2. Windows alatt a Megosztás fülön a Mód menüben válaszd a Távoli
+   játék lehetőséget. Ablakok és az asztal kezeléséhez a Távoli asztal
+   kényelmesebb. Válaszd ki a képernyőt, majd kattints a Megosztás
+   indítása gombra.
+3. Macen a Gépeim fülön, a Windows-gép mellett kattints az Irányítás
+   gombra.
+4. Első alkalommal párosítani kell a két gépet. Windows alatt nyomd
+   meg az Eszköz párosítása, majd a Link másolása gombot. A párosítás
+   2 percig nyitott. A teljes linket juttasd el a Macedre, és illeszd
+   be oda, ahol az app kéri. A linket kezeld bizalmasan. Windows alatt
+   akkor kattints a Párosítás gombra, ha a két kód megegyezik. Ezt
+   gépenként egyszer kell megtenni.
+5. Amikor már látod a képet, kattints rá. Az egered és a billentyűzeted
+   ettől kezdve a távoli gépet irányítja, és a kép narancssárga keretet
+   kap. Első próbának egy üres Jegyzettömb-ablakot javaslok.
+6. A bal Control + bal Option kombinációval visszatérsz a Macre. A
+   Windows gépen az Irányítás vissza gombbal bármikor leállíthatod a
+   másik gép vezérlését.
+
+Ha azt szeretnéd, hogy a Windows-gép megosztás nélkül is elérhető
+legyen, a Gépeim fülön kapcsold be az Állandó elérést. Az első
+párosításhoz akkor is a fenti megosztás kell. Macet csak így lehet
+irányítani: a Gépeim fülön kapcsold be a Bejelentkezéskor indul sort,
+és add meg a Kisegítő hozzáférést. A párosítást ott a menüsor Screen
+Share ikonja alatt, az Eszköz párosítása… ponttal indíthatod, ez a
+linket is kimásolja.
+
+KEZELŐPULT
+
+A kép bal oldalán nyílik, irányításnál magától. A K billentyű nyitja
+és zárja, Macen a ⌘K is.
+
+• Felül az látszik, hogy most a saját gépedet vagy a távolit
+  irányítod, és mivel térhetsz vissza.
+• A sorok mutatják, hová megy az egered, a billentyűzeted és a
+  kontrollered, megkaptad-e az irányítást, és van-e kép meg hang.
+• Ha minden visszakapcsolt a saját gépedre, az időpontja és az oka is
+  látszik. A Napló minden váltást felsorol.
+• Alul a Kilépés a szobából a főképernyőre visz, a Kilépés az appból
+  pedig bezárja az egész alkalmazást.
 
 EGÉRVÁLASZTÁS A MACEN
 
@@ -64,12 +86,12 @@ A nyers billentyűzetbevitelhez a macOS Bemenetfigyelés engedélye kell.
 
 IRÁNYÍTÁS BÖNGÉSZŐBŐL
 
-Nyisd meg a teljes szobalinket, és kattints a Párosítás kérése gombra.
-A másik gépen akkor hagyd jóvá, ha a két kód megegyezik. Ezután az
-A gép irányítása gombbal kezdheted az irányítást. Távoli játéknál
-kattints a képre, az Esc engedi el az egeret. A rendszer saját
-billentyűit, például a Ctrl+Alt+Del és a Windows+L kombinációt, a
-böngésző nem kapja meg.
+Lépj be a weboldalon ugyanabba a fiókba, és a Gépeim alatt kattints az
+Irányítás gombra. Az első alkalommal itt is párosítani kell, a másik
+gép teljes linkjével. Távoli játéknál kattints a képre, az Esc engedi
+el az egeret. A rendszer saját billentyűit, például a Ctrl+Alt+Del és
+a Windows+L kombinációt, a böngésző nem kapja meg. A mozizas.hu csak a
+szerver frissítése után tudja mindezt.
 
 KONTROLLER
 
@@ -104,7 +126,6 @@ A WINDOWSBA DUGOTT EGÉR
   Ha nincs észlelt egér vagy érintőpad, használd az Irányítás vissza
   gombot.
 
-
 A Windowsra dugott eszközök a Windows saját illesztőprogramjával
 működnek. A játék módok Eszközlista gombja a Windows által jelzett
 helyi egereket, érintőpadokat és billentyűzeteket mutatja. Egy
@@ -116,17 +137,18 @@ A párosított Mac távoli eseményeit Windows alatt a SendInput kezeli.
 Ezek szoftveres események. A Windowsra csatlakoztatott egér saját
 mozgásjelét a hardver állítja elő. A szabványos HID-egerekhez nincs
 általános parancs, amellyel a Mac ilyen jelet kérhetne az egértől.
-Az alkalmazás nem ír a csatlakoztatott egérre.
-A csak fizikai bemenetet elfogadó alkalmazások
-figyelmen kívül hagyhatják őket. A csomag nem módosítja a Windows
-kernelét vagy a csatlakoztatott eszközök azonosítóját. Sem külön
-USB-panelre, sem a kísérleti VHF-forrás telepítésére nincs szükség.
+Az alkalmazás nem ír a csatlakoztatott egérre. A szoftveres
+eseményeket a csak fizikai bemenetet elfogadó alkalmazások figyelmen
+kívül hagyhatják. A csomag nem módosítja a Windows kernelét vagy a
+csatlakoztatott eszközök azonosítóját. Sem külön USB-panelre, sem a
+kísérleti VHF-forrás telepítésére nincs szükség.
 
 HA A WINDOWS SAJÁT EGERÉVEL JÁTSZOL
 
 A Helyi játék mód képet és hangot továbbít. A Mac ilyenkor csak néző.
-A kód vagy a link birtokában más is nézheti a szobát, ezért érdemes
-külön belépési jelszót választani. A mód az adott szoba vezérlését
+Akinek van fiókja a szerveren, a kóddal vagy a linkkel nézheti a
+szobát. Ha ezt nem szeretnéd, a Meghívó… menüben kapcsold be a Csak
+meghívóval lehet belépni pontot. A mód az adott szoba vezérlését
 tiltja. Az esetleg külön bekapcsolt Állandó elérés beállítása megmarad.
 
 ELLENŐRZÉS

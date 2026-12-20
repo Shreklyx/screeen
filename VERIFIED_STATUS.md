@@ -1,21 +1,36 @@
-# Ellenőrzési jegyzőkönyv · 2026. december 17. · 2.1.0
+# Ellenőrzési jegyzőkönyv · 2026. december 20. · 2.2.0
 
-A ZIP gyökerében az INDITAS.txt tartalmazza a Macről történő vezérlés és a csak nézésre használható Helyi játék mód lépéseit. Az eredeti projekt kilenc javítása és a későbbi VHF-csomag hibajavításai a forrásban vannak.
+A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a párosításnak és a Macről történő vezérlésnek a lépéseit, valamint a csak nézésre használható Helyi játék módot. Az eredeti projekt kilenc javítása és a későbbi VHF-csomag hibajavításai a forrásban vannak.
 
 | Ellenőrzés | Eredmény |
 | --- | --- |
-| Windows x64, LLVM-MinGW | A grafikus kliens lefordult és linkelődött. Az eszközlista tesztje szimulált Windows API-val futott, érintőpaddal és a saját virtuális egérrel is. |
-| macOS arm64, CMake Release | A grafikus kliens lefordult. Mind a 22 natív teszt sikerült, a többeszközös HID-kezelés és a felengedés próbája is. |
-| Node.js | 105 sikeres, 0 sikertelen, 1 kihagyott. A coturn nem volt telepítve. |
-| Párosítás, vezérlés, kapcsolatbontás | Mind a 26 helyi ellenőrzés sikerült. A párosított eszköz 900 mozgása és 301 kontrollerállapota megérkezett, bontáskor nem maradt lenyomott gomb. |
-| Több párosítási kérés | Sikeres jóváhagyási, lejárati, kilépési és képernyőzárolási próbák két nézővel, a korábbi nézővel is. |
-| Kép és hang | A 6 hangátviteli ellenőrzés sikerült. A Helyi játék próbájában 256 HEVC-kép és 1999 dekódolt Opus-csomag érkezett. A vezérlést a kliens elutasította. |
+| Windows x64, LLVM-MinGW | A csomagban lévő program lefordult és linkelődött, a saját forrásokban egyetlen figyelmeztetés nélkül. |
+| macOS arm64, CMake Release | A csomagban lévő app lefordult. Mind a 24 natív teszt sikerült, köztük a kezelőpult szövegeié és a Mac ablakáé. |
+| Node.js | 110 sikeres, 0 sikertelen, 1 kihagyott. A coturn nem volt telepítve. |
+| Párosítás, vezérlés, kapcsolatbontás | Mind a 26 helyi ellenőrzés sikerült. A párosított eszköz 900 mozgása és 301 kontrollerállapota megérkezett, bontáskor nem maradt lenyomott gomb. A további 4 párosítási próba a jóváhagyást, a lejáratot, a kilépést és a képernyőzárolást ellenőrizte. |
+| Kép és hang | A 6 hangátviteli ellenőrzés sikerült. A Helyi játék próbájában 229 HEVC-kép és 1997 dekódolt Opus-csomag érkezett. A vezérlést a kliens elutasította. |
 | Meghívók és fiókok | A 14 meghívási és a 17 fiókkezelési ellenőrzés sikerült. |
-| GitHub, valódi Windows- és Mac-gép | Az ugyanebből a forrásból fordított appok elindultak. A Windows-app megosztotta a képernyőt, és 675 képet fogadott. A Mac-app képet és hangot osztott meg, 362 képet fogadott, a vezérelt Mac pedig mind a 205 beviteli eseményt megkapta. A Windows-gépen nincs H.265-kódoló, ezért ott ez a próba kimaradt. |
-| Irányítás böngészőből (Chromium, GitHub) | Egy parancssoros megosztóval sikerült a párosítás és az irányítás. Megérkezett 24 mozgás, 2 kattintás, 1 görgetés, 4 billentyű és 3 kontrollerállapot, a végén semmi nem maradt lenyomva. A nem párosított böngészőt elutasította. |
+| A Mac-app ablaka egy fiókot kérő szerverrel | Mind a 18 ellenőrzés sikerült: új fiók megosztási jelszó nélkül, foglalt név, hibás jelszó, a fiók másik gépe a Gépeim fülön, párosítás a linkkel, irányítás, és a kijelentkezés, amely mindent lezár. A próba közben az ablak nem látszott. |
+| Weboldal Chromiumban | Sikerült a fiók létrehozása, a belépés jelszóval, hitelesítő kóddal és passkeyjel, a megosztás, a nézés, az ideiglenes link, és az, hogy a kijelentkezés leállítja a megosztást. Egy parancssoros megosztót a párosított böngésző irányított: megérkezett 24 mozgás, 2 kattintás, 1 görgetés, a billentyűk és a kontroller állapota, a végén semmi nem maradt lenyomva. A nem párosított böngészőt és a másik fiókot a rendszer elutasította. |
+| GitHub, valódi Windows-gép | Az ugyanebből a forrásból fordított app elindult, képpontra pontosan megosztotta a képernyőt, és 674 képet fogadott. Egyszerre hat néző is kapott képet. Mind a 2005 beviteli esemény megérkezett mindhárom terhelés alatt. A felület mind a 25 ellenőrzése sikerült, köztük a kapu, a Gépeim, a kezelőpult, a váltás és a csevegés. Az állandó elérés szolgáltatása települt, összeomlás után visszajött, a telepítő elkészült. A gépen nincs H.265-kódoló, ezért ott ez a próba kimaradt. |
+| GitHub, valódi Mac-gép | Az app képet és hangot osztott meg, H.265-tel is, és 253 képet fogadott. Egyszerre hat néző is kapott képet. Az állandóan elérhető, vezérelt Mac mind a 205 beviteli eseményt megkapta, és a szerver újraindítása után ugyanabban a szobában volt elérhető. |
+| GitHub, C++ szerver | Mind a 42 szerverteszt sikerült, és ugyanazok a vezérlési, hang-, meghívási és fiókellenőrzések is, mint a Node.js-szerverrel. |
 | Kísérleti USB-források | 10 Python-teszt és a szimulált USB-végpontokkal futó C-teszt sikerült. |
 
-A tesztek szintetikus képet, hangot és beviteli adatokat használtak. A valódi perifériák, a két gép közötti hálózat, a nyilvános szerver és az egyes játékok kompatibilitása ebben a változatban ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
+A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
+
+## Új a 2.2.0-ban
+
+- **Fiók a megosztási jelszó helyett.** Megosztáshoz, nézéshez és irányításhoz be kell lépni. Az új fiókhoz egy név és egy legalább 10 karakteres jelszó kell. Egy címről óránként 5 új fiók hozható létre, a szerveren összesen 500 lehet. A REGISTRATION=closed beállítás lezárja a regisztrációt.
+- **Kapu.** Belépés előtt az appok és a weboldal csak a fiókot és az ideiglenes nézést mutatják. Aki ideiglenes linkkel jön, csak nézhet.
+- **Gépeim.** A fiók gépei egy helyen látszanak, innen indul a nézés és az irányítás. Az első irányítás előtt párosítani kell a két gépet, a másik gép teljes linkjével.
+- **Kezelőpult (Mac és Windows).** Megmutatja, melyik gépet irányítod, hová megy az egér, a billentyűzet és a kontroller, és mikor, miért kapcsolt vissza minden. Innen lehet visszaváltani, kilépni a szobából és az appból is. A szövegeket mindkét app a control_panel.h fájlból veszi.
+- **Javítások a Windows-appban.** Nézés közben nem lehetett a csevegésbe írni, az Enter és az Escape elveszett, a meghívók menüje nem nyílt meg, a dupla kattintás irányítás közben is teljes képernyőre váltott, és a szövegmezők a kérdések fölött is látszottak.
+- **Feliratok a kép fölött (Windows).** A váltást jelző felirat és az új csevegőüzenet a helyével együtt, egy lépésben jelenik meg. Korábban külön lettek kirajzolva, és a próbákban néha csak egy fekete doboz látszott a helyükön.
+- **Javítás a Mac-appban.** A kulcstartó olvasása közben más események is lefutottak, és megzavarhatták a csatlakozást. A hiba „Nincs ilyen szoba” üzenetként jelent meg.
+- **Javítás a weboldalon.** Elfektetett telefonon az első kép előtt semmi nem látszott.
+
+**A nyilvános szervert külön kell frissíteni** (deploy/install.sh). Amíg ott a régi változat fut, az új fiókhoz a korábbi megosztási jelszó kell. Aki azt nem ismeri, addig csak ideiglenes linkkel nézhet.
 
 ## Javítások a 2.1.0-ban
 

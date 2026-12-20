@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Always available (turned on in the Fiók tab, per user): launchd starts the app's menu-bar agent at login and
+<!-- Always available (turned on under Gépeim, per user): launchd starts the app's menu-bar agent at login and
      again if it crashes; quitting it ends it until the next login. Registered with SMAppService. -->
 <plist version="1.0">
 <dict>
