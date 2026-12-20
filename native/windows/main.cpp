@@ -4963,6 +4963,16 @@ int uiShots(const std::wstring& dir) {
   check("back: the note tells it at once", overShows(g.note, cOk) && !overShows(g.note, cRemote));
   report += "the note back: " + overState(g.note, g.noteCanvas.lastResult()) + "\n";
   snap(L"9d-panel-back", g.wnd);
+  // the desktop active (a click on it), the app's window still in sight: the switch back is told over the picture then too
+  auto leaveApp = [] {
+    SetForegroundWindow(GetShellWindow());
+    pumpFor(300);
+  };
+  hideNote();
+  leaveApp();
+  showNote();
+  check("another window active: the note is over the picture", overShows(g.note, cOk));
+  report += "the note then: " + overState(g.note, g.noteCanvas.lastResult()) + "\n";
   check("back: the log tells why", !g.capturing && g.panelLog.size() >= 3 && g.panelLog.front().detail.find(L"megnyomtad") != std::wstring::npos);
   // what is typed in the chat is not a shortcut of the viewer's; without a text box it is
   setChatOpen(true);
@@ -5019,8 +5029,9 @@ int uiShots(const std::wstring& dir) {
   snap(L"13-viewing-chat", g.wnd);
   setChatOpen(false);
   g.unread = 2;
+  leaveApp();
   showPop(g.chat.back());
-  check("a new message shows over the picture at once", overShows(g.pop, cText));
+  check("another window active: a new message shows over the picture at once", overShows(g.pop, cText));
   report += "the message: " + overState(g.pop, g.popCanvas.lastResult()) + "\n";
   snap(L"13b-viewing-chat-closed", g.wnd);
   if (g.pop) shoot(g.pop, dir + L"\\13c-chat-bubble.png");
