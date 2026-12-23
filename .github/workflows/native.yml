@@ -1290,6 +1290,8 @@ jobs:
           cat > notes.md <<NOTES
           Windows (64 bites): **ScreenShare-Setup.exe** · Mac (csak Apple Silicon – M1 és újabb, macOS 12.3+): **ScreenShare-mac.dmg** · iPhone / iPad: a böngészőből (mozizas.hu)
 
+          A Screen Share új neve **Zeylu**. A fájlok neve a régi maradt, hogy a telepített alkalmazások maguktól frissülhessenek.
+
           Fiók kell hozzá: első indításkor hozz létre egyet, és lépj be vele minden gépeden – így a Gépeim lapról irányíthatod őket. Fiók nélkül csak az nézhet, akinek a megosztó ideiglenes linket küld. A képek mellett Kezelőpult mutatja, melyik gépet irányítod, és mikor mi kapcsolt ki.
 
           Natív alkalmazás – Electron és Chromium nélkül (Windowson ~1 MB, Macen ~2 MB):

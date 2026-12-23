@@ -853,3 +853,115 @@ all. Two real computers; a person's eyes on a still page; displays over 60 Hz (p
 
 Not worth trying again: the glass bar over the picture is not what slows it; a keyframe, `MaxAllowedFrameQP`, `Quality` and
 `SpatialAdaptiveQPLevel` do not make a still page sharper; `MaximumRealTimeFrameRate` does not keep the encoder quick.
+
+**Released** on 2026-12-20 at the user's request: `main` moved forward to 0148daa, Native apps 143 and Server and website 77
+green, `desktop-latest` is 2.2.143.
+
+## 2026-12-23, Claude: always available, after an update (after 2.2.143)
+
+The user sent macOS's crash report of the released 2.2.143: the always-available agent, started by launchd, was killed at
+once ("CODESIGNING", "Launch Constraint Violation"). The app itself was not hurt. The fault is as old as the agent.
+
+**Why** (Mac): `SMAppService` registers one program. With no Apple team in the signature macOS knows it by its code hash
+(`launchctl print gui/501/hu.mozizas.screenshare.agent` shows it as `cdhash`), and every update is another hash. Apple's
+header says it too: after the executable changed the service has to be registered again, off first.
+**And on Windows**, found while looking at it: the service runs its own copy, `%ProgramFiles%\Screeen\ScreeenHost.exe`, made
+when it was set up. Nothing ever replaced it, so a PC with "Állandó elérés" on stayed on the version it was turned on with,
+silently: the less delay of 2.2.143 does not reach it either.
+
+**What changed**
+- Mac (`main_mac.mm`, `renewLoginItem`): the app remembers the code hash it registered (`agentCode` in its defaults). When it
+  starts, and when it comes to the front, and the login item is on with another hash (or none remembered: every version
+  until now): off, and on again when macOS says it is off. An app that quits in between goes on at its next start
+  (`agentAgain`). An agent its owner had quit "a következő bejelentkezésig" stays quit (`agentStay`: the start that
+  registering causes ends at once). Not from a disk image, and not what is off or waits for approval in System Settings.
+- Windows (`svc::hostVersion`, `olderAgent`): Gépeim has a row "Frissítés az új verzióra" while the copy is an earlier version,
+  the app asks once per version after the sign-in, and "Bekapcsolás" sets the service up anew when its copy is old. All
+  three run `--install-service` as an administrator, which could always replace the copy.
+- `mfenc.cpp`: two seconds between keyframes, then 3000 pictures. An encoder that refuses the second keeps the first.
+- For tests: Mac `--login-item renew`, Windows `--agent-copy <log>`; `native/tests/mac_agent_update.sh` (GitHub's Mac only: it
+  installs the app and turns its login item on).
+
+Until this is released: turning it off and on again under Gépeim (Mac), off with "Eltávolítás" and on again (Windows).
+
+**Verified**: 25 of 25 native tests here. On GitHub Native apps 144 (f6e3231) all green, core, Windows and Mac: there an update is
+put in place the way the app does it, and the new version's agent runs, also after a crash; one its owner had quit stays
+quit until the next login. Trials with a small app of its own (branch `claude/agent-trial-2026-12-23`, macOS 27.0.1 and
+26.7.3): only off and then on renews the registration, on alone leaves the earlier version's hash in it. On macOS 26.7.3 the
+very first start after turning it on failed twice ("spawn failed", exit code 78); launchd's next try worked.
+**Not verified**: that macOS's refusal is gone. GitHub's Macs run with the protection off (`launch_constraints_enforced: 0`), so
+nothing is refused there; that takes a Mac like the user's, with this version released to it.
+
+## 2026-12-23, Claude: the sound, and what is left of the delay (after 2.2.143)
+
+The user: "nézd meg a hangot nem megy", and less delay everywhere.
+
+**Why it was silent**: the viewers' buffer played only where the speakers run at the sound's own rate. The user's Mac plays at
+96 kHz, the shared sound is 48 kHz: the app stayed silent and said nothing, the website showed an error. (With the released
+version 48 000 Hz in Audio MIDI Setup should help; not tried.)
+
+**What changed**
+- `native/common/audio_ring.*`, `resample.h`, and the same rules in `public/direct-audio.js`: any rate (the apps convert, on the
+  website the browser does), a downmix where there are fewer speakers. At its own rate every sample is still the one sent.
+- How long the sound waits is measured: each packet's lateness against the speakers' clock, in windows of half a second over
+  fifteen seconds. One lone hold-up does not count, a second one does. What is in the buffer beyond that is played past, with
+  a crossfade. Before, every hold-up stayed in it for good, and so did what the two computers' clocks drift apart.
+- The Mac asks ScreenCaptureKit for 48 kHz stereo whatever its own output is. Windows goes on trying when there is no sound
+  device at the start, asks for the sound about every 3 ms and plays with one real device period queued.
+- The statistics say how long the sound waits ("várakozás"), in the apps and on the website.
+
+**Measured**: the real buffers, played through on simulated networks, released against new. On a cable 7.7 ms, now 6.0. After one
+hold-up of 150 ms it stayed 153 ms late for good, now 6.0. With clocks 100 ppm apart 6 ms more every minute, now 8–9 throughout.
+The apps' and the website's player, sample by sample on twelve bad networks: no difference. In Chrome 159 exact at 44.1, 48,
+96 and 192 kHz, and played in real time on this Mac's 96 kHz speakers (muted) with nothing missing. The Mac app's own output on
+the same speakers (`MacAudioOut` as it is; what goes to them kept, zeros played instead): a tone comes out at its level,
+clean to 91 dB, in 18 s without a gap with 20 ms at once, as a Mac shares it. In a run before that there was one, most
+likely the check's own: macOS woke its sending thread 2 to 10 ms late all the time.
+
+**Tried and left out: the Mac's sound about 20 ms sooner.** ScreenCaptureKit hands the sound over in blocks of 20 ms (960
+samples); a Core Audio process tap can give 128 samples at a time. How much sooner a sound really is there could not be
+measured: on none of GitHub's Macs did both bring sound (Intel with macOS 26.7.3: only the tap; Intel with 15.8.3 and Apple
+silicon with 26.7.3: neither). On the last one macOS had two questions on the screen, one of them most likely the tap's own,
+though the app had the screen recording's permission. Nobody answers that at a Mac that is always available, and a tap
+without its permission is silent and says nothing. The trial is on the branch `claude/agent-trial-2026-12-23`,
+`trial/sound/`; to go on, it takes a real Mac and its owner's permission.
+
+**The picture on the website** (1080p, 60 FPS, Chrome 159 on an M4, server and sender on the same Mac; 50th, 95th percentile): from
+the capture to the page 10.1 and 13.0 ms, the decoder 1.4 and 2.4, waiting to be drawn 0.0 and 0.1, drawing 0.2 and 0.4;
+together 12.0 and 15.7. The page holds nothing back, there is nothing to gain in it. Read through again without finding a
+needless wait: the network's pace, the Windows viewer (one frame queued, tearing), NVENC and Media Foundation.
+
+**Not verified**: sound between two real computers; the Windows changes on a real sound device; Safari and Firefox.
+
+## 2026-12-23, Claude: Zeylu, the new name, logo and look
+
+The user wanted Codex's Zeylu look of 2026-12-21 in the project. It was the released program with another name and logo, so its
+changes were merged file by file onto the two parts above. The logo contains the name, so the name came with it.
+
+- Taken over: the name in every window, menu, question, installer, shortcut and page, new authenticator and passkey labels;
+  the icons; the logo in the website's header; the Mac's icon in the menu bar while the app is open. The logo's files are
+  in `Zeylu/`. The apps' and the website's other colours are as they were.
+- **Technical names stay**, or the installed apps could not update and would lose their settings and permissions: the bundle's id,
+  the keychain's service, `Screen Share.app`, `ScreenShare.exe`, the setup's names, the feed, the Windows service, the window
+  classes, the registry keys, the signing identity.
+- **The Mac's file is still `Screen Share.app`**, and macOS would show that name in Finder, the Dock and System Settings. It shows
+  another one only when `CFBundleDisplayName` is the file's own name and an `InfoPlist.strings` has the new one: hence
+  `Info.plist.in` and `hu.lproj/`. Tried with test bundles in Hungarian, English and German. After an app is replaced
+  macOS goes on showing the earlier name until the bundle is registered again (`LSRegisterURL`, `showOwnName`).
+- macOS 27 draws the new icon at full size, without the grey frame it puts around odd shapes. `app.icns` is in the repository
+  now (its small sizes are drawn for their size), the workflow makes none.
+- `installer.nsi`: the shortcuts replace the earlier ones only where the earlier installer's entry is there; Explorer is told to
+  read the icons again. A shortcut the user pinned to the taskbar keeps its old name and works.
+- New checks: `test/branding.test.js` (also on the C++ server), the name macOS shows (`native.yml`, `mac_agent_update.sh`), and
+  the installer over an earlier version and its removal (`native.yml`).
+- The website gets the look when the live server is updated; only the user does that.
+
+**Verified** (all three parts of 2026-12-23 together): here 25 of 25 native tests, `npm test` 110 passed, 0 failed, 1 skipped (no
+coturn). The built app in `macOS/` starts and shows a test picture without a window, and macOS calls it Zeylu. On GitHub, on
+the branch `claude/zeylu-2026-12-23` (c280d39, started by hand, so nothing was published): Server and website 78 green with
+both servers; Native apps 145: the core and Windows green, with the installer over an earlier version and its removal.
+Its Mac job was still waiting for one of GitHub's machines when this was written.
+**Not verified**: the new look on a person's own Windows PC, and the built `Windows/ScreenShare.exe` itself: it was compiled here,
+nobody started it (GitHub built the same sources with another compiler, that one runs).
+
+**Not released yet.** The user is asked first: with it the app is called Zeylu for everybody.

@@ -8,10 +8,14 @@
   <array>
     <string>hu</string>
   </array>
+  <!-- The name shown is Zeylu (hu.lproj/InfoPlist.strings). macOS shows it in Finder, the Dock and System Settings only
+       when the name here is the file's: that stays "Screen Share.app", as every update goes in the old one's place. -->
   <key>CFBundleDisplayName</key>
   <string>Screen Share</string>
+  <key>LSHasLocalizedDisplayName</key>
+  <true/>
   <key>CFBundleName</key>
-  <string>Screen Share</string>
+  <string>Zeylu</string>
   <key>CFBundleExecutable</key>
   <string>Screen Share</string>
   <key>CFBundleIdentifier</key>
