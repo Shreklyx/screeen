@@ -63,6 +63,7 @@ shows() { # <name>: what launchd has, and whether the agent runs
   local p c
   p=$(launchctl print "gui/$UID/local.screeen.trial.$1" 2>&1 | grep -E '^[[:space:]](state|runs|pid|last exit code|last terminating signal|parent bundle version) =|job state' | sed 's/^[[:space:]]*//' | paste -sd, -)
   c=$(pgrep -f "^trial-$1 --agent" | wc -l | tr -d ' ')
+  p="$p, launchctl list: $(launchctl list | awk -v l="local.screeen.trial.$1" '$3 == l { print $1 " " $2 }')"
   echo "$1:     agent $([ "$c" = 0 ] && echo "DOES NOT RUN" || echo runs) | ${p:-not in launchd} | $(tail -1 "/tmp/local.screeen.trial.$1.agent" 2>/dev/null)"
 }
 
