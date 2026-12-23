@@ -150,7 +150,8 @@ static NSString* runSecurity(NSArray<NSString*>* args, NSString* input, int* sta
   };
   if (![t launchAndReturnError:nil]) return @"";
   if (in) {
-    [in.fileHandleForWriting writeData:[input dataUsingEncoding:NSUTF8StringEncoding]];
+    // (a tool that ends before it has read this: its status says so. Without `error:` that is an exception – the app's end)
+    [in.fileHandleForWriting writeData:[input dataUsingEncoding:NSUTF8StringEncoding] error:nil];
     [in.fileHandleForWriting closeFile];
   }
   // (both read at once: a pipe that fills up would stop the tool)
