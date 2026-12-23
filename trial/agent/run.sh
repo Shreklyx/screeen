@@ -7,6 +7,10 @@ cd "$(dirname "$0")" || exit 1
 W=$(mktemp -d) || exit 1
 sw_vers | tr '\n' ' '
 echo
+# (whether this machine enforces launch constraints at all: with SIP off it does not)
+csrutil status
+sysctl security.mac.amfi 2>&1 | tr '\n' ' '
+echo
 clang -fobjc-arc -O1 -mmacosx-version-min=13.0 -framework AppKit -framework ServiceManagement trial.m -o "$W/trial" || exit 1
 helper=../../native/mac/sign_local.sh
 
