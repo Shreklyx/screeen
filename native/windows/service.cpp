@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace svc {
 
@@ -260,6 +261,18 @@ bool kick() {
 }
 
 std::wstring hostExe() { return folder(FOLDERID_ProgramFiles) + L"\\Screeen\\ScreeenHost.exe"; }
+
+std::wstring hostVersion() {
+  const std::wstring exe = hostExe();
+  DWORD ignored = 0;
+  const DWORD size = GetFileVersionInfoSizeW(exe.c_str(), &ignored);
+  if (!size) return L"";
+  std::vector<BYTE> info(size);
+  VS_FIXEDFILEINFO* v = nullptr;
+  UINT n = 0;
+  if (!GetFileVersionInfoW(exe.c_str(), 0, size, info.data()) || !VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&v), &n) || !v || n < sizeof *v) return L"";
+  return std::to_wstring(HIWORD(v->dwFileVersionMS)) + L"." + std::to_wstring(LOWORD(v->dwFileVersionMS)) + L"." + std::to_wstring(HIWORD(v->dwFileVersionLS));
+}
 
 int install() {
   const std::wstring self = selfPath(), target = hostExe();

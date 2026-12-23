@@ -127,7 +127,7 @@ enum Id {
   ID_CODE = 100, ID_CHAT, ID_NAME, ID_MODAL_EDIT, ID_ACC_USER, ID_ACC_PASS, ID_ACC_AGAIN, ID_ACC_CODE, ID_GUEST_LINK,
   B_SHARE = 200, B_JOIN, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
   B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
-  B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_INVITE, B_TAB2, B_ACC_LOGIN, B_ACC_LOGOUT, B_AGENT, B_AGENT_UNATTENDED,
+  B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_INVITE, B_TAB2, B_ACC_LOGIN, B_ACC_LOGOUT, B_AGENT, B_AGENT_UNATTENDED, B_AGENT_UPDATE,
   B_LOCAL_HID, B_MOUSE_TEST, B_MOUSE_PRIORITY,
   B_GATE_NEW, B_GATE_HAVE, B_GATE_OTHER, B_GUEST, // the gate: a new account, one made before, another than the one kept; a guest
   B_PANEL, B_PANEL_CLOSE, B_PANEL_MAIN, B_PANEL_SECOND, B_PANEL_LEAVE, B_QUIT, // the control panel
@@ -333,6 +333,7 @@ struct App {
   // the always-available host (Gépeim): on for this user, what it says, setting it up (UAC)
   bool agentOn = false, agentUnattended = true, agentBusy = false;
   std::wstring agentText;
+  std::wstring agentOld; // after an update of the app: the earlier version it still runs (empty: this one)
   double agentCheckedAt = 0;
   std::wstring accErr;
   std::wstring chatPending, chatNote; // what was sent and not delivered yet; a note under the box
@@ -1060,16 +1061,25 @@ std::wstring computerState(const Json& c) {
   return k == "remote" ? L"távoli asztalt oszt meg" : k == "gaming" ? L"játékot oszt meg" : k == "cinema" ? L"mozit vetít" : L"képernyőt oszt meg";
 }
 
+/** The version that keeps this computer available, when it is an earlier one than this app: the service runs a copy
+ *  of its own, which an update of the app does not touch (empty: it is this version, or there is none). */
+std::wstring olderAgent() {
+  const std::wstring runs = svc::hostVersion();
+  return !runs.empty() && newerVersion(SS_VERSION, narrow(runs.c_str())) ? runs : L"";
+}
+
 /** The always-available host, as it is now: on for this user, the service there and running, what the agent says. */
 void refreshAgent() {
   g.agentCheckedAt = nowMs();
   g.agentOn = loadDword(L"AgentEnabled", 0) != 0;
   g.agentUnattended = loadDword(L"AgentUnattended", 1) != 0;
+  g.agentOld.clear();
   if (!g.agentOn) {
     g.agentText = L"Kikapcsolva: a gép csak akkor érhető el, amikor megosztasz.";
     return;
   }
   svc::State st = svc::query();
+  if (st != svc::State::NotInstalled) g.agentOld = olderAgent();
   std::wstring said = loadString(L"AgentState");
   g.agentText = st == svc::State::NotInstalled ? L"A háttérszolgáltatás nincs telepítve – kapcsold ki és be újra."
                 : st != svc::State::Running    ? L"A háttérszolgáltatás nem fut."
@@ -1082,7 +1092,15 @@ float agentRows(float x0, float y, float cw) {
   if (nowMs() - g.agentCheckedAt > 3000) refreshAgent();
   const float bw = 120, tw = cw - 12 - bw - 24;
   const float h = rowHeight(g.agentText, tw, 54);
-  group({x0, y, cw, h + 48}, {y + h});
+  const std::wstring old = g.agentOld.empty() ? L"" : L"most még a régi (" + g.agentOld + L") fut; a Windows rendszergazdai engedélyt kér hozzá";
+  const float oldH = old.empty() ? 0 : rowHeight(old, tw, 54);
+  if (old.empty()) group({x0, y, cw, h + 48}, {y + h});
+  else group({x0, y, cw, oldH + h + 48}, {y + oldH, y + oldH + h});
+  if (!old.empty()) {
+    wrappedRow({x0, y, cw, oldH}, tw, L"Frissítés az új verzióra", old);
+    button(B_AGENT_UPDATE, {x0 + cw - 12 - bw, std::floor(y + oldH / 2 - 12), bw, 24}, L"Frissítés", Style::Primary, false, Icon::Play, !g.agentBusy);
+    y += oldH;
+  }
   wrappedRow({x0, y, cw, h}, tw, L"Állandó elérés", g.agentText);
   button(B_AGENT, {x0 + cw - 12 - bw, std::floor(y + h / 2 - 12), bw, 24}, g.agentBusy ? L"Telepítés…" : g.agentOn ? L"Kikapcsolás" : L"Bekapcsolás",
          g.agentOn ? Style::Secondary : Style::Primary, false, Icon::Play, !g.agentBusy);
@@ -2825,6 +2843,7 @@ void resumeAccount() {
 }
 
 void stopToHome();
+void offerAgentUpdate();
 
 /** Signed in, signed out, or the account's computers changed: home shows it, and what was waiting for it starts. */
 void accountChanged(bool was, bool fresh) {
@@ -2852,6 +2871,7 @@ void accountChanged(bool was, bool fresh) {
     g.afterSignIn = nullptr;
     next();
   }
+  if (opened) offerAgentUpdate();
   animate();
 }
 
@@ -4008,6 +4028,37 @@ void copyLink() {
   animate();
 }
 
+/** The service set up – or its copy replaced by this version –, or removed: as an administrator (UAC asks). */
+void agentSetup(bool install) {
+  g.agentBusy = true;
+  relayout();
+  HWND wnd = g.wnd;
+  std::thread([wnd, install] {
+    PostMessageW(wnd, WM_AGENT_SETUP, WPARAM(svc::elevated(install ? L"--install-service" : L"--uninstall-service")), install ? 1 : 0);
+  }).detach();
+}
+
+void askAgentUpdate(const std::wstring& old) {
+  ask(L"Az állandó elérést is frissítsem?",
+      L"Az app már az új verzió, de amin át ezt a gépet a többi eszközödről mindig eléred, az még a régi (" + old +
+          L"). A cseréjéhez a Windows rendszergazdai engedélyt kér: ezt a gép előtt ülve tudod megadni. Később a Gépeim lapon is megteheted.",
+      L"Frissítés", L"Később", false, [] {
+        setTab(2);
+        agentSetup(true);
+      });
+}
+
+/** Once after an update of the app: what keeps this computer available is still the earlier version (olderAgent) –
+ *  asked, not only shown under Gépeim, or the other devices would go on reaching the old one. */
+void offerAgentUpdate() {
+  if (g.shots || g.screen != Screen::Home || g.modal.open || g.agentBusy || loadDword(L"AgentEnabled", 0) == 0) return;
+  if (loadString(L"AgentAsked") == kVersion || svc::query() == svc::State::NotInstalled) return;
+  const std::wstring old = olderAgent();
+  if (old.empty()) return;
+  saveString(L"AgentAsked", kVersion);
+  askAgentUpdate(old);
+}
+
 /** Bekapcsolás: the service (set up once, as an administrator: UAC asks), then on for this user. */
 void agentTurnOn() {
   auto on = [] {
@@ -4016,16 +4067,11 @@ void agentTurnOn() {
     g.agentCheckedAt = 0;
     relayout();
   };
-  if (svc::query() == svc::State::Running) return on();
+  if (svc::query() == svc::State::Running && olderAgent().empty()) return on();
   ask(L"Bekapcsolod az állandó elérést?",
       L"A gép a Windows-szal együtt elérhető lesz a fiókod többi gépéről, az app megnyitása nélkül is. Ehhez egy háttérszolgáltatás kell (Screeen – állandó elérés), "
       L"amit a Windows rendszergazdai engedéllyel telepít. Bármikor kikapcsolhatod itt vagy a tálcaikonon.",
-      L"Telepítés", L"Mégse", false, [] {
-        g.agentBusy = true;
-        relayout();
-        HWND wnd = g.wnd;
-        std::thread([wnd] { PostMessageW(wnd, WM_AGENT_SETUP, WPARAM(svc::elevated(L"--install-service")), 1); }).detach();
-      });
+      L"Telepítés", L"Mégse", false, [] { agentSetup(true); });
 }
 
 void agentTurnOff() {
@@ -4035,12 +4081,7 @@ void agentTurnOff() {
   relayout();
   if (svc::query() == svc::State::NotInstalled) return;
   ask(L"Kikapcsolva", L"Ez a gép most már csak akkor érhető el, amikor megosztasz. A háttérszolgáltatást is eltávolítsam? (Ehhez a Windows rendszergazdai engedélyt kér.)",
-      L"Eltávolítás", L"Maradjon", false, [] {
-        g.agentBusy = true;
-        relayout();
-        HWND wnd = g.wnd;
-        std::thread([wnd] { PostMessageW(wnd, WM_AGENT_SETUP, WPARAM(svc::elevated(L"--uninstall-service")), 0); }).detach();
-      });
+      L"Eltávolítás", L"Maradjon", false, [] { agentSetup(false); });
 }
 
 void onClick(int id) {
@@ -4058,6 +4099,7 @@ void onClick(int id) {
     case B_GATE_OTHER: dropKeptAccount(); break;
     case B_GUEST: watchAsGuest(); break;
     case B_AGENT: g.agentOn ? agentTurnOff() : agentTurnOn(); break;
+    case B_AGENT_UPDATE: agentSetup(true); break;
     case B_AGENT_UNATTENDED:
       g.agentUnattended = !g.agentUnattended;
       saveDword(L"AgentUnattended", g.agentUnattended);
@@ -4827,6 +4869,24 @@ int uiShots(const std::wstring& dir) {
   snap(L"4-computers", g.wnd);
   check("signed in: the tabs, the computers", shown(B_TAB0) && shown(B_TAB1) && shown(B_NEW) && shown(B_ACC_LOGOUT) && !shown(B_COMPUTER0) && shown(B_COMPUTER0 + 1) &&
                                                  shown(B_COMPUTER0 + 2) && !shown(B_COMPUTER0 + 3) && !shown(B_ACC_LOGIN) && !shown(B_GUEST) && GetWindowTextLengthW(g.accPass) == 0);
+  // always available, and the app was updated: the service's copy is still the earlier version
+  g.agentOn = true;
+  g.agentText = L"Elérhető a fiókod többi gépéről";
+  g.agentOld.clear();
+  g.agentCheckedAt = nowMs() + 1e9; // (not looked up on this machine)
+  relayout();
+  pumpFor(300);
+  check("always available, this version: no word of an update", shown(B_AGENT) && !shown(B_AGENT_UPDATE));
+  g.agentOld = L"2.2.100";
+  relayout();
+  snap(L"4b-computers-agent-old", g.wnd);
+  check("always available, still the earlier version: said, with a button to update it", shown(B_AGENT_UPDATE) && shown(B_AGENT) && shown(B_AGENT_UNATTENDED));
+  askAgentUpdate(g.agentOld);
+  snap(L"4c-question-agent-old", g.wnd);
+  closeModal(false);
+  g.agentOld.clear();
+  g.agentCheckedAt = 0;
+  relayout();
   // sharing, watching
   const bool wasLossless = g.lossless;
   const int wasKind = g.kind;
@@ -5705,6 +5765,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
   if (argc == 2 && std::wstring(argv[1]) == L"--service") return svc::run();
   if (argc == 2 && std::wstring(argv[1]) == L"--install-service") return svc::install();
   if (argc == 2 && std::wstring(argv[1]) == L"--uninstall-service") return svc::uninstall();
+  if (argc == 3 && std::wstring(argv[1]) == L"--agent-copy") { // CI: the version the service runs, next to this one
+    FILE* log = _wfopen(argv[2], L"w");
+    if (!log) return 1;
+    const std::wstring runs = svc::hostVersion();
+    std::fprintf(log, "COPY %s %s\n", runs.empty() ? "-" : narrow(runs.c_str()).c_str(), runs.empty() ? "none" : olderAgent().empty() ? "current" : "older");
+    std::fclose(log);
+    return 0;
+  }
   if ((argc == 2 && std::wstring(argv[1]) == L"--agent") || (argc == 6 && std::wstring(argv[1]) == L"--smoke-agent")) {
     int code = runAgent(argc, argv);
     timeEndPeriod(1);

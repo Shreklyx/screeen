@@ -82,7 +82,9 @@ class MfEncoder : public VideoEncoder {
       setBool(codec.Get(), CODECAPI_AVLowLatencyMode, true); // one frame in, one frame out
       setUInt(codec.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
       // keyframes when a viewer needs one (3000 pictures without one: what Chromium asked every maker's encoder for;
-      // how much more each of them takes is not known)
+      // how much more each of them takes is not known). Two seconds first: an encoder that refuses 3000 stays at
+      // that, not at its own default, which may be a keyframe every few pictures
+      setUInt(codec.Get(), CODECAPI_AVEncMPVGOPSize, ULONG(fps * 2));
       setUInt(codec.Get(), CODECAPI_AVEncMPVGOPSize, ULONG(std::max(fps * 2, 3000)));
       // speed over the last bit of quality, as real-time streaming does (the encode time is delay):
       // a GPU's encoder at its balanced setting (Intel: target usage 4, AMD: balanced), the

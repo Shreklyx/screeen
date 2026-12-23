@@ -587,6 +587,35 @@ jobs:
           if sc.exe query ScreeenHost > /dev/null 2>&1; then fail "the service is still there"; fi
           [ ! -e "C:/Program Files/Screeen/ScreeenHost.exe" ] || echo "the copy goes at the next restart (it was still in use)"
           echo "service ok"
+      # An update of the app does not touch the copy the service runs (only an administrator may): the app has to see
+      # that it is still the earlier version, and setting it up again has to replace it, though it runs
+      - name: "Always available after an update: the service's earlier copy is noticed, and replaced by this version"
+        shell: bash
+        run: |
+          app=build/windows/ScreenShare.exe
+          fail() { echo "::error::$1"; cat copy.log "C:/ProgramData/Screeen/service.log" 2>/dev/null || true; exit 1; }
+          pid() { sc.exe queryex ScreeenHost | awk '/PID/ {print $3}' | tr -d '\r'; }
+          copy() { "$app" --agent-copy copy.log && tr -d '\r' < copy.log; }
+          # this build with an earlier version number in it: what was set up before the update
+          node -e '
+            const fs = require("fs");
+            const exe = fs.readFileSync("build/windows/ScreenShare.exe"), mark = Buffer.from([0xbd, 0x04, 0xef, 0xfe]); // (VS_FIXEDFILEINFO)
+            const at = exe.indexOf(mark);
+            if (at < 0 || exe.indexOf(mark, at + 4) >= 0) throw new Error("not one version in the program");
+            exe.writeUInt32LE((2 << 16) | 1, at + 8);
+            exe.writeUInt32LE(7 << 16, at + 12); // 2.1.7
+            fs.writeFileSync("build/windows/Earlier.exe", exe);
+          '
+          build/windows/Earlier.exe --install-service || fail "the earlier version's setup: exit $?"
+          copy; [ "$(copy)" = "COPY 2.1.7 older" ] || fail "the earlier copy was not noticed"
+          before=$(pid)
+          "$app" --install-service || fail "setting it up again: exit $?"
+          copy; copy | grep -qE '^COPY [0-9.]+ current$' || fail "the copy is still not this version"
+          cmp "$app" "C:/Program Files/Screeen/ScreeenHost.exe" || fail "the copy is not this program"
+          sc.exe query ScreeenHost | grep -q RUNNING || fail "the service does not run after it"
+          [ "$(pid)" != "$before" ] || fail "the earlier version's service still runs"
+          "$app" --uninstall-service || fail "uninstall: exit $?"
+          echo "ok"
       - name: "Always available: the agent hosts the account's computer with no password, and gets its room back"
         shell: bash
         run: |
@@ -1147,6 +1176,9 @@ jobs:
             console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
           '
           if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
+      - name: "Always available after an update: the new version's agent runs"
+        timeout-minutes: 4
+        run: bash native/tests/mac_agent_update.sh "dist/Screen Share.app"
       - name: "Remote control from this Mac: the raw keyboard and mouse reading starts and stops"
         timeout-minutes: 2
         run: |

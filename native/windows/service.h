@@ -22,6 +22,10 @@ State query();
 /** The copy the service runs: %ProgramFiles%\Screeen\ScreeenHost.exe. */
 std::wstring hostExe();
 
+/** That copy's version, as in "2.2.143" (empty: there is none). An update of the app does not touch the copy – only
+ *  an administrator may: it stays the earlier version until install() again. */
+std::wstring hostVersion();
+
 /** --install-service (as an administrator): this exe copied to hostExe(), the service made (or updated) to start
  *  with Windows and to be restarted after a failure, then started. 0: done; else a Win32 error. */
 int install();

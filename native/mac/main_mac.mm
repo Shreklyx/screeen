@@ -305,22 +305,29 @@ static bool systemQuit() {
 // app signs itself, and each update, with an identity of this Mac's own: asked once, remembered.
 static NSString* const kSigningName = @"Screen Share Local Signing";
 
-static bool signedLocally() {
+/** The signature of the app on the disk (nil: it cannot be read). */
+static NSDictionary* appSignature() {
   SecStaticCodeRef code = nullptr;
-  if (SecStaticCodeCreateWithPath((__bridge CFURLRef)NSBundle.mainBundle.bundleURL, kSecCSDefaultFlags, &code) != errSecSuccess || !code) return false;
-  bool mine = false;
+  if (SecStaticCodeCreateWithPath((__bridge CFURLRef)NSBundle.mainBundle.bundleURL, kSecCSDefaultFlags, &code) != errSecSuccess || !code) return nil;
   CFDictionaryRef info = nullptr;
-  if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info) == errSecSuccess && info) {
-    NSArray* certs = ((__bridge NSDictionary*)info)[(__bridge id)kSecCodeInfoCertificates];
-    CFStringRef name = nullptr;
-    if (certs.count && SecCertificateCopyCommonName((__bridge SecCertificateRef)certs[0], &name) == errSecSuccess && name) {
-      mine = [(__bridge NSString*)name isEqualToString:kSigningName];
-      CFRelease(name);
-    }
-    CFRelease(info);
-  }
+  const OSStatus got = SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info);
   CFRelease(code);
+  return got == errSecSuccess && info ? CFBridgingRelease(info) : nil;
+}
+
+static bool signedLocally() {
+  NSArray* certs = appSignature()[(__bridge id)kSecCodeInfoCertificates];
+  CFStringRef name = nullptr;
+  if (!certs.count || SecCertificateCopyCommonName((__bridge SecCertificateRef)certs[0], &name) != errSecSuccess || !name) return false;
+  const bool mine = [(__bridge NSString*)name isEqualToString:kSigningName];
+  CFRelease(name);
   return mine;
+}
+
+/** Opened from its disk image, or from where macOS puts a downloaded app for the moment: not installed (yet). */
+static bool notInstalled() {
+  NSString* app = NSBundle.mainBundle.bundlePath;
+  return [app hasPrefix:@"/Volumes/"] || [app containsString:@"/AppTranslocation/"];
 }
 
 /** The helper, copied out of the app first: the app it is in gets replaced while it runs. */
@@ -1253,6 +1260,7 @@ static void setText(NSTextField* l, const std::string& text) {
 - (NSEvent*)key:(NSEvent*)e;
 - (NSEvent*)input:(NSEvent*)e; // (keys and the mouse, before the window: remote control's capture)
 - (void)endSession;
+- (void)agentRenewed:(NSString*)why;
 - (bool)busy;
 - (void)ask:(NSString*)title text:(NSString*)text ok:(NSString*)ok cancel:(NSString*)cancel danger:(BOOL)danger action:(void (^)(void))action;
 - (void)ask:(NSString*)title text:(NSString*)text ok:(NSString*)ok cancel:(NSString*)cancel danger:(BOOL)danger action:(void (^)(void))action otherwise:(void (^)(void))otherwise;
@@ -1355,6 +1363,25 @@ static LoginItem loginItemState() {
   return LoginItem::Unavailable;
 }
 
+// The registration holds for exactly the program that made it: the app has no Apple team, so macOS knows it by its
+// code hash, and after an update launchd kills the new version's agent as it starts ("Launch Constraint Violation").
+// So the app remembers which program was registered, and registers again when it is another one (renewLoginItem).
+static NSString* const kAgentCode = @"agentCode";   // the code hash the login item was registered with
+static NSString* const kAgentAgain = @"agentAgain"; // taken off to be registered again, not back yet: "runs", or "quit" as the owner left it
+static NSString* const kAgentStay = @"agentStay";   // … when that was: the start it causes is to end at once (agentStaysQuit)
+static bool gAgentRenewing = false, gAgentRenewFailed = false; // (the main thread's; failed: not again until the next start)
+
+/** This app, as macOS knows it: its code hash, in hex (nil: not signed). */
+static NSString* appCodeHash() {
+  static NSString* hash = [] {
+    NSData* d = appSignature()[(__bridge id)kSecCodeInfoUnique];
+    NSMutableString* hex = [NSMutableString string];
+    for (NSUInteger i = 0; i < d.length; i++) [hex appendFormat:@"%02x", static_cast<const uint8_t*>(d.bytes)[i]];
+    return hex.length ? hex : nil;
+  }();
+  return hash;
+}
+
 /** on: registered (launchd starts it now and at every login); off: unregistered (launchd stops it). */
 static bool setLoginItem(bool on, NSString** why) {
   if (@available(macOS 13.0, *)) {
@@ -1362,9 +1389,70 @@ static bool setLoginItem(bool on, NSString** why) {
     NSError* err = nil;
     bool ok = on ? [s registerAndReturnError:&err] : [s unregisterAndReturnError:&err];
     if (!ok && why) *why = err.localizedDescription ?: @"";
+    if (ok) {
+      NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+      [ud setObject:on ? appCodeHash() : nil forKey:kAgentCode];
+      [ud removeObjectForKey:kAgentAgain];
+    }
     return ok;
   }
   if (why) *why = @"Ehhez macOS 13 vagy újabb kell.";
+  return false;
+}
+
+/** The owner quit the agent from its menu ("a következő bejelentkezésig"): it does not run, and ended without an error. */
+static bool agentWasQuit() {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // (nothing newer tells how a job of launchd's ended)
+  NSDictionary* job = CFBridgingRelease(SMJobCopyDictionary(kSMDomainUserLaunchd, (__bridge CFStringRef)kAgentPlist.stringByDeletingPathExtension));
+#pragma clang diagnostic pop
+  return job && !job[@"PID"] && [job[@"LastExitStatus"] isEqual:@0];
+}
+
+/** The agent, as it starts: only because an update registered the login item again, though the owner had quit it until
+ *  the next login? Then it ends at once, and launchd leaves it so until then. */
+static bool agentStaysQuit() {
+  NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+  const double at = [ud doubleForKey:kAgentStay], ago = NSDate.timeIntervalSinceReferenceDate - at;
+  if (!at) return false;
+  [ud removeObjectForKey:kAgentStay];
+  [ud synchronize];
+  return ago >= 0 && ago < 60;
+}
+
+/** Turned on, but by another build – the app was updated since, or signed itself anew: registered again, for this one,
+ *  and started, unless the owner had quit it. Nothing the owner has turned off or not approved, and nothing from a disk
+ *  image. True: it began; `done` then gets what went wrong (nil: nothing), on the main thread. */
+static bool renewLoginItem(void (^done)(NSString* why)) {
+  if (@available(macOS 13.0, *)) {
+    if (gAgentRenewing || gAgentRenewFailed || notInstalled()) return false;
+    NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+    NSString* again = [ud stringForKey:kAgentAgain];
+    const LoginItem state = loginItemState();
+    if (state == LoginItem::On) {
+      if (!appCodeHash() || [appCodeHash() isEqualToString:[ud stringForKey:kAgentCode]]) return false;
+      again = agentWasQuit() ? @"quit" : @"runs";
+    } else if (state != LoginItem::Off || !again) { // (off, but `again`: the app quit halfway the last time)
+      return false;
+    }
+    gAgentRenewing = true;
+    [ud setObject:again forKey:kAgentAgain];
+    // off first, then on again once macOS says that it is off (only then is it safe, says Apple)
+    [[SMAppService agentServiceWithPlistName:kAgentPlist] unregisterWithCompletionHandler:^(NSError*) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if ([again isEqualToString:@"quit"]) [ud setDouble:NSDate.timeIntervalSinceReferenceDate forKey:kAgentStay];
+        [ud synchronize];
+        NSString* why = nil;
+        const bool ok = setLoginItem(true, &why);
+        if (!ok) [ud removeObjectForKey:kAgentStay];
+        gAgentRenewing = false;
+        gAgentRenewFailed = !ok;
+        NSLog(@"agent: registered again for this version: %@", ok ? again : why);
+        if (done) done(ok ? nil : why);
+      });
+    }];
+    return true;
+  }
   return false;
 }
 
@@ -2338,7 +2426,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   const LoginItem state = loginItemState();
   NSView* toggle = [NSView new];
   sizeTo(toggle, 1, 1);
-  if (state != LoginItem::Unavailable)
+  if (state != LoginItem::Unavailable && !gAgentRenewing)
     toggle = button(state == LoginItem::On ? @"Kikapcsolás" : state == LoginItem::NeedsApproval ? @"Beállítások…" : @"Bekapcsolás", nil, self, @selector(agentToggle));
   const bool screen = screenRecordingAllowed(), ax = accessibilityAllowed();
   NSView* screenControl = [NSView new];
@@ -2348,7 +2436,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   sizeTo(axControl, 1, 1);
   if (!ax) axControl = button(@"Beállítások…", nil, self, @selector(agentAccessibility));
   [_agentGroup setRows:@[
-    formRow(@"Bejelentkezéskor indul", loginItemText(state), toggle),
+    formRow(@"Bejelentkezéskor indul", gAgentRenewing ? @"az app frissült: újraindul az új verzióval…" : loginItemText(state), toggle),
     formRow(@"Képernyőfelvétel", screen ? @"engedélyezve" : @"nincs engedély: enélkül nincs kép", screenControl),
     formRow(@"Kisegítő hozzáférés", ax ? @"engedélyezve" : @"nincs: a vezérléshez kell majd", axControl),
   ]];
@@ -2360,7 +2448,14 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [self fitWindow:NO];
 }
 
+/** Registered again for this version, after an update (why: it could not be). */
+- (void)agentRenewed:(NSString*)why {
+  if (why) [self accountNote:[@"A frissítés után az állandó elérést nem sikerült visszakapcsolni: " stringByAppendingString:why]];
+  [self refreshAgent];
+}
+
 - (void)agentToggle {
+  if (gAgentRenewing) return;
   const LoginItem state = loginItemState();
   if (state == LoginItem::NeedsApproval) {
     if (@available(macOS 13.0, *)) [SMAppService openSystemSettingsLoginItems];
@@ -4218,6 +4313,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 
 - (void)applicationDidFinishLaunching:(NSNotification*)n {
   if ([self signLocallyFirst]) return;
+  [self renewAgent];
   // dark grey glass everywhere (as the website and the Windows app): the dark appearance, always
   NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
   [self openWindows];
@@ -4241,6 +4337,19 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 
 - (NSArray<SSWin*>*)windows {
   return _windows;
+}
+
+/** Always available, after an update: the agent is this version's from now on. (When the app comes to the front too:
+ *  the owner may just have approved it in System Settings, and it was registered by an earlier version.) */
+- (void)renewAgent {
+  __weak SSApp* weak = self;
+  renewLoginItem(^(NSString* why) {
+    for (SSWin* w in [weak.windows copy]) [w agentRenewed:why];
+  });
+}
+
+- (void)applicationDidBecomeActive:(NSNotification*)n {
+  [self renewAgent];
 }
 
 /** The first window – and back into the rooms the app was in when it went away. */
@@ -4342,7 +4451,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   NSString* app = NSBundle.mainBundle.bundlePath;
   NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
   NSString* build = [NSString stringWithFormat:@"%s-%s", SS_VERSION, SS_BUILD];
-  if ([app hasPrefix:@"/Volumes/"] || [app containsString:@"/AppTranslocation/"] || [[ud stringForKey:@"signTried"] isEqualToString:build]) return NO;
+  if (notInstalled() || [[ud stringForKey:@"signTried"] isEqualToString:build]) return NO;
   if (![NSFileManager.defaultManager isWritableFileAtPath:app.stringByDeletingLastPathComponent] || signedLocally()) return NO;
   [ud setObject:build forKey:@"signTried"];
   [ud synchronize];
@@ -5272,6 +5381,7 @@ static std::mutex gAgentPairedMu;
 @end
 
 static int runAgent(NSArray<NSString*>* args) {
+  if (!args && agentStaysQuit()) return 0;
   NSApplication* app = NSApplication.sharedApplication;
   app.activationPolicy = NSApplicationActivationPolicyAccessory; // (the menu bar only: no Dock icon, no window)
   SSAgent* agent = [[SSAgent alloc] initSmoke:args];
@@ -5286,11 +5396,20 @@ static int runAgent(NSArray<NSString*>* args) {
   return agent.exitCode;
 }
 
-/** CI: --login-item status|on|off – the login item's state, as Gépeim shows it. */
+/** CI: --login-item status|on|off|renew – the login item's state, as Gépeim shows it (renew: what the app does as it
+ *  starts, after an update). */
 static int loginItemCommand(NSString* what) {
   NSString* why = @"";
   if ([what isEqualToString:@"on"] || [what isEqualToString:@"off"]) {
     if (!setLoginItem([what isEqualToString:@"on"], &why)) printf("ERROR %s\n", why.UTF8String);
+  } else if ([what isEqualToString:@"renew"]) {
+    __block bool over = false;
+    const bool began = renewLoginItem(^(NSString* e) {
+      if (e) printf("ERROR %s\n", e.UTF8String);
+      over = true;
+    });
+    for (const double t0 = nowMs(); began && !over && nowMs() - t0 < 20000;) [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    printf("RENEW %s\n", !began ? "not needed" : over ? "done" : "no answer");
   }
   LoginItem s = loginItemState();
   printf("LOGIN-ITEM %s\n", s == LoginItem::On ? "on" : s == LoginItem::NeedsApproval ? "approval" : s == LoginItem::Unavailable ? "unavailable" : "off");
