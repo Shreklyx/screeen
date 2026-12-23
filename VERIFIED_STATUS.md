@@ -27,7 +27,9 @@ A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két val
 - **A hang késése.** Szimulált hálózattal, a valódi lejátszókóddal mérve: kábelen 7,7 ms helyett 6,0. Egy 150 ms-os akadás után eddig végig 153 ms-mal később szólt, most visszaáll 6,0 ms-ra. A két gép órájának eltérése sem növeli többé.
 - **Állandó elérés frissítés után (Mac).** A macOS a frissítés után leállította a háttérben futó részt. Az app most minden új verziónál újra bejegyzi magát. A GitHub Mac-gépén a frissített változat elindult, de azon a gépen a macOS védelme ki van kapcsolva, ezért maga az elutasítás ott nem próbálható ki.
 - **Állandó elérés frissítés után (Windows).** A háttérben futó rész eddig a bekapcsoláskori verzión maradt. Most a Gépeim fülön és egy kérdésben is felajánlja a cserét.
+- **Leállás a kulcstartó miatt (Mac).** Az app a jelszavakat a macOS `security` programján keresztül menti. Ha az túl korán kilépett, az egész app leállt. Régi hiba, a 2.2.143-ban is benne van. A GitHub Mac-gépe találta meg. Az új teszt a régi kóddal összeomlik, a javítottal átmegy.
 - **Képkésés a weboldalon.** M4-es Macen, helyi szerverrel, 1080p-ben a rögzítéstől a kirajzolásig 12 ms a jellemző, és a képek 95 százaléka 16 ms-on belül megvan. A weboldal nem várakoztat semmit.
+- **Teljes teszt a GitHubon.** Macen, Windowson és a közös kódon is minden lépés sikeres (Native apps 146), a szerveré és a weboldalé is (Server and website 78).
 - **Nincs kipróbálva:** a hang két valódi gép között, az új windowsos hangkezelés valódi hangkártyával, az új kinézet valódi windowsos PC-n, a weboldal Safariban és Firefoxban, valamint hogy a javított Mac-appot a bekapcsolt védelem sem állítja le.
 
 A csomagban lévő két lefordított app (`macOS`, `Windows`) ebből a forrásból készült. A windowsos csak lefordult, ezen a példányon nem indította el senki. Ugyanezt a forrást a GitHub gépe is lefordította, és ott elindult.

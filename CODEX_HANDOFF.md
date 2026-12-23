@@ -959,8 +959,16 @@ changes were merged file by file onto the two parts above. The logo contains the
 **Verified** (all three parts of 2026-12-23 together): here 25 of 25 native tests, `npm test` 110 passed, 0 failed, 1 skipped (no
 coturn). The built app in `macOS/` starts and shows a test picture without a window, and macOS calls it Zeylu. On GitHub, on
 the branch `claude/zeylu-2026-12-23` (c280d39, started by hand, so nothing was published): Server and website 78 green with
-both servers; Native apps 145: the core and Windows green, with the installer over an earlier version and its removal.
-Its Mac job was still waiting for one of GitHub's machines when this was written.
+both servers; Native apps 145: the core and Windows green, with the installer over an earlier version and its removal. Its Mac
+job stopped at `mac_account_panel_test`, at a fault as old as the keychain's helper (ed52171): the app writes to the standard
+input of `/usr/bin/security`, and where that has ended by then, `writeData:` throws and the app quits. The test's stand-in
+ends at once, and was quicker on that machine. Fixed in e4596f1 (`runSecurity`), with a check that crashed before.
+Native apps 146 on e4596f1, again started by hand: core, Windows and the whole Mac job green (macOS 26.7.3), with the steps
+that 145 had not reached. After an update the new version's agent runs, and macOS shows "Screen Share" before the new
+version's first start and "Zeylu" after it. That machine does not enforce launch constraints (the new version's agent
+started by itself, too), so no run shows yet that the refusal reported from the user's Mac is gone. In the pictures of that
+machine the glass is white, as in those of the released 2.2.143 (run 143): they are drawn without a screen. Here, on macOS
+27.2.1, the same test draws it right.
 **Not verified**: the new look on a person's own Windows PC, and the built `Windows/ScreenShare.exe` itself: it was compiled here,
 nobody started it (GitHub built the same sources with another compiler, that one runs).
 
