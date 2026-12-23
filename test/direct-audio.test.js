@@ -33,24 +33,28 @@ function feed(p, channels, values, fromMs, n) {
   }
 }
 
+/** A constant value per channel in real time for 200 ms; the last quantum that came out. */
+function steady(channels, values, outs) {
+  const p = new Processor({ processorOptions: { channels } });
+  let out;
+  for (let ms = 0; ms < 200; ms += 5) {
+    feed(p, channels, values, ms, 1);
+    for (p.owed = (p.owed ?? 0) + 240; p.owed >= 128; p.owed -= 128) p.process([], (out = quantum(outs)));
+  }
+  return out[0].map((ch) => ch[120]);
+}
+
 test('7.1 on 8 speakers: every channel in its place', () => {
-  const p = new Processor({ processorOptions: { channels: 8 } });
   const values = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
-  feed(p, 8, values, 0, 20);
-  const out = quantum(8);
-  p.process([], out);
-  // (past the first 2 ms: what arrived at once beyond the wait is played past, faded in)
-  assert.deepEqual(out[0].map((ch) => Math.round(ch[120] * 10) / 10), values);
+  assert.deepEqual(steady(8, values, 8), values.map(Math.fround));
 });
 
-test('7.1 on stereo: centre and surrounds mixed in, LFE left out', () => {
-  const p = new Processor({ processorOptions: { channels: 8 } });
-  feed(p, 8, [0, 0, 0.2, 0.9, 0.1, 0, 0.1, 0], 0, 20); // C, LFE, BL, SL
-  const out = quantum(2);
-  p.process([], out);
+test('fewer speakers: centre and surrounds mixed in, LFE left out; stereo on one speaker', () => {
   const k = Math.SQRT1_2;
-  assert.ok(Math.abs(out[0][0][120] - k * (0.2 + 0.1 + 0.1)) < 1e-6, `left ${out[0][0][120]}`);
-  assert.ok(Math.abs(out[0][1][120] - k * 0.2) < 1e-6, `right ${out[0][1][120]}`);
+  const [left, right] = steady(8, [0, 0, 0.2, 0.9, 0.1, 0, 0.1, 0], 2); // C, LFE, BL, SL
+  assert.ok(Math.abs(left - k * (0.2 + 0.1 + 0.1)) < 1e-6, `left ${left}`);
+  assert.ok(Math.abs(right - k * 0.2) < 1e-6, `right ${right}`);
+  assert.ok(Math.abs(steady(2, [0.2, 0.4], 1)[0] - 0.3) < 1e-6);
 });
 
 test('a lost packet of one pair stays silent there, the other pairs keep playing', () => {
@@ -76,19 +80,16 @@ test('a lost packet of one pair stays silent there, the other pairs keep playing
   assert.equal(at(1700)[1], 0.25, 'packet 7');
 });
 
-test('running dry grows the buffer; late packets are dropped, not played out of time', () => {
+test('a packet long gone is dropped, not played out of time', () => {
   const p = new Processor({ processorOptions: { channels: 2 } });
-  feed(p, 2, [0.3, 0.3], 0, 4); // 20 ms
-  const before = p.target;
-  for (let q = 0; q < 20; q++) p.process([], quantum(2)); // plays past the end (~35 ms dry)
-  feed(p, 2, [0.3, 0.3], 20, 1); // the network's gap is over
-  assert.ok(p.target > before, 'target grew');
-  const read = p.read;
-  feed(p, 2, [0.9, 0.9], -100, 1); // long gone
+  for (let ms = 0; ms < 200; ms += 5) {
+    feed(p, 2, [0.3, 0.3], ms, 1);
+    play(p, 5);
+  }
+  const { read } = p;
+  feed(p, 2, [0.9, 0.9], 50, 1);
   assert.equal(p.read, read);
-  const out = quantum(2);
-  p.process([], out);
-  assert.ok(!out[0][0].includes(0.9));
+  assert.ok(!play(p, 30).includes(Math.fround(0.9)));
 });
 
 /** Plays `ms` (on average: whole quanta, as the device asks); returns what came out of channel 0. */
@@ -103,15 +104,59 @@ function play(p, ms) {
   return got;
 }
 
-test('a pause of the sharer (nothing sent for long) does not make the wait longer', () => {
+/** 1.25 ms packets over a network (`late`: how long the one made at t s takes, ms), speakers that take `batch`
+ *  quanta at a time by a clock `ppm` faster than the sharer's – none while `stopped` –; nothing is sent while
+ *  `quiet`. Every sample says when it was made: how old the sound was at most from `from` on, and how often it was
+ *  broken. (The same as the apps' test, native/tests/audio_ring_test.cpp.) */
+function listen(seconds, from, late, { ppm = 0, batch = 1, stopped = () => false, quiet = () => false } = {}) {
   const p = new Processor({ processorOptions: { channels: 2 } });
-  feed(p, 2, [0.3, 0.3], 0, 4);
-  play(p, 20);
-  const before = p.target;
-  play(p, 2000); // nothing plays there: nothing comes
-  feed(p, 2, [0.5, 0.5], 2020, 4);
-  assert.equal(p.target, before);
-  assert.ok(play(p, 30).includes(0.5), 'the sound is back');
+  const heard = { oldest: 0, gaps: 0 };
+  let sent = 0;
+  let arrives = 0;
+  let before = 0;
+  let silent = 0;
+  const due = () => Math.max(arrives, ((sent + 60) / 48 + late((sent + 60) / 48000)) / 1000);
+  for (let clock = 0; ; clock += 128 * batch) {
+    const t = clock / (48000 * (1 + ppm * 1e-6));
+    if (t >= seconds) return heard;
+    for (; due() <= t; sent += 60) {
+      arrives = due(); // (in order)
+      if (quiet(sent / 48000)) continue;
+      const plane = Float32Array.from({ length: 60 }, (_, i) => (((sent + i) % (1 << 20)) + 1) / (1 << 21));
+      p.write({ pair: 0, ts: (sent * 1e6) / 48000, frames: 60, planes: [plane, plane] });
+    }
+    if (stopped(t)) continue;
+    for (let q = 0; q < batch; q++) {
+      const out = quantum(2);
+      p.process([], out);
+      out[0][0].forEach((v, i) => {
+        const x = v * (1 << 21);
+        const sure = x === before + 1 && Number.isInteger(x); // (not in a crossfade)
+        before = x;
+        if (x === 0) return void silent++;
+        if (silent > 8 && t >= from) heard.gaps++;
+        silent = 0;
+        if (!sure) return;
+        const old = t * 48000 + q * 128 + i - (x - 1);
+        if (t >= from) heard.oldest = Math.max(heard.oldest, (old - Math.floor(old / (1 << 20)) * (1 << 20)) / 48);
+      });
+    }
+  }
+}
+
+test('the sound is as late as the network makes it, and no delay stays', () => {
+  const calm = () => 1;
+  const near = (h, ms, gaps, what) => assert.ok(h.oldest < ms && h.gaps === gaps, `${what}: ${h.oldest.toFixed(1)} ms late, ${h.gaps} gaps`);
+  near(listen(3, 1, calm), 7, 0, 'on a cable');
+  near(listen(3, 1, calm, { batch: 4 }), 15, 0, 'speakers that take 10.7 ms at a time');
+  near(listen(3, 1.9, (t) => (t >= 2 && t < 2.15 ? 1 + (2.15 - t) * 1000 : 1)), 12, 1, 'after one hold-up of 150 ms');
+  near(listen(12, 4, (t) => (t % 1 < 0.03 ? 1 + (0.03 - (t % 1)) * 1000 : 1)), 40, 0, '30 ms every second');
+  near(listen(6, 2.5, (t) => (t >= 2 ? 51 : 1)), 60, 0, 'a way 50 ms longer');
+  near(listen(9, 6, (t) => (t >= 2 && t < 3.5 ? 1 + (3.5 - t) * 1000 : 1)), 12, 0, 'after 1.5 s without network');
+  for (const ppm of [-200, 200]) near(listen(20, 1, calm, { ppm }), 12, 0, `a clock ${ppm} ppm off`);
+  near(listen(4, 2.35, calm, { stopped: (t) => t >= 2 && t < 2.3 }), 12, 0, 'after the speakers stopped for 0.3 s');
+  // nothing plays at the sharer (Windows sends nothing then): the sound after it is not later
+  for (const pause of [0.4, 3]) near(listen(6, 2.05 + pause, calm, { quiet: (t) => t >= 2 && t < 2 + pause }), 12, 0, `after ${pause} s of silence`);
 });
 
 test('the sharer\'s time going back (it started again): the sound comes back at once, not when its time catches up', () => {
@@ -131,19 +176,6 @@ test('the sharer\'s time going back (it started again): the sound comes back at 
   const first = got.indexOf(0.75);
   assert.ok(first >= 0, 'plays again');
   assert.ok(first < 48 * 150, `within 150 ms (${(first / 48).toFixed(0)} ms)`);
-});
-
-test('a delay the network once caused does not stay: what is more than the wait needs is played past', () => {
-  const p = new Processor({ processorOptions: { channels: 2 } });
-  // 40 ms more than the wait arrive at once (a burst after a hold-up), then packets in real time
-  feed(p, 2, [0.3, 0.3], 0, 8);
-  let ms = 40;
-  for (let i = 0; i < 300; i++, ms += 5) {
-    feed(p, 2, [0.3, 0.3], ms, 1);
-    play(p, 5);
-  }
-  const buffered = (p.end - p.read) / 48;
-  assert.ok(buffered <= p.target / 48 + 8, `buffered ${buffered.toFixed(1)} ms, the wait ${(p.target / 48).toFixed(1)} ms`);
 });
 
 test('playing past is crossfaded: no sample jumps', () => {
@@ -197,29 +229,31 @@ test('spatial sound from the module\'s bytes (a browser that cannot send a compi
   assert.equal(q.port.sent.at(-1)?.spatialReady, false);
 });
 
-test('strict playout preserves sample words, source clock and channels at four rates', () => {
+test('every sample as it was sent, at four rates; what never came is counted', () => {
   for (const rate of [44100, 48000, 96000, 192000]) {
-    const p = new Processor({ processorOptions: { channels: 3, rate, strict: true } });
-    const bits = [0x80000000, 1, 0x7fc04321, 0xbf800000, 0x3f123456];
-    const expected = Uint32Array.from({ length: 240 }, (_, i) => bits[i % bits.length]);
-    const samples = new Float32Array(expected.buffer);
-    for (let pair = 0; pair < 2; ++pair) p.write({ pair, frames: 240, ts: 0, planes: pair ? [samples] : [samples, samples] });
-    const received = [];
-    while (p.read < p.end) {
-      const at = p.read;
-      const out = quantum(3);
-      p.process([], out);
-      for (let i = 0; i < Math.min(128, 240 - at); ++i) {
-        if (at + i < 0) continue;
-        for (const plane of out[0]) assert.equal(new Uint32Array(plane.buffer)[i], expected[at + i]);
-        received.push(at + i);
+    const p = new Processor({ processorOptions: { channels: 3, rate } });
+    const some = [-0, 2 ** -149, -1, 0.5736825466156006, 0.25];
+    const samples = Float32Array.from({ length: 240 }, (_, i) => some[i % some.length]);
+    const got = [[], [], []];
+    for (let k = 0, taken = 0; k < 12; k++) {
+      for (let pair = 0; pair < 2; ++pair) p.write({ pair, frames: 240, ts: (k * 240 * 1e6) / rate, planes: pair ? [samples] : [samples, samples] });
+      for (; taken + 128 <= k * 240; taken += 128) {
+        const out = quantum(3);
+        p.process([], out);
+        out[0].forEach((plane, c) => got[c].push(...plane));
       }
     }
-    assert.equal(received.length, 240);
+    for (const plane of got) {
+      const from = plane.findIndex((x) => x !== 0) - 1; // (the first one sent is a zero: -0)
+      assert.ok(from > 0 && plane.length - from > 1500, `${rate} Hz: ${plane.length - from} samples`);
+      for (let i = from; i < plane.length; i++) assert.ok(Object.is(plane[i], samples[(i - from) % 240]), `${rate} Hz, sample ${i - from}: ${plane[i]}`);
+    }
     assert.equal(p.missing, 0);
-    // One absent frame from pair 0. Pair 1 explicitly carries zero, which remains a valid sample.
-    p.write({ pair: 1, ts: 240 * 1e6 / rate, frames: 1, planes: [new Float32Array(1)] });
-    p.process([], quantum(3));
-    assert.equal(p.missing, 2);
   }
+  const p = new Processor({ processorOptions: { channels: 2 } });
+  for (let k = 0; k < 40; k++) {
+    if (k !== 20) feed(p, 2, [0.3, 0.3], k * 5, 1);
+    play(p, 5);
+  }
+  assert.equal(p.missing, 2 * 240);
 });

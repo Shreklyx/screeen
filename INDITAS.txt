@@ -57,6 +57,12 @@ irányítani: a Gépeim fülön kapcsold be a Bejelentkezéskor indul sort,
 Share ikonja alatt, az Eszköz párosítása… ponttal indíthatod, ez a
 linket is kimásolja.
 
+Az app frissítése után a Windows-gépen az állandó elérést is
+frissíteni kell, különben a régi verzióval fut tovább. Az app egyszer
+rákérdez, később a Gépeim fülön a Frissítés gombbal teheted meg. A
+Windows rendszergazdai engedélyt kér hozzá, ezért ezt a gép előtt ülve
+csináld. Macen az app magától elintézi, amikor elindul.
+
 KEZELŐPULT
 
 A kép bal oldalán nyílik, irányításnál magától. A K billentyű nyitja

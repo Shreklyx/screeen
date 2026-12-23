@@ -22,6 +22,8 @@ Ez a verzió **H.265 (HEVC) videót és veszteségmentesen kódolt hangot** hasz
 3. A másik gépen a **Gépeim** lapon nyomd meg az **Irányítás** gombot. Ugyanez a weboldalról is működik.
 4. Az első alkalommal a két gépet párosítani kell. Az app ehhez a szoba **teljes linkjét** kéri, a szobakód nem elég. Windowson az **Eszköz párosítása**, majd a **Link másolása** gomb adja meg. Macen a menüsor Screen Share ikonja alatt az **Eszköz párosítása…** pont másolja ki. A párosítást a másik gépen kell jóváhagyni, ha mindkét képernyőn ugyanaz a kód áll.
 
+Az app frissítése után az állandó elérésnek is az új verzióra kell váltania. Macen ezt az app magától elintézi, amikor elindul. Windowson egyszer rákérdez, és a **Gépeim** lapon a **Frissítés** gomb is ott marad, amíg a régi fut. A cseréhez a Windows rendszergazdai engedélyt kér, ezt a gép előtt ülve lehet megadni.
+
 A Windows- és a Mac-appban a kép mellett **Kezelőpult** nyitható, irányításnál magától nyitva van. Megmutatja, hogy most melyik gépet irányítod, hová megy az egér, a billentyűzet és a kontroller, van-e kép és hang, és miért kapcsolt ki az irányítás. A naplója minden váltást időponttal jegyez fel. Innen visszatérhetsz a saját gépedre, kiléphetsz a szobából vagy az egész appból. A **K** billentyű nyitja és zárja, Macen a **⌘K**.
 
 ### Melyik eszközzel?

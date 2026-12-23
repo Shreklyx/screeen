@@ -1,47 +1,66 @@
 'use strict';
 
-// Direct mode (app → app) audio playback: the decoded Opus packets are written into a ring by
-// their timestamps (each channel pair arrives separately) and played with a small buffer that
-// grows only when the network makes it run dry, and slowly shrinks again; what the buffer holds
-// beyond that is played past, so no delay stays. Same as native/common/audio_ring.cpp.
+// Direct mode (app → app) audio playback: the decoded packets are written into a ring by their timestamps
+// (each channel pair arrives separately) and played as little late as the network lets them: how late the
+// packets come is measured, and the sound waits just that long. What is in the ring beyond it is played past,
+// so no delay stays – not after a hold-up, not from the two computers' clocks. Where nothing has to be
+// skipped or mixed, every sample is played as it was sent. Same as native/common/audio_ring.cpp.
 //
-// Input channel order (7.1): L R C LFE BL BR SL SR. Output: as many channels as the speakers
-// have (8, 6 or 2); fewer speakers get a downmix (centre and surrounds −3 dB, no LFE).
+// The context runs at the sound's own rate (the browser converts it to the speakers'). Input channel order
+// (7.1): L R C LFE BL BR SL SR. Output: as many channels as the speakers have (8, 6 or 2); fewer speakers
+// get a downmix (centre and surrounds −3 dB, no LFE).
 
 const RATE = 48000;
-const SIZE = RATE; // one second
-const MIN_TARGET = 240; // 5 ms
-const MAX_TARGET = 4800; // 100 ms
-const FADE = 96; // 2 ms: playing past what is too much is crossfaded
-const WINDOW = RATE / 2; // the buffer's lowest level is looked at every half second
+const START = 5; // ms: the wait to start with (more than what the first packet needs)
+const MOST = 100; // ms: the longest wait
+const SLACK = 2; // ms: so much more than needed is left alone …
+const UNSURE = 50; // ms: … while little is known (the first half second)
+const ALONE = 8; // ms: a hold-up so much longer than all others counts as one on its own
+const KEPT = 3; // ms: what was played stays for so long
+const FADE = 2; // ms: going on from another place is crossfaded
+const WINDOW = 500; // ms: the packets' lateness is noted window by window …
+const WINDOWS = 30; // … for so many of them
+const HAIR = 16; // samples: never quite to the last one
 const K = Math.SQRT1_2;
 
 const soft = (x) => (x > 0.9 ? 0.9 + 0.1 * Math.tanh((x - 0.9) / 0.1) : x < -0.9 ? -0.9 + 0.1 * Math.tanh((x + 0.9) / 0.1) : x);
+
+/** How late packets came: the latest one and the earliest one (see clock). */
+class Late {
+  latest = -Infinity;
+  earliest = Infinity;
+  get none() { return this.latest === -Infinity; }
+  add(latest, earliest = latest) {
+    this.latest = Math.max(this.latest, latest);
+    this.earliest = Math.min(this.earliest, earliest);
+    return this;
+  }
+}
 
 class DirectAudio extends AudioWorkletProcessor {
   constructor({ processorOptions }) {
     super();
     this.channels = Math.max(1, Math.min(8, processorOptions.channels | 0));
-    this.ring = Array.from({ length: this.channels }, () => new Float32Array(SIZE));
-    this.strict = processorOptions.strict === true;
-    this.rate = processorOptions.rate || RATE;
-    if (this.strict) {
-      this.present = new Uint8Array(SIZE);
-      this.words = this.ring.map(plane => new Uint32Array(plane.buffer));
-      this.missing = this.skipped = this.reportFrames = 0;
-      this.target = Math.floor(this.rate / 200);
-    }
-    this.read = null; // absolute sample index of the next output sample
-    this.end = -Infinity; // one past the newest written sample
-    this.target = this.strict ? Math.floor(this.rate / 200) : MIN_TARGET; // the least to start with: it grows only if the network makes it run dry
-    this.calm = 0; // samples played since the last underrun
-    this.since = -1; // samples since it ran dry (-1: long enough ago)
-    this.dryLen = 0; // for how long it was dry
-    this.dryEnd = 0; // where the sound ended then
-    this.dryTarget = this.target; // the wait then
+    this.rate = processorOptions.rate || RATE; // (one second of ring: as many samples)
+    this.ring = Array.from({ length: this.channels }, () => new Float32Array(this.rate));
+    this.present = new Uint8Array(this.rate); // the channels that are here, sample by sample
+    this.read = null; // absolute sample index of the next one to play
+    this.end = -Infinity; // one past the newest that has come
+    this.start = 0; // the first one there was
+    this.kept = 0; // what was played is kept a little: from here on
+    this.missing = this.skipped = this.reportFrames = 0; // samples that never came, frames played past
     this.behind = 0; // packets far too late in a row
-    this.low = Infinity; // the lowest the buffer got in this window
-    this.lowFor = 0;
+    // The wait: `clock` counts what the speakers have taken; a packet's lateness is how far that is past its end
+    // – since they last asked (`now`), and in every half second of the last fifteen
+    this.clock = 0;
+    this.packet = 120; // frames a packet brings
+    this.period = 0; // frames the speakers take at once
+    this.forget();
+    // going on from another place: what would have come (tail, silence after a gap) fades into what does
+    this.fade = this.faded = 0;
+    this.tail = this.ring.map(() => new Float32Array(this.ms(FADE)));
+    this.dry = false; // the last period was cut short
+    this.got = this.ring.map(() => new Float32Array(128));
     this.spatial = null; // spatial sound for headphones: our C++ head model (ss-web.wasm) – see setSpatial
     this.spatialOn = false;
     this.port.onmessage = (e) => {
@@ -49,6 +68,10 @@ class DirectAudio extends AudioWorkletProcessor {
       else this.write(e.data);
     };
   }
+
+  /** So many samples (of one channel) are this long. */
+  ms(t) { return Math.trunc((t * this.rate) / 1000); }
+  wrap(a) { return ((a % this.rate) + this.rate) % this.rate; }
 
   /** { wasm: the website's WebAssembly module (once), spatial: on or off } – the renderer is made here,
    *  in the sound's own thread, from the same C++ as the apps' (native/common/spatial.cpp). */
@@ -74,185 +97,220 @@ class DirectAudio extends AudioWorkletProcessor {
   write({ pair, ts, frames, planes }) {
     if (!Number.isFinite(ts) || Math.abs(ts) > 1e15 || !Number.isInteger(frames) || frames < 1 || frames > 512 ||
         !Number.isInteger(pair) || pair < 0 || pair * 2 >= this.channels ||
-        planes.length !== Math.min(2, this.channels - pair * 2) || planes.some(p => p.length !== frames)) return;
-    this.lastPacket = frames;
+        planes.length !== Math.min(2, this.channels - pair * 2) || planes.some((p) => p.length !== frames)) return;
+    this.packet = frames;
     const at = Math.round((ts * this.rate) / 1e6);
-    if (this.read == null) { this.start = at; this.read = at - this.target; }
-    if (at + frames <= this.read) {
+    const end = at + frames;
+    if (this.read == null) {
+      this.restart(at, frames);
+    } else if (end <= this.read) {
       // too late, already played – but many far behind in a row: the sharer's time went back (it
       // started again), so from these on (before, the sound stayed away until its time caught up)
-      if (at + frames > this.read - MAX_TARGET - RATE / 10 || ++this.behind < 20) return;
-      this.restart(at);
-      this.since = -1;
+      if (end > this.read - this.ms(MOST + 100) || ++this.behind < 20) return;
+      this.restart(at, frames);
+    } else if (at - this.read > this.rate - this.ms(43)) {
+      this.restart(at, frames); // more than there is room for
+      if (end <= this.read) return;
     }
     this.behind = 0;
-    if (this.since >= 0) {
-      // sound after it ran dry (while dry and a little after: a burst can come out of order) – how
-      // late? One from inside the gap (the network held it back) is as late as it is into the gap: the
-      // wait grows by that much (the one that waited longest counts). One from after the gap (nothing
-      // was sent – the sharer had nothing to play – or it was lost) is not late: no reason to wait
-      // longer (before, a pause made the wait 100 ms for minutes)
-      const late = Math.min(this.since, this.dryEnd + this.since - at);
-      if (late > 96) this.target = Math.max(this.target, Math.min(MAX_TARGET, this.dryTarget + late));
-    }
-    if (at - this.read > SIZE - 2048) this.restart(at); // far ahead (clock jump): start over
+    const bits = (planes.length === 2 ? 3 : 1) << (pair * 2);
+    if ((this.present[this.wrap(end - 1)] & bits) !== bits) this.now.add(this.clock - end); // (not what the packet before has brought already)
     planes.forEach((plane, c) => {
       const ring = this.ring[pair * 2 + c];
-      if (!ring) return;
-      const source = this.strict ? new Uint32Array(plane.buffer, plane.byteOffset, frames) : plane;
-      for (let i = 0; i < frames; i++) {
-        const a = at + i;
-        if (a < this.read) continue;
-        const idx = ((a % SIZE) + SIZE) % SIZE;
-        if (this.strict) {
-          this.words[pair * 2 + c][idx] = source[i];
-          this.present[idx] |= 1 << (pair * 2 + c);
-        } else ring[idx] = plane[i];
-      }
+      for (let i = Math.max(0, this.read - at); i < frames; i++) ring[this.wrap(at + i)] = plane[i];
     });
-    if (at + frames > this.end) this.end = at + frames;
+    for (let i = Math.max(0, this.read - at); i < frames; i++) this.present[this.wrap(at + i)] |= bits;
+    if (end > this.end) this.end = end;
   }
 
-  restart(at) {
-    if (this.strict) {
-      this.skipped += Math.max(0, this.end - Math.max(this.start, this.read));
-      this.present.fill(0);
-      this.start = at;
+  /** What was measured says nothing any more. */
+  forget() {
+    this.now = new Late();
+    this.late = Array.from({ length: WINDOWS }, () => new Late());
+    this.window = this.windows = 0; // the one now, and how many there were
+    this.windowFor = 0;
+  }
+
+  /** Over all windows. */
+  seen() { return this.late.reduce((all, l) => all.add(l.latest, l.earliest), new Late()); }
+
+  /** Nothing before the packet at `at` is played: the first one, one after a long silence, or the sharer's time
+   *  changed (it started again). */
+  restart(at, frames) {
+    // (after a silence the packets are as late as before it – not when it is another clock that tells their time)
+    const late = this.clock - at - frames;
+    const known = this.seen().add(this.now.latest, this.now.earliest);
+    const same = !known.none && late > known.earliest - this.ms(MOST) && late < known.latest + this.ms(MOST);
+    if (!same) this.forget();
+    if (this.read != null) this.playedTo(this.end);
+    this.present.fill(0);
+    this.read = same ? this.clock - this.wait().needed - this.ms(0.5) : at - Math.max(this.ms(START), this.period);
+    this.end = this.start = this.kept = at;
+    this.behind = this.fade = this.faded = 0;
+    this.dry = false;
+  }
+
+  /** How far behind the speakers' clock the sound has to stay to have its packets in time: as far as the latest
+   *  one was, a packet and a hair. A hold-up much longer than any other does not count: its gap has been, and a
+   *  wait for the next would only keep the sound late – until there is a next. */
+  wait() {
+    let top = 0;
+    for (let i = 1; i < WINDOWS; i++) if (this.late[i].latest > this.late[top].latest) top = i;
+    let late = this.late[top].latest;
+    if (late === -Infinity) return { needed: this.packet + HAIR + this.period, spread: 0 };
+    let other = -Infinity;
+    let calmest = Infinity;
+    for (let i = 0; i < WINDOWS; i++) {
+      if (this.late[i].none) continue; // (nothing came then)
+      const apart = Math.abs(i - top);
+      if (Math.min(apart, WINDOWS - apart) > 1) other = Math.max(other, this.late[i].latest); // (one can be in two windows)
+      calmest = Math.min(calmest, this.late[i].latest);
     }
-    for (const r of this.ring) r.fill(0);
-    this.read = at - this.target;
-    this.end = at;
-    this.low = Infinity;
-    this.lowFor = 0;
+    if (other !== -Infinity && late - other > this.ms(ALONE) + (other - calmest)) late = other;
+    late = Math.min(late, this.seen().earliest + this.ms(MOST));
+    // (a packet can come right after the speakers asked: until that has been seen, a period more – and one packet
+    // more where every period takes the same number of packets, so they always come at the same time in it)
+    const hair = this.period % this.packet ? HAIR : this.packet;
+    return { needed: late + this.packet + hair + (this.windows ? 0 : this.period), spread: Math.max(0, late - calmest) };
   }
 
-  pullExact(out, n) {
-    const ch = this.channels;
-    const spatial = this.spatialOn && this.rate === RATE && this.spatial && n <= 128 && out.length >= 2 ? this.spatial : null;
-    if (!spatial && out.length < ch) return;
-    const count = Math.min(n, Math.max(0, this.end - this.read));
-    const spIn = spatial && new Float32Array(spatial.x.memory.buffer, spatial.input, n * ch);
-    for (let c = 0; c < ch; ++c) {
-      const dest = spatial ? null : new Uint32Array(out[c].buffer, out[c].byteOffset, n);
-      for (let i = 0; i < count; ++i) {
-        const idx = (((this.read + i) % SIZE) + SIZE) % SIZE;
-        const valid = this.present[idx] & (1 << c);
-        if (!valid && this.read + i >= this.start) ++this.missing;
-        if (spatial) spIn[i * ch + c] = valid ? this.ring[c][idx] : 0;
-        else dest[i] = valid ? this.words[c][idx] : 0;
-        if (c === ch - 1) this.present[idx] = 0;
+  /** Goes on `by` samples further (or back), crossfaded: no click. */
+  jump(by) {
+    this.fade = this.ms(FADE);
+    this.faded = 0;
+    for (let i = 0; i < this.fade; i++) {
+      const idx = this.wrap(this.read + i);
+      for (let c = 0; c < this.channels; c++) this.tail[c][i] = (this.present[idx] >> c) & 1 ? this.ring[c][idx] : 0;
+    }
+    if (by > 0) this.playedTo(this.read + by);
+    this.read += by;
+  }
+
+  /** Up to here nothing is played any more: no sample twice, but for the little it can go back. What was not
+   *  played yet is counted. */
+  playedTo(at) {
+    for (let a = this.read; a < at; a++) this.skipped += this.present[this.wrap(a)] ? 1 : 0;
+    for (; this.kept < at - this.ms(KEPT); this.kept++) this.present[this.wrap(this.kept)] = 0;
+  }
+
+  /** The next n samples of every channel (into `got`; silence where there is none). */
+  take(n) {
+    this.period = n;
+    if (!this.now.none) {
+      // so much earlier than any before: the speakers had stopped for a while (another output was chosen, the
+      // computer slept), or the sharer's clock was set – what was measured until then is over
+      const known = this.seen();
+      const late = this.now.earliest;
+      if (!known.none && late < known.earliest - this.ms(20)) {
+        this.forget();
+        this.now.add(late);
       }
+      this.late[this.window].add(this.now.latest, this.now.earliest);
+      this.now = new Late();
     }
-    if (spatial && count) {
-      spatial.x.ss_spatial_process(spatial.r, spatial.input, count, spatial.output);
-      const ears = new Float32Array(spatial.x.memory.buffer, spatial.output, count * 2);
-      for (let i = 0; i < count; ++i) { out[0][i] = ears[2*i]; out[1][i] = ears[2*i+1]; }
+    const counted = (this.windowFor += n) >= this.ms(WINDOW);
+    if (counted) { // the next window
+      this.window = (this.window + 1) % WINDOWS;
+      this.late[this.window] = new Late();
+      this.windowFor = 0;
+      this.windows++;
     }
-    this.read += count;
-    if ((this.reportFrames += n) >= this.rate) {
-      this.reportFrames = 0;
-      this.port.postMessage({ missing: this.missing, skipped: this.skipped });
+    const behind = this.clock - this.read;
+    const { needed, spread } = this.wait();
+    if (behind > needed + this.ms(this.windows ? SLACK : UNSURE) + (spread >> 1) && this.clock + n - this.end <= needed) {
+      this.jump(behind - needed - this.ms(0.5) - (spread >> 2)); // more than it needs, and the packets are on time: past it
+    } else if (behind < needed && this.end - this.read >= n && (counted || this.dry)) {
+      this.jump(-Math.min(needed - behind + this.ms(1.5), this.ms(KEPT))); // less (after a gap; or the clocks drift): a little back
     }
+    // what there is – when that is less than asked for, it fades out, and what comes next fades in
+    const have = Math.max(0, Math.min(n, this.end - this.read));
+    this.dry = have < n;
+    const last = Math.min(have, this.ms(FADE));
+    const fading = Math.min(have, this.fade - this.faded);
+    for (let c = 0; c < this.channels; c++) {
+      const to = this.got[c];
+      const ring = this.ring[c];
+      for (let i = 0; i < have; i++) {
+        const idx = this.wrap(this.read + i);
+        const here = (this.present[idx] >> c) & 1;
+        to[i] = here ? ring[idx] : 0;
+        if (!here && this.read + i >= this.start) this.missing++;
+      }
+      for (let i = 0; i < fading; i++) {
+        const w = (this.faded + i + 0.5) / this.fade;
+        to[i] = this.tail[c][this.faded + i] * (1 - w) + to[i] * w;
+      }
+      if (this.dry) for (let i = have - last; i < have; i++) to[i] *= (have - i - 0.5) / last;
+      to.fill(0, have, n);
+    }
+    this.faded += Math.max(0, fading);
+    if (this.dry) {
+      this.fade = this.ms(FADE);
+      this.faded = 0;
+      for (const t of this.tail) t.fill(0);
+    }
+    this.read += have;
+    this.playedTo(this.read);
+    this.clock += n;
+    return have;
   }
 
   process(_inputs, outputs) {
     const out = outputs[0];
     const n = out[0].length;
     if (this.read == null) return true;
-    if (this.strict) { this.pullExact(out, n); return true; }
-    // the least wait there can be: one render quantum and one packet (and a hair) – with less, the next
-    // quantum would ask for sound whose packet is not here yet (as the apps' buffer, audio_ring.cpp)
-    const floor = Math.min(MAX_TARGET, n + Math.max(48, this.lastPacket || 120) + 16);
-    if (this.target < floor) this.target = floor;
-    const buffered = this.end - this.read;
-    if (buffered < n) {
-      // ran dry: since when, and where the sound ended, is kept (the packets that come decide what it was)
-      if (this.since < 0) {
-        this.since = this.dryLen = 0;
-        this.dryEnd = this.end;
-        this.dryTarget = this.target;
-      }
-      this.since += n;
-      this.dryLen += n;
-      this.calm = 0;
-      this.low = Infinity;
-      this.lowFor = 0;
-      if (buffered <= 0) this.read = this.end - this.target;
-      return true; // silence
+    if (n > this.got[0].length) this.got = this.ring.map(() => new Float32Array(n));
+    const have = this.take(n);
+    if (have) this.mix(out, n);
+    if ((this.reportFrames += n) >= this.rate) {
+      this.reportFrames = 0;
+      const { earliest } = this.seen(); // (the wait: from a packet's coming – one that is not late – to its being heard)
+      const wait = earliest === Infinity ? 0 : ((this.clock - this.read - earliest) * 1000) / this.rate;
+      this.port.postMessage({ missing: this.missing, skipped: this.skipped, wait });
     }
-    if (this.since >= 0 && (this.since += n) > this.dryLen + 2400) this.since = -1; // (50 ms on, what comes is not from the gap)
-    // more than the wait needs – a burst after the network held packets back, the clocks' drift, a
-    // wait that shrank – is played past: at once when much, else what the buffer never went below
-    // in the last half second
-    let skip = 0;
-    this.low = Math.min(this.low, buffered);
-    this.lowFor += n;
-    if (buffered > this.target + 2400) skip = buffered - this.target;
-    else if (this.lowFor >= WINDOW && this.low > this.target + 240) skip = this.low - this.target;
-    if (skip > 0 || this.lowFor >= WINDOW) {
-      // (a new window: what was before a skip says nothing now)
-      this.low = Infinity;
-      this.lowFor = 0;
-    }
-    skip = Math.max(0, Math.min(skip, buffered - n));
-    this.calm += n;
-    if (this.calm > RATE * 3 && this.target > floor) {
-      this.target = Math.max(floor, this.target - 48);
-      this.calm = 0;
-    }
+    return true;
+  }
+
+  /** `got` for as many speakers as there are. */
+  mix(out, n) {
+    const s = this.got;
     const ch = this.channels;
     const outs = out.length;
-    const ring = this.ring;
-    const wrap = (a) => ((a % SIZE) + SIZE) % SIZE;
     // spatial: every channel to the head model, its two ears to the first two outputs
-    const sp = this.spatialOn && outs >= 2 && n <= 128 ? this.spatial : null;
-    const spIn = sp ? new Float32Array(sp.x.memory.buffer, sp.input, n * ch) : null;
-    for (let i = 0; i < n; i++) {
-      const idx = wrap(this.read + skip + i);
-      let s = (c) => (c < ch ? ring[c][idx] : 0);
-      if (skip && i < FADE) {
-        // (from where it was to where it goes, without a click)
-        const from = wrap(this.read + i);
-        const w = (i + 0.5) / FADE;
-        s = (c) => (c < ch ? ring[c][from] * (1 - w) + ring[c][idx] * w : 0);
-      }
-      if (sp) {
-        for (let c = 0; c < ch; c++) spIn[i * ch + c] = s(c);
-        continue;
-      }
-      if (ch === 1) {
-        for (let o = 0; o < outs; o++) out[o][i] = o < 2 ? s(0) : 0;
-      } else if (ch <= 2 || outs >= ch) {
-        for (let o = 0; o < outs; o++) out[o][i] = s(o);
-      } else if (outs >= 6) {
-        // 7.1 → 5.1: sides folded into the surrounds
-        out[0][i] = s(0);
-        out[1][i] = s(1);
-        out[2][i] = s(2);
-        out[3][i] = s(3);
-        out[4][i] = soft(K * (s(4) + s(6)));
-        out[5][i] = soft(K * (s(5) + s(7)));
-      } else {
-        out[0][i] = soft(s(0) + K * s(2) + K * s(4) + K * s(6));
-        out[1][i] = soft(s(1) + K * s(2) + K * s(5) + K * s(7));
-      }
-    }
+    const sp = this.spatialOn && this.rate === RATE && outs >= 2 && n <= 128 ? this.spatial : null;
     if (sp) {
+      const input = new Float32Array(sp.x.memory.buffer, sp.input, n * ch);
+      for (let i = 0; i < n; i++) for (let c = 0; c < ch; c++) input[i * ch + c] = s[c][i];
       sp.x.ss_spatial_process(sp.r, sp.input, n, sp.output);
       const ears = new Float32Array(sp.x.memory.buffer, sp.output, n * 2);
       for (let i = 0; i < n; i++) {
         out[0][i] = ears[i * 2];
         out[1][i] = ears[i * 2 + 1];
       }
-      for (let o = 2; o < outs; o++) out[o].fill(0);
+      return;
     }
-    // never play a sample twice (nor one played past)
-    for (let a = this.read; a < this.read + skip + n; a++) {
-      const idx = wrap(a);
-      for (let c = 0; c < ch; c++) ring[c][idx] = 0;
+    if (ch === 1) {
+      for (let o = 0; o < Math.min(outs, 2); o++) for (let i = 0; i < n; i++) out[o][i] = s[0][i];
+    } else if (outs >= ch) {
+      for (let c = 0; c < ch; c++) for (let i = 0; i < n; i++) out[c][i] = s[c][i];
+    } else if (ch === 2) {
+      for (let i = 0; i < n; i++) out[0][i] = (s[0][i] + s[1][i]) / 2;
+    } else {
+      const at = (c, i) => (c < ch ? s[c][i] : 0);
+      for (let i = 0; i < n; i++) {
+        if (outs >= 6) {
+          // 7.1 → 5.1: sides folded into the surrounds
+          for (let c = 0; c < 4; c++) out[c][i] = s[c][i];
+          out[4][i] = soft(K * (at(4, i) + at(6, i)));
+          out[5][i] = soft(K * (at(5, i) + at(7, i)));
+          continue;
+        }
+        const left = soft(at(0, i) + K * at(2, i) + K * at(4, i) + K * at(6, i));
+        const right = soft(at(1, i) + K * at(2, i) + K * at(5, i) + K * at(7, i));
+        out[0][i] = outs > 1 ? left : (left + right) / 2;
+        if (outs > 1) out[1][i] = right;
+      }
     }
-    this.read += skip + n;
-    return true;
   }
 }
 

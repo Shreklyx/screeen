@@ -40,25 +40,6 @@ double machToMs(uint64_t t) {
 /** A mach time (as ScreenCaptureKit's display times) on the engine's clock. */
 double machToNowMs(uint64_t t) { return nowMs() - (machToMs(mach_absolute_time()) - machToMs(t)); }
 
-// Request the default output's mix rate and channel count from ScreenCaptureKit.
-// It may reject them or return another format. Both cases disable this audio path.
-bool outputMixFormat(int& rate, int& channels) {
-  AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-  AudioDeviceID id = kAudioObjectUnknown;
-  UInt32 size = sizeof id;
-  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, &id) != noErr) return false;
-  addr = {kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
-  AudioStreamBasicDescription fmt = {};
-  size = sizeof fmt;
-  if (AudioObjectGetPropertyData(id, &addr, 0, nullptr, &size, &fmt) != noErr ||
-      !std::isfinite(fmt.mSampleRate) || fmt.mSampleRate < 8000 || fmt.mSampleRate > 192000 ||
-      std::trunc(fmt.mSampleRate) != fmt.mSampleRate || fmt.mChannelsPerFrame < 1 || fmt.mChannelsPerFrame > 2) return false;
-  rate = int(fmt.mSampleRate);
-  channels = int(fmt.mChannelsPerFrame);
-  // ScreenCaptureKit's documented audio capture rates.
-  return rate == 8000 || rate == 16000 || rate == 24000 || rate == 48000;
-}
-
 std::pair<int, int> pixelSize(CGDirectDisplayID id) {
   CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
   if (!mode) return {int(CGDisplayPixelsWide(id)), int(CGDisplayPixelsHigh(id))};
@@ -158,7 +139,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   double encSum = 0, statsAt = 0;
   // sound
   std::vector<float> pending, raw;
-  int captureRate = 0, captureChannels = 0;
+  int captureRate = 48000, captureChannels = 2; // (as asked for; what comes in another format is sent in that)
   double nextSourceTs = -1;
   double pendingTs = -1;
   std::unique_ptr<FlacSender> flac; // the sound: lossless (FLAC, our own encoder)
@@ -334,7 +315,9 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     cfg.queueDepth = 5;
     bool audio = false;
     if (@available(macOS 13.0, *)) {
-      if (opts.audio && outputMixFormat(captureRate, captureChannels)) {
+      if (opts.audio) {
+        // ScreenCaptureKit gives 48 kHz stereo whatever the output is set to (before, an output at another rate –
+        // 44.1 kHz headphones, 96 kHz speakers – or with more channels meant no sound at all)
         cfg.capturesAudio = YES;
         cfg.excludesCurrentProcessAudio = YES;
         cfg.sampleRate = captureRate;
@@ -359,7 +342,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       i.width = w;
       i.height = h;
       i.audioLayout = audio ? std::to_string(captureRate) + " Hz, " + std::to_string(captureChannels) + " csatorna" : "";
-      i.audioNote = opts.audio && !audio ? "A rendszerhang formátuma nem rögzíthető veszteségmentesen." : "";
+      i.audioNote = opts.audio && !audio ? "A rendszer hangja nem rögzíthető." : "";
       i.error.clear(); // (started again after a stop)
     });
     engine.setEncoder(encoderName(), !opts.lossless);
@@ -548,7 +531,8 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     const AudioStreamBasicDescription* asbd = fmt ? CMAudioFormatDescriptionGetStreamBasicDescription(fmt) : nullptr;
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
     if (!asbd || !block || asbd->mFormatID != kAudioFormatLinearPCM || !(asbd->mFormatFlags & kAudioFormatFlagIsFloat) || asbd->mBitsPerChannel != 32 ||
-        (asbd->mFormatFlags & kAudioFormatFlagIsBigEndian) || asbd->mSampleRate != captureRate || asbd->mChannelsPerFrame != UInt32(captureChannels)) {
+        (asbd->mFormatFlags & kAudioFormatFlagIsBigEndian) || asbd->mSampleRate != std::trunc(asbd->mSampleRate) || !supportedAudioRate(int(asbd->mSampleRate)) ||
+        asbd->mChannelsPerFrame < 1 || asbd->mChannelsPerFrame > 8) {
       if (asbd) {
         char note[96];
         snprintf(note, sizeof note, "format %u/%x/%u bit/%.0f Hz", unsigned(asbd->mFormatID), unsigned(asbd->mFormatFlags), unsigned(asbd->mBitsPerChannel), asbd->mSampleRate);
@@ -556,7 +540,13 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       }
       return;
     }
-    int channels = std::max<int>(1, int(asbd->mChannelsPerFrame));
+    const int channels = int(asbd->mChannelsPerFrame);
+    if (int(asbd->mSampleRate) != captureRate || channels != captureChannels) {
+      captureRate = int(asbd->mSampleRate);
+      captureChannels = channels;
+      nextSourceTs = -1; // (from here on in this format)
+      setInfo([&](Info& i) { i.audioLayout = std::to_string(captureRate) + " Hz, " + std::to_string(captureChannels) + " csatorna"; });
+    }
     bool planar = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
     CMItemCount count = CMSampleBufferGetNumSamples(sample);
     if (count < 1 || count > captureRate || CMBlockBufferGetDataLength(block) != size_t(count) * channels * sizeof(float)) {

@@ -75,6 +75,40 @@ class DeviceWatch : public IMMNotificationClient {
   HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 };
 
+/** Windows' sound engine in its shortest period while this is open (Windows 10+, where the device has one): it then
+ *  hands the loopback what it mixed about every 3 ms instead of every 10. All streams of a device follow the
+ *  shortest one asked for, so a silent one does it. */
+class ShortPeriod {
+ public:
+  ShortPeriod(IMMDevice* device, const WAVEFORMATEX* mix) {
+    UINT32 usual = 0, step = 0, least = 0, most = 0;
+    if (FAILED(device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, &client_)) ||
+        FAILED(client_->GetSharedModeEnginePeriod(mix, &usual, &step, &least, &most)) || !least || least >= usual ||
+        FAILED(client_->InitializeSharedAudioStream(0, least, mix, nullptr)) || FAILED(client_->GetBufferSize(&size_)) ||
+        FAILED(client_->GetService(IID_PPV_ARGS(&render_)))) {
+      render_.Reset();
+      return;
+    }
+    feed();
+    client_->Start();
+  }
+  ~ShortPeriod() {
+    if (render_) client_->Stop();
+  }
+  /** (silence again for what was played) */
+  void feed() {
+    UINT32 left = 0;
+    BYTE* data = nullptr;
+    if (render_ && SUCCEEDED(client_->GetCurrentPadding(&left)) && left < size_ && SUCCEEDED(render_->GetBuffer(size_ - left, &data)))
+      render_->ReleaseBuffer(size_ - left, AUDCLNT_BUFFERFLAGS_SILENT);
+  }
+
+ private:
+  ComPtr<IAudioClient3> client_;
+  ComPtr<IAudioRenderClient> render_;
+  UINT32 size_ = 0;
+};
+
 }  // namespace
 
 /* ------------------------------------------------ the sharer: loopback → FLAC (lossless) */
@@ -87,30 +121,29 @@ struct AudioCapture::Impl {
   std::thread thread;
   std::atomic<bool> quit{false};
   std::mutex statusMu;
-  std::string layoutName;
-  std::string error;
-  std::atomic<int> started{0};
+  std::string layoutName; // while there is sound
+  std::string error;      // why there is none
+  std::atomic<bool> tried{false};
+
+  void say(const std::string& layout, const std::string& why) {
+    std::lock_guard<std::mutex> l(statusMu);
+    layoutName = layout;
+    error = why;
+    tried = true;
+  }
 
   void run() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ComPtr<IMMDeviceEnumerator> en;
     DeviceWatch watch;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) en->RegisterEndpointNotificationCallback(&watch);
-    // the default output's sound, until stopped – when that device changes or goes away, the new
-    // one's (the viewers would hear nothing more otherwise)
-    bool first = true;
+    // the default output's sound, until stopped – when that device changes or goes away, or there was none yet
+    // (a monitor's speakers still asleep), the new one's: the viewers would hear nothing more otherwise
     while (!quit) {
       watch.changed = false;
-      std::string why = en ? loop(en.Get(), watch) : "no-device";
-      if (first) {
-        first = false;
-        if (!why.empty()) { // (the first try's failure is what start() reports)
-          error = why;
-          started = -1;
-          break;
-        }
-      }
-      if (!quit) Sleep(why.empty() ? 30 : 500);
+      const std::string why = en ? loop(en.Get(), watch) : "no-device";
+      if (!why.empty()) say("", why);
+      for (int i = 0; i < (why.empty() ? 3 : 50) && !quit && !(i > 2 && watch.changed); i++) Sleep(10);
     }
     if (en) en->UnregisterEndpointNotificationCallback(&watch);
     CoUninitialize();
@@ -139,12 +172,9 @@ struct AudioCapture::Impl {
       return "nem támogatott veszteségmentes hangformátum";
     }
     int deviceRate = int(mix->nSamplesPerSec);
-    {
-      std::lock_guard<std::mutex> l(statusMu);
-      layoutName = std::to_string(deviceRate) + " Hz, " + std::to_string(channels) + " csatorna";
-    }
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 100000, 0, mix, nullptr);
+    // (100 ms of room: what is there is taken at every period, so it costs no delay – and under load nothing is lost)
+    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 1000000, 0, mix, nullptr);
     if (FAILED(hr)) {
       CoTaskMemFree(mix);
       CloseHandle(event);
@@ -162,12 +192,16 @@ struct AudioCapture::Impl {
     DWORD task = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
     client->Start();
-    started = 1;
+    say(std::to_string(deviceRate) + " Hz, " + std::to_string(channels) + " csatorna", "");
+    std::unique_ptr<ShortPeriod> often; // (only while a viewer listens: it keeps the computer awake)
     std::vector<float> pending;
     UINT64 nextPosition = 0;
     double streamUs = -1;       // timestamp of pending[0]
     bool lost = false;
     while (!quit && !watch.changed && !lost) {
+      if (wanted && !wanted()) often.reset();
+      else if (!often) often.reset(new ShortPeriod(device.Get(), mix));
+      else often->feed();
       if (WaitForSingleObject(event, 50) != WAIT_OBJECT_0) {
         // nothing plays: Windows sends no packets – the next sound starts a fresh timeline
         continue;
@@ -216,6 +250,7 @@ struct AudioCapture::Impl {
         }
       }
     }
+    often.reset();
     client->Stop();
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
     CoTaskMemFree(mix);
@@ -235,10 +270,10 @@ AudioCapture::~AudioCapture() { stop(); }
 std::string AudioCapture::start() {
   stop();
   impl_->quit = false;
-  impl_->started = 0;
+  impl_->tried = false;
   impl_->thread = std::thread([this] { impl_->run(); });
-  for (int i = 0; i < 300 && impl_->started == 0; i++) Sleep(10);
-  return impl_->started < 0 ? impl_->error : "";
+  for (int i = 0; i < 300 && !impl_->tried; i++) Sleep(10);
+  return error();
 }
 
 void AudioCapture::stop() {
@@ -247,6 +282,7 @@ void AudioCapture::stop() {
 }
 
 std::string AudioCapture::layout() const { std::lock_guard<std::mutex> l(impl_->statusMu); return impl_->layoutName; }
+std::string AudioCapture::error() const { std::lock_guard<std::mutex> l(impl_->statusMu); return impl_->error; }
 
 /* ------------------------------------------------ the viewer: FLAC → ring (audio_ring.cpp) → speakers */
 
@@ -254,8 +290,6 @@ struct AudioPlayer::Impl {
   AudioRing ring;
   std::thread thread;
   std::atomic<bool> quit{false};
-
-
 
   void run() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -283,8 +317,8 @@ struct AudioPlayer::Impl {
     // 10): the sound comes ~10 ms sooner. Only in the engine's own format (no conversion in this
     // mode) – float at 48 kHz, what most devices mix in; otherwise the usual way below.
     bool lowLatency = false;
-    UINT32 period = 480;
     const int rate = int(mix->nSamplesPerSec);
+    UINT32 period = UINT32(rate / 100);
     const int outs = mix->nChannels;
     bool isFloat = mix->wBitsPerSample == 32 &&
                    (mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
@@ -319,6 +353,8 @@ struct AudioPlayer::Impl {
     client->GetService(IID_PPV_ARGS(&render));
     UINT32 bufferFrames = 0;
     client->GetBufferSize(&bufferFrames);
+    REFERENCE_TIME usual = 0; // (100 ns; a device's usual period is 10 ms, but it says so itself)
+    if (!lowLatency && SUCCEEDED(client->GetDevicePeriod(&usual, nullptr)) && usual > 0) period = UINT32((usual * rate + 9999999) / 10000000);
     DWORD task = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
     client->Start();
@@ -326,8 +362,8 @@ struct AudioPlayer::Impl {
       if (WaitForSingleObject(event, 200) != WAIT_OBJECT_0) continue;
       UINT32 padding = 0;
       if (FAILED(client->GetCurrentPadding(&padding))) break; // the device went away
-      // keep the device's own buffer short: about 10 ms queued – two short periods in the low-latency way
-      UINT32 queued = lowLatency ? std::max<UINT32>(2 * period, 192) : 480;
+      // keep the device's own buffer short: one usual period (10 ms), or two short ones in the low-latency way
+      UINT32 queued = lowLatency ? std::max<UINT32>(2 * period, UINT32(rate / 250)) : period;
       UINT32 want = std::min<UINT32>(bufferFrames - padding, padding < queued ? queued - padding : 0);
       if (!want) continue;
       BYTE* data = nullptr;

@@ -215,13 +215,7 @@ void HostPipeline::start(const Options& options) {
     impl_->audio.reset(new AudioCapture([engine](int pair, int channels, const uint8_t* d, size_t n, double ts) { engine->sendAudio(pair, channels, d, n, ts); },
                                         [engine](const uint8_t* d, size_t n, double ts) { engine->sendOpus(d, n, ts); },
                                         [engine] { return engine->audioWanted(); }));
-    std::string why = impl_->audio->start();
-    std::string layout = why.empty() ? impl_->audio->layout() : "";
-    impl_->setInfo([&](Info& i) {
-      i.audioLayout = layout;
-      i.audioError = why;
-    });
-    if (!why.empty()) impl_->audio.reset();
+    impl_->audio->start();
   }
 }
 
@@ -243,7 +237,10 @@ void HostPipeline::setBitrate(double bps) { impl_->bitrate = bps; }
 HostPipeline::Info HostPipeline::info() const {
   std::lock_guard<std::mutex> l(impl_->mu);
   Info result = impl_->info;
-  if (impl_->audio) result.audioLayout = impl_->audio->layout();
+  if (impl_->audio) {
+    result.audioLayout = impl_->audio->layout();
+    result.audioError = impl_->audio->error();
+  }
   return result;
 }
 

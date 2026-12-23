@@ -1,11 +1,15 @@
 // The viewers' sound buffer in the apps (common/audio_ring.cpp): what it plays and when – the same
-// cases as the browsers' worklet's tests (test/direct-audio.test.js), with a 10 ms device period.
+// cases as the browsers' worklet's tests (test/direct-audio.test.js), with a 10 ms device period – and the
+// rate conversion under it (common/resample.h).
 #include "audio_ring.h"
 #include "flac_sender.h"
+#include "resample.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -69,7 +73,7 @@ double delayAfter(AudioRing& r, Device& d, double& ms) {
 
 void pauseKeepsTheWait() {
   // the sharer had nothing to play (Windows sends nothing then): the sound after it is not later
-  AudioRing r(false);
+  AudioRing r;
   Device d;
   feed(r, 0, 0.5f, 4);
   d.play(r, 20);
@@ -81,7 +85,7 @@ void pauseKeepsTheWait() {
 
 void timeGoingBack() {
   // the sharer again (its clock 10 s earlier): the sound is back at once, not when its time catches up
-  AudioRing r(false);
+  AudioRing r;
   Device d;
   double ms = 10000;
   for (int i = 0; i < 40; i++, ms += 5) {
@@ -101,7 +105,7 @@ void timeGoingBack() {
 void noDelayStays() {
   // 40 ms more than the wait arrive at once (a burst after the network held them back), then packets
   // in real time: that delay is played past, the sound is not left behind the picture
-  AudioRing r(false);
+  AudioRing r;
   Device d;
   feed(r, 0, 0.5f, 8);
   double ms = 40;
@@ -114,7 +118,7 @@ void noDelayStays() {
 }
 
 void latePacketsDropped() {
-  AudioRing r(false);
+  AudioRing r;
   Device d;
   double ms = 0;
   for (int i = 0; i < 40; i++, ms += 5) {
@@ -128,7 +132,7 @@ void latePacketsDropped() {
 
 void skipsCrossfaded() {
   // a slow sine 60 ms ahead of what is needed, then in real time: no sample jumps where it is played past
-  AudioRing r(false);
+  AudioRing r;
   Device d;
   auto write = [&](double ms) {
     std::vector<float> pcm(240 * 2);
@@ -151,7 +155,7 @@ void skipsCrossfaded() {
 void losslessWithLostPackets() {
   // the sharer's lossless sound (FLAC with the frame before again): every fifth packet lost, yet what is
   // played is the sound, sample for sample (24-bit), without a gap
-  AudioRing r(false);
+  AudioRing r;
   Device d;
   ss::FlacSender sender(2);
   std::vector<float> sent;
@@ -195,7 +199,7 @@ void losslessWithLostPackets() {
 }
 
 void float32LosslessPackets() {
-  AudioRing ring(false); ss::FlacSender sender(2);
+  AudioRing ring; ss::FlacSender sender(2);
   const int samples=60; std::vector<float> pcm(samples*2);
   const float value=0.123456791f;
   for(int n=0;n<40;++n){
@@ -216,7 +220,7 @@ void float32LosslessPackets() {
 void spatialEars() {
   // spatial on: sound only in the left channel is heard by both ears – the left one louder (the right
   // one hears it around the head)
-  AudioRing r(false);
+  AudioRing r;
   r.setSpatial(true);
   std::vector<float> got;
   for (double ms = 0; ms < 200; ms += 5) {
@@ -236,65 +240,239 @@ void spatialEars() {
   CHECK(left > 0 && right > 0 && left > right * 2, "spatial: left %.3f, right %.3f", left, right);
 }
 
-// Exercise the strict playback path used by the macOS viewer. Switch while the
-// stream is running, then compare the bypass output with the original samples.
+// Switch while the stream is running, then compare the bypass output with the original samples.
 void liveSpatialSwitch() {
   AudioRing ring;
   constexpr int frames = 480;
   std::vector<float> pcm(2 * frames), out(2 * frames);
   for (int i = 0; i < frames; ++i) pcm[2 * i] = 0.25f;
-  auto write = [&](int block) { ring.write(kStereo, pcm.data(), frames, block * 10000.0); };
+  auto next = [&, block = 0]() mutable {
+    ring.write(kStereo, pcm.data(), frames, block++ * 10000.0);
+    ring.pull(out.data(), 2, frames);
+  };
   CHECK(!ring.spatial(), "new viewer starts with spatial processing off");
-  write(0);
-  ring.pull(out.data(), 2, 240); // initial ring delay
-  ring.pull(out.data(), 2, frames);
+  ring.write(kStereo, pcm.data(), frames, -10000.0); // (what the wait needs)
+  for (int k = 0; k < 4; ++k) next();
   CHECK(out == pcm, "initial stereo samples must be exact");
   ring.setSpatial(true);
-  write(1);
-  ring.pull(out.data(), 2, frames);
+  next();
   bool rightEar = false;
   for (int i = 0; i < frames; ++i) rightEar |= std::abs(out[2 * i + 1]) > 0.001f;
   CHECK(rightEar, "switching on must feed the headphone renderer");
   ring.setSpatial(false);
-  write(2);
-  ring.pull(out.data(), 2, frames);
+  next();
   CHECK(out == pcm, "switching off must restore exact stereo immediately");
 }
 
-void strictSourceRateRoundtrip() {
-  const uint32_t values[] = {0x80000000u, 0x7fc04321u, 1, 0x3f123456u, 0xbf800000u, 0};
+void exactAtItsOwnRate() {
+  // an output at the sound's own rate plays every sample as it was sent, bit for bit – a lost packet's too
+  const uint32_t values[] = {0x3e800000u, 0x7fc04321u, 1, 0x3f123456u, 0xbf800000u, 0x80000001u};
   for (int rate : {44100, 48000, 96000, 192000}) {
     for (int ch : {1, 2, 6, 8}) {
       AudioRing ring;
       ss::FlacSender sender(ch, rate);
-      const int blocks = 10, frames = 60;
-      std::vector<float> original(size_t(blocks * frames * ch));
+      const int blocks = rate / 800, frames = 60, period = 64;
+      std::vector<float> original(size_t(blocks * frames * ch)), got, out(size_t(period * ch));
       for (size_t i = 0; i < original.size(); ++i) std::memcpy(&original[i], &values[i % 6], 4);
+      int played = 0;
       for (int k = 0; k < blocks; ++k) {
         sender.send(original.data() + k * frames * ch, frames, [&](int pair, const uint8_t* d, size_t n) {
           CHECK(n <= ss::FlacSender::kMaxPayload, "bounded packet");
-          if (k != 4) ring.push(pair | (ch << 4), d, n, k * frames * 1e6 / rate);
+          if (k != 14) ring.push(pair | (ch << 4), d, n, k * frames * 1e6 / rate);
         });
+        for (; played + period <= (k - 4) * frames; played += period) {
+          ring.pull(out.data(), ch, period, rate);
+          got.insert(got.end(), out.begin(), out.end());
+        }
       }
-      const int lead = rate / 200;
-      std::vector<float> decoded(size_t((lead + blocks * frames) * ch));
-      ring.pull(decoded.data(), ch, lead + blocks * frames, rate);
-      CHECK(!std::memcmp(original.data(), decoded.data() + lead * ch, original.size() * 4),
-            "%d Hz, %d channels: exact F32 words including signed zero and NaN payload after packet loss", rate, ch);
+      size_t lead = 0;
+      const float silence[8] = {};
+      while (lead < got.size() && !std::memcmp(&got[lead], silence, size_t(ch) * 4)) lead += size_t(ch);
+      CHECK(got.size() - lead > original.size() / 2 && !std::memcmp(&got[lead], original.data(), (got.size() - lead) * 4),
+            "%d Hz, %d channels: %zu of %zu samples, not each as it was sent", rate, ch, got.size() - lead, original.size());
     }
   }
-  AudioRing ring;
-  ss::FlacSender sender(2, 96000);
-  float stereo[120] = {};
-  sender.send(stereo, 60, [&](int pair, const uint8_t* d, size_t n) { ring.push(pair | (2 << 4), d, n, 0); });
-  ring.pull(stereo, 2, 60, 48000);
-  CHECK(ring.status().find("nem támogatott") != std::string::npos, "rate mismatch reported");
+}
+
+/** How much of `got` (one channel at `rate`) is the sine of f Hz it should be, in dB over all else. */
+double purity(const std::vector<float>& got, double f, double rate) {
+  double ss = 0, sc = 0, cc = 0, xs = 0, xc = 0, xx = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    const double s = std::sin(2 * kPi * f * double(i) / rate), c = std::cos(2 * kPi * f * double(i) / rate), x = got[i];
+    ss += s * s, sc += s * c, cc += c * c, xs += x * s, xc += x * c, xx += x * x;
+  }
+  const double det = ss * cc - sc * sc, a = (xs * cc - xc * sc) / det, b = (xc * ss - xs * sc) / det;
+  double rest = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    const double e = got[i] - a * std::sin(2 * kPi * f * double(i) / rate) - b * std::cos(2 * kPi * f * double(i) / rate);
+    rest += e * e;
+  }
+  return 10 * std::log10((xx - rest) / std::max(rest, 1e-30));
+}
+
+void everyOutputPlays() {
+  // Speakers set to another rate than the sharer's (96 kHz on a Mac, 44.1 on a PC) – before, silence. A second of a
+  // 1 kHz sine comes in real time; every output plays it, clean, without a gap, no later than one at the same rate.
+  for (int from : {48000, 44100, 96000}) {
+    double own = 0;
+    for (int to : {from, 48000, 44100, 88200, 96000, 192000, 16000}) {
+      AudioRing ring;
+      ss::FlacSender sender(2, from);
+      const int period = to / 375, frames = 60; // 2.7 ms periods, 1.25 ms packets (at 48 kHz)
+      std::vector<float> got, out(size_t(period) * 2), pcm(size_t(frames) * 2);
+      long long sent = 0, played = 0;
+      while (played < to * 5 / 4) {
+        for (; double(sent) / from <= double(played) / to; sent += frames) {
+          for (int i = 0; i < frames; ++i)
+            pcm[size_t(i) * 2] = pcm[size_t(i) * 2 + 1] = float(0.5 * std::sin(2 * kPi * 1000 * double(sent + i) / from));
+          sender.send(pcm.data(), frames, [&](int pair, const uint8_t* d, size_t n) { ring.push(pair | 2 << 4, d, n, double(sent) * 1e6 / from); });
+        }
+        ring.pull(out.data(), 2, period, to);
+        for (int i = 0; i < period; ++i) got.push_back(out[size_t(i) * 2 + 1]);
+        played += period;
+      }
+      size_t lead = 0;
+      while (lead < got.size() && std::abs(got[lead]) < 0.01f) ++lead;
+      const double late = double(lead) * 1000 / to;
+      if (to == from && own == 0) own = late;
+      const std::vector<float> tone(got.begin() + to * 3 / 5, got.end()); // (after half a second it knows the least wait)
+      const double db = purity(tone, 1000, to);
+      std::printf("     %d Hz on an output at %d Hz: %.1f dB, heard after %.1f ms\n", from, to, db, late);
+      CHECK(db > 80, "%d Hz on %d Hz: only %.1f dB clean", from, to, db);
+      CHECK(late < own + 2, "%d Hz on %d Hz: %.1f ms late, %.1f at the same rate", from, to, late, own);
+    }
+  }
+}
+
+void fewerSpeakers() {
+  // 7.1 on two speakers, stereo on one: nothing is left out
+  for (int rate : {48000, 96000}) {
+    AudioRing eight, two;
+    std::vector<float> pcm(480 * 2), out(960 * 2), one(960);
+    for (int k = 0; k < 10; ++k) {
+      for (int pair = 0; pair < 4; ++pair) {
+        std::fill(pcm.begin(), pcm.end(), pair == 1 ? 0.0f : 0.1f); // (the centre silent)
+        eight.write(pair | 8 << 4, pcm.data(), 480, k * 10000.0);
+      }
+      for (int i = 0; i < 480; ++i) pcm[size_t(i) * 2] = 0.2f, pcm[size_t(i) * 2 + 1] = 0.4f;
+      two.write(kStereo, pcm.data(), 480, k * 10000.0);
+      if (k < 3) continue;
+      eight.pull(out.data(), 2, rate / 100, rate);
+      two.pull(one.data(), 1, rate / 100, rate);
+    }
+    CHECK(std::abs(out[400] - (0.1f + 0.2f * 0.70710678f)) < 1e-3f, "7.1 on two speakers at %d Hz: %.3f", rate, out[400]);
+    CHECK(std::abs(one[200] - 0.3f) < 1e-3f, "stereo on one speaker at %d Hz: %.3f", rate, one[200]);
+  }
+}
+
+struct Heard {
+  double late = 0;  // how old the sound was at the end (ms)
+  double oldest = 0; // … and at most, from `from` on
+  int gaps = 0;     // how often it was broken from `from` on
+};
+
+/** 1.25 ms packets over a network (`late`: how long the one made at t takes, ms), a device that takes 128 samples at
+ *  a time by a clock `ppm` faster than the sharer's, and does not while `stopped`. Every sample says when it was made. */
+Heard listen(double seconds, double from, const std::function<double(double)>& late, double ppm = 0, const std::function<bool(double)>& stopped = nullptr) {
+  AudioRing r;
+  Heard h;
+  const int frames = 60, period = 128;
+  std::vector<float> pcm(size_t(frames) * 2), out(size_t(period) * 2);
+  double arrives = 0, before = 0;
+  long long sent = 0, clock = 0, silent = 0;
+  auto due = [&] { return std::max(arrives, (double(sent + frames) / 48 + late(double(sent + frames) / 48000)) / 1000); };
+  for (double t = 0; t < seconds; clock += period, t = double(clock) / (48000 * (1 + ppm * 1e-6))) {
+    for (; due() <= t; sent += frames) {
+      arrives = due(); // (in order)
+      for (int i = 0; i < frames; ++i) pcm[size_t(i) * 2] = pcm[size_t(i) * 2 + 1] = float((sent + i) % (1 << 20) + 1) / (1 << 21);
+      r.write(kStereo, pcm.data(), frames, double(sent) * 1e6 / 48000);
+    }
+    if (stopped && stopped(t)) continue;
+    r.pull(out.data(), 2, period);
+    for (int i = 0; i < period; ++i) {
+      const double x = double(out[size_t(i) * 2]) * (1 << 21);
+      const bool sure = x == before + 1 && x == std::floor(x); // (not in a crossfade)
+      before = x;
+      if (x == 0) { ++silent; continue; }
+      if (silent > 8 && t >= from) ++h.gaps;
+      silent = 0;
+      if (!sure) continue;
+      const double now = (t + i / 48000.0) * 48000;
+      h.late = (now - (x - 1) - std::floor((now - (x - 1)) / (1 << 20)) * (1 << 20)) / 48;
+      if (t >= from) h.oldest = std::max(h.oldest, h.late);
+    }
+  }
+  return h;
+}
+
+void delayGoesAgain() {
+  // the lossless sound kept every delay it once got, for good (2.2.143) – now it is as late as the network makes it
+  const auto calm = [](double) { return 1.0; };
+  const Heard cable = listen(3, 1, calm);
+  std::printf("     on a cable: %.1f ms\n", cable.late);
+  CHECK(cable.late < 7 && cable.gaps == 0, "on a cable %.1f ms late, %d gaps", cable.late, cable.gaps);
+  // the network holds everything back for 150 ms, once: one gap, then as before – at once
+  const Heard once = listen(3, 1.9, [](double t) { return t >= 2 && t < 2.15 ? 1 + (2.15 - t) * 1000 : 1; });
+  CHECK(once.gaps == 1 && once.oldest < 12, "after a hold-up of 150 ms: %.1f ms late, %d gaps", once.oldest, once.gaps);
+  // … and 30 ms every second: from the third on it waits for them, and nothing is broken any more
+  const Heard often = listen(12, 4, [](double t) { const double m = std::fmod(t, 1); return m < 0.03 ? 1 + (0.03 - m) * 1000 : 1; });
+  CHECK(often.gaps == 0 && often.oldest < 40, "with 30 ms every second: %.1f ms late, %d gaps", often.oldest, often.gaps);
+  // … from now on every packet 50 ms later
+  const Heard longer = listen(6, 2.5, [](double t) { return t >= 2 ? 51 : 1; });
+  CHECK(longer.gaps == 0 && longer.oldest < 60, "with a way 50 ms longer: %.1f ms late, %d gaps", longer.oldest, longer.gaps);
+  // … nothing at all for 1.5 s, then everything
+  const Heard stuck = listen(9, 6, [](double t) { return t >= 2 && t < 3.5 ? 1 + (3.5 - t) * 1000 : 1; });
+  CHECK(stuck.gaps == 0 && stuck.oldest < 12, "after 1.5 s without network: %.1f ms late, %d gaps", stuck.oldest, stuck.gaps);
+  // the two computers' clocks are never the same: over two minutes neither a gap nor a growing delay
+  for (double ppm : {-200.0, 200.0}) {
+    const Heard h = listen(120, 1, calm, ppm);
+    CHECK(h.oldest < 12 && h.gaps == 0, "a clock %.0f ppm off: %.1f ms late at most, %d gaps", ppm, h.oldest, h.gaps);
+  }
+  // the speaker stops for 0.3 s (another output is chosen): what came meanwhile is played past
+  const Heard output = listen(4, 2.35, calm, 0, [](double t) { return t >= 2 && t < 2.3; });
+  CHECK(output.oldest < 12 && output.gaps == 0, "after the output was changed: %.1f ms late, %d gaps", output.oldest, output.gaps);
+}
+
+void convertsInAnyPieces() {
+  // the same sound whatever pieces it comes and goes in, and exactly as long
+  for (auto [from, to] : {std::pair<int, int>{96000, 48000}, {44100, 48000}, {192000, 48000}, {48000, 44100}, {47999, 48000}}) {
+    std::vector<float> in(size_t(from) / 2 * 2);
+    for (size_t i = 0; i < in.size() / 2; ++i) in[i * 2] = float(0.4 * std::sin(2 * kPi * 997 * double(i) / from)), in[i * 2 + 1] = float(i % 1000) / 1000;
+    std::vector<float> whole, parts;
+    ss::Resampler a, b;
+    a.configure(2, from, to);
+    a.write(in.data(), int(in.size() / 2));
+    whole.resize(size_t(a.available()) * 2);
+    a.read(whole.data(), a.available());
+    b.configure(2, from, to);
+    size_t at = 0;
+    for (int piece = 1; at < in.size() / 2; piece = piece * 7 % 997) {
+      const int take = int(std::min<size_t>(size_t(piece), in.size() / 2 - at));
+      CHECK(std::abs(b.position() - double(parts.size() / 2) * from / to) < 1e-6, "%d to %d Hz: the place is not where it should be", from, to);
+      b.write(in.data() + at * 2, take);
+      at += size_t(take);
+      const int n = b.available();
+      CHECK(b.missing(n) == 0 && b.missing(n + 1) > 0, "%d to %d Hz: %d frames there, %d more needed for one more", from, to, n, b.missing(n + 1));
+      parts.resize(parts.size() + size_t(n) * 2);
+      b.read(parts.data() + parts.size() - size_t(n) * 2, n);
+    }
+    CHECK(whole == parts, "%d to %d Hz: another sound in pieces", from, to);
+    const double missing = double(to) / 2 - double(whole.size() / 2); // (what waits for its neighbours)
+    CHECK(missing >= 0 && missing < 20 * std::max(1.0, double(to) / from), "%d to %d Hz: %.0f frames short", from, to, missing);
+    std::vector<float> left;
+    for (size_t i = 200; i < whole.size() / 2; ++i) left.push_back(whole[i * 2]);
+    CHECK(purity(left, 997, to) > 80, "%d to %d Hz: only %.1f dB clean", from, to, purity(left, 997, to));
+  }
 }
 
 }  // namespace
 
 int main() {
-  strictSourceRateRoundtrip();
+  exactAtItsOwnRate();
+  everyOutputPlays();
+  fewerSpeakers();
+  delayGoesAgain();
+  convertsInAnyPieces();
   liveSpatialSwitch();
   spatialEars();
   losslessWithLostPackets();

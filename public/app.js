@@ -2565,7 +2565,7 @@ function initViewerUi() {
 
 /* ===================== DIRECT MODE: the viewer ===================== */
 // Every frame is decoded and drawn the moment it arrives, on a low-latency canvas; the sound plays
-// with a buffer that grows only when the network makes it run dry (direct-audio.js).
+// and waits only as long as the network makes it (direct-audio.js).
 
 function onViewerDirectSession(msg) {
   if (!DIRECT) return;
@@ -3101,13 +3101,10 @@ function drawDirectFrame(d, frame) {
 
 async function openDirectAudio(d, channels, rate) {
   closeDirectAudio(d);
-  const ctx = new AudioContext({ latencyHint: 'interactive' });
+  // at the sound's own rate: the browser converts it to the speakers' (before, speakers at any other – 44.1 kHz
+  // headphones, 96 kHz – stayed silent); fewer speakers than channels get a downmix (direct-audio.js)
+  const ctx = new AudioContext({ sampleRate: rate, latencyHint: 'interactive' });
   const max = ctx.destination.maxChannelCount || ctx.destination.channelCount;
-  const spatial = viewer.spatial && !IS_IOS && rate === 48000 && max >= 2;
-  if (ctx.sampleRate !== rate || (channels > max && !spatial)) {
-    ctx.close().catch(() => {});
-    throw new Error(`A kimenet ${ctx.sampleRate} Hz / ${max} csatorna, a forrás ${rate} Hz / ${channels} csatorna.`);
-  }
   try {
     await ctx.audioWorklet.addModule('/direct-audio.js');
   } catch (err) {
@@ -3123,15 +3120,16 @@ async function openDirectAudio(d, channels, rate) {
   const out = Math.min(max, Math.max(Math.min(2, max), channels));
   ctx.destination.channelCount = out;
   ctx.destination.channelInterpretation = 'discrete';
-  const node = new AudioWorkletNode(ctx, 'direct-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [out], processorOptions: { channels, rate, strict: true } });
+  const node = new AudioWorkletNode(ctx, 'direct-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [out], processorOptions: { channels, rate } });
   const gain = ctx.createGain();
   gain.channelInterpretation = 'discrete';
   node.connect(gain).connect(ctx.destination);
-  d.audio = { ctx, node, gain, channels, rate, out, wasm, missing: 0, skipped: 0 };
+  d.audio = { ctx, node, gain, channels, rate, out, wasm, missing: 0, skipped: 0, wait: 0 };
   node.port.addEventListener('message', ({ data }) => {
     if (d.audio?.ctx !== ctx || !('missing' in data)) return;
     d.audio.missing = data.missing;
     d.audio.skipped = data.skipped;
+    d.audio.wait = data.wait;
   });
   node.port.start();
   sendSpatial(d.audio);
@@ -3272,7 +3270,7 @@ function directStatsTick() {
     ['Kirajzoláskor kihagyott képek', String(d.drawDrops || 0), Boolean(d.drawDrops)],
     ['Dekódoláskor kihagyott képek', String(d.decodeDrops || 0), Boolean(d.decodeDrops)],
     ['Kapcsolat', PATH_LABEL[d.path] || '–'],
-    ['Hang', !canDirect.audio ? 'ez a böngésző nem tudja lejátszani' : a ? `FLAC / PCM · ${a.rate} Hz · ${a.channels} csatorna · hiányzó minta: ${a.missing} · átugrott keret: ${a.skipped}` : d.audioError || 'nincs', !canDirect.audio || Boolean(d.audioError)],
+    ['Hang', !canDirect.audio ? 'ez a böngésző nem tudja lejátszani' : a ? `FLAC / PCM · ${a.rate} Hz · ${a.channels} csatorna · várakozás: ${Math.round(a.wait)} ms · hiányzó minta: ${a.missing} · átugrott keret: ${a.skipped}` : d.audioError || 'nincs', !canDirect.audio || Boolean(d.audioError)],
   ]);
 }
 

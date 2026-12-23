@@ -29,11 +29,12 @@ def main():
                   const send = DIRECT.send;
                   try {
                     for (const rate of [44100, 48000, 96000, 192000]) {
-                      const channels = 2, frames = 600, lead = Math.floor(rate / 200);
-                      const ctx = new OfflineAudioContext(channels, frames + lead, rate);
+                      // (heard: not to the end of the sound, where it fades out)
+                      const channels = 2, frames = 600, heard = frames - 128, lead = Math.floor(rate / 200);
+                      const ctx = new OfflineAudioContext(channels, heard + lead, rate);
                       await ctx.audioWorklet.addModule('/direct-audio.js');
                       const node = new AudioWorkletNode(ctx, 'direct-audio', {
-                        numberOfInputs: 0, outputChannelCount: [channels], processorOptions: {channels, rate, strict:true},
+                        numberOfInputs: 0, outputChannelCount: [channels], processorOptions: {channels, rate},
                       });
                       node.connect(ctx.destination);
                       const a = { rate, channels, node, wasm };
@@ -58,10 +59,12 @@ def main():
                         numberOfChannels: channels, numberOfFrames: frames, timestamp: 0, data: original });
                       encodeDirectAudio({wasm}, data);
                       data.close();
+                      // (the packets reach the sound's thread first: without it now and then the last ones came too late)
+                      await new Promise((r) => setTimeout(r, 60));
                       const decoded = await ctx.startRendering();
                       for (let c = 0; c < channels; ++c) {
                         const out = decoded.getChannelData(c);
-                        for (let i = 0; i < frames; ++i) {
+                        for (let i = 0; i < heard; ++i) {
                           if (!Object.is(original[c*frames+i],out[lead+i])) throw Error('sample mismatch '+[rate,c,i,original[c*frames+i],out[lead+i]]);
                         }
                       }
