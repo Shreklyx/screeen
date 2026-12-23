@@ -1,0 +1,18 @@
+# Only a trial, only on this branch: what macOS does with the app's login item when the app is replaced by another build.
+name: Agent trial
+on:
+  push:
+    branches: [claude/agent-trial-2026-12-23]
+permissions:
+  contents: read
+jobs:
+  trial:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash trial/agent/run.sh
