@@ -1,10 +1,12 @@
-# Screen Share for Windows (native): ScreenShare.exe
+# Zeylu for Windows (native): ScreenShare.exe
 # (a build made here, without the CI's number: newer than every published 2.0.x, so that the update button does
 #  not put an older app in its place – and older than the first 2.1 the CI publishes from these sources)
 set(SS_VERSION "2.2.0" CACHE STRING "version shown and compared for updates")
 set(SS_BUILD "0" CACHE STRING "build number (CI run), shown in the About window")
 string(REPLACE "." "," SS_VERSION_NUMBERS "${SS_VERSION},0")
 
+# Some resource compilers omit the referenced .ico from their dependency list.
+set_property(SOURCE app.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/app.ico")
 add_executable(ScreenShare WIN32
   main.cpp ui.cpp host.cpp inject.cpp local_hid.cpp vinput_client.cpp pads_win.cpp capture.cpp nvenc.cpp mfenc.cpp player.cpp audio.cpp update.cpp service.cpp ws_winhttp.cpp tls_schannel.cpp ../common/pixel_lossless.cpp app.rc)
 target_include_directories(ScreenShare PRIVATE . ../common ../third_party/nvenc)

@@ -612,9 +612,9 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     if (!mine) return error(c, "account"), true;
     if (!mine->totp.empty()) return error(c, "account-bad"), true;
     c.totpPending = base32(randomBytes(20));
-    std::string label = "Screen%20Share%3A" + mine->user; // (user names need no escaping: [a-z0-9._-])
+    std::string label = "Zeylu%3A" + mine->user; // (user names need no escaping: [a-z0-9._-])
     c.wire.message({{"t", "account-totp"}, {"secret", c.totpPending},
-      {"uri", "otpauth://totp/" + label + "?secret=" + c.totpPending + "&issuer=Screen%20Share&digits=6&period=30"}});
+      {"uri", "otpauth://totp/" + label + "?secret=" + c.totpPending + "&issuer=Zeylu&digits=6&period=30"}});
     return true;
   }
   if (t == "account-totp-on") {

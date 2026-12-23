@@ -36,8 +36,14 @@ runs() { # <version's hash> <seconds>: the agent runs, and it is that version
   return 1
 }
 
+shown() { osascript -l JavaScript -e 'ObjC.import("Foundation"); $.NSFileManager.defaultManager.displayNameAtPath("/Applications/Screen Share.app").js'; }
+
 for v in first second third; do # three builds: three code hashes
   mkdir "$W/$v" && ditto "$src" "$W/$v/Screen Share.app" && echo "$v" >"$W/$v/Screen Share.app/Contents/Resources/build.txt"
+  if [ "$v" = first ]; then # the name of the versions before Zeylu
+    c="$W/$v/Screen Share.app/Contents"
+    rm -r "$c/Resources/hu.lproj" && plutil -remove LSHasLocalizedDisplayName "$c/Info.plist" && plutil -replace CFBundleName -string "Screen Share" "$c/Info.plist"
+  fi
   codesign --force --deep --sign - "$W/$v/Screen Share.app" 2>/dev/null
 done
 helper="$W/sign_local.sh"
@@ -48,6 +54,7 @@ bash "$helper" sign "$W/first/Screen Share.app" >"$W/sign.log" 2>&1 || { cat "$W
 [ -e "$app" ] && fail "the app is already installed here"
 mv "$W/first/Screen Share.app" "$app"
 first=$(hash_of "$app")
+echo "shown as: $(shown)"
 "$bin" --login-item on | tee "$W/on.log"
 grep -q '^LOGIN-ITEM on' "$W/on.log" || fail "the login item could not be turned on"
 runs "$first" 15 || fail "the agent did not start"
@@ -62,6 +69,7 @@ kill -9 "$(agent)"
 if runs "$second" 14; then echo "(this macOS starts the new version's agent as it is)"; else echo "as it was reported: launchd does not start the new version's agent | $(state)"; fi
 
 echo "== the new version is started"
+echo "shown as: $(shown), before it"
 open "$app"
 runs "$second" 20 || fail "after the update the new version's agent does not run"
 kill -9 "$(agent)" # a crash: launchd starts it again
@@ -69,6 +77,8 @@ sleep 1
 runs "$second" 20 || fail "launchd does not start the new version's agent again"
 "$bin" --login-item status | tee "$W/status.log"
 grep -q '^LOGIN-ITEM on' "$W/status.log" || fail "the login item is not on any more"
+echo "shown as: $(shown)"
+[ "$(shown)" = Zeylu ] || fail "macOS still shows the earlier version's name"
 
 echo "== the agent quit by its owner (until the next login), then another update: it stays so, and is the new version's then"
 for p in $(pgrep -f "^$bin\$"); do kill "$p"; done

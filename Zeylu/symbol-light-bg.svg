@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Zeylu">
+<defs>
+<linearGradient id="tl" gradientUnits="userSpaceOnUse" x1="0" x2="53" y1="8" y2="59"><stop stop-color="#b1ffcf"/><stop offset="0.5" stop-color="#45f6d5"/><stop offset="1" stop-color="#0ac4f7"/></linearGradient>
+<linearGradient id="br" gradientUnits="userSpaceOnUse" x1="78" x2="6" y1="12" y2="75"><stop stop-color="#7354ff"/><stop offset=".5" stop-color="#3668ff"/><stop offset="1" stop-color="#1ad9ff"/></linearGradient>
+<linearGradient id="tile" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#292e42"/><stop offset="0.55" stop-color="#101525"/><stop offset="1" stop-color="#080c19"/></linearGradient>
+</defs>
+<g transform="rotate(0 50 50)"><path d="M0 71V30C0 10 10 0 30 0H71C79 0 81 6 76 12L62 26Q58 30 51 30H43Q30 30 30 43V51Q30 58 26 62L12 76Q0 87 0 71Z" fill="url(#tl)"/><g transform="rotate(180 50 50)"><path d="M0 71V30C0 10 10 0 30 0H71C79 0 81 6 76 12L62 26Q58 30 51 30H43Q30 30 30 43V51Q30 58 26 62L12 76Q0 87 0 71Z" fill="url(#br)"/></g></g><rect x="40" y="40" width="20" height="20" rx="6" fill="#10152a"/>
+</svg>

@@ -15,10 +15,10 @@ BEGIN
   BEGIN
     BLOCK "040e04b0"
     BEGIN
-      VALUE "CompanyName", "Screen Share"
-      VALUE "FileDescription", "Screen Share"
+      VALUE "CompanyName", "Zeylu"
+      VALUE "FileDescription", "Zeylu"
       VALUE "FileVersion", SS_VERSION_TEXT
-      VALUE "ProductName", "Screen Share"
+      VALUE "ProductName", "Zeylu"
       VALUE "ProductVersion", SS_VERSION_TEXT
       VALUE "LegalCopyright", "Copyright (C) 2026 mozizas.hu"
       VALUE "OriginalFilename", "ScreenShare.exe"

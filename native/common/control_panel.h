@@ -101,8 +101,8 @@ inline std::string untilText(double expiresMs, int64_t now) {
 /** How the link that pairs the two computers is found on the other one (`os`: what the account's list says it runs). */
 inline std::string pairingHelp(const std::string& os) {
   return "Erre csak egyszer van szükség. " +
-         std::string(os == "mac" ? "A másik Macen kattints a menüsorban a Screen Share ikonjára, és válaszd az Eszköz párosítása… pontot: ez a linket is kimásolja. "
-                                 : "A másik gépen, a Screen Share megosztási ablakában nyomd meg az Eszköz párosítása, majd a Link másolása gombot. ") +
+         std::string(os == "mac" ? "A másik Macen kattints a menüsorban a Zeylu ikonjára, és válaszd az Eszköz párosítása… pontot: ez a linket is kimásolja. "
+                                 : "A másik gépen, a Zeylu megosztási ablakában nyomd meg az Eszköz párosítása, majd a Link másolása gombot. ") +
          "A linket illeszd be ide, és ott hagyd jóvá a párosítást.";
 }
 

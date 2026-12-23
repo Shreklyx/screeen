@@ -1,10 +1,14 @@
-# Screeen – képernyőmegosztás hanggal
+# Zeylu – képernyőmegosztás hanggal
+
+<img src="Zeylu/app-icon.png" alt="Zeylu" width="80" height="80">
+
+A Zeylu korábbi neve Screen Share volt. A fájlok neve és a frissítés útja a régi maradt, ezért a telepített appok a szokásos frissítéssel átállnak az új névre és ikonra. A logó fájljai a [Zeylu](Zeylu/) mappában vannak.
 
 A **Távoli játék** móddal párosított Macről vezérelheted a Windows-gépet. A **Helyi játék** mód a Windowsnál hagyja az irányítást. Mindkét mód támogatja a kis késleltetésű Opus hangot. Lásd a [teszteredményeket](VERIFIED_STATUS.md) és a ZIP-ben az INDITAS.txt fájlt.
 
 A Macen a **Távoli játék → Egér** menüben választhatsz helyi egeret. A Windowsban megosztás előtt az **Eszközlista → Próba indítása** mutatja, melyik egér küld jelet. A távoli mozgás a Windows SendInput függvényén át érkezik. A Windowsra kötött egér saját bemenetét a fizikai eszköz adja.
 
-A Screeen saját szerveren fut. Böngészőből, Windowsról és Macről oszthatsz meg képernyőt. A megosztáshoz, a nézéshez és a saját gépeid irányításához fiók kell. Fiók nélkül csak az nézhet, akinek a megosztó **ideiglenes nézésre** szóló linket küld. A szobában beszélgetni is lehet.
+A Zeylu saját szerveren fut. Böngészőből, Windowsról és Macről oszthatsz meg képernyőt. A megosztáshoz, a nézéshez és a saját gépeid irányításához fiók kell. Fiók nélkül csak az nézhet, akinek a megosztó **ideiglenes nézésre** szóló linket küld. A szobában beszélgetni is lehet.
 
 Ez a verzió **H.265 (HEVC) videót és veszteségmentesen kódolt hangot** használ. Kiadás előtt érdemes a tényleges eszközökön kipróbálni a megosztást és a lejátszást. A korábbi mérések körülményeit a [kiadási tesztjegyzőkönyv](RELEASE_VALIDATION.md) részletezi.
 
@@ -20,7 +24,9 @@ Ez a verzió **H.265 (HEVC) videót és veszteségmentesen kódolt hangot** hasz
 1. Mindkét gépen lépj be **ugyanabba a fiókba**. A gépek a **Gépeim** lapon jelennek meg.
 2. Azon a gépen, amelyiket irányítani szeretnéd, kapcsold be az **Állandó elérést**, vagy indíts megosztást **Távoli asztal** vagy **Távoli játék** módban. Mac csak állandó eléréssel irányítható, és ehhez a Kisegítő hozzáférés engedélye is kell.
 3. A másik gépen a **Gépeim** lapon nyomd meg az **Irányítás** gombot. Ugyanez a weboldalról is működik.
-4. Az első alkalommal a két gépet párosítani kell. Az app ehhez a szoba **teljes linkjét** kéri, a szobakód nem elég. Windowson az **Eszköz párosítása**, majd a **Link másolása** gomb adja meg. Macen a menüsor Screen Share ikonja alatt az **Eszköz párosítása…** pont másolja ki. A párosítást a másik gépen kell jóváhagyni, ha mindkét képernyőn ugyanaz a kód áll.
+4. Az első alkalommal a két gépet párosítani kell. Az app ehhez a szoba **teljes linkjét** kéri, a szobakód nem elég. Windowson az **Eszköz párosítása**, majd a **Link másolása** gomb adja meg. Macen a menüsor Zeylu ikonja alatt az **Eszköz párosítása…** pont másolja ki. A párosítást a másik gépen kell jóváhagyni, ha mindkét képernyőn ugyanaz a kód áll.
+
+Macen az app ikonja a menüsorban is ott van. Innen előhozhatod az ablakot, újat nyithatsz, vagy kiléphetsz. Ha az állandó elérés be van kapcsolva, az ikon alatt annak a menüje nyílik, benne a párosítással.
 
 Az app frissítése után az állandó elérésnek is az új verzióra kell váltania. Macen ezt az app magától elintézi, amikor elindul. Windowson egyszer rákérdez, és a **Gépeim** lapon a **Frissítés** gomb is ott marad, amíg a régi fut. A cseréhez a Windows rendszergazdai engedélyt kér, ezt a gép előtt ülve lehet megadni.
 
@@ -32,7 +38,7 @@ A Windows- és a Mac-appban a kép mellett **Kezelőpult** nyitható, irányít�
 | --- | --- |
 | Böngésző | WebAssembly és a megfelelő HEVC-profil WebCodecs-támogatása kell. Megosztáshoz kódoló, nézéshez dekódoló szükséges. Ezek elérhetősége ugyanazon a gépen is eltérhet. Telefonon elsősorban nézésre használd. |
 | Windows, natív alkalmazás | A képrögzítés DXGI-t, a kódolás NVENC-et vagy Media Foundationt használ. HDR-es kijelző megosztásához kapcsold ki a Windows HDR módját. A WASAPI rendszerhang 5.1 vagy 7.1 csatornás is lehet, ha a kimenet így van beállítva. |
-| Apple Silicon Mac, natív alkalmazás | A célrendszer macOS 12.3 vagy újabb. A ScreenCaptureKit rögzít, a VideoToolbox kezeli a HEVC-t, a Metal jeleníti meg a képet. A rendszerhanghoz macOS 13 vagy újabb kell. Válassz legfeljebb sztereó kimenetet, lehetőleg 48 kHz-en. Engedélyezd a képernyő és a rendszerhang rögzítését az adatvédelmi beállításokban, majd szükség esetén indítsd újra az alkalmazást. |
+| Apple Silicon Mac, natív alkalmazás | A célrendszer macOS 12.3 vagy újabb. A ScreenCaptureKit rögzít, a VideoToolbox kezeli a HEVC-t, a Metal jeleníti meg a képet. A rendszerhanghoz macOS 13 vagy újabb kell. A hangot 48 kHz-es sztereóban veszi fel, bármire van állítva a Mac hangkimenete. Engedélyezd a képernyő és a rendszerhang rögzítését az adatvédelmi beállításokban, majd szükség esetén indítsd újra az alkalmazást. |
 
 A natív kliensekben a szerver és a meghívók alapértelmezett címe `mozizas.hu`. Saját domainhez a böngészős kliens közvetlenül használható. Saját asztali kiadás előtt ellenőrizd a címeket és a frissítések forrását is a [Windows](native/windows/main.cpp) és a [Mac](native/mac/main_mac.mm) kódjában. A közzétett telepítők verziója eltérhet ettől a forrásfától.
 
@@ -44,7 +50,7 @@ A natív kliensekben a szerver és a meghívók alapértelmezett címe `mozizas.
 - **Kisebb késés.** Nézd a képet teljes képernyőn (**F**): ablakban a rendszer ablakkezelője egyes kijelzőkön további 30–40 ms-ot tesz hozzá. Nagyobb frissítésű kijelző és vezetékes hálózat is segít. Nulla nem lehet: a képet rögzíteni, tömöríteni, átküldeni és kirajzolni kell, és egy 60 Hz-es kijelző csak 16,7 ms-onként vált képet.
 - **Akadozás.** Nézd meg a képkockaszámot, a kihagyásokat és a kapcsolat útvonalát. Próbálj vezetékes hálózatot, kisebb bitrátát, felbontást vagy képkockaszámot. A kliens korlátozza a sorban váró képek számát, és szükség esetén új kulcsképet kér. A hálózati statisztika csak becslést ad a késésre. A kijelző és a hangkimenet további késést okozhat.
 - **Hang.** A 48 kHz-en, 24 biten pontosan ábrázolható mintákat FLAC, a többit nyers 32 bites lebegőpontos PCM viszi át. A pontosság a rögzített mintákra vonatkozik. A csomagvesztés, az operációs rendszer hangkeverője és a lejátszás beállításai befolyásolják, mit hallasz.
-- **Ha nincs hang**, először nézd meg a megosztó szintjelzőjét. Böngészőben próbáld egyetlen lap hangját megosztani, vagy használd a natív alkalmazást. Ellenőrizd a néző mintavételét és csatornaszámát. Többcsatornás, 48 kHz-es forráshoz sztereó fejhallgatón próbáld a térhatást.
+- **Ha nincs hang**, először nézd meg a megosztó szintjelzőjét. Böngészőben próbáld egyetlen lap hangját megosztani, vagy használd a natív alkalmazást. A néző hangszórója bármilyen mintavételű lehet, és kevesebb csatornára is lekever. Többcsatornás, 48 kHz-es forráshoz sztereó fejhallgatón próbáld a térhatást.
 
 ## Kapcsolat és hozzáférés
 
@@ -106,7 +112,7 @@ A külön tesztelhető C++-szerverhez C++20, Boost 1.81+ és ICU kell. Linuxon a
 ```bash
 cmake -S server-cpp -B build-server -DCMAKE_BUILD_TYPE=Release
 cmake --build build-server --parallel
-SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js
+SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js test/branding.test.js
 python3 test/release/security_smoke.py build-server/screeen-server
 ```
 

@@ -1,9 +1,23 @@
-SCREEEN • WINDOWS VEZÉRLÉSE MACRŐL
-2026. december 20. • 2.2.0
+ZEYLU • WINDOWS VEZÉRLÉSE MACRŐL
+2026. december 23. • 2.2.0
 
 Csomagold ki a ZIP-et mindkét gépen. A Windows mappában az x64-es
 ScreenShare.exe, a macOS mappában az Apple Silicon gépekhez készült
-Screen Share.app található. Az src mappában a forráskód van.
+Screen Share.app található. Ez Macen Zeylu néven látszik. Az src
+mappában a forráskód van.
+
+ÚJ NÉV ÉS IKON
+
+A Screen Share új neve Zeylu. A fájlok neve a régi maradt, így a
+telepített app a szokásos Frissítés gombbal áll át. Windowson a
+parancsikonok is lecserélődnek.
+
+Macen az app ikonja a menüsorban is ott van. Innen előhozhatod az
+ablakot, újat nyithatsz, vagy kiléphetsz. Ha az állandó elérés be
+van kapcsolva, az ikon alatt annak a menüje nyílik, benne a
+párosítással.
+
+A weboldal a szerver frissítése után kapja meg az új kinézetet.
 
 MI VÁLTOZOTT A 2.2.0-BAN
 
@@ -53,9 +67,9 @@ Ha azt szeretnéd, hogy a Windows-gép megosztás nélkül is elérhető
 legyen, a Gépeim fülön kapcsold be az Állandó elérést. Az első
 párosításhoz akkor is a fenti megosztás kell. Macet csak így lehet
 irányítani: a Gépeim fülön kapcsold be a Bejelentkezéskor indul sort,
-és add meg a Kisegítő hozzáférést. A párosítást ott a menüsor Screen
-Share ikonja alatt, az Eszköz párosítása… ponttal indíthatod, ez a
-linket is kimásolja.
+és add meg a Kisegítő hozzáférést. A párosítást ott a menüsor Zeylu
+ikonja alatt, az Eszköz párosítása… ponttal indíthatod, ez a linket
+is kimásolja.
 
 Az app frissítése után a Windows-gépen az állandó elérést is
 frissíteni kell, különben a régi verzióval fut tovább. Az app egyszer
@@ -102,7 +116,7 @@ szerver frissítése után tudja mindezt.
 KONTROLLER
 
 A Windows és a Mac app beolvassa a csatlakoztatott kontrollert, de
-csak olyan Windows-gépnek küldi el, amelyen telepítve van a Screeen
+csak olyan Windows-gépnek küldi el, amelyen telepítve van az app
 virtuális eszközmeghajtója. Ennek egyelőre csak a forráskódja van meg.
 Nincs lefordítva és aláírva, ezért a csomagban sincs benne. Nélküle a
 kontroller nem jut át, az egér és a billentyűzet ugyanúgy működik,

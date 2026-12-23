@@ -728,6 +728,36 @@ jobs:
           ls -la build/windows/ScreenShare.exe
           "$makensis" -V2 -DVERSION=2.2.${{ github.run_number }} "-DEXE=$exe" "-DOUT=$out" native/windows/installer.nsi
           ls -la ScreenShare-Native-Setup.exe
+      - name: "Installer: over a version from before the new name, then removed"
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\ScreenShare"
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ScreenShareNative"
+          $places = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs", [Environment]::GetFolderPath("Desktop")
+          function fail($why) { echo "::error::$why"; Get-ChildItem $places, $dir -ErrorAction SilentlyContinue | ForEach-Object FullName; exit 1 }
+          # what the earlier installer left: the program, its name and its two shortcuts
+          New-Item $dir -ItemType Directory -Force | Out-Null
+          Set-Content "$dir\ScreenShare.exe" "an earlier version"
+          New-Item $key -Force | Out-Null
+          Set-ItemProperty $key DisplayName "Screen Share"
+          Set-ItemProperty $key DisplayIcon "$dir\ScreenShare.exe"
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($p in $places) { $l = $shell.CreateShortcut("$p\Screen Share.lnk"); $l.TargetPath = "$dir\ScreenShare.exe"; $l.Save() }
+          Start-Process .\ScreenShare-Native-Setup.exe /S -Wait
+          foreach ($p in $places) {
+            if (Test-Path "$p\Screen Share.lnk") { fail "the earlier shortcut is still in $p" }
+            if (-not (Test-Path "$p\Zeylu.lnk")) { fail "no shortcut in $p" }
+            $starts = $shell.CreateShortcut("$p\Zeylu.lnk").TargetPath
+            if ($starts -ne "$dir\ScreenShare.exe") { fail "the shortcut in $p starts $starts" }
+          }
+          $name = (Get-ItemProperty $key).DisplayName
+          if ($name -ne "Zeylu") { fail "installed as $name" }
+          if ((Get-FileHash "$dir\ScreenShare.exe").Hash -ne (Get-FileHash build\windows\ScreenShare.exe).Hash) { fail "it did not install this program" }
+          Start-Process "$dir\Uninstall.exe" "/S _?=$dir" -Wait
+          foreach ($p in $places) { if (Test-Path "$p\Zeylu.lnk") { fail "the shortcut stays in $p" } }
+          if (Test-Path "$dir\ScreenShare.exe") { fail "the program stays" }
+          if (Test-Path $key) { fail "still listed among the installed programs" }
+          echo "ok: installed over the earlier one as Zeylu, and removed"
       - uses: actions/upload-artifact@v4
         with:
           name: screenshare-native-windows
@@ -749,14 +779,6 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Icon
-        run: |
-          mkdir -p icon.iconset
-          for s in 16 32 128 256 512; do
-            sips -z $s $s native/mac/icon.png --out icon.iconset/icon_${s}x${s}.png >/dev/null
-            sips -z $((s * 2)) $((s * 2)) native/mac/icon.png --out icon.iconset/icon_${s}x${s}@2x.png >/dev/null
-          done
-          iconutil -c icns icon.iconset -o native/mac/app.icns
       - name: Build (Apple silicon)
         run: |
           set -e
@@ -769,6 +791,10 @@ jobs:
           lipo -info "dist/Screen Share.app/Contents/MacOS/Screen Share"
           codesign --force --deep --sign - "dist/Screen Share.app"
           codesign --verify --verbose "dist/Screen Share.app"
+          # Finder, the Dock and System Settings show its new name, though the file's is the old one
+          shown=$(osascript -l JavaScript -e 'ObjC.import("Foundation"); $.NSFileManager.defaultManager.displayNameAtPath("dist/Screen Share.app").js')
+          echo "shown as: $shown"
+          [ "$shown" = Zeylu ] || { echo "::error::macOS shows the app as $shown"; exit 1; }
       - name: Core tests
         run: |
           build-arm64/sscore_test
@@ -1203,7 +1229,7 @@ jobs:
           mkdir dmg
           cp -R "dist/Screen Share.app" dmg/
           ln -s /Applications dmg/Applications
-          hdiutil create -volname "Screen Share" -srcfolder dmg -ov -format UDZO ScreenShare-mac.dmg
+          hdiutil create -volname "Zeylu" -srcfolder dmg -ov -format UDZO ScreenShare-mac.dmg
           ls -la ScreenShare-Native-Mac.zip ScreenShare-mac.dmg
       - uses: actions/upload-artifact@v4
         with:
@@ -1282,4 +1308,4 @@ jobs:
 
           Verzió: $VERSION · készült: ${{ github.sha }}
           NOTES
-          gh release edit desktop-latest --title "Screen Share – natív alkalmazás" --notes-file notes.md
+          gh release edit desktop-latest --title "Zeylu – natív alkalmazás" --notes-file notes.md

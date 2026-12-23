@@ -1,0 +1,3 @@
+/* the name shown (Info.plist.in says why it is here) */
+CFBundleDisplayName = "Zeylu";
+CFBundleName = "Zeylu";

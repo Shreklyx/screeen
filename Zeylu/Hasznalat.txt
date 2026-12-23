@@ -1,0 +1,11 @@
+Zeylu
+
+A jel két sarka a két képernyőt idézi. A közös képpont az átadott képet jelképezi.
+
+Sötét háttéren a logo-dark-bg és a symbol fájlokat használd.
+Világos háttéren a logo-light-bg és a symbol-light-bg változatokat válaszd.
+A mono változat egyszínű. Az app-icon az alkalmazás ikonja.
+A felirat a Plus Jakarta Sans Bold betűiből készült, a betűk vektoros görbék.
+A név használata előtt érdemes külön ellenőrizni a védjegyeket és a domaint.
+
+A macOS menüsorában 18 pontos sablonképet használunk, amelynek a színét a rendszer választja ki. A csomag tartalmaz 18 és 36 pixeles változatot.

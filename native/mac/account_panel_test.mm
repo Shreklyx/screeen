@@ -211,6 +211,7 @@ int main(int argc, char** argv) {
     if (argc > (onServer ? 4 : 1)) folder = @(argv[onServer ? 4 : 1]);
     NSApplication.sharedApplication.activationPolicy = NSApplicationActivationPolicyProhibited;
     NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    NSApp.applicationIconImage = [[NSImage alloc] initWithContentsOfFile:@SS_ICON]; // (this test is no bundle: the app's icon, for the pictures)
     const IMP nothing = imp_implementationWithBlock(^(id, void*, void*) {});
     method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:)), nothing);
     if (onServer) {

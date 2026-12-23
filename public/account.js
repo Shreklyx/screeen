@@ -395,7 +395,7 @@ window.ScreenShareAccount = (() => {
       const cred = await navigator.credentials.create({
         publicKey: {
           challenge: unb64u(opt.challenge),
-          rp: { id: opt.rpId, name: 'Screen Share' },
+          rp: { id: opt.rpId, name: 'Zeylu' },
           user: { id: unb64u(opt.user.id), name: opt.user.name, displayName: opt.user.name },
           pubKeyCredParams: [{ type: 'public-key', alg: -7 }], // ES256 (P-256) only
           authenticatorSelection: { residentKey: 'required', userVerification: 'required' },

@@ -1,7 +1,7 @@
 'use strict';
 
 /* =====================================================================
- * Screen Share – the website: share a screen with its sound, or watch one, with the least delay.
+ * Zeylu – the website: share a screen with its sound, or watch one, with the least delay.
  *
  * No WebRTC. The picture and the sound go with our own protocol – the one the Windows and Mac
  * apps speak (native/core): H.265 HEVC and lossless sound (FLAC, the apps' own C++ code as
@@ -1014,7 +1014,7 @@ function updateCaptureInfo() {
     } else if (IS_SAFARI) {
       el.textContent = 'A Safari a gép hangját nem tudja megosztani. Hanghoz válassz egy hangbemenetet a Hangforrás listában, vagy oszd meg Chrome-ból / a Mac alkalmazásból (az a teljes rendszerhangot viszi).';
     } else if (IS_MAC) {
-      el.textContent = 'Nincs hang. A Mac teljes rendszerhangjához használd a Screen Share alkalmazást (semmit nem kell mellé telepíteni). Böngészőből egy lap hangja megosztható: Forrás váltása → „Chrome-lap” fül → lap hangjának megosztása.';
+      el.textContent = 'Nincs hang. A Mac teljes rendszerhangjához használd a Zeylu alkalmazást (semmit nem kell mellé telepíteni). Böngészőből egy lap hangja megosztható: Forrás váltása → „Chrome-lap” fül → lap hangjának megosztása.';
     } else {
       el.textContent = s.displaySurface === 'window'
         ? 'Nincs hang: ablak megosztásakor a Windows nem ad hangot. Válts „Teljes képernyő”-re, és pipáld be a „Rendszerhang megosztása” opciót.'
@@ -2224,7 +2224,7 @@ function watchForOffer() {
   if (!viewer.live || !viewer.hostPresent || viewer.direct) return;
   viewer.offerTimer = setTimeout(() => {
     if (viewer.direct || viewer.closed || !viewer.live || !viewer.hostPresent) return;
-    setOverlay('A megosztó nem küld képet ezen a módon – frissítse a Screen Share alkalmazást. Várakozás…');
+    setOverlay('A megosztó nem küld képet ezen a módon – frissítse a Zeylu alkalmazást. Várakozás…');
   }, 15000);
 }
 
@@ -2730,8 +2730,8 @@ const PAIR_TEXT = {
 
 /** How the link that pairs with it is found on the other computer (as the apps say it: control_panel.h). */
 const pairingHelp = (os) => 'Erre csak egyszer van szükség. '
-  + (os === 'mac' ? 'A másik Macen kattints a menüsorban a Screen Share ikonjára, és válaszd az Eszköz párosítása… pontot: ez a linket is kimásolja. '
-    : 'A másik gépen, a Screen Share megosztási ablakában nyomd meg az Eszköz párosítása, majd a Link másolása gombot. ')
+  + (os === 'mac' ? 'A másik Macen kattints a menüsorban a Zeylu ikonjára, és válaszd az Eszköz párosítása… pontot: ez a linket is kimásolja. '
+    : 'A másik gépen, a Zeylu megosztási ablakában nyomd meg az Eszköz párosítása, majd a Link másolása gombot. ')
   + 'A linket illeszd be ide, és ott hagyd jóvá a párosítást.';
 
 /** Not paired with this computer: how to pair. Only its full link does it (the key in it proves the computer): the one
@@ -2816,7 +2816,7 @@ const CONTROL_TEXT = {
   unsupported: 'Ez a gép nem tud bemenetet fogadni.',
   taken: 'A gép tulajdonosa visszavette az irányítást.',
   other: 'Egy másik eszköz vette át az irányítást.',
-  permission: 'A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek, addig nem lehet irányítani.',
+  permission: 'A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Zeylu alkalmazásnak, addig nem lehet irányítani.',
   timeout: 'Az irányítási kérés lejárt. Próbáld újra.',
   busy: 'Erről az eszközről már van függőben lévő irányítási kérés.',
 };

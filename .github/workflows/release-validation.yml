@@ -55,7 +55,7 @@ jobs:
       - run: npm test
       - run: sudo apt-get update && sudo apt-get install -y libboost-dev libicu-dev
       - run: cmake -S server-cpp -B build-server -DCMAKE_BUILD_TYPE=Release && cmake --build build-server --parallel 2
-      - run: SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js
+      - run: SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js test/branding.test.js
   browser:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

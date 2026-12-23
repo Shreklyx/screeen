@@ -21,10 +21,10 @@ const wchar_t* const kStopEvent = L"Global\\ScreeenAgentStop";
 
 namespace {
 
-const wchar_t* kDisplayName = L"Screeen – állandó elérés";
+const wchar_t* kDisplayName = L"Zeylu – állandó elérés";
 const wchar_t* kDescription =
-    L"Elindítja a Screeen háttérben futó megosztóját annak a felhasználónak, aki bekapcsolta az állandó elérést, "
-    L"hogy a gép a fiókja többi gépéről elérhető legyen. Kikapcsolható a Screeen appban (Gépeim lap).";
+    L"Elindítja a Zeylu háttérben futó megosztóját annak a felhasználónak, aki bekapcsolta az állandó elérést, "
+    L"hogy a gép a fiókja többi gépéről elérhető legyen. Kikapcsolható a Zeylu appban (Gépeim lap).";
 
 std::wstring selfPath() {
   wchar_t p[MAX_PATH * 2] = {};

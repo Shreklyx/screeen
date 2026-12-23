@@ -42,6 +42,8 @@ struct Server {
       files.emplace("/"+name,File{type,std::move(body),tag});
     };
     add("index.html","text/html; charset=utf-8");
+    add("zeylu.svg","image/svg+xml");
+    add("favicon.svg","image/svg+xml");
     add("style.css","text/css; charset=utf-8");
     add("manifest.webmanifest","application/manifest+json; charset=utf-8");
     add("ss-web.wasm","application/wasm");

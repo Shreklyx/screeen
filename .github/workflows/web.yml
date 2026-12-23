@@ -64,7 +64,7 @@ jobs:
           cmake -S server-cpp -B build-server -DCMAKE_BUILD_TYPE=Release
           cmake --build build-server -j4
       - name: The server tests against the native server
-        run: SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js
+        run: SCREEEN_SERVER_BINARY="$PWD/build-server/screeen-server" node --test test/server.test.js test/server-relay.test.js test/branding.test.js
       # Remote control through the native server: only a paired device, never a guest
       - name: "Remote control through the native server"
         run: |

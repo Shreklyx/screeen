@@ -1,4 +1,4 @@
-// Screen Share – static site + WebSocket signaling + the direct mode's relay.
+// Zeylu – static site + WebSocket signaling + the direct mode's relay.
 //
 // No WebRTC: the picture and the sound go with our own protocol ("direct mode", see
 // direct-relay.js), encrypted end to end. The apps send to each other directly over UDP – the
@@ -25,6 +25,8 @@ const STATIC_FILES = {
   '/account.js': ['account.js', 'text/javascript; charset=utf-8'], // the account: sign-in, passkeys, My Computers
   '/pixel-worker.js': ['pixel-worker.js', 'text/javascript; charset=utf-8'],
   '/pixel-lossless.js': ['pixel-lossless.js', 'text/javascript; charset=utf-8'],
+  '/zeylu.svg': ['zeylu.svg', 'image/svg+xml'],
+  '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/direct-audio.js': ['direct-audio.js', 'text/javascript; charset=utf-8'], // direct mode: audio playback worklet
   '/direct-web.js': ['direct-web.js', 'text/javascript; charset=utf-8'], // direct mode in the browser (WebSocket)
@@ -805,8 +807,8 @@ export function createApp(config = loadConfig()) {
       if (!a) return send(conn, { t: 'error', code: 'account' });
       if (a.totp) return send(conn, { t: 'error', code: 'account-bad' });
       conn.totpPending = base32(crypto.randomBytes(20));
-      const label = encodeURIComponent(`Screen Share:${a.user}`);
-      send(conn, { t: 'account-totp', secret: conn.totpPending, uri: `otpauth://totp/${label}?secret=${conn.totpPending}&issuer=Screen%20Share&digits=6&period=30` });
+      const label = encodeURIComponent(`Zeylu:${a.user}`);
+      send(conn, { t: 'account-totp', secret: conn.totpPending, uri: `otpauth://totp/${label}?secret=${conn.totpPending}&issuer=Zeylu&digits=6&period=30` });
     },
 
     'account-totp-on'(conn, msg) {

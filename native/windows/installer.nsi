@@ -1,4 +1,4 @@
-; Screen Share for Windows (native) – installer. For this user only (no administrator rights),
+; Zeylu for Windows (native) – installer. For this user only (no administrator rights),
 ; into %LOCALAPPDATA%\Programs\ScreenShare, with Start menu and desktop shortcuts.
 ;   makensis /DVERSION=2.0.123 /DEXE=path\ScreenShare.exe /DOUT=ScreenShare-Setup.exe installer.nsi
 ; Silent: ScreenShare-Setup.exe /S  (the in-app update adds /run: the app starts when done)
@@ -13,15 +13,16 @@ Unicode true
   !define VERSION "2.2.0"
 !endif
 
-Name "Screen Share"
+Name "Zeylu"
 OutFile "${OUT}"
 InstallDir "$LOCALAPPDATA\Programs\ScreenShare"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-BrandingText "Screen Share ${VERSION}"
+BrandingText "Zeylu ${VERSION}"
 VIProductVersion "${VERSION}.0"
-VIAddVersionKey "ProductName" "Screen Share"
-VIAddVersionKey "FileDescription" "Screen Share – telepítő"
+VIAddVersionKey "ProductName" "Zeylu"
+VIAddVersionKey "FileDescription" "Zeylu – telepítő"
+VIAddVersionKey "LegalCopyright" "Copyright (C) 2026 mozizas.hu"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 
@@ -32,7 +33,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_ICON "app.ico"
 !define MUI_UNICON "app.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\ScreenShare.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Screen Share indítása"
+!define MUI_FINISHPAGE_RUN_TEXT "Zeylu indítása"
 
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -40,7 +41,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Hungarian"
 
-Section "Screen Share"
+Section "Zeylu"
   ; the Electron app first (its uninstaller would take the shortcuts made below): silently, in
   ; place (_?=), so that it has finished before this goes on
   ReadRegStr $9 HKCU "${ELECTRON_KEY}" "InstallLocation"
@@ -76,11 +77,21 @@ Section "Screen Share"
   free:
   File "/oname=ScreenShare.exe" "${EXE}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\Screen Share.lnk" "$INSTDIR\ScreenShare.exe"
-  CreateShortcut "$DESKTOP\Screen Share.lnk" "$INSTDIR\ScreenShare.exe"
-  WriteRegStr HKCU "${UNINST}" "DisplayName" "Screen Share"
+  ; On upgrades only, retire the two shortcuts created by the original native installer.
+  ReadRegStr $0 HKCU "${UNINST}" "DisplayName"
+  StrCmp $0 "Screen Share" 0 newShortcuts
+  ReadRegStr $0 HKCU "${UNINST}" "DisplayIcon"
+  StrCmp $0 "$INSTDIR\ScreenShare.exe" 0 newShortcuts
+  Delete "$SMPROGRAMS\Screen Share.lnk"
+  Delete "$DESKTOP\Screen Share.lnk"
+  newShortcuts:
+  CreateShortcut "$SMPROGRAMS\Zeylu.lnk" "$INSTDIR\ScreenShare.exe"
+  CreateShortcut "$DESKTOP\Zeylu.lnk" "$INSTDIR\ScreenShare.exe"
+  ; (the program's name is the same as before: without this, Explorer goes on showing the icon it remembers)
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+  WriteRegStr HKCU "${UNINST}" "DisplayName" "Zeylu"
   WriteRegStr HKCU "${UNINST}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINST}" "Publisher" "Screen Share"
+  WriteRegStr HKCU "${UNINST}" "Publisher" "Zeylu"
   WriteRegStr HKCU "${UNINST}" "DisplayIcon" "$INSTDIR\ScreenShare.exe"
   WriteRegStr HKCU "${UNINST}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${UNINST}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
@@ -114,7 +125,7 @@ Section "Uninstall"
   Delete "$INSTDIR\ScreenShare.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
-  Delete "$SMPROGRAMS\Screen Share.lnk"
-  Delete "$DESKTOP\Screen Share.lnk"
+  Delete "$SMPROGRAMS\Zeylu.lnk"
+  Delete "$DESKTOP\Zeylu.lnk"
   DeleteRegKey HKCU "${UNINST}"
 SectionEnd

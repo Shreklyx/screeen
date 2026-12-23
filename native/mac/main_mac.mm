@@ -1,4 +1,4 @@
-// Screen Share for macOS – native (AppKit), without Electron or Chromium.
+// Zeylu for macOS – native (AppKit), without Electron or Chromium.
 //
 // A Mac app like the system's own: its standard controls (Liquid Glass on macOS 26), settings in
 // rounded groups as in System Settings, questions in sheets, the standard About panel.
@@ -68,7 +68,7 @@ static const char* const kServer = "https://mozizas.hu";
 static NSString* const kFeed = @"https://github.com/Shreklyx/screeen/releases/download/desktop-latest";
 static NSString* const kSite = @"https://mozizas.hu";
 // closing the sharing's window, quitting while sharing: its room waits for the app
-static NSString* const kKeptText = @"A szoba 10 percig megmarad, a nézők várnak benne: ha addig újra elindítod a Screen Share-t, ugyanott folytatódik a megosztás. "
+static NSString* const kKeptText = @"A szoba 10 percig megmarad, a nézők várnak benne: ha addig újra elindítod a Zeylut, ugyanott folytatódik a megosztás. "
                                    @"Végleg a Megosztás vége gombbal zárhatod be.";
 
 // the compact window: content width, margins (the title bar is part of the window's content)
@@ -354,6 +354,19 @@ static NSImage* symbol(NSString* name, CGFloat size, NSFontWeight weight = NSFon
   NSImage* img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
   if (!img) return [NSImage new];
   return [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:weight]] ?: img;
+}
+
+// AppKit selects the Retina representation and tints the template for the current menu bar.
+static NSStatusItem* menuBarItem(NSString* title) {
+  NSStatusItem* item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+  NSImage* image = [[NSImage imageNamed:@"MenuBarTemplate"] copy];
+  if (image) image.size = NSMakeSize(18, 18);
+  else image = symbol(@"display", 15);
+  [image setTemplate:YES];
+  item.button.image = image;
+  item.button.toolTip = title;
+  [item.button setAccessibilityLabel:title];
+  return item;
 }
 
 /** A label; with `wrapWidth` it wraps at that width. */
@@ -1764,7 +1777,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
                                           backing:NSBackingStoreBuffered
                                             defer:NO];
   _window.releasedWhenClosed = NO; // (this object keeps it)
-  _window.title = @"Screen Share";
+  _window.title = @"Zeylu";
   _window.titlebarAppearsTransparent = YES;
   _window.titleVisibility = NSWindowTitleHidden;
   _window.movableByWindowBackground = YES;
@@ -2006,7 +2019,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _homeIcon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
   _homeIcon.imageScaling = NSImageScaleProportionallyUpOrDown;
   sizeTo(_homeIcon, 84, 84);
-  _homeTitle = label(@"Screen Share", 22, NSFontWeightBold, NSColor.labelColor);
+  _homeTitle = label(@"Zeylu", 22, NSFontWeightBold, NSColor.labelColor);
   _homeSub = label(@"", 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
   _tabs = [NSSegmentedControl segmentedControlWithLabels:@[ @"Megosztás", @"Nézés", @"Gépeim" ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(tabChanged)];
   _tabs.translatesAutoresizingMaskIntoConstraints = NO;
@@ -3376,7 +3389,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (void)stopToHome {
   [self forgetSaved];
   [self endSession];
-  _window.title = @"Screen Share";
+  _window.title = @"Zeylu";
   [_overlaySpinner stopAnimation:nil];
   if (_window.styleMask & NSWindowStyleMaskFullScreen) {
     _homeAfterFullScreen = true; // the window first leaves full screen, then shrinks
@@ -3689,7 +3702,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     if (_restoring && refused) text = @"A korábbi szoba közben bezárult. Indítsd újra a megosztást.";
     if (c != "storage") [self forgetSaved];
     [self endSession];
-    _window.title = @"Screen Share";
+    _window.title = @"Zeylu";
     [self show:_home];
     [self setError:_shareError text:text];
   } else if (type == "invite") {
@@ -3755,8 +3768,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     _viewControl = e["state"].str("off");
     if (_viewControl == "granted") _viewPads = int(e["pads"].num(0));
     const std::string why = e["why"].str("");
-    _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
-                 : why == "permission"           ? @"A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek, addig nem lehet vezérelni"
+    _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Zeylu fut rajta)"
+                 : why == "permission"           ? @"A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Zeylunak, addig nem lehet vezérelni"
                  : why == "locked"               ? @"A gép képernyője zárolva: amíg fel nem oldják, senki nem vezérelheti"
                  : why == "timeout"              ? @"Az irányítási kérés lejárt. Próbáld újra."
                  : why == "busy"                 ? @"Erről az eszközről már van függőben lévő irányítási kérés."
@@ -3853,7 +3866,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     std::string s;
     char b[200];
     if (!i.error.empty()) {
-      s = i.error == "permission" ? "A macOS nem engedi a képernyőfelvételt: Rendszerbeállítások → Adatvédelem és biztonság → Képernyő- és rendszerhangfelvétel → Screen Share, majd indítsd újra."
+      s = i.error == "permission" ? "A macOS nem engedi a képernyőfelvételt: Rendszerbeállítások → Adatvédelem és biztonság → Képernyő- és rendszerhangfelvétel → Zeylu, majd indítsd újra."
           : i.error == "capture-stopped" ? "A képernyőrögzítés leállt. A folytatáshoz válaszd a Megosztás vége gombot, majd indíts új megosztást."
           : i.error == "lossless-frame-too-large" ? "A képernyő túl nagy a veszteségmentes képhez (legfeljebb kb. 16 millió pixel). Válassz egy H.265-ös minőséget (pl. 4K · 60 FPS)."
           : i.error == "hevc-hardware-encoder-unavailable" ? "Ezen a Macen nem indul a H.265 kódoló. Válaszd a veszteségmentes minőséget (Eredeti RGB)."
@@ -4303,8 +4316,21 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 
 /* ------------------------------------------------ the app: menus, About, updates, the windows */
 
+static char menuBarObservation;
+
+/** After an update from a version of another name, macOS goes on showing that name (the file's is the same): it reads
+ *  the app again when it is told to. */
+static void showOwnName() {
+  NSBundle* app = NSBundle.mainBundle;
+  NSString* name = [app objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+  if (!name || ![app.bundlePath hasSuffix:@".app"] || [[NSFileManager.defaultManager displayNameAtPath:app.bundlePath] isEqualToString:name]) return;
+  LSRegisterURL((__bridge CFURLRef)app.bundleURL, true);
+}
+
 @implementation SSApp {
   NSMutableArray<SSWin*>* _windows;
+  NSStatusItem* _menuBarItem;
+  NSArray<NSRunningApplication*>* _menuBarPeers;
   NSString *_updateFile, *_updateVersion;
   bool _checking;
   bool _keepRooms; // the app goes away for a while (an update, the Mac restarting): every room stays
@@ -4312,11 +4338,13 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)n {
+  showOwnName();
   if ([self signLocallyFirst]) return;
   [self renewAgent];
   // dark grey glass everywhere (as the website and the Windows app): the dark appearance, always
   NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
   [self openWindows];
+  [NSWorkspace.sharedWorkspace addObserver:self forKeyPath:@"runningApplications" options:NSKeyValueObservingOptionInitial context:&menuBarObservation];
   [NSApp activateIgnoringOtherApps:YES];
   [self checkUpdatesLater];
   __weak SSApp* weak = self;
@@ -4350,6 +4378,61 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 
 - (void)applicationDidBecomeActive:(NSNotification*)n {
   [self renewAgent];
+}
+
+// The optional login agent owns the menu whenever it runs, so its remote-access controls stay
+// reachable. Its activation policy can change after launch. Watch for both changes without polling.
+- (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(id)object change:(NSDictionary*)change context:(void*)context {
+  if (context != &menuBarObservation) {
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    return;
+  }
+  if (object == NSWorkspace.sharedWorkspace) {
+    for (NSRunningApplication* peer in _menuBarPeers)
+      [peer removeObserver:self forKeyPath:@"activationPolicy" context:&menuBarObservation];
+    NSMutableArray* peers = [NSMutableArray array];
+    for (NSRunningApplication* app in NSWorkspace.sharedWorkspace.runningApplications) {
+      if (app.processIdentifier == getpid() || ![app.bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier]) continue;
+      [app addObserver:self forKeyPath:@"activationPolicy" options:0 context:&menuBarObservation];
+      [peers addObject:app];
+    }
+    _menuBarPeers = peers;
+  }
+  [self refreshMenuBarItem];
+}
+
+- (void)refreshMenuBarItem {
+  for (NSRunningApplication* peer in _menuBarPeers) {
+    if (peer.terminated) continue;
+    // If more than one regular copy is open, only one of them supplies the menu.
+    if (peer.activationPolicy == NSApplicationActivationPolicyAccessory ||
+        (peer.activationPolicy == NSApplicationActivationPolicyRegular && peer.processIdentifier < getpid())) {
+      if (_menuBarItem) [NSStatusBar.systemStatusBar removeStatusItem:_menuBarItem];
+      _menuBarItem = nil;
+      return;
+    }
+  }
+  if (_menuBarItem) return;
+  _menuBarItem = menuBarItem(@"Zeylu");
+  NSMenu* menu = [NSMenu new];
+  [menu addItemWithTitle:@"Zeylu megnyitása" action:@selector(showMainWindow:) keyEquivalent:@""].target = self;
+  [menu addItemWithTitle:@"Új ablak" action:@selector(newMenuBarWindow:) keyEquivalent:@"n"].target = self;
+  [menu addItem:NSMenuItem.separatorItem];
+  [menu addItemWithTitle:@"Kilépés" action:@selector(terminate:) keyEquivalent:@"q"].target = NSApp;
+  _menuBarItem.menu = menu;
+}
+
+- (void)showMainWindow:(id)sender {
+  [NSApp activateIgnoringOtherApps:YES];
+  NSWindow* window = [self front].window;
+  if (!window) return [self newWindowFrom:nil watch:NO];
+  if (window.miniaturized) [window deminiaturize:sender];
+  [window makeKeyAndOrderFront:sender];
+}
+
+- (void)newMenuBarWindow:(id)sender {
+  [NSApp activateIgnoringOtherApps:YES];
+  [self newWindow:sender];
 }
 
 /** The first window – and back into the rooms the app was in when it went away. */
@@ -4487,6 +4570,10 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (void)applicationWillTerminate:(NSNotification*)n {
+  if (_menuBarPeers) [NSWorkspace.sharedWorkspace removeObserver:self forKeyPath:@"runningApplications" context:&menuBarObservation];
+  for (NSRunningApplication* peer in _menuBarPeers)
+    [peer removeObserver:self forKeyPath:@"activationPolicy" context:&menuBarObservation];
+  if (_menuBarItem) [NSStatusBar.systemStatusBar removeStatusItem:_menuBarItem];
   for (SSWin* w in [_windows copy]) [w goAway:_keepRooms];
 }
 
@@ -4495,15 +4582,15 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   NSMenuItem* appItem = [NSMenuItem new];
   [bar addItem:appItem];
   NSMenu* app = [NSMenu new];
-  [app addItemWithTitle:@"A Screen Share névjegye" action:@selector(showAbout) keyEquivalent:@""];
+  [app addItemWithTitle:@"A Zeylu névjegye" action:@selector(showAbout) keyEquivalent:@""];
   [app addItemWithTitle:@"Frissítések keresése…" action:@selector(checkUpdatesNow) keyEquivalent:@""];
   [app addItem:[NSMenuItem separatorItem]];
-  [app addItemWithTitle:@"A Screen Share elrejtése" action:@selector(hide:) keyEquivalent:@"h"];
+  [app addItemWithTitle:@"A Zeylu elrejtése" action:@selector(hide:) keyEquivalent:@"h"];
   [app addItemWithTitle:@"A többi elrejtése" action:@selector(hideOtherApplications:) keyEquivalent:@"h"].keyEquivalentModifierMask =
       NSEventModifierFlagCommand | NSEventModifierFlagOption;
   [app addItemWithTitle:@"Az összes megjelenítése" action:@selector(unhideAllApplications:) keyEquivalent:@""];
   [app addItem:[NSMenuItem separatorItem]];
-  [app addItemWithTitle:@"Kilépés a Screen Share-ből" action:@selector(terminate:) keyEquivalent:@"q"];
+  [app addItemWithTitle:@"Kilépés a Zeyluból" action:@selector(terminate:) keyEquivalent:@"q"];
   appItem.submenu = app;
   NSMenuItem* fileItem = [NSMenuItem new];
   [bar addItem:fileItem];
@@ -4554,7 +4641,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   link[NSLinkAttributeName] = [NSURL URLWithString:kSite];
   [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"mozizas.hu" attributes:link]];
   [NSApp orderFrontStandardAboutPanelWithOptions:@{
-    NSAboutPanelOptionApplicationName : @"Screen Share",
+    NSAboutPanelOptionApplicationName : @"Zeylu",
     NSAboutPanelOptionApplicationVersion : @SS_VERSION,
     NSAboutPanelOptionVersion : @SS_BUILD,
     NSAboutPanelOptionCredits : credits
@@ -4608,8 +4695,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   __weak SSApp* weak = self;
   SSWin* front = [self front];
   if (version)
-    [front ask:[NSString stringWithFormat:@"Elérhető a Screen Share %@", version]
-         text:[NSString stringWithFormat:@"A telepített verzió: %@. A frissítés letöltődik, majd a Screen Share újraindul.", @SS_VERSION]
+    [front ask:[NSString stringWithFormat:@"Elérhető a Zeylu %@", version]
+         text:[NSString stringWithFormat:@"A telepített verzió: %@. A frissítés letöltődik, majd a Zeylu újraindul.", @SS_VERSION]
            ok:@"Frissítés"
        cancel:@"Később"
        danger:NO
@@ -4619,7 +4706,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   else if (failed)
     [front ask:@"Nem érem el a frissítéseket" text:@"Ellenőrizd az internetkapcsolatot, és próbáld újra később." ok:@"OK" cancel:nil danger:NO action:nil];
   else
-    [front ask:@"Ez a legújabb verzió" text:[NSString stringWithFormat:@"A Screen Share %@ a legfrissebb.", @SS_VERSION] ok:@"OK" cancel:nil danger:NO action:nil];
+    [front ask:@"Ez a legújabb verzió" text:[NSString stringWithFormat:@"A Zeylu %@ a legfrissebb.", @SS_VERSION] ok:@"OK" cancel:nil danger:NO action:nil];
 }
 
 - (void)installUpdate {
@@ -4630,7 +4717,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   if (busy > ([[self front] busy] ? 1 : 0)) {
     __weak SSApp* weak = self;
     [[self front] ask:@"Frissítés"
-                 text:@"A frissítéshez a Screen Share újraindul: a többi ablakban futó nézés vagy megosztás is véget ér."
+                 text:@"A frissítéshez a Zeylu újraindul: a többi ablakban futó nézés vagy megosztás is véget ér."
                    ok:@"Frissítés"
                cancel:@"Mégse"
                danger:NO
@@ -4962,11 +5049,7 @@ static std::mutex gAgentPairedMu;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)n {
-  _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-  NSImage* icon = symbol(@"display", 15);
-  [icon setTemplate:YES]; // (drawn as the menu bar draws its own)
-  _item.button.image = icon;
-  _item.button.toolTip = @"Screen Share – állandó elérés";
+  _item = menuBarItem(@"Zeylu – állandó elérés");
   NSMenu* menu = [NSMenu new];
   menu.delegate = self;
   menu.autoenablesItems = NO;
@@ -4988,7 +5071,7 @@ static std::mutex gAgentPairedMu;
   _unattendedItem = [menu addItemWithTitle:@"Kérés nélküli vezérlés (a párosított eszközeimnek)" action:@selector(toggleUnattended) keyEquivalent:@""];
   _unattendedItem.target = self;
   [menu addItem:NSMenuItem.separatorItem];
-  NSMenuItem* open = [menu addItemWithTitle:@"Screen Share megnyitása" action:@selector(openApp) keyEquivalent:@""];
+  NSMenuItem* open = [menu addItemWithTitle:@"Zeylu megnyitása" action:@selector(openApp) keyEquivalent:@""];
   open.target = self;
   _loginItem = [menu addItemWithTitle:@"Állandó elérés kikapcsolása" action:@selector(turnOff) keyEquivalent:@""];
   _loginItem.target = self;
@@ -5060,7 +5143,7 @@ static std::mutex gAgentPairedMu;
   [self stop];
   if (!_smoke) _token = U(loadPassword(@"account-token"));
   _signedOut = _token.empty();
-  if (_token.empty()) return [self setState:@"Szünetel: lépj be a fiókodba a Screen Share appban"];
+  if (_token.empty()) return [self setState:@"Szünetel: lépj be a fiókodba a Zeylu appban"];
   std::vector<MacDisplay> displays = listDisplays();
   int session = ++_session;
   EngineConfig cfg;
@@ -5314,7 +5397,7 @@ static std::mutex gAgentPairedMu;
   if (!_smoke) savePassword(@"", nil, @"account-token");
   _token.clear();
   _signedOut = true;
-  [self setState:@"Szünetel: a belépésed lejárt – lépj be újra a Screen Share appban"];
+  [self setState:@"Szünetel: a belépésed lejárt – lépj be újra a Zeylu appban"];
 }
 
 - (void)checkToken {

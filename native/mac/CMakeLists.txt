@@ -1,4 +1,5 @@
-# Screen Share for macOS (native): "Screen Share.app" – AppKit, ScreenCaptureKit, VideoToolbox, Core Audio.
+# Zeylu for macOS (native) – AppKit, ScreenCaptureKit, VideoToolbox, Core Audio. Its file is still "Screen Share.app":
+# the installed apps' updates look for that name (what is shown: Info.plist.in, hu.lproj).
 # Apple silicon only (CMAKE_OSX_ARCHITECTURES=arm64, tuned with -mcpu=apple-m1: M1 and later).
 # (a build made here, without the CI's number: newer than every published 2.0.x, so that the update button does
 #  not put an older app in its place – and older than the first 2.1 the CI publishes from these sources)
@@ -7,7 +8,10 @@ set(SS_BUILD "0" CACHE STRING "build number (CI run), shown in the About panel")
 
 add_executable(ScreenShareMac MACOSX_BUNDLE
   main_mac.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm ../common/pixel_lossless.cpp sign_local.sh
-  hu.mozizas.screenshare.agent.plist)
+  hu.mozizas.screenshare.agent.plist MenuBarTemplate.png MenuBarTemplate@2x.png app.icns hu.lproj/InfoPlist.strings)
+# the icon (icon.png is the same picture at 1024 px), its one-coloured form for the menu bar, and the name shown
+set_source_files_properties(MenuBarTemplate.png MenuBarTemplate@2x.png app.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+set_source_files_properties(hu.lproj/InfoPlist.strings PROPERTIES MACOSX_PACKAGE_LOCATION Resources/hu.lproj)
 # signs the app (and its updates) with this Mac's own identity, so that macOS remembers the permissions
 set_source_files_properties(sign_local.sh PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 # always available: launchd's job for the login item (SMAppService), in Contents/Library/LaunchAgents
@@ -27,12 +31,6 @@ set(SS_MAC_FRAMEWORKS
   "-framework QuartzCore" "-framework IOSurface" "-framework Metal" "-framework Security" "-framework CoreMotion"
   "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit" "-framework GameController")
 target_link_libraries(ScreenShareMac PRIVATE sscore ssaudio ${SS_MAC_FRAMEWORKS})
-
-# the icon (app.icns) when one was made beside the sources (CI: sips + iconutil from native/mac/icon.png)
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/app.icns)
-  target_sources(ScreenShareMac PRIVATE app.icns)
-  set_source_files_properties(app.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-endif()
 
 if(SS_TESTS)
   add_executable(mac_capture_devices_test capture_devices_test.mm)
@@ -57,4 +55,5 @@ if(SS_TESTS)
     target_link_libraries(mac_${t}_test PRIVATE sscore ssaudio ${SS_MAC_FRAMEWORKS})
     add_test(NAME mac_${t}_test COMMAND mac_${t}_test)
   endforeach()
+  target_compile_definitions(mac_account_panel_test PRIVATE SS_ICON="${CMAKE_CURRENT_SOURCE_DIR}/icon.png")
 endif()

@@ -1,4 +1,4 @@
-// Screen Share for Windows – native, without Electron or Chromium.
+// Zeylu for Windows – native, without Electron or Chromium.
 //
 // First an account (the gate: a new one, or signing in) – nothing else shows until then. The only exception is a
 // temporary invitation, which lets a guest watch. Home: the account's computers (Gépeim), sharing the screen
@@ -1214,7 +1214,7 @@ float drawHome(float W, float) {
     if (!g.measuring) c.appIcon({std::floor(W / 2 - 42), y, 84, 84});
     y += 84 + 12;
   }
-  if (!g.measuring) c.text(L"Screen Share", {x0, y, cw, 28}, 22, Bold, cWhite, Center);
+  if (!g.measuring) c.text(L"Zeylu", {x0, y, cw, 28}, 22, Bold, cWhite, Center);
   y += 28;
   if (in) {
     y += 16;
@@ -1818,7 +1818,7 @@ void drawAboutWindow(float W, float H) {
   float y = 26;
   c.appIcon({std::floor(W / 2 - 38), y, 76, 76});
   y += 76 + 16;
-  c.text(L"Screen Share", {0, y, W, 24}, 17, Bold, cWhite, Center);
+  c.text(L"Zeylu", {0, y, W, 24}, 17, Bold, cWhite, Center);
   y += 26;
   c.text(std::wstring(L"Verzió ") + kVersion + L" (" + kBuild + L")", {0, y, W, 18}, 12, Regular, cMuted, Center);
   y += 30;
@@ -2432,10 +2432,10 @@ void newWindow(bool watch = true, const std::string& restore = "") {
 
 /** The title (on the taskbar, Alt+Tab): which room this window shows. */
 void setTitle(const std::wstring& what) {
-  SetWindowTextW(g.wnd, what.empty() ? L"Screen Share" : (what + L" – Screen Share").c_str());
+  SetWindowTextW(g.wnd, what.empty() ? L"Zeylu" : (what + L" – Zeylu").c_str());
 }
 
-/** The other Screen Share windows (other processes of this program). */
+/** The other Zeylu windows (other processes of this program). */
 std::vector<HWND> otherWindows() {
   std::vector<HWND> out;
   EnumWindows(
@@ -3387,7 +3387,7 @@ void panelAction(const std::string what) { // (a copy: the panel changes meanwhi
 void quitApp(bool sure = false) {
   const std::vector<HWND> others = otherWindows();
   if (!sure && !others.empty()) {
-    ask(L"Kilépsz az appból?", L"A többi Screen Share ablak is bezárul, és ami bennük fut, az véget ér. Egy futó megosztás szobája 10 percig megmarad.", L"Kilépés", L"Mégse", false,
+    ask(L"Kilépsz az appból?", L"A többi Zeylu-ablak is bezárul, és ami bennük fut, az véget ér. Egy futó megosztás szobája 10 percig megmarad.", L"Kilépés", L"Mégse", false,
         [] { quitApp(true); });
     return;
   }
@@ -3626,8 +3626,8 @@ void onEngineEvent(const Json& e) {
       if (g.viewControl == "granted") g.viewPads = int(e["pads"].num(0));
       // why control was refused or ended (before the capture stops: the panel's log tells it)
       const std::string why = e["why"].str("");
-      g.controlNote = why == "unsupported"          ? "Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Screen Share fut rajta)"
-                    : why == "permission"           ? "A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Screen Share-nek (Rendszerbeállítások > Adatvédelem és biztonság), addig nem lehet vezérelni"
+      g.controlNote = why == "unsupported"          ? "Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Zeylu fut rajta)"
+                    : why == "permission"           ? "A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Zeylu alkalmazásnak (Rendszerbeállítások > Adatvédelem és biztonság), addig nem lehet vezérelni"
                     : why == "locked"               ? "A gép képernyője zárolva: amíg fel nem oldják, senki nem vezérelheti"
                     : why == "timeout"              ? "Az irányítási kérés lejárt. Próbáld újra."
                     : why == "busy"                 ? "Erről az eszközről már van függőben lévő irányítási kérés."
@@ -3837,7 +3837,7 @@ void checkUpdatesNow() {
 void installUpdate(bool othersAsked = false) {
   if (g.updating || g.update.version.empty()) return;
   if (!othersAsked && !otherWindows().empty()) { // the new version replaces the program: the other windows close
-    ask(L"Frissítés", L"A frissítéshez a többi Screen Share ablak is bezárul – a bennük futó nézés vagy megosztás véget ér.", L"Frissítés", L"Mégse", false, [] {
+    ask(L"Frissítés", L"A frissítéshez a többi Zeylu-ablak is bezárul – a bennük futó nézés vagy megosztás véget ér.", L"Frissítés", L"Mégse", false, [] {
       for (HWND h : otherWindows()) PostMessageW(h, WM_CLOSE_FOR_UPDATE, 0, 0);
       installUpdate(true);
     });
@@ -3895,7 +3895,7 @@ void showAbout() {
   int x = (owner.left + owner.right) / 2 - w / 2, y = owner.top + (owner.bottom - owner.top) * 2 / 5 - h / 2;
   g.aboutAnim = Anims();
   g.aboutHover = g.aboutPressed = ID_NONE;
-  g.about = CreateWindowExW(WS_EX_DLGMODALFRAME, L"SSAbout", L"A Screen Share névjegye", style, x, std::max<int>(int(owner.top), y), w, h, g.wnd, nullptr, g.inst, nullptr);
+  g.about = CreateWindowExW(WS_EX_DLGMODALFRAME, L"SSAbout", L"A Zeylu névjegye", style, x, std::max<int>(int(owner.top), y), w, h, g.wnd, nullptr, g.inst, nullptr);
   if (!g.about) return;
   styleTitleBar(g.about);
   ShowWindow(g.about, SW_SHOW);
@@ -4069,7 +4069,7 @@ void agentTurnOn() {
   };
   if (svc::query() == svc::State::Running && olderAgent().empty()) return on();
   ask(L"Bekapcsolod az állandó elérést?",
-      L"A gép a Windows-szal együtt elérhető lesz a fiókod többi gépéről, az app megnyitása nélkül is. Ehhez egy háttérszolgáltatás kell (Screeen – állandó elérés), "
+      L"A gép a Windows-szal együtt elérhető lesz a fiókod többi gépéről, az app megnyitása nélkül is. Ehhez egy háttérszolgáltatás kell (Zeylu – állandó elérés), "
       L"amit a Windows rendszergazdai engedéllyel telepít. Bármikor kikapcsolhatod itt vagy a tálcaikonon.",
       L"Telepítés", L"Mégse", false, [] { agentSetup(true); });
 }
@@ -4347,7 +4347,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (HMENU sys = GetSystemMenu(h, FALSE)) {
         AppendMenuW(sys, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sys, MF_STRING, kSysNew, L"Új ablak\tCtrl+N");
-        AppendMenuW(sys, MF_STRING, kSysAbout, L"A Screen Share névjegye");
+        AppendMenuW(sys, MF_STRING, kSysAbout, L"A Zeylu névjegye");
       }
       SetTimer(h, TIMER_TICK, 1000, nullptr);
       if (!g.shots) checkUpdatesLater();
@@ -4604,7 +4604,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return DefWindowProcW(h, msg, wp, lp);
     case WM_CLOSE:
       if (g.screen == Screen::Hosting) {
-        ask(L"Bezárod?", L"A szoba 10 percig megmarad, a nézők várnak benne: ha addig újra elindítod a Screen Share-t, ugyanott folytatódik a megosztás. "
+        ask(L"Bezárod?", L"A szoba 10 percig megmarad, a nézők várnak benne: ha addig újra elindítod a Zeylu appot, ugyanott folytatódik a megosztás. "
                          L"Végleg a Megosztás vége gombbal zárhatod be.",
             L"Bezárás", L"Mégse", false, [h] {
               g.keepRooms = true;
@@ -5275,12 +5275,12 @@ void agentTray(DWORD op, const std::wstring& balloon = L"") {
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
   nid.uCallbackMessage = WM_AGENT_TRAY;
   nid.hIcon = LoadIconW(g.inst, MAKEINTRESOURCEW(1));
-  std::wstring tip = L"Screeen – állandó elérés\n" + agent.state;
+  std::wstring tip = L"Zeylu – állandó elérés\n" + agent.state;
   wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
   if (!balloon.empty()) {
     nid.uFlags |= NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
-    wcsncpy_s(nid.szInfoTitle, L"Screeen", _TRUNCATE);
+    wcsncpy_s(nid.szInfoTitle, L"Zeylu", _TRUNCATE);
     wcsncpy_s(nid.szInfo, balloon.c_str(), _TRUNCATE);
   }
   if (op == NIM_ADD) {
@@ -5329,7 +5329,7 @@ void agentStart() {
   KillTimer(agent.wnd, TIMER_AGENT_RETRY);
   agent.token = agent.smoke ? agent.smokeToken : narrow(loadSecret(L"AccountToken").c_str());
   if (agent.token.empty()) {
-    agentState(L"Szünetel: lépj be a Screeen appban");
+    agentState(L"Szünetel: lépj be a Zeylu appban");
     SetTimer(agent.wnd, TIMER_AGENT_TOKEN, 30000, nullptr);
     return;
   }
@@ -5393,7 +5393,7 @@ void agentStart() {
 /** The account's sign-in is no good (any more): nothing shared until the app signs in again. */
 void agentSignedOut() {
   agentStop();
-  agentState(L"Szünetel: a belépésed lejárt – lépj be újra a Screeen appban", L"Az állandó elérés szünetel: lépj be újra a Screeen appban.");
+  agentState(L"Szünetel: a belépésed lejárt – lépj be újra a Zeylu appban", L"Az állandó elérés szünetel: lépj be újra a Zeylu appban.");
   // (the app may have signed in anew meanwhile: that one stays, and the timer takes it up)
   if (!agent.smoke && narrow(loadSecret(L"AccountToken").c_str()) == agent.token) saveSecret(L"AccountToken", L"");
   agent.smokeToken.clear();
@@ -5450,7 +5450,7 @@ void agentEvent(const Json& e) {
   } else if (type == "control-request") {
     // the owner wants to be asked: whoever is at this computer says yes or no
     std::wstring who = toW(e["name"].str("Egy eszköz"));
-    int answer = MessageBoxW(nullptr, (who + L" szeretné irányítani ezt a gépet. Engeded?").c_str(), L"Screeen – állandó elérés", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+    int answer = MessageBoxW(nullptr, (who + L" szeretné irányítani ezt a gépet. Engeded?").c_str(), L"Zeylu – állandó elérés", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
     if (agent.engine) agent.engine->allowControl(e["id"].str(), answer == IDYES, e["prompt"].str());
   } else if (type == "control-locked") {
     agentLog(std::string("LOCKED ") + (e["locked"].b() ? "on" : "off"));
@@ -5461,7 +5461,7 @@ void agentMenu() {
   HMENU m = CreatePopupMenu();
   AppendMenuW(m, MF_STRING | MF_GRAYED, 0, agent.state.c_str());
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(m, MF_STRING, kAgentMenuOpen, L"A Screeen megnyitása");
+  AppendMenuW(m, MF_STRING, kAgentMenuOpen, L"A Zeylu megnyitása");
   AppendMenuW(m, MF_STRING, kAgentMenuOff, L"Állandó elérés kikapcsolása");
   AppendMenuW(m, MF_STRING, kAgentMenuQuit, L"Kilépés (a következő bejelentkezésig)");
   POINT pt;
@@ -5562,7 +5562,7 @@ int runAgent(int argc, wchar_t** argv) {
   wc.hInstance = g.inst;
   wc.lpszClassName = L"ScreeenAgent";
   RegisterClassExW(&wc);
-  agent.wnd = CreateWindowExW(0, L"ScreeenAgent", L"Screeen – állandó elérés", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, g.inst, nullptr);
+  agent.wnd = CreateWindowExW(0, L"ScreeenAgent", L"Zeylu – állandó elérés", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, g.inst, nullptr);
   if (!agent.wnd) return 1;
   agent.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
   WTSRegisterSessionNotification(agent.wnd, NOTIFY_FOR_THIS_SESSION);
@@ -5788,7 +5788,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
   }
   darkMenus();
   // compact (as the Mac's): as tall as the home screen, not resized by hand; watching makes it large
-  HWND wnd = CreateWindowExW(0, L"ScreenShare", L"Screen Share", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+  HWND wnd = CreateWindowExW(0, L"ScreenShare", L"Zeylu", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                              480, 640, nullptr, nullptr, inst, nullptr);
   styleTitleBar(wnd);
   g.contentHeight = measureScreen(Screen::Home);
