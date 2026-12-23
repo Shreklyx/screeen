@@ -72,6 +72,7 @@ class AudioRing {
   void playedTo(long long at);
   Wait wait() const;
   Late seen() const;
+  long long onTime() const;
   /** So many of the sound's samples (of one channel) are this long. */
   long long ms(double t) const { return (long long)(t * rate_ / 1000); }
   size_t wrap(long long a) const { return size_t(((a % rate_) + rate_) % rate_); }

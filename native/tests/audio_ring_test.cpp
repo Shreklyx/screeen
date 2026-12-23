@@ -369,17 +369,21 @@ struct Heard {
   double late = 0;  // how old the sound was at the end (ms)
   double oldest = 0; // … and at most, from `from` on
   int gaps = 0;     // how often it was broken from `from` on
+  int shown = -1;   // the wait it says it has, at the end (ms)
 };
 
 /** 1.25 ms packets over a network (`late`: how long the one made at t takes, ms), a device that takes 128 samples at
- *  a time by a clock `ppm` faster than the sharer's, and does not while `stopped`. Every sample says when it was made. */
-Heard listen(double seconds, double from, const std::function<double(double)>& late, double ppm = 0, const std::function<bool(double)>& stopped = nullptr) {
+ *  a time by a clock `ppm` faster than the sharer's, and does not while `stopped` – one that `catchesUp` takes at once
+ *  then what it did not. Every sample says when it was made. */
+Heard listen(double seconds, double from, const std::function<double(double)>& late, double ppm = 0, const std::function<bool(double)>& stopped = nullptr,
+             bool catchesUp = false) {
   AudioRing r;
   Heard h;
   const int frames = 60, period = 128;
   std::vector<float> pcm(size_t(frames) * 2), out(size_t(period) * 2);
   double arrives = 0, before = 0;
   long long sent = 0, clock = 0, silent = 0;
+  int owed = 0;
   auto due = [&] { return std::max(arrives, (double(sent + frames) / 48 + late(double(sent + frames) / 48000)) / 1000); };
   for (double t = 0; t < seconds; clock += period, t = double(clock) / (48000 * (1 + ppm * 1e-6))) {
     for (; due() <= t; sent += frames) {
@@ -387,7 +391,8 @@ Heard listen(double seconds, double from, const std::function<double(double)>& l
       for (int i = 0; i < frames; ++i) pcm[size_t(i) * 2] = pcm[size_t(i) * 2 + 1] = float((sent + i) % (1 << 20) + 1) / (1 << 21);
       r.write(kStereo, pcm.data(), frames, double(sent) * 1e6 / 48000);
     }
-    if (stopped && stopped(t)) continue;
+    if (stopped && stopped(t)) { owed += catchesUp; continue; }
+    for (; owed; --owed) r.pull(out.data(), 2, period);
     r.pull(out.data(), 2, period);
     for (int i = 0; i < period; ++i) {
       const double x = double(out[size_t(i) * 2]) * (1 << 21);
@@ -402,6 +407,8 @@ Heard listen(double seconds, double from, const std::function<double(double)>& l
       if (t >= from) h.oldest = std::max(h.oldest, h.late);
     }
   }
+  const std::string says = r.status(), word = "várakozás ";
+  if (const size_t at = says.find(word); at != std::string::npos) h.shown = std::atoi(says.c_str() + at + word.size());
   return h;
 }
 
@@ -411,6 +418,7 @@ void delayGoesAgain() {
   const Heard cable = listen(3, 1, calm);
   std::printf("     on a cable: %.1f ms\n", cable.late);
   CHECK(cable.late < 7 && cable.gaps == 0, "on a cable %.1f ms late, %d gaps", cable.late, cable.gaps);
+  CHECK(cable.shown >= 1 && cable.shown < 7, "on a cable it says %d ms", cable.shown);
   // the network holds everything back for 150 ms, once: one gap, then as before – at once
   const Heard once = listen(3, 1.9, [](double t) { return t >= 2 && t < 2.15 ? 1 + (2.15 - t) * 1000 : 1; });
   CHECK(once.gaps == 1 && once.oldest < 12, "after a hold-up of 150 ms: %.1f ms late, %d gaps", once.oldest, once.gaps);
@@ -431,6 +439,11 @@ void delayGoesAgain() {
   // the speaker stops for 0.3 s (another output is chosen): what came meanwhile is played past
   const Heard output = listen(4, 2.35, calm, 0, [](double t) { return t >= 2 && t < 2.3; });
   CHECK(output.oldest < 12 && output.gaps == 0, "after the output was changed: %.1f ms late, %d gaps", output.oldest, output.gaps);
+  CHECK(output.shown >= 1 && output.shown < 12, "after the output was changed it says %d ms", output.shown);
+  // … it is held up for 50 ms, and catches up: nothing is late then, and it says so
+  const Heard held = listen(5, 3, calm, 0, [](double t) { return t >= 2 && t < 2.05; }, true);
+  CHECK(held.oldest < 12 && held.gaps == 0, "after the speaker was held up: %.1f ms late, %d gaps", held.oldest, held.gaps);
+  CHECK(held.shown >= 1 && held.shown < 12, "after the speaker was held up it says %d ms", held.shown);
 }
 
 void convertsInAnyPieces() {

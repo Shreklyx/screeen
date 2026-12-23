@@ -49,6 +49,18 @@ void AudioRing::forget() {
   windowFor_ = 0;
 }
 
+/** How late a packet comes that nothing held up: the middle one of the windows' earliest. (Not the earliest of all:
+ *  while the device itself stood still, everything seemed to come early.) */
+long long AudioRing::onTime() const {
+  std::array<long long, kWindows> all;
+  size_t n = 0;
+  for (const Late& l : late_)
+    if (!l.none()) all[n++] = l.earliest;
+  if (!n) return LLONG_MAX;
+  std::nth_element(all.begin(), all.begin() + long(n / 2), all.begin() + long(n));
+  return all[n / 2];
+}
+
 /** Over all windows. */
 AudioRing::Late AudioRing::seen() const {
   Late all;
@@ -208,8 +220,8 @@ std::string AudioRing::status() {
   if (!channels_) return {};
   std::string s = std::to_string(rate_) + " Hz, " + std::to_string(channels_) + " csatorna";
   // from a packet's coming (one that is not late) to its being heard
-  const Late known = seen();
-  const std::string wait = " · várakozás " + std::to_string(known.none() ? kStart : (clock_ - read_ - known.earliest) * 1000 / rate_) + " ms";
+  const long long usual = onTime();
+  const std::string wait = " · várakozás " + std::to_string(usual == LLONG_MAX ? kStart : (clock_ - read_ - usual) * 1000 / rate_) + " ms";
   if (opus_) {
     // (lossy: said so, never passed off as the lossless sound)
     s = "Opus (veszteséges, alacsony késleltetés) · " + s + wait;

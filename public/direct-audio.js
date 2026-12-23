@@ -131,6 +131,13 @@ class DirectAudio extends AudioWorkletProcessor {
     this.windowFor = 0;
   }
 
+  /** How late a packet comes that nothing held up: the middle one of the windows' earliest. (Not the earliest of
+   *  all: while the speakers themselves stood still, everything seemed to come early.) */
+  onTime() {
+    const all = this.late.filter((l) => !l.none).map((l) => l.earliest).sort((a, b) => a - b);
+    return all.length ? all[all.length >> 1] : Infinity;
+  }
+
   /** Over all windows. */
   seen() { return this.late.reduce((all, l) => all.add(l.latest, l.earliest), new Late()); }
 
@@ -264,8 +271,8 @@ class DirectAudio extends AudioWorkletProcessor {
     if (have) this.mix(out, n);
     if ((this.reportFrames += n) >= this.rate) {
       this.reportFrames = 0;
-      const { earliest } = this.seen(); // (the wait: from a packet's coming – one that is not late – to its being heard)
-      const wait = earliest === Infinity ? 0 : ((this.clock - this.read - earliest) * 1000) / this.rate;
+      const usual = this.onTime(); // (the wait: from a packet's coming – one that is not late – to its being heard)
+      const wait = usual === Infinity ? 0 : ((this.clock - this.read - usual) * 1000) / this.rate;
       this.port.postMessage({ missing: this.missing, skipped: this.skipped, wait });
     }
     return true;

@@ -105,27 +105,29 @@ function play(p, ms) {
 }
 
 /** 1.25 ms packets over a network (`late`: how long the one made at t s takes, ms), speakers that take `batch`
- *  quanta at a time by a clock `ppm` faster than the sharer's – none while `stopped` –; nothing is sent while
- *  `quiet`. Every sample says when it was made: how old the sound was at most from `from` on, and how often it was
- *  broken. (The same as the apps' test, native/tests/audio_ring_test.cpp.) */
-function listen(seconds, from, late, { ppm = 0, batch = 1, stopped = () => false, quiet = () => false } = {}) {
+ *  quanta at a time by a clock `ppm` faster than the sharer's – none while `stopped`, and if they `catchUp`, at once
+ *  then what they did not –; nothing is sent while `quiet`. Every sample says when it was made: how old the sound was at most from `from` on, and how often it was
+ *  broken – and the wait it says it has, at the end. (The same as the apps' test, native/tests/audio_ring_test.cpp.) */
+function listen(seconds, from, late, { ppm = 0, batch = 1, stopped = () => false, catchUp = false, quiet = () => false } = {}) {
   const p = new Processor({ processorOptions: { channels: 2 } });
   const heard = { oldest: 0, gaps: 0 };
   let sent = 0;
   let arrives = 0;
   let before = 0;
   let silent = 0;
+  let owed = 0;
   const due = () => Math.max(arrives, ((sent + 60) / 48 + late((sent + 60) / 48000)) / 1000);
   for (let clock = 0; ; clock += 128 * batch) {
     const t = clock / (48000 * (1 + ppm * 1e-6));
-    if (t >= seconds) return heard;
+    if (t >= seconds) return { ...heard, shown: p.port.sent.at(-1)?.wait };
     for (; due() <= t; sent += 60) {
       arrives = due(); // (in order)
       if (quiet(sent / 48000)) continue;
       const plane = Float32Array.from({ length: 60 }, (_, i) => (((sent + i) % (1 << 20)) + 1) / (1 << 21));
       p.write({ pair: 0, ts: (sent * 1e6) / 48000, frames: 60, planes: [plane, plane] });
     }
-    if (stopped(t)) continue;
+    if (stopped(t)) { owed += catchUp ? batch : 0; continue; }
+    for (; owed; owed--) p.process([], quantum(2));
     for (let q = 0; q < batch; q++) {
       const out = quantum(2);
       p.process([], out);
@@ -155,6 +157,13 @@ test('the sound is as late as the network makes it, and no delay stays', () => {
   near(listen(9, 6, (t) => (t >= 2 && t < 3.5 ? 1 + (3.5 - t) * 1000 : 1)), 12, 0, 'after 1.5 s without network');
   for (const ppm of [-200, 200]) near(listen(20, 1, calm, { ppm }), 12, 0, `a clock ${ppm} ppm off`);
   near(listen(4, 2.35, calm, { stopped: (t) => t >= 2 && t < 2.3 }), 12, 0, 'after the speakers stopped for 0.3 s');
+  // … were held up for 50 ms and catch up: nothing is late then – and it says so
+  const held = { stopped: (t) => t >= 2 && t < 2.05, catchUp: true };
+  near(listen(5, 3, calm, held), 12, 0, 'after the speakers were held up');
+  for (const how of [{}, { stopped: (t) => t >= 2 && t < 2.3 }, held]) {
+    const { shown } = listen(5, 3, calm, how);
+    assert.ok(shown >= 1 && shown < 12, `it says ${shown} ms`);
+  }
   // nothing plays at the sharer (Windows sends nothing then): the sound after it is not later
   for (const pause of [0.4, 3]) near(listen(6, 2.05 + pause, calm, { quiet: (t) => t >= 2 && t < 2 + pause }), 12, 0, `after ${pause} s of silence`);
 });
