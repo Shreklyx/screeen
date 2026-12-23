@@ -1,0 +1,23 @@
+# A trial, on this branch only: how soon a Mac's own sound comes, by ScreenCaptureKit and by a Core Audio tap.
+name: Sound trial
+on:
+  push:
+    branches: [claude/agent-trial-2026-12-23]
+permissions:
+  contents: read
+jobs:
+  sound:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash trial/sound/run.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-${{ matrix.os }}
+          path: trial/sound/shots
