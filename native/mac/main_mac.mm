@@ -328,6 +328,13 @@ static bool signedLocally() {
   return mine;
 }
 
+/** What launchd starts for the always-available agent is to the byte what was built (its copy among the resources):
+ *  macOS starts no other one (starter/starter.c). An update put in by a version up to 2.2.147 has it signed anew. */
+static bool starterAsBuilt() {
+  NSString *kept = [NSBundle.mainBundle pathForResource:@"Zeylu" ofType:nil], *used = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/MacOS/Zeylu"];
+  return !kept || [NSFileManager.defaultManager contentsEqualAtPath:kept andPath:used];
+}
+
 /** Opened from its disk image, or from where macOS puts a downloaded app for the moment: not installed (yet). */
 static bool notInstalled() {
   NSString* app = NSBundle.mainBundle.bundlePath;
@@ -1321,6 +1328,7 @@ static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 
 // invitation). One for the app (every window shows it): its token in the keychain, resumed on every connection;
 // this Mac is then in the account's "Gépeim", the rooms it shares are the account's.
 static NSString* const kAccountChanged = @"SSAccountChanged";
+static NSString* const kShowApp = @"hu.mozizas.screenshare.show"; // (from the agent; object: the app's pid) the app was opened: its window to the front
 static std::unique_ptr<Engine> gAccountEngine;
 static Json gAccount;                 // signed in: {user, computers, computer, totp}; null: signed out
 static bool gAccountBusy = false, gAccountCodeNeeded = false;
@@ -1371,9 +1379,12 @@ static NSString* const kAgentPlist = @"hu.mozizas.screenshare.always.plist";
 // under a name, and lets no other one start. So this one is only taken off, and the one above takes its place.
 static NSString* const kEarlierAgentPlist = @"hu.mozizas.screenshare.agent.plist";
 
-enum class LoginItem { Off, On, NeedsApproval, Unavailable };
+enum class LoginItem { Off, On, NeedsApproval, Unavailable, NotInstalled };
 
 static LoginItem loginItemState() {
+  // (from a disk image not even asked: macOS ties the login item to the copy of the app that asks about it, and takes it
+  //  off once that copy is gone)
+  if (notInstalled()) return LoginItem::NotInstalled;
   if (@available(macOS 13.0, *)) {
     for (NSString* plist in @[ kAgentPlist, kEarlierAgentPlist ]) {
       switch ([SMAppService agentServiceWithPlistName:plist].status) {
@@ -1546,6 +1557,7 @@ static NSString* loginItemText(LoginItem s) {
       }
     case LoginItem::NeedsApproval: return @"jóváhagyásra vár: Rendszerbeállítások › Általános › Bejelentkezési elemek";
     case LoginItem::Unavailable: return @"ezen a Macen nem érhető el (macOS 13 kell)";
+    case LoginItem::NotInstalled: return @"előbb húzd a Zeylut az Alkalmazások mappába, és onnan nyisd meg";
     default: return @"kikapcsolva";
   }
 }
@@ -2511,7 +2523,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   const LoginItem state = loginItemState();
   NSView* toggle = [NSView new];
   sizeTo(toggle, 1, 1);
-  if (state != LoginItem::Unavailable && !gAgentRenewing)
+  if (state != LoginItem::Unavailable && state != LoginItem::NotInstalled && !gAgentRenewing)
     toggle = button(state == LoginItem::On ? @"Kikapcsolás" : state == LoginItem::NeedsApproval ? @"Beállítások…" : @"Bekapcsolás", nil, self, @selector(agentToggle));
   const bool screen = screenRecordingAllowed(), ax = accessibilityAllowed();
   NSView* screenControl = [NSView new];
@@ -4426,6 +4438,7 @@ static void showOwnName() {
   // dark grey glass everywhere (as the website and the Windows app): the dark appearance, always
   NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
   [self openWindows];
+  [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(showMainWindow:) name:kShowApp object:@(getpid()).stringValue suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
   [NSWorkspace.sharedWorkspace addObserver:self forKeyPath:@"runningApplications" options:NSKeyValueObservingOptionInitial context:&menuBarObservation];
   [NSApp activateIgnoringOtherApps:YES];
   [self checkUpdatesLater];
@@ -4611,14 +4624,15 @@ static void showOwnName() {
   return YES;
 }
 
-/** Not yet signed with this Mac's own identity (a new install, or an update the old way): before
- *  anything is asked, the app signs itself and starts again – a second. Tried once per build. */
+/** Not yet signed with this Mac's own identity (a new install, or an update the old way), or its agent's starter
+ *  is not as it was built: before anything is asked, the app signs itself and starts again – a second. Tried once
+ *  per build. */
 - (BOOL)signLocallyFirst {
   NSString* app = NSBundle.mainBundle.bundlePath;
   NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
   NSString* build = [NSString stringWithFormat:@"%s-%s", SS_VERSION, SS_BUILD];
   if (notInstalled() || [[ud stringForKey:@"signTried"] isEqualToString:build]) return NO;
-  if (![NSFileManager.defaultManager isWritableFileAtPath:app.stringByDeletingLastPathComponent] || signedLocally()) return NO;
+  if (![NSFileManager.defaultManager isWritableFileAtPath:app.stringByDeletingLastPathComponent] || (signedLocally() && starterAsBuilt())) return NO;
   [ud setObject:build forKey:@"signTried"];
   [ud synchronize];
   if (!swapAfterQuit(nil)) return NO;
@@ -4845,7 +4859,7 @@ static void showOwnName() {
                                       }
                                       NSString* target = NSBundle.mainBundle.bundlePath;
                                       NSString* script = [NSString
-                                          stringWithFormat:@"while kill -0 %d 2>/dev/null; do sleep 0.2; done; rm -rf \"%@\" && mv \"%@\" \"%@\" && xattr -dr com.apple.quarantine \"%@\" 2>/dev/null; open \"%@\"",
+                                          stringWithFormat:@"while kill -0 %d 2>/dev/null; do sleep 0.2; done; rm -rf \"%@\" && mv \"%@\" \"%@\" && xattr -dr com.apple.quarantine \"%@\" 2>/dev/null; open -n \"%@\"",
                                                            NSProcessInfo.processInfo.processIdentifier, target, fresh, target, target, target];
                                       [NSTask launchedTaskWithLaunchPath:@"/bin/sh" arguments:@[ @"-c", script ]];
                                       [NSApp terminate:nil];
@@ -5515,8 +5529,25 @@ static std::mutex gAgentPairedMu;
   openPrivacyPane(@"Accessibility");
 }
 
+/** The app opened (Finder, the Dock, Spotlight) while this agent runs: macOS takes the agent for the app, starts nothing,
+ *  and asks the agent for its windows. */
+- (BOOL)applicationShouldHandleReopen:(NSApplication*)a hasVisibleWindows:(BOOL)visible {
+  [self openApp];
+  // (… and it has given the agent an icon in the Dock. AppKit still takes it for what it was, and would change nothing)
+  NSApp.activationPolicy = NSApplicationActivationPolicyRegular;
+  NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
+  return NO;
+}
+
+/** The app's windows are another process's (this one is the agent): of the app that runs, or of one started now. */
 - (void)openApp {
-  // another instance of this app (this one is the agent): its windows
+  for (NSRunningApplication* app in [NSRunningApplication runningApplicationsWithBundleIdentifier:NSBundle.mainBundle.bundleIdentifier]) {
+    if (app.processIdentifier == getpid() || app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+    if (@available(macOS 14.0, *)) [NSApp yieldActivationToApplication:app]; // (only the one in front can pass that on)
+    [app activateWithOptions:NSApplicationActivateAllWindows];
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:kShowApp object:@(app.processIdentifier).stringValue userInfo:nil deliverImmediately:YES];
+    return;
+  }
   NSWorkspaceOpenConfiguration* c = [NSWorkspaceOpenConfiguration configuration];
   c.createsNewApplicationInstance = YES;
   [NSWorkspace.sharedWorkspace openApplicationAtURL:NSBundle.mainBundle.bundleURL configuration:c completionHandler:nil];
@@ -5582,7 +5613,7 @@ static int loginItemCommand(NSString* what) {
     printf("RENEW %s\n", !began ? "not needed" : over ? "done" : "no answer");
   }
   LoginItem s = loginItemState();
-  printf("LOGIN-ITEM %s\n", s == LoginItem::On ? "on" : s == LoginItem::NeedsApproval ? "approval" : s == LoginItem::Unavailable ? "unavailable" : "off");
+  printf("LOGIN-ITEM %s\n", s == LoginItem::On ? "on" : s == LoginItem::NeedsApproval ? "approval" : s == LoginItem::Unavailable || s == LoginItem::NotInstalled ? "unavailable" : "off");
   return 0;
 }
 

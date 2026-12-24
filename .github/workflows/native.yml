@@ -794,7 +794,7 @@ jobs:
           mkdir -p dist
           cp -R "build-arm64/mac/Screen Share.app" dist/
           lipo -info "dist/Screen Share.app/Contents/MacOS/Screen Share"
-          codesign --force --deep --sign - "dist/Screen Share.app"
+          codesign --force --sign - "dist/Screen Share.app" # (no --deep: the agent's starter stays as it was built)
           codesign --verify --verbose "dist/Screen Share.app"
           # Finder, the Dock and System Settings show its new name, though the file's is the old one
           shown=$(osascript -l JavaScript -e 'ObjC.import("Foundation"); $.NSFileManager.defaultManager.displayNameAtPath("dist/Screen Share.app").js')
@@ -890,7 +890,7 @@ jobs:
           a="dist/Screen Share.app/Contents/MacOS/Screen Share"
           rm -rf other && mkdir other && ditto "dist/Screen Share.app" "other/Screen Share.app"
           echo other > "other/Screen Share.app/Contents/Resources/build.txt"
-          codesign --force --deep --sign - "other/Screen Share.app" # another build: another code hash
+          codesign --force --sign - "other/Screen Share.app" # another build: another code hash
           b="other/Screen Share.app/Contents/MacOS/Screen Share"
           pw='jelszó ő "x" \ $HOME'
           run "$a" --keychain save elso
@@ -1132,9 +1132,11 @@ jobs:
           cli=build-arm64/ss-cli
           job="dist/Screen Share.app/Contents/Library/LaunchAgents/hu.mozizas.screenshare.always.plist"
           plutil -lint "$job"
-          [ "$(plutil -extract BundleProgram raw "$job")" = "Contents/Resources/Zeylu" ] || { echo "::error::the login item's job does not start this app"; exit 1; }
+          [ "$(plutil -extract BundleProgram raw "$job")" = "Contents/MacOS/Zeylu" ] || { echo "::error::the login item's job does not start this app"; exit 1; }
           # the program it starts stays the same for good, to the byte: macOS starts no other one under the login item's name
-          echo "8a1e8e8ab1ab6dd4877b1ed2000eb69ba36daedb664b3a0f9cfafc3558822f20  dist/Screen Share.app/Contents/Resources/Zeylu" | shasum -a 256 -c - || { echo "::error::the starter is another program now (native/mac/starter/starter.c)"; exit 1; }
+          for d in MacOS Resources; do
+            echo "8a1e8e8ab1ab6dd4877b1ed2000eb69ba36daedb664b3a0f9cfafc3558822f20  dist/Screen Share.app/Contents/$d/Zeylu" | shasum -a 256 -c - || { echo "::error::the starter is another program now (native/mac/starter/starter.c)"; exit 1; }
+          done
           [ "$(plutil -extract ProgramArguments.1 raw "$job")" = "--agent" ] || { echo "::error::the login item does not start the agent"; exit 1; }
           "$app" --login-item status
           srv=http://127.0.0.1:8098

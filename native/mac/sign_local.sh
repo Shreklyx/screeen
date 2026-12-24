@@ -61,13 +61,16 @@ EOF
 sign() {
   identity || { log "no signing identity"; return 1; }
   xattr -cr "$1" 2>/dev/null
-  local hash list r
+  # What launchd starts for the always-available agent goes in as it was built: macOS starts no other one, to the byte
+  # (starter.c). Hence no --deep, which signs it anew – the versions up to 2.2.147 still do that to an update.
+  local hash list r starter="$1/Contents/Resources/Zeylu"
+  if [ -f "$starter" ]; then cp "$starter" "$1/Contents/MacOS/Zeylu" || { log "the agent's starter could not be put in place"; return 1; }; fi
   hash=$(security find-identity -p codesigning "$KC" | awk -v n="\"$NAME\"" 'index($0, n) { print $2; exit }')
   [ -n "$hash" ] || { log "the identity is not in its keychain"; security find-identity -p codesigning "$KC"; return 1; }
   # codesign finds identities on the keychain search list only: ours is on it while it signs
   list=$(security list-keychains -d user | tr '\n' ' ')
   eval "security list-keychains -d user -s \"\$KC\" $list"
-  codesign --force --deep --keychain "$KC" --sign "$hash" "$1" && codesign --verify --deep "$1"
+  codesign --force --keychain "$KC" --sign "$hash" "$1" && codesign --verify --deep "$1"
   r=$?
   [ -n "$list" ] && eval "security list-keychains -d user -s $list"
   [ $r = 0 ] || { log "signing failed"; security find-identity -p codesigning "$KC"; }
@@ -102,7 +105,8 @@ case "${1:-}" in
       log "not signed, the app stays as it was"
     fi
     [ -n "$tmp" ] && rm -rf "$tmp"
-    if [ "$start" = 1 ]; then open "$app"; fi
+    # (-n: while the always-available agent runs, macOS may take it for the app, and start nothing)
+    if [ "$start" = 1 ]; then open -n "$app"; fi
     [ $ok = 0 ]
     ;;
   *)

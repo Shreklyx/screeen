@@ -15,11 +15,14 @@ set_source_files_properties(hu.lproj/InfoPlist.strings PROPERTIES MACOSX_PACKAGE
 # signs the app (and its updates) with this Mac's own identity, so that macOS remembers the permissions
 set_source_files_properties(sign_local.sh PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 # always available: launchd's job for the login item (SMAppService), in Contents/Library/LaunchAgents, and the program it
-# starts, which is never built with the app (starter/starter.c says why). "agent" is the login item of the versions up to
-# 2.2.147: only there so that it can be taken off.
+# starts, which is never built with the app (starter/starter.c says why): beside the app's own, and once more among the
+# resources, where no signing touches it. "agent" is the login item of the versions up to 2.2.147: only there so that it
+# can be taken off.
 set_source_files_properties(hu.mozizas.screenshare.always.plist hu.mozizas.screenshare.agent.plist PROPERTIES
   MACOSX_PACKAGE_LOCATION Library/LaunchAgents)
 set_source_files_properties(starter/Zeylu PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+add_custom_command(TARGET ScreenShareMac POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy
+  "${CMAKE_CURRENT_SOURCE_DIR}/starter/Zeylu" "$<TARGET_BUNDLE_CONTENT_DIR:ScreenShareMac>/MacOS/Zeylu" VERBATIM)
 set_target_properties(ScreenShareMac PROPERTIES
   OUTPUT_NAME "Screen Share"
   MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in

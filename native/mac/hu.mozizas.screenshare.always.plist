@@ -8,7 +8,7 @@
   <key>Label</key>
   <string>hu.mozizas.screenshare.always</string>
   <key>BundleProgram</key>
-  <string>Contents/Resources/Zeylu</string>
+  <string>Contents/MacOS/Zeylu</string>
   <key>ProgramArguments</key>
   <array>
     <string>Screen Share</string>

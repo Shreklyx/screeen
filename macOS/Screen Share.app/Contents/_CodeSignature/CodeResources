@@ -31,7 +31,7 @@
 		</dict>
 		<key>Resources/sign_local.sh</key>
 		<data>
-		KCJ8SqMz7n5mb/1ZcEJSUKqCwnk=
+		pwNgaQn42sS9haaYv+YU5hZBL3s=
 		</data>
 	</dict>
 	<key>files2</key>
@@ -47,8 +47,17 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			RAAZWrZQT4Wk9d0oBWobMRlvUI9nuqjiaKTNLhbLW2U=
+			CnPSZ1/PdlE9GoVJ/OWG5JXRnfCFJ7wa+Hql25W5qGE=
 			</data>
+		</dict>
+		<key>MacOS/Zeylu</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			Oe6anaCvZXtDqS9vCU9TfxMFLow=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"39ee9a9da0af657b43a92f6f094f537f13052e8c"</string>
 		</dict>
 		<key>Resources/MenuBarTemplate.png</key>
 		<dict>
@@ -91,7 +100,7 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			99DJ2ZK40td+wMSWaAIXKY3SM1ccrzuBwjDFJLOvS/4=
+			3c5Ne4L6YMFZklrqrRja1smApQhpyTrIQZtpXVxGRvE=
 			</data>
 		</dict>
 	</dict>
