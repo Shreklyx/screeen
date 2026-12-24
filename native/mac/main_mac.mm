@@ -5118,6 +5118,7 @@ static std::mutex gAgentPairedMu;
   std::unique_ptr<MacHost> _host;
   int _session;
   bool _locked, _signedOut, _connected;
+  bool _opening; // (the app itself, started by this agent, is about to run)
   NSString* _state;
   NSTimer* _tokenTimer;
   NSAlert* _pairAlert; // the pairing question while it can be answered …
@@ -5548,9 +5549,14 @@ static std::mutex gAgentPairedMu;
     [NSDistributedNotificationCenter.defaultCenter postNotificationName:kShowApp object:@(app.processIdentifier).stringValue userInfo:nil deliverImmediately:YES];
     return;
   }
+  if (_opening) return; // (a double click: it is about to start)
+  _opening = true;
   NSWorkspaceOpenConfiguration* c = [NSWorkspaceOpenConfiguration configuration];
   c.createsNewApplicationInstance = YES;
-  [NSWorkspace.sharedWorkspace openApplicationAtURL:NSBundle.mainBundle.bundleURL configuration:c completionHandler:nil];
+  [NSWorkspace.sharedWorkspace openApplicationAtURL:NSBundle.mainBundle.bundleURL configuration:c completionHandler:^(NSRunningApplication* app, NSError* e) {
+    if (e) NSLog(@"agent: the app did not open: %@", e.localizedDescription);
+    dispatch_async(dispatch_get_main_queue(), ^{ self->_opening = false; });
+  }];
 }
 
 - (void)turnOff {

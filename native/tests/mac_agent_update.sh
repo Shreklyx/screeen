@@ -128,9 +128,10 @@ echo "shown as: $(shown)"
 echo "== the app opened while its agent runs: it starts, once, and the agent stays out of the Dock"
 quit_app
 [ -z "$(app_runs)" ] || fail "the app does not quit"
-open "$app"
+open "$app"; open "$app" # (as a double click in the Dock)
 comes_up 8 || fail "opened while its agent runs, the app does not start"
 sleep 3
+[ "$(app_runs | wc -l | tr -d ' ')" = 1 ] || fail "opened twice in a moment, the app runs twice"
 [ "$(policy "$(agent)")" = 1 ] || fail "the agent is in the Dock now"
 open "$app"
 sleep 3
