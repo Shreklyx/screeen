@@ -32,7 +32,14 @@ int main(int argc, const char** argv) {
     NSString* name = NSBundle.mainBundle.bundleIdentifier;
     if (argc > 1 && !strcmp(argv[1], "--agent")) {
       NSApplication.sharedApplication.activationPolicy = NSApplicationActivationPolicyAccessory;
-      say([NSString stringWithFormat:@"/tmp/%@.agent", name], [@"agent: " stringByAppendingString:permissions()]);
+      NSString* file = [NSString stringWithFormat:@"/tmp/%@.agent", name];
+      // (Accessibility before anything else is asked, too: a "no" right after the start may be another one later)
+      say(file, [NSString stringWithFormat:@"agent, pid %d: accessibility at once: %@, posting events: %@", getpid(), AXIsProcessTrusted() ? @"YES" : @"no", CGPreflightPostEventAccess() ? @"YES" : @"no"]);
+      say(file, [@"agent: " stringByAppendingString:permissions()]);
+      for (int s = 2; s <= 6; s += 4)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, s * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+          say(file, [NSString stringWithFormat:@"agent, after %d s: accessibility: %@, posting events: %@", s, AXIsProcessTrusted() ? @"YES" : @"no", CGPreflightPostEventAccess() ? @"YES" : @"no"]);
+        });
       [NSApp run];
       return 0;
     }
