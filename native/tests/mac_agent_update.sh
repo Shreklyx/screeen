@@ -102,7 +102,7 @@ echo "== updated by 2.2.147 and started: the new version's own login item in the
 starter=$(hash_of "$src/Contents/Resources/Zeylu")
 [ -n "$starter" ] || fail "the starter has no signature"
 update second 1 "$helper147"
-cmp -s "$app/Contents/MacOS/Zeylu" "$src/Contents/Resources/Zeylu" && echo "(2.2.147 left the starter as it was built)"
+cmp -s "$app/Contents/MacOS/Zeylu" "$src/Contents/Resources/Zeylu" || echo "(2.2.147 signed the starter anew)"
 if ! comes_up 8; then
   # 2.2.147 starts it with a plain "open": macOS takes the running agent for the app and starts nothing. Nothing in the
   # new version can help that; the way out is that agent's own menu, "Zeylu megnyitása", which does this:
@@ -172,6 +172,7 @@ again=$(hash_of "$app")
 "$bin" --login-item on | tee "$W/on.log"
 runs "$again" 15 || fail "the earlier version's agent did not start"
 quit_agent
+defaults delete hu.mozizas.screenshare.native signTried # (once per build the app signs itself, and all of these have one build number)
 update fifth 1 "$helper147"
 comes_up 8 || fail "the update was not started, though no agent runs"
 settled || fail "the new version does not put its agent's starter right"
