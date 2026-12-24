@@ -1,51 +1,60 @@
 #!/bin/bash
-# What macOS does with a login item (an SMAppService agent) when its app is replaced by another build, as an update
-# does it. For GitHub's machines (thrown away afterwards): it puts apps in /Applications and registers login items.
+# After an update macOS refused the login item (an SMAppService agent) of 2.2.147 although the app had taken it off and
+# registered it again: "Launch Constraint Violation", on a Mac that enforces launch constraints. What helps? Told apart
+# by the kernel's own line about it, which is there on a Mac that does not enforce them, too.
+# For GitHub's machines (thrown away afterwards): it puts apps in /Applications and registers login items.
 set -u
 [ "${GITHUB_ACTIONS:-}" = true ] || { echo "only on GitHub's machines"; exit 2; }
 cd "$(dirname "$0")" || exit 1
 W=$(mktemp -d) || exit 1
+T0=$(date '+%Y-%m-%d %H:%M:%S')
 sw_vers | tr '\n' ' '
 echo
-# (whether this machine enforces launch constraints at all: with SIP off it does not)
 csrutil status
-sysctl security.mac.amfi 2>&1 | tr '\n' ' '
-echo
+echo "== launch constraints: enforced here? (tried to turn on)"
+sudo sysctl security.mac.amfi.launch_constraints_enforced=1
+sysctl security.mac.amfi 2>&1 | grep launch
 clang -fobjc-arc -O1 -mmacosx-version-min=13.0 -framework AppKit -framework ServiceManagement trial.m -o "$W/trial" || exit 1
+clang -O1 -mmacosx-version-min=13.0 start.c -o "$W/start" || exit 1
 helper=../../native/mac/sign_local.sh
 
-make() { # <name> <build> <version> <own|adhoc>: a build of the app, in $W/<name>-<build>/<name>.app
-  local a="$W/$1-$2/$1.app" id="local.screeen.trial.$1"
-  mkdir -p "$a/Contents/MacOS" "$a/Contents/Library/LaunchAgents" "$a/Contents/Resources"
-  cp "$W/trial" "$a/Contents/MacOS/trial"
-  echo "$2" >"$a/Contents/Resources/build.txt"
-  cat >"$a/Contents/Info.plist" <<P
+plist() { # <app> <label> <program> <name> <comment>
+  cat >"$1/Contents/Library/LaunchAgents/$2.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- $5 -->
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>$id</string><key>CFBundleName</key><string>$1</string>
-<key>CFBundleExecutable</key><string>trial</string><key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0.$3</string><key>CFBundleVersion</key><string>$3</string>
-<key>LSMinimumSystemVersion</key><string>13.0</string><key>LSUIElement</key><true/>
-</dict></plist>
-P
-  cat >"$a/Contents/Library/LaunchAgents/$id.plist" <<P
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>$id</string><key>BundleProgram</key><string>Contents/MacOS/trial</string>
-<key>ProgramArguments</key><array><string>trial-$1</string><string>--agent</string></array>
-<key>AssociatedBundleIdentifiers</key><string>$id</string>
+<key>Label</key><string>$2</string><key>BundleProgram</key><string>Contents/MacOS/$3</string>
+<key>ProgramArguments</key><array><string>trial-$4</string><string>--agent</string></array>
+<key>AssociatedBundleIdentifiers</key><string>local.screeen.trial.$4</string>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 <key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Interactive</string>
 <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict></plist>
 P
-  if [ "$4" = own ]; then
-    bash "$helper" sign "$a" >"$W/sign.log" 2>&1 || cat "$W/sign.log"
-  else
-    codesign --force --sign - "$a" 2>/dev/null
-  fi
+}
+
+make() { # <name> <build> <same|own: the plist in each build> <trial|start: the program launchd starts> [<name of a plist> ...]
+  local name=$1 build=$2 text="the same in every build" program=$4 a="$W/$1-$2/$1.app" id="local.screeen.trial.$1" p
+  [ "$3" = own ] && text="build $2"
+  shift 4
+  mkdir -p "$a/Contents/MacOS" "$a/Contents/Library/LaunchAgents" "$a/Contents/Resources"
+  cp "$W/trial" "$a/Contents/MacOS/trial"
+  [ "$program" = start ] && cp "$W/start" "$a/Contents/MacOS/start"
+  echo "$build" >"$a/Contents/Resources/build.txt"
+  cat >"$a/Contents/Info.plist" <<P
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>$id</string><key>CFBundleName</key><string>$name</string>
+<key>CFBundleExecutable</key><string>trial</string><key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0.$build</string><key>CFBundleVersion</key><string>$build</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string><key>LSUIElement</key><true/>
+</dict></plist>
+P
+  if [ $# = 0 ]; then plist "$a" "$id" "$program" "$name" "$text"; fi
+  for p in "$@"; do plist "$a" "$id.$p" "$program" "$name" "$text"; done
+  bash "$helper" sign "$a" >"$W/sign.log" 2>&1 || cat "$W/sign.log"
 }
 
 alone() { # one at a time: the updater puts its keychain on the user's list for a moment
@@ -54,69 +63,71 @@ alone() { # one at a time: the updater puts its keychain on the user's list for 
   rmdir "$W/lock"
 }
 
+now() { date +%H:%M:%S; }
+
 put() { # <name> <build>: the first one just goes there; the next ones as the app's own updater does it
-  local app="/Applications/$1.app"
+  local app="/Applications/$1.app" s=""
   if [ ! -e "$app" ]; then mv "$W/$1-$2/$1.app" "$app"; else alone bash "$helper" swap 999999 "$app" "$W/$1-$2/$1.app" 0; fi
-  echo "$1: build $2 in place ($(codesign -dvvv "$app" 2>&1 | grep -E '^CDHash=' | cut -c1-19))"
+  [ -e "$app/Contents/MacOS/start" ] && s=", the starter $(codesign -dvvv "$app/Contents/MacOS/start" 2>&1 | grep -E '^CDHash=' | cut -c1-19)"
+  echo "$(now) build $2 in place ($(codesign -dvvv "$app" 2>&1 | grep -E '^CDHash=' | cut -c1-19)$s)"
 }
 
-n=0
-ask() { # <name> <what>: the app does it, started the way a person starts it
-  n=$((n + 1))
-  local out="$W/$1.$n.out"
-  open -n -g -W "/Applications/$1.app" --args "$2" "$out"
-  echo "$1: $(cat "$out" 2>/dev/null || echo "$2: no answer")"
+ask() { # <name> <what> [<plist>]: the app does it, started the way a person starts it
+  local out="$W/$1.$RANDOM.out"
+  open -n -g -W "/Applications/$1.app" --args "$2" "$out" ${3:+"local.screeen.trial.$1.$3.plist"}
+  echo "$(now) $(cat "$out" 2>/dev/null || echo "$2: no answer")${3:+ [$3]}"
 }
 
-shows() { # <name>: what launchd has, and whether the agent runs
+shows() { # <name> [<plist>]: what launchd has, and whether the agent runs
   local p c
-  p=$(launchctl print "gui/$UID/local.screeen.trial.$1" 2>&1 | grep -E '^[[:space:]](state|runs|pid|last exit code|last terminating signal|parent bundle version) =|job state' | sed 's/^[[:space:]]*//' | paste -sd, -)
+  p=$(launchctl print "gui/$UID/local.screeen.trial.$1${2:+.$2}" 2>&1 | grep -E '^[[:space:]](state|runs|last exit code|last terminating signal|parent bundle version) =|job state|needs LWCR' | sed 's/^[[:space:]]*//' | sed 's/^properties = .*needs LWCR update.*/NEEDS LWCR UPDATE/' | paste -sd, -)
   c=$(pgrep -f "^trial-$1 --agent" | wc -l | tr -d ' ')
-  p="$p, launchctl list: $(launchctl list | awk -v l="local.screeen.trial.$1" '$3 == l { print $1 " " $2 }')"
-  local h
-  h=$(launchctl print "gui/$UID/local.screeen.trial.$1" 2>/dev/null | tr -d '\000' | LC_ALL=C grep -a -A3 '"cdhash"' | LC_ALL=C sed -n 's/.*0 = //p' | head -c 20 | xxd -p | cut -c1-12)
-  p="$p, registered for: ${h:--}"
-  echo "$1:     agent $([ "$c" = 0 ] && echo "DOES NOT RUN" || echo runs) | ${p:-not in launchd} | $(tail -1 "/tmp/local.screeen.trial.$1.agent" 2>/dev/null)"
+  echo "$(now)     agent $([ "$c" = 0 ] && echo "DOES NOT RUN" || echo runs) | ${p:-not in launchd} | $(tail -1 "/tmp/local.screeen.trial.$1.agent" 2>/dev/null)"
 }
 
 down() { # <name>: the agent ends as a crash would end it
   pkill -9 -f "^trial-$1 --agent"
-  echo "$1: the agent is killed"
+  echo "$(now) the agent is killed"
 }
 
-S1() { put S1 1; ask S1 status; put S1 2; ask S1 on; sleep 4; shows S1; }
-S2() { put S2 1; ask S2 on; sleep 4; shows S2; ask S2 off; sleep 2; shows S2; put S2 2; ask S2 on; sleep 4; shows S2; sleep 12; shows S2; ask S2 off; sleep 2; ask S2 on; sleep 4; shows S2; }
-S3() { put S3 1; ask S3 on; sleep 4; shows S3; put S3 2; ask S3 status; shows S3; down S3; sleep 14; shows S3; ask S3 on; sleep 12; shows S3; ask S3 again; sleep 5; shows S3; }
-S4() { put S4 1; ask S4 on; sleep 4; shows S4; put S4 2; ask S4 offon; sleep 5; shows S4; sleep 12; shows S4; }
-S5() { put S5 1; ask S5 on; sleep 4; shows S5; put S5 2; ask S5 again; sleep 5; shows S5; down S5; sleep 14; shows S5; }
-S6() { put S6 1; ask S6 on; sleep 4; shows S6; put S6 2; down S6; sleep 14; shows S6; ask S6 again; sleep 5; shows S6; }
-S7() { put S7 1; ask S7 on; sleep 4; shows S7; put S7 2; down S7; sleep 14; shows S7; ask S7 again; sleep 5; shows S7; }
-S8() { put S8 1; ask S8 on; sleep 4; shows S8; put S8 2; ask S8 status; sleep 35; shows S8; down S8; sleep 14; shows S8; }
+first() { put "$1" 1; ask "$1" on ${2:-}; sleep 5; shows "$1" ${2:-}; }
 
-S9() { put S9 1; ask S9 on; sleep 4; shows S9; ask S9 off; sleep 2; put S9 2; ask S9 again; sleep 5; shows S9; down S9; sleep 14; shows S9; put S9 3; ask S9 on; sleep 5; shows S9; ask S9 again; sleep 5; shows S9; }
+A1() { first A1; put A1 2; ask A1 again; sleep 5; shows A1; sleep 20; shows A1; ask A1 again; sleep 5; shows A1; down A1; sleep 14; shows A1; }
+A2() { first A2; put A2 2; ask A2 again; sleep 5; shows A2; sleep 20; shows A2; ask A2 again; sleep 5; shows A2; down A2; sleep 14; shows A2; }
+A3() { first A3; put A3 2; ask A3 on; sleep 5; shows A3; sleep 20; shows A3; }
+A4() { first A4; ask A4 off; sleep 2; put A4 2; ask A4 on; sleep 5; shows A4; sleep 20; shows A4; }
+A5() { first A5; ask A5 off; sleep 2; put A5 2; ask A5 on; sleep 5; shows A5; sleep 20; shows A5; }
+A6() { first A6 p1; put A6 2; ask A6 off p1; ask A6 on p2; sleep 5; shows A6 p2; sleep 20; shows A6 p2; down A6; sleep 14; shows A6 p2; }
+A7() { first A7; put A7 2; down A7; sleep 14; shows A7; ask A7 again; sleep 5; shows A7; }
+A8() { first A8; put A8 2; ask A8 again; sleep 5; shows A8; sleep 20; shows A8; put A8 3; down A8; sleep 14; shows A8; }
 
-make S9 3 3 own
-for s in S1 S2 S3 S4 S5 S8 S9; do
-  make $s 1 1 own
-  make $s 2 2 own
-done
-make S6 1 1 own # the same version number, another signature: the app that signs itself
-make S6 2 1 own
-make S7 1 1 adhoc # as they come from the build
-make S7 2 2 adhoc
-for s in S1 S2 S3 S4 S5 S6 S7 S8 S9; do $s >"$W/$s.log" 2>&1 & done
+for s in A1 A3 A4; do make $s 1 same trial; make $s 2 same trial; done
+for s in A2 A5; do make $s 1 own trial; make $s 2 own trial; done
+make A6 1 same trial p1
+make A6 2 same trial p1 p2
+make A7 1 same start
+make A7 2 same start
+make A8 1 same trial
+make A8 2 same start
+make A8 3 same start
+for s in A1 A2 A3 A4 A5 A6 A7 A8; do $s >"$W/$s.log" 2>&1 & done
 wait
-titles=("" "never registered, updated, turned on" "on and off, updated, turned on, off and on" "on, updated, crashed; registered over it; again"
-  "on, updated, off and on at once" "on, updated, again (waits for the end of the old one); crashed" "on, the same version signed anew, crashed; again"
-  "ad hoc: on, updated, crashed; again" "on, updated, left alone; crashed" "on and off, updated, again, crashed; updated, on over it, again")
-for i in 1 2 3 4 5 6 7 8 9; do
+sudo /usr/bin/log show --style compact --start "$T0" --predicate '(process == "kernel" AND eventMessage CONTAINS "Launch Constraint Violation" AND eventMessage CONTAINS "/Applications/A") OR (process == "launchd" AND eventMessage CONTAINS "LWCR" AND eventMessage CONTAINS "screeen.trial") OR (process IN {"backgroundtaskmanagementd","smd","xpcproxy"} AND (eventMessage CONTAINS "aunchItem" OR eventMessage CONTAINS "LWCR"))' >"$W/log.txt" 2>&1
+titles=("" "on, updated, off and on (2.2.147's way), left alone, off and on once more; crashed" "the same, with another plist in each build"
+  "on, updated, registered over it" "on, off, updated, on" "on, off, updated, on, with another plist in each build"
+  "another plist name in each build: the earlier one off, the new one on; crashed" "a starter that is the same in every build: on, updated, crashed; off and on"
+  "from no starter to a starter: updated, off and on; updated again, crashed")
+for i in 1 2 3 4 5 6 7 8; do
   echo
-  echo "== S$i: ${titles[$i]}"
-  cat "$W/S$i.log"
+  echo "== A$i: ${titles[$i]}"
+  { cat "$W/A$i.log"
+    grep -E "kernel\[.*Launch Constraint Violation" "$W/log.txt" | grep "/Applications/A$i.app" | sed -E 's/^[0-9-]+ ([0-9:]+)\.[0-9]+ .*(Launch Constraint Violation \([a-z ]+\)).*(\([A-Z][a-z ]+[^)]*\)) launching.*/\1   !! \2 \3/'
+    grep -E "launchd\[" "$W/log.txt" | grep "trial.A$i" | sed -E 's/^[0-9-]+ ([0-9:]+)\.[0-9]+ .*:\] (.*)/\1   launchd: \2/' | cut -c1-150
+  } | sort -s -k1,1
 done
+echo
+echo "== the login items' database, for A1 and A2"
+grep -E 'trial\.A[12]' "$W/log.txt" | grep -E 'found existing item|found item|changed|new item|Adding|added|updat' | sed -E 's/^[0-9-]+ //' | cut -c1-330 | head -40
 echo
 echo "== crash reports"
 ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i trial | head -20
-for f in ~/Library/Logs/DiagnosticReports/trial*.ips; do
-  [ -f "$f" ] && grep -E '"indicator"|"procPath"|"coalitionName"' "$f" | tr -s ' ' | paste -sd' ' - | cut -c1-400
-done | head -8

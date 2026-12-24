@@ -1,6 +1,6 @@
 // What macOS does with a login item (an SMAppService agent) when its app is replaced by another build. A stand-in for
 // the real app, as small as it can be: it registers, unregisters, and is the agent itself (an app with no window).
-//   trial status|on|off|again|offon <file>     does it and writes what came of it
+//   trial status|on|off|again|offon <file> [plist]   does it and writes what came of it
 //   trial-NAME --agent                         the agent: says which build it is, and stays
 #import <AppKit/AppKit.h>
 #import <ServiceManagement/ServiceManagement.h>
@@ -44,7 +44,7 @@ int main(int argc, const char** argv) {
     if (argc < 3) return 2;
     NSString* what = @(argv[1]);
     NSString* file = @(argv[2]);
-    SMAppService* s = [SMAppService agentServiceWithPlistName:[name stringByAppendingString:@".plist"]];
+    SMAppService* s = [SMAppService agentServiceWithPlistName:argc > 3 ? @(argv[3]) : [name stringByAppendingString:@".plist"]];
     NSError* e = nil;
     NSString* before = status(s);
     __block NSString* note = @"";

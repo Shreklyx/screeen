@@ -2,7 +2,7 @@
 name: Agent trial
 on:
   push:
-    branches: [claude/agent-trial-2026-12-23]
+    branches: [claude/agent-trial-2026-12-24]
 permissions:
   contents: read
 jobs:
