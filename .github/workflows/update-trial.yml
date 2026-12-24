@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, xcode-27]
+        os: [xcode-27] # (macOS 26: the whole test runs there)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
