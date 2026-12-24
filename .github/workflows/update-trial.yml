@@ -1,0 +1,26 @@
+# Only a trial, only on this branch: the update test of the working branch with the app built into it, alone (the whole
+# workflow takes a quarter of an hour to get there).
+name: Update trial
+on:
+  push:
+    branches: [claude/agent-trial-2026-12-24]
+    paths: [trial/update/**]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sw_vers | tr '\n' ' '; echo
+          commit=$(cat trial/update/commit)
+          git fetch -q --depth 1 origin "$commit" && git checkout -q "$commit"
+          git fetch -q --depth 1 origin b32450dbf8c6708ea0e0e014e4e337edece2b2aa
+          mkdir earlier && git archive FETCH_HEAD "macOS/Screen Share.app" | tar -x -C earlier
+          bash native/tests/mac_agent_update.sh "macOS/Screen Share.app" "earlier/macOS/Screen Share.app"
