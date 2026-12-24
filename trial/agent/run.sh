@@ -79,8 +79,17 @@ put() { # <name> <build>: the first one just goes there; the next ones as the ap
 hash() { codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
 
 holds() { # <name>: which of its code hashes the login items' database keeps
-  sudo sh -c "cat \"\$(ls -t /private/var/db/com.apple.backgroundtaskmanagement/*.btm | head -1)\"" >"$W/$1.btm" 2>"$W/$1.btm.err"
-  echo "$(now)       macOS keeps: $(python3 db.py "$W/$1.btm" "$W/$1.hashes" "trial.$1" 2>&1 | tail -1)"
+  local f
+  sudo find /private/var/db/com.apple.backgroundtaskmanagement -type f -name '*.btm' >"$W/$1.files" 2>/dev/null
+  while read -r f; do # (macOS 27 has more than one)
+    sudo cat "$f" >"$W/$1.btm" 2>/dev/null
+    python3 db.py "$W/$1.btm" "$W/$1.hashes" "trial.$1" >"$W/$1.said" 2>&1
+    grep -q 'items: 0$' "$W/$1.said" && continue
+    cp "$W/$1.btm" "$W/$1.its.btm"
+    echo "$(now)       macOS keeps: $(tail -1 "$W/$1.said")"
+    return
+  done <"$W/$1.files"
+  echo "$(now)       macOS keeps: nothing found in $(wc -l <"$W/$1.files" | tr -d ' ') files"
 }
 
 ask() { # <name> <what> [<plist>]: the app does it, started the way a person starts it
@@ -144,7 +153,9 @@ for i in 1 2 3 4 5 6 7 8 9; do
 done
 echo
 echo "== what an item of the login items' database is (A7's)"
-python3 db.py "$W/A7.btm" "$W/A7.hashes" trial.A7 all
+sudo ls -laR /private/var/db/com.apple.backgroundtaskmanagement | cut -c1-150 | head -40
+[ -e "$W/A7.its.btm" ] && python3 db.py "$W/A7.its.btm" "$W/A7.hashes" trial.A7 all
+sudo sfltool dumpbtm 2>&1 | grep -A 16 -E 'Name: +(start|trial)$' | head -60
 echo
 echo "== macOS about the rule it makes"
 grep -E 'LWCR|equirement' "$W/log.txt" | sed -E 's/^[0-9-]+ [0-9:.]+ +//; s/\[[0-9a-f:]+\]//; s/uuid=[0-9A-F-]+/uuid=…/g' | cut -c1-260 | sort | uniq -c | sort -rn | head -20
