@@ -39,6 +39,7 @@ struct MacHostStopTest {
     CMSampleBufferRef picture = sample(s->pixelFormat(), 0);
     if (!picture) return false;
     NSError* error = [NSError errorWithDomain:@"test" code:reason userInfo:nil];
+    __block bool watched = false;
     // Deliver stop on the video queue itself. A synchronous drain here would deadlock.
     dispatch_sync(s->videoQueue, ^{
       s->running = true;
@@ -48,17 +49,19 @@ struct MacHostStopTest {
       s->pacer.came(nowMs()); // (and one waits for its turn)
       s->startTimer();
       shared->setStreaming(true);
+      watched = AtWork::now == 1; // (somebody watches: macOS must not)
       s->onVideo(picture); // one more is on its way to this queue
       s->onStopped(error);
       s->onStopped(error); // duplicate stop notifications are harmless
     });
     CFRelease(picture);
     for (int i = 0; i < 3; i++) dispatch_sync(s->videoQueue, ^{});
+    const int atWork = AtWork::now; // (over: macOS may doze the app off again)
     host.setStreaming(true); // late viewer
     host.keyframe();
     dispatch_sync(s->videoQueue, ^{});
     const auto info = host.info();
-    return info.ended && info.error == (reason == SCStreamErrorUserDeclined ? "permission" : "capture-stopped") &&
+    return watched && !atWork && AtWork::now == 0 && info.ended && info.error == (reason == SCStreamErrorUserDeclined ? "permission" : "capture-stopped") &&
            !s->running && !s->streaming && !s->timer && !s->pacer.fresh() && !s->lastImage && !s->fresh &&
            !s->encoder && s->encoded == 0;
   }

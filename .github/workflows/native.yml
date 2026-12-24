@@ -40,6 +40,7 @@ jobs:
           build/local_mouse_test
           build/control_panel_test
           build/opus_test
+          build/route_test
       # Remote control: who may send input, pairing with the link and the owner's yes, held keys let go
       - name: "Remote control: only a paired device, never a guest"
         run: native/tests/control_session.sh build 8120 3520
@@ -407,6 +408,10 @@ jobs:
           build/local_mouse_test.exe
           build/control_panel_test.exe
           build/opus_test.exe
+          # (both mostly wait: side by side, and with nothing else going on)
+          build/win_timers_test.exe & timers=$!
+          build/route_test.exe
+          wait $timers
           build/audio_bench.exe 5
           build/crypto_portable_test.exe --expect portable
           build/audio_ring_test.exe
@@ -809,6 +814,7 @@ jobs:
           build-arm64/local_mouse_test
           build-arm64/control_panel_test
           build-arm64/opus_test
+          build-arm64/route_test
           build-arm64/audio_bench 5
           build-arm64/pixel_lossless_bench 3840 2160 15
       # the app's own code, with made-up input: no window shown, no permission asked, no server, no keychain

@@ -21,6 +21,7 @@
 #include "hevc_annexb.h"
 #include "pixel_lossless.h"
 
+#include "at_work.h"
 #include "audio_ring.h"
 #include <cstring>
 #include "clock.h"
@@ -89,6 +90,7 @@ NSString* const kShader = @"#include <metal_stdlib>\n"
 }  // namespace
 
 struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
+  AtWork work; // (as long as it watches)
   CALayer* layer = nil;
   dispatch_queue_t queue = dispatch_queue_create("ss.decode", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
   std::mutex inbox;
@@ -407,6 +409,7 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
 };
 
 MacPlayer::MacPlayer(CALayer* layer) : impl_(std::make_shared<Impl>()) {
+  impl_->work.set(true);
   impl_->layer = layer;
   layer.contentsGravity = kCAGravityResizeAspect; // the whole picture, its aspect kept
   layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
@@ -416,6 +419,7 @@ MacPlayer::MacPlayer(CALayer* layer) : impl_(std::make_shared<Impl>()) {
 
 MacPlayer::~MacPlayer() {
   detach();
+  impl_->work.set(false);
   [impl_->metal removeFromSuperlayer];
 }
 

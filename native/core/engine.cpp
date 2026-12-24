@@ -1599,6 +1599,8 @@ struct Engine::Impl {
     if (it == viewers.end() || !it->second.direct) return;
     Viewer& v = it->second;
     const std::string& state = info["state"].str();
+    // connected already: only the way it goes is another one (see DirectEndpoint::moved)
+    const bool moved = v.state == "connected" && state == "connected";
     v.state = state;
     v.path = info["path"].str("");
     v.aead = info["aead"].str(v.aead);
@@ -1606,9 +1608,10 @@ struct Engine::Impl {
     if (state == "connected") {
       loop.cancel(v.directTimer);
       kbps = wanted(); // (a line from the internet: the internet's bitrate)
-      applyBitrate(true);
+      applyBitrate(!moved);
       updateStreaming();
-      encoderKeyframe();
+      // (a new way while the old one still worked: nothing is lost, the picture just goes on)
+      if (!moved || info["gap"].b(false)) encoderKeyframe();
     } else if (state == "failed") {
       const Json& d = info["diag"];
       bool nothing = d.isObject() && !d["server"].b() && !d["turn"].b() && !d["tcp"].b();

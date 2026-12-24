@@ -9,6 +9,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #include <mach/mach_time.h>
 
+#include "at_work.h"
 #include "flac_sender.h"
 #include "frame_pacer.h"
 #include "opus_audio.h"
@@ -116,6 +117,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   SSStreamOutput* output = nil;
   dispatch_source_t timer = nil;
   std::atomic<bool> streaming{false}, wantKey{true}, running{false};
+  AtWork work; // (while somebody watches)
   bool disposed = false; // videoQueue only, the owner may release engine after stop()
   int restarts = 0;
   double restartsSince = 0;
@@ -608,6 +610,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     // their own queues. This callback may race stop() or run on videoQueue.
     if (!running.exchange(false)) return true;
     streaming = false;
+    work.set(false);
     auto self = shared_from_this();
     dispatch_async(videoQueue, ^{
       if (self->disposed) return;
@@ -666,6 +669,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   void stop() {
     running = false;
     streaming = false;
+    work.set(false);
     // on the video queue: whatever runs there finishes first, nothing reaches the engine after
     dispatch_sync(videoQueue, ^{
       disposed = true;
@@ -690,6 +694,7 @@ void MacHost::stop() { impl_->stop(); }
 
 void MacHost::setStreaming(bool on) {
   impl_->streaming = on && impl_->running;
+  impl_->work.set(impl_->streaming);
   if (impl_->streaming) keyframe();
 }
 

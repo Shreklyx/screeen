@@ -6,6 +6,7 @@
 #include <mutex>
 #include <thread>
 
+#include "at_work.h"
 #include "audio.h"
 #include "capture.h"
 #include "clock.h"
@@ -74,6 +75,7 @@ struct HostPipeline::Impl {
   std::thread thread;
   std::atomic<bool> quit{false}, streaming{false}, wantKey{true};
   std::atomic<double> bitrate{20e6};
+  AtWork work; // (while somebody watches)
   mutable std::mutex mu;
   Info info;
   std::unique_ptr<AudioCapture> audio;
@@ -208,6 +210,7 @@ void HostPipeline::start(const Options& options) {
   stop();
   impl_->opts = options;
   impl_->quit = false;
+  impl_->work.set(impl_->streaming);
   impl_->info = Info{};
   impl_->thread = std::thread([this] { impl_->run(); });
   if (options.audio) {
@@ -221,12 +224,14 @@ void HostPipeline::start(const Options& options) {
 
 void HostPipeline::stop() {
   impl_->quit = true;
+  impl_->work.set(false);
   if (impl_->thread.joinable()) impl_->thread.join();
   impl_->audio.reset();
 }
 
 void HostPipeline::setStreaming(bool on) {
   impl_->streaming = on;
+  impl_->work.set(on);
   if (on) impl_->wantKey = true;
 }
 

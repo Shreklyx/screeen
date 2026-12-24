@@ -14,7 +14,7 @@ endif()
 
 add_library(sscore STATIC
   common/pixel_tiles.cpp
-  core/clock.cpp core/crypto.cpp core/crypto_core.cpp core/json.cpp core/net.cpp core/ws_plain.cpp core/ws_bench.cpp core/direct.cpp core/engine.cpp)
+  core/clock.cpp core/crypto.cpp core/crypto_core.cpp core/json.cpp core/net.cpp core/ws_plain.cpp core/ws_bench.cpp core/routes.cpp core/direct.cpp core/engine.cpp)
 target_include_directories(sscore PUBLIC core)
 if(WIN32)
   target_link_libraries(sscore PUBLIC ws2_32 iphlpapi bcrypt)
@@ -125,10 +125,24 @@ if(SS_TESTS)
   # the sender's pacing: no picture waits for a clock of ours, no more than the frame rate goes on
   add_executable(frame_pacer_test tests/frame_pacer_test.cpp)
   target_include_directories(frame_pacer_test PRIVATE common)
+  # the ways between the two ends: the choice alone on made-up networks, then two endpoints and a network that changes
+  add_executable(route_test tests/route_test.cpp)
+  target_link_libraries(route_test PRIVATE sscore)
+  if(WIN32)
+    # … and Windows' timers: an app with its window minimized keeps them while somebody watches
+    add_executable(win_timers_test tests/win_timers_test.cpp)
+    target_include_directories(win_timers_test PRIVATE windows)
+    target_compile_definitions(win_timers_test PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    target_link_libraries(win_timers_test PRIVATE winmm user32)
+    if(NOT MSVC)
+      target_link_options(win_timers_test PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+    add_test(NAME win_timers_test COMMAND win_timers_test)
+  endif()
   # … and the viewer's control panel: its words, and the log of what was switched, when and why
   add_executable(control_panel_test tests/control_panel_test.cpp)
   target_include_directories(control_panel_test PRIVATE common)
-  foreach(t pixel_lossless_test lossless_test audio_ring_test opus_test spatial_test crypto_test crypto_portable_test sscore_test input_test keys_test vinput_test control_panel_test frame_pacer_test)
+  foreach(t pixel_lossless_test lossless_test audio_ring_test opus_test spatial_test crypto_test crypto_portable_test sscore_test input_test keys_test vinput_test control_panel_test frame_pacer_test route_test)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
 endif()

@@ -157,14 +157,6 @@ std::string ipString(const uint8_t* p) {
   return std::to_string(p[0]) + "." + std::to_string(p[1]) + "." + std::to_string(p[2]) + "." + std::to_string(p[3]);
 }
 
-int rankOf(const std::string& kind) {
-  if (kind == "lan") return 0;
-  if (kind == "internet") return 1;
-  if (kind == "relay") return 2;
-  if (kind == "turn") return 3;
-  return 4; // tcp
-}
-
 }  // namespace
 
 /* ------------------------------------------------ crypto & packets */
@@ -657,13 +649,18 @@ struct DirectEndpoint::Peer {
   std::string aead; // what they are: kAes128Gcm or kChaCha20Poly1305
   uint64_t counter = 0;
   std::string state = "new";
-  std::optional<Path> path;
+  std::optional<Path> path; // the way in use (see routes)
   std::vector<Candidate> cands;
-  std::map<std::string, std::pair<double, bool>> probes; // id → sent, via relay
-  double probeStart = 0, probeUntil = 0, nextProbe = 0;
+  Routes routes;          // every way to the other end, and which one is the best
+  double lookingFrom = 0; // since when they are asked
   double lastRecv = 0, lastSent = 0;
+  // the last answer to this side's pings (the sharer: the viewer's last ping) – or until when the first one may take
+  double heardAt = 0;
+  Rinfo from;      // where its last packet came from
+  Rinfo mediaFrom; // … and the picture's last one
   std::optional<Candidate> publicAddr;
   int regTimer = 0, regTries = 0, failTimer = 0;
+  double regAt = -1e9; // when it was registered once more, for want of an answer on the way in use
   std::function<void()> onRegistered;
   bool tcpOnly = false;
   std::unique_ptr<WebSocket> tcp;
@@ -1030,7 +1027,13 @@ void DirectEndpoint::connectPeer(const std::string& id, const Offer& other, cons
   // the other end's TURN address is reached through our own allocation
   for (const Candidate& c : p.cands) if (c.turn && turn_) turn_->bind(c);
   p.state = "connecting";
-  startProbing(p, 10000);
+  const double t = nowMs();
+  p.lookingFrom = t;
+  p.routes.clear();
+  for (const Candidate& c : p.cands) p.routes.add(c.address, c.port, c.turn ? Routes::By::Turn : Routes::By::Direct, isPrivate(c.address), t);
+  if (server_) p.routes.add(server_->address, server_->port, Routes::By::Relay, false, t);
+  p.routes.add("tcp:" + std::to_string(p.session), 0, Routes::By::Tcp, false, t);
+  p.routes.search(t, 10000);
   p.failTimer = loop_.setTimer(8000, [this, id] {
     auto pi = peers_.find(id);
     if (pi == peers_.end() || pi->second->state != "connecting") return;
@@ -1163,65 +1166,58 @@ void DirectEndpoint::send(Peer& p, uint8_t type, const uint8_t* payload, size_t 
 
 /* ---- finding a path */
 
-void DirectEndpoint::startProbing(Peer& p, double ms) {
-  p.probeStart = nowMs();
-  p.probeUntil = p.probeStart + ms;
-  p.nextProbe = 0;
-}
-
-void DirectEndpoint::probe(Peer& p, double t) {
-  if (t < p.nextProbe || t > p.probeUntil || !p.sendKey) return;
-  p.nextProbe = t + 100;
-  double since = t - p.probeStart;
-  bool tcpNow = forceTcp || p.tcpOnly;
-  bool forced = forceRelay || forceTurn || tcpNow;
-  struct Target {
-    std::string address;
-    uint16_t port;
-    bool relay;
-  };
-  std::vector<Target> targets;
-  if (!forced) for (const Candidate& c : p.cands) if (!c.turn) targets.push_back({c.address, c.port, false});
-  // the relays only after a moment: a direct path is better
-  if (server_ && (!forced || forceRelay) && (forceRelay || since > 1000)) targets.push_back({server_->address, server_->port, true});
-  if (turn_ && (!forced || forceTurn) && (forceTurn || since > 1500)) {
-    for (const Candidate& c : p.cands) if (c.turn && turn_->bound(c.address, c.port)) targets.push_back({c.address, c.port, false});
-  }
-  // no UDP path yet after 2 s: the WebSocket too (opened once, probed like the others)
-  if (!tcpUrl_.empty() && (!forced || tcpNow) && (tcpNow || (since > 2000 && p.state != "connected"))) openTcp(p);
-  if (p.tcp && p.tcpReady && (!forced || tcpNow) && (tcpNow || since > 2000)) targets.push_back({"tcp:" + std::to_string(p.session), 0, false});
-  for (const Target& target : targets) {
-    uint8_t id[8];
-    randomBytes(id, 8);
-    p.probes[toHex(id, 8)] = {t, target.relay};
-    sendTo(p, target.address, target.port, PROBE, id, 8);
-  }
-  if (p.probes.size() > 400) p.probes.clear();
-}
-
-void DirectEndpoint::onProbeAck(Peer& p, const uint8_t* body, size_t n, const Rinfo& from) {
-  if (n < 8) return;
-  auto it = p.probes.find(toHex(body, 8));
-  if (it == p.probes.end()) return;
-  double t = nowMs();
-  bool relay = server_ && from.address == server_->address && from.port == server_->port;
-  std::string kind = from.tcp ? "tcp" : from.turn ? "turn" : relay ? "relay" : isPrivate(from.address) ? "lan" : "internet";
-  Peer::Path candidate{from.address, from.port, kind, t - it->second.first};
-  bool better = !p.path || rankOf(kind) < rankOf(p.path->kind) ||
-                (rankOf(kind) == rankOf(p.path->kind) && candidate.rtt + 2 < p.path->rtt && p.path->address != candidate.address);
-  if (better) {
-    p.path = candidate;
-    if (p.state != "connected") {
-      loop_.cancel(p.failTimer);
-      setState(p, "connected");
-    } else if (ev_.state) {
-      Json info = Json::object();
-      info.set("state", "connected").set("path", kind).set("rtt", candidate.rtt).set("aead", p.aead);
-      ev_.state(p.id, info);
+/** The ways to the other end: asks the ones that are due (routes.h says which), and takes another one when it is
+ *  better or the one in use died. */
+void DirectEndpoint::look(Peer& p, double t) {
+  const double since = t - p.lookingFrom;
+  const bool tcpNow = forceTcp || p.tcpOnly, forced = forceRelay || forceTurn || tcpNow;
+  auto usable = [&](const Routes::Route& r) {
+    switch (r.by) {
+      case Routes::By::Direct: return !forced;
+      // (through somebody else only after a moment: most of the time the other end answers directly by then)
+      case Routes::By::Relay: return forceRelay || (!forced && since > 500);
+      case Routes::By::Turn: return (forceTurn || (!forced && since > 800)) && turn_ && turn_->bound(r.address, r.port);
+      default: return (tcpNow || !forced) && p.tcp && p.tcpReady;
     }
-  } else if (p.path && p.path->address == candidate.address && p.path->port == candidate.port) {
-    p.path->rtt = candidate.rtt;
+  };
+  // no UDP gets through (yet, or any more): the WebSocket (opened once, asked like the others)
+  if (!tcpUrl_.empty() && (tcpNow || (!forced && since > 1500 && !p.routes.udpAnswers(t)))) openTcp(p);
+  std::vector<Routes::Ask> asks;
+  const Routes::Change change = p.routes.tick(t, usable, asks);
+  for (const Routes::Ask& a : asks) sendTo(p, a.address, a.port, PROBE, a.id.data(), a.id.size());
+  // the way in use is silent: perhaps this computer's address changed – the server's relay has to know the new one
+  if (server_ && p.publicAddr && p.routes.silent(t) && t - p.regAt > 1000) {
+    p.regAt = t;
+    const Bytes r = registration(role_ == Role::Host ? 1 : 2, p.session, p.secret);
+    socket_.sendTo(server_->address, server_->port, r.data(), r.size());
   }
+  const Routes::Route* used = p.routes.used();
+  if (change != Routes::Change::None || (used && p.path && p.path->kind != used->kind())) moved(p, change, t);
+}
+
+/** Another way is the one in use (or what it is turned out differently): the app hears of it. */
+void DirectEndpoint::moved(Peer& p, Routes::Change why, double t) {
+  const Routes::Route* used = p.routes.used();
+  if (!used) return;
+  p.path = Peer::Path{used->address, used->port, used->kind(), used->rtt()};
+  if (p.state != "connected") {
+    loop_.cancel(p.failTimer);
+    p.heardAt = t + 4000; // (the other end may still be looking for its own way)
+    setState(p, "connected");
+    return;
+  }
+  if (!ev_.state) return;
+  Json info = Json::object();
+  info.set("state", "connected").set("path", p.path->kind).set("rtt", p.path->rtt).set("aead", p.aead);
+  if (why == Routes::Change::Dead) info.set("gap", true); // (what was on its way is lost)
+  ev_.state(p.id, info);
+}
+
+void DirectEndpoint::onProbeAck(Peer& p, const uint8_t* body, size_t n) {
+  if (n < 8) return;
+  const double t = nowMs();
+  const Routes::Change change = p.routes.answered(body, t);
+  if (change != Routes::Change::None) moved(p, change, t);
 }
 
 /* ---- receiving */
@@ -1262,13 +1258,24 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
   if (dropIncoming && dropIncoming(msg[1], body.data(), body.size())) return; // (tests)
   double t = nowMs();
   p.lastRecv = t;
+  if (!from.tcp && !from.turn && !(from == p.from) && !(server_ && from.address == server_->address && from.port == server_->port)) {
+    // (from an address nobody told: another network, or a router with a port of its own for every address – that is
+    // where the other end is reached from now on, if it answers there)
+    p.routes.came(from.address, from.port, Routes::By::Direct, isPrivate(from.address), t);
+  }
+  p.from = from;
+  if ((msg[1] == MEDIA || msg[1] == FEC) && !(from == p.mediaFrom)) {
+    // the picture takes another way: what its packets took on the earlier one says nothing of a queue on this one
+    p.mediaFrom = from;
+    p.owdMin[0] = p.owdMin[1] = 1e9;
+  }
   p.stats.bytes += n;
   switch (msg[1]) {
     case PROBE:
       if (body.size() >= 8) sendTo(p, from.address, from.port, PROBE_ACK, body.data(), 8);
       break;
     case PROBE_ACK:
-      onProbeAck(p, body.data(), body.size(), from);
+      onProbeAck(p, body.data(), body.size());
       break;
     case MEDIA:
       // (a frame in parts: its first one – the others are PART packets)
@@ -1293,6 +1300,7 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
       if (role_ == Role::Host) onAck(p, body.data(), body.size(), t);
       break;
     case PING:
+      p.heardAt = std::max(p.heardAt, t);
       if (body.size() >= 8) {
         uint8_t pong[16];
         std::memcpy(pong, body.data(), 8);
@@ -1333,6 +1341,7 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
       break;
     case BYE:
       p.path.reset();
+      p.routes.clear();
       setState(p, "closed");
       break;
     default:
@@ -1343,6 +1352,7 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
 void DirectEndpoint::onPong(Peer& p, double t1, double t2, double t3) {
   double rtt = t3 - t1;
   if (!(rtt >= 0 && rtt < 10000)) return;
+  p.heardAt = std::max(p.heardAt, t3);
   auto& c = p.clock;
   c.samples.push_back({rtt, t2 - (t1 + t3) / 2});
   if (c.samples.size() > 20) c.samples.pop_front();
@@ -2283,12 +2293,17 @@ void DirectEndpoint::tick() {
     auto it = peers_.find(id);
     if (it == peers_.end()) continue;
     Peer& p = *it->second;
-    if (p.sendKey) probe(p, t);
+    if (p.sendKey) look(p, t);
+    it = peers_.find(id);
+    if (it == peers_.end() || it->second.get() != &p) continue; // (the app closed it)
     if (p.state != "connected") continue;
-    // the path went quiet: look for one again (the relay included)
-    if (t - p.lastRecv > 2000 && t > p.probeUntil) startProbing(p, 8000);
-    if (t - p.lastRecv > 6000) {
+    // Nothing comes from it any more. Or it is there, but this side's pings are not answered (the sharer: the viewer's do
+    // not come) although it answers the probes: an earlier version at the other end that sends to where nobody is, and
+    // stays with that – only a new connection helps. (Not a browser: hidden, its pings wait for minutes.)
+    const bool deaf = p.path && p.path->kind != "tcp" && t - p.heardAt > (role_ == Role::Host ? 6000 : 4000) && t - p.lastRecv < 1000;
+    if (deaf || t - p.lastRecv > 6000) {
       p.path.reset();
+      p.routes.restart(t);
       setState(p, "lost");
       continue;
     }

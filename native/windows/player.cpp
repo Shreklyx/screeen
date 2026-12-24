@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "at_work.h"
 #include "clock.h"
 #include "gpu.h"
 
@@ -99,6 +100,7 @@ struct Frame {
 struct VideoPlayer::Impl {
   HWND window;
   VideoPlayer* owner;
+  AtWork work; // (as long as it watches)
   std::thread thread;
   std::mutex mu;
   std::condition_variable cv;
@@ -617,6 +619,7 @@ bool VideoPlayer::hevcSupported() {
 VideoPlayer::VideoPlayer(HWND window) : impl_(new Impl) {
   impl_->window = window;
   impl_->owner = this;
+  impl_->work.set(true);
   impl_->thread = std::thread([this] { impl_->run(); });
 }
 

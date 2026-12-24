@@ -12,6 +12,8 @@
 // answers, packets go through the server's UDP relay – or the TURN server – or, when no UDP gets
 // through at all, in a WebSocket to the server (wss://…/direct), where a frame is one packet and the
 // viewer confirms each one (a queue on the way shows at the sharer, which drops frames instead).
+// Each side goes on measuring all of them for as long as it is connected, and sends on the one that
+// takes the least time (routes.h).
 //
 // Everything runs on the Loop's thread.
 #pragma once
@@ -30,6 +32,7 @@
 #include "crypto.h"
 #include "json.h"
 #include "net.h"
+#include "routes.h"
 #include "websocket.h"
 
 namespace ss {
@@ -159,6 +162,7 @@ class DirectEndpoint {
     uint16_t port = 0;
     bool tcp = false;
     bool turn = false;
+    bool operator==(const Rinfo& o) const { return port == o.port && tcp == o.tcp && turn == o.turn && address == o.address; }
   };
   void onMessage(const uint8_t* msg, size_t n, const Rinfo& from);
   void transmitRaw(const std::string& ip, uint16_t port, const uint8_t* data, size_t n) { socket_.sendTo(ip, port, data, n); }
@@ -180,9 +184,9 @@ class DirectEndpoint {
   /** The AEADs this side offers, the fastest here first: with the CPU's AES instructions AEGIS-128L, without
    *  them (or as a browser, in the tests) ChaCha20-Poly1305. */
   std::vector<std::string> aeadList() const;
-  void startProbing(Peer& p, double ms);
-  void probe(Peer& p, double t);
-  void onProbeAck(Peer& p, const uint8_t* body, size_t n, const Rinfo& from);
+  void look(Peer& p, double t);
+  void moved(Peer& p, Routes::Change why, double t);
+  void onProbeAck(Peer& p, const uint8_t* body, size_t n);
   void onPong(Peer& p, double t1, double t2, double t3);
   void onMedia(Peer& p, const uint8_t* body, size_t n, double t);
   void onFec(Peer& p, const uint8_t* body, size_t n, double t);
