@@ -38,6 +38,7 @@ static void runFor(double s) {
 
 int main() {
   @autoreleasepool {
+    netInit(); // (as main does: a closed pipe is an error, not a signal. The keychain tool's stand-in ends unread)
     NSApplication.sharedApplication.activationPolicy = NSApplicationActivationPolicyProhibited;
     const IMP nothing = imp_implementationWithBlock(^(id, void*, void*) {});
     method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:)), nothing);

@@ -207,6 +207,7 @@ static void live(const std::string& server, const std::string& room) {
 
 int main(int argc, char** argv) {
   @autoreleasepool {
+    netInit(); // (as main does: a closed pipe is an error, not a signal. The keychain tool's stand-in ends unread)
     const bool onServer = argc > 3 && std::string(argv[1]) == "--live";
     if (argc > (onServer ? 4 : 1)) folder = @(argv[onServer ? 4 : 1]);
     NSApplication.sharedApplication.activationPolicy = NSApplicationActivationPolicyProhibited;
@@ -239,7 +240,6 @@ int main(int argc, char** argv) {
     auto tell = [&win](const char* json) { [win event:json session:[[win valueForKey:@"session"] intValue]]; };
     auto account = [](const char* json) { accountEvent(Json::parse(json)); };
     int status = 0;
-    netInit(); // (as main does: a closed pipe is an error, not a signal)
     runSecurity(@[], [@"" stringByPaddingToLength:1 << 20 withString:@"x" startingAtIndex:0], &status); // (more than a pipe holds)
     check(status == 1, "the keychain's tool ends before it has read what it is given: the app goes on");
     check(!win.window.visible, "the window is not shown");
