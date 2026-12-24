@@ -23,4 +23,11 @@ jobs:
           git fetch -q --depth 1 origin "$commit" && git checkout -q "$commit"
           git fetch -q --depth 1 origin b32450dbf8c6708ea0e0e014e4e337edece2b2aa
           mkdir earlier && git archive FETCH_HEAD "macOS/Screen Share.app" | tar -x -C earlier
-          bash native/tests/mac_agent_update.sh "macOS/Screen Share.app" "earlier/macOS/Screen Share.app"
+          bash native/tests/mac_agent_update.sh "macOS/Screen Share.app" "earlier/macOS/Screen Share.app" && exit 0
+          set +e
+          echo "== what runs"; ps -axo pid,ppid,etime,command | grep "[S]creen Share"
+          echo "== what macOS takes for running apps"; lsappinfo list | grep -B1 -A9 "Screen Share\|Zeylu" | head -60
+          echo "== crash reports"; for f in $(ls -t ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i screen | head -2 | tr ' ' '?'); do head -c 3000 ~/Library/Logs/DiagnosticReports/$f; echo; done
+          echo "== the app's log"; log show --last 2m --style compact --predicate 'process == "Screen Share"' 2>/dev/null | grep -v "CoreAnalytics\|\[com.apple.defaults" | cut -c1-260 | tail -90
+          echo "== launching"; log show --last 2m --style compact --predicate '(process == "launchservicesd" OR process == "open" OR process == "runningboardd" OR process == "smd" OR process == "backgroundtaskmanagementd") AND eventMessage CONTAINS[c] "screen"' 2>/dev/null | cut -c1-300 | tail -40
+          exit 1
