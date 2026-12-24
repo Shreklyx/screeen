@@ -1084,3 +1084,10 @@ the Windows switch on a person's own Windows 11 PC.
 **Open**: nothing keeps a display or a computer awake while somebody watches. On Windows the tray menu of the always-available
 agent has no "Eszköz párosítása…" (the Mac's menu has it), and it does not answer a pairing request: for the first pairing the
 app has to be open there, with a "Távoli asztal" share. The user looked for the room's full link on the PC and did not find it.
+
+**Released** on 2026-12-24 at the user's request: `main` moved forward to 631d045, Native apps 152 (51572674519) green,
+`desktop-latest` is 2.2.152. Read back from there: the feed's number, the installer's sha512, name and version, the Mac app's
+version, id and name, the agent's starter in both folders (its sha256, startable), and that the login item starts it. The
+update test ran once more on these sources on macOS 27.0.1 (51572722826). No file of the servers or the website changed. The
+live website is `main`'s in all 22 files: its owner updated it on 2026-12-24, after 2.2.147. Installed apps offer 2.2.152,
+the user clicks to install.
