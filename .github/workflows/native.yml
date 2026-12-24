@@ -1130,9 +1130,14 @@ jobs:
         run: |
           app="dist/Screen Share.app/Contents/MacOS/Screen Share"
           cli=build-arm64/ss-cli
-          job="dist/Screen Share.app/Contents/Library/LaunchAgents/hu.mozizas.screenshare.agent.plist"
+          job="dist/Screen Share.app/Contents/Library/LaunchAgents/hu.mozizas.screenshare.always.plist"
           plutil -lint "$job"
-          [ "$(plutil -extract BundleProgram raw "$job")" = "Contents/MacOS/Screen Share" ] || { echo "::error::the login item's job does not start this app"; exit 1; }
+          [ "$(plutil -extract BundleProgram raw "$job")" = "Contents/MacOS/Zeylu" ] || { echo "::error::the login item's job does not start this app"; exit 1; }
+          # the program it starts has to stay the same for good: macOS starts no other one under the login item's name
+          echo "8a4a0a9caca92f1fa39a6cdb00a09794bc4d9234e371a1b8fdba6c5834509146  native/mac/starter/Zeylu" | shasum -a 256 -c - || { echo "::error::the starter is another program now (native/mac/starter/starter.c)"; exit 1; }
+          cp "dist/Screen Share.app/Contents/MacOS/Zeylu" "$RUNNER_TEMP/in-the-app" && cp native/mac/starter/Zeylu "$RUNNER_TEMP/kept"
+          codesign --remove-signature "$RUNNER_TEMP/in-the-app" "$RUNNER_TEMP/kept"
+          cmp "$RUNNER_TEMP/in-the-app" "$RUNNER_TEMP/kept" || { echo "::error::the app has another starter"; exit 1; }
           [ "$(plutil -extract ProgramArguments.1 raw "$job")" = "--agent" ] || { echo "::error::the login item does not start the agent"; exit 1; }
           "$app" --login-item status
           srv=http://127.0.0.1:8098
@@ -1209,8 +1214,12 @@ jobs:
           '
           if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
       - name: "Always available after an update: the new version's agent runs"
-        timeout-minutes: 4
-        run: bash native/tests/mac_agent_update.sh "dist/Screen Share.app"
+        timeout-minutes: 6
+        run: |
+          # (2.2.147 as it was released, built into the repository: the last version whose login item was the app itself)
+          git fetch -q --depth 1 origin b32450dbf8c6708ea0e0e014e4e337edece2b2aa
+          mkdir earlier && git archive FETCH_HEAD "macOS/Screen Share.app" | tar -x -C earlier
+          bash native/tests/mac_agent_update.sh "dist/Screen Share.app" "earlier/macOS/Screen Share.app"
       - name: "Remote control from this Mac: the raw keyboard and mouse reading starts and stops"
         timeout-minutes: 2
         run: |

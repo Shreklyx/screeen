@@ -8,14 +8,18 @@ set(SS_BUILD "0" CACHE STRING "build number (CI run), shown in the About panel")
 
 add_executable(ScreenShareMac MACOSX_BUNDLE
   main_mac.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm ../common/pixel_lossless.cpp sign_local.sh
-  hu.mozizas.screenshare.agent.plist MenuBarTemplate.png MenuBarTemplate@2x.png app.icns hu.lproj/InfoPlist.strings)
+  hu.mozizas.screenshare.always.plist hu.mozizas.screenshare.agent.plist starter/Zeylu MenuBarTemplate.png MenuBarTemplate@2x.png app.icns hu.lproj/InfoPlist.strings)
 # the icon (icon.png is the same picture at 1024 px), its one-coloured form for the menu bar, and the name shown
 set_source_files_properties(MenuBarTemplate.png MenuBarTemplate@2x.png app.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 set_source_files_properties(hu.lproj/InfoPlist.strings PROPERTIES MACOSX_PACKAGE_LOCATION Resources/hu.lproj)
 # signs the app (and its updates) with this Mac's own identity, so that macOS remembers the permissions
 set_source_files_properties(sign_local.sh PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-# always available: launchd's job for the login item (SMAppService), in Contents/Library/LaunchAgents
-set_source_files_properties(hu.mozizas.screenshare.agent.plist PROPERTIES MACOSX_PACKAGE_LOCATION Library/LaunchAgents)
+# always available: launchd's job for the login item (SMAppService), in Contents/Library/LaunchAgents, and the program it
+# starts, which is never built with the app (starter/starter.c says why). "agent" is the login item of the versions up to
+# 2.2.147: only there so that it can be taken off.
+set_source_files_properties(hu.mozizas.screenshare.always.plist hu.mozizas.screenshare.agent.plist PROPERTIES
+  MACOSX_PACKAGE_LOCATION Library/LaunchAgents)
+set_source_files_properties(starter/Zeylu PROPERTIES MACOSX_PACKAGE_LOCATION MacOS)
 set_target_properties(ScreenShareMac PROPERTIES
   OUTPUT_NAME "Screen Share"
   MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in

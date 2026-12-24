@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Always available (turned on under Gépeim, per user): launchd starts the app's menu-bar agent at login and
+     again if it crashes; quitting it ends it until the next login. Registered with SMAppService. What launchd starts is
+     the same small program in every version, which becomes the app's own (starter/starter.c says why). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>hu.mozizas.screenshare.always</string>
+  <key>BundleProgram</key>
+  <string>Contents/MacOS/Zeylu</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>Screen Share</string>
+    <string>--agent</string>
+  </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>hu.mozizas.screenshare.native</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+</dict>
+</plist>
