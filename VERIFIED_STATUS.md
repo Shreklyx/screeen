@@ -19,20 +19,35 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a páro
 
 A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
+## A késés útvonalai és az állandó elérés (a 2.2.147 utáni kiadás, 2026. december 24.)
+
+- **Melyik úton megy a kép, a hang és az egér.** A kiadott app a kapcsolódáskor egyszer választott utat, és utána szinte soha nem váltott. Az új végig méri az összes lehetséges utat, és mindig a leggyorsabbat használja.
+- **Ha egy út megszakad.** Megváltozott hálózati cím után a kép 0,26 másodperc múlva megy tovább, a közvetlen út elvesztése után 0,28 múlva. A 2.2.147-ben mindkét esetben végleg megállt a kép és az egér. Mérve két valódi végponttal, egy gépen belül, menet közben változó hálózaton.
+- **Kábel és Wi-Fi egyszerre.** Az app a gyorsabbat választja, nem azt, amelyik előbb válaszolt. Egy lassú VPN sem előzi meg a helyi hálózatot. Két egyforma út között tíz perc alatt egyszer sem váltott, rossz vonalon fél óra alatt sem (szimulált hálózat).
+- **Lassítás a háttérben.** Ha az app ablaka nem látszik, a rendszer lelassítja: a macOS körülbelül 35 másodperc után (0,6 ms helyett 96 ms-ot késik az időzítés), a Windows 11 a kicsinyítés után 5 másodperccel (1 ms helyett 15,8 ms). Távoli irányításkor éppen ez a helyzet. Amíg valaki nézi a gépet, az új app ezt mindkét rendszeren kikapcsolja. A szerveren át, rejtett ablakkal, 60 képpel másodpercenként a késés közepe 5,2 ms-ról 3,2-re csökkent, a leglassabb képeké 13,4-ről 6,4-re.
+- **Hol megy el az idő** (a felhasználó Macjén mérve). Az élő szerverig és vissza kábelen 7 ms, Wi-Fin 17–21, a legrosszabb 47. A rögzítéstől a megérkezésig egy gépen belül 1080p-ben 6–8 ms, 4K-ban 12–14. A kész kép kirajzolása teljes képernyőn 8,5 ms, ablakban 5 és 48 ms között, attól függően, mi mozog még a képernyőn. A tévé saját képfeldolgozását az app nem látja.
+- **Állandó elérés frissítés után (Mac).** A macOS annak a programnak az ujjlenyomatát jegyzi meg, amelyik a háttérben futó részt indítja, és minden mást leállít. Mostantól ezt egy kicsi, minden verzióban azonos program indítja. A felhasználó Macjén, bekapcsolt védelemmel kipróbálva a macOS a régi megoldást leállította, az újat átengedte. A képernyőfelvétel és a kisegítő hozzáférés engedélye is megmarad (GitHub, macOS 26.7.3 és 27.0.1).
+- **A Zeylu megnyitása, amíg a háttérben futó rész megy (Mac).** Eddig nem történt semmi: a macOS a háttérben futó részt vette az appnak. Mostantól az app elindul, vagy előjön a már nyitott ablaka. A 2.2.147-ről frissítve ez egyszer még előfordulhat: ha a frissítés után nem jön vissza az ablak, a menüsori ikonból a „Zeylu megnyitása” indítja el.
+- **Tesztek.** A felhasználó Macjén mind a 26 natív teszt, valamint a szerver és a weboldal 110 tesztje átment. A GitHub teljes tesztje mindhárom gépen zöld (Linux, Windows, macOS 26.7.3). A frissítési próba macOS 27.0.1-en is sikerült.
+- **Nincs kipróbálva:** az útvonalak két valódi gép között, a windowsos kapcsoló egy valódi Windows 11-es PC-n, valamint a háttérben futó rész egy igazi frissítés után, bekapcsolt macOS-védelemmel.
+- **Nyitott.** Nézés közben semmi nem tartja ébren a gépet vagy a kijelzőt. A Windows tálcaikonjának menüjéből nem lehet párosítani: az első párosításhoz ott meg kell nyitni az appot, és Távoli asztal módban megosztást kell indítani.
+
+A csomagban lévő két lefordított app (`macOS`, `Windows`) ennek a változatnak a forrásából készült. A windowsos csak lefordult, ezen a példányon nem indította el senki.
+
 ## Új név, javított hang és állandó elérés (2.2.147, kiadva 2026. december 24-én)
 
 - **Új név és kinézet.** A Screen Share új neve Zeylu, új logóval és ikonokkal, az appokban, a telepítőben és a weboldalon is. A fájlok neve a régi maradt, különben a telepített appok nem tudnának frissülni. A Mac ennek ellenére Zeyluként mutatja az appot (magyar, angol és német rendszernyelvvel próbálva).
 - **Telepítő (GitHub, valódi Windows-gép).** Egy korábbi változat helyére telepítve a parancsikonok és a telepített programok listája is Zeylura váltott, az eltávolítás után pedig semmi nem maradt.
 - **Hang minden beállításnál.** Eddig csak akkor szólt, ha a hangszóró a hang saját ütemében (48 kHz) futott. Más beállításnál az app néma maradt, a weboldal hibát írt. Most 44,1, 96 és 192 kHz-en is szól. Kipróbálva egy 96 kHz-es Macen és Chrome-ban.
 - **A hang késése.** Szimulált hálózattal, a valódi lejátszókóddal mérve: kábelen 7,7 ms helyett 6,0. Egy 150 ms-os akadás után eddig végig 153 ms-mal később szólt, most visszaáll 6,0 ms-ra. A két gép órájának eltérése sem növeli többé.
-- **Állandó elérés frissítés után (Mac).** A macOS a frissítés után leállította a háttérben futó részt. Az app most minden új verziónál újra bejegyzi magát. A GitHub Mac-gépén a frissített változat elindult, de azon a gépen a macOS védelme ki van kapcsolva, ezért maga az elutasítás ott nem próbálható ki.
+- **Állandó elérés frissítés után (Mac).** A macOS a frissítés után leállította a háttérben futó részt. A 2.2.147-nek ezt magától kellett volna rendbe hoznia, de a felhasználó Macjén nem sikerült: a háttérben futó rész csak azután indult el, hogy az állandó elérést kézzel ki-, majd bekapcsolták. A GitHub Mac-gépén a hiba nem látszott, mert ott a macOS védelme ki van kapcsolva. A végleges javítás a fenti, későbbi kiadásban van.
 - **Állandó elérés frissítés után (Windows).** A háttérben futó rész eddig a bekapcsoláskori verzión maradt. Most a Gépeim fülön és egy kérdésben is felajánlja a cserét.
 - **Leállás a kulcstartó miatt (Mac).** Az app a jelszavakat a macOS `security` programján keresztül menti. Ha az túl korán kilépett, az egész app leállt. Régi hiba, a 2.2.143-ban is benne van. A GitHub Mac-gépe találta meg. Az új teszt a régi kóddal összeomlik, a javítottal átmegy.
 - **Képkésés a weboldalon.** M4-es Macen, helyi szerverrel, 1080p-ben a rögzítéstől a kirajzolásig 12 ms a jellemző, és a képek 95 százaléka 16 ms-on belül megvan. A weboldal nem várakoztat semmit.
 - **Teljes teszt a GitHubon.** A kiadott változaton Macen, Windowson és a közös kódon is minden lépés sikeres (Native apps 147), a szerveré és a weboldalé is (Server and website 79).
-- **Nincs kipróbálva:** a hang két valódi gép között, az új windowsos hangkezelés valódi hangkártyával, az új kinézet valódi windowsos PC-n, a weboldal Safariban és Firefoxban, valamint hogy a javított Mac-appot a bekapcsolt védelem sem állítja le.
+- **Nincs kipróbálva:** a hang két valódi gép között, az új windowsos hangkezelés valódi hangkártyával, az új kinézet valódi windowsos PC-n, valamint a weboldal Safariban és Firefoxban.
 
-A csomagban lévő két lefordított app (`macOS`, `Windows`) ebből a forrásból készült. A windowsos csak lefordult, ezen a példányon nem indította el senki. Ugyanezt a forrást a GitHub gépe is lefordította, és ott elindult.
+A 2.2.147 forrását a GitHub gépe is lefordította, és ott mindkét app elindult.
 
 ## Kisebb késés (a 2.2.0 csomag után, 2026. december 20.)
 

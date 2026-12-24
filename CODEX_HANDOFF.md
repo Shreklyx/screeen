@@ -859,6 +859,10 @@ green, `desktop-latest` is 2.2.143.
 
 ## 2026-12-23, Claude: always available, after an update (after 2.2.143)
 
+**Corrected on 2026-12-24**: the Mac part of this, released in 2.2.147, did not help on the user's Mac. What it was built on
+(off, then on, renews the registration) had been misread from the trials. What holds is in "the agent, once more" below;
+the Windows part stands.
+
 The user sent macOS's crash report of the released 2.2.143: the always-available agent, started by launchd, was killed at
 once ("CODESIGNING", "Launch Constraint Violation"). The app itself was not hurt. The fault is as old as the agent.
 
@@ -882,12 +886,13 @@ silently: the less delay of 2.2.143 does not reach it either.
 - For tests: Mac `--login-item renew`, Windows `--agent-copy <log>`; `native/tests/mac_agent_update.sh` (GitHub's Mac only: it
   installs the app and turns its login item on).
 
-Before 2.2.147: turning it off and on again under Gépeim (Mac), off with "Eltávolítás" and on again (Windows).
+Until a version has the fix: Mac, up to and with 2.2.147: turning it off and on again under Gépeim, but only after macOS has
+refused it (some ten seconds after the updated app was started). Windows, before 2.2.147: off with "Eltávolítás", and on.
 
 **Verified**: 25 of 25 native tests here. On GitHub Native apps 144 (f6e3231) all green, core, Windows and Mac: there an update is
 put in place the way the app does it, and the new version's agent runs, also after a crash; one its owner had quit stays
 quit until the next login. Trials with a small app of its own (branch `claude/agent-trial-2026-12-23`, macOS 27.0.1 and
-26.7.3): only off and then on renews the registration, on alone leaves the earlier version's hash in it. On macOS 26.7.3 the
+26.7.3) seemed to say that off and then on renews the registration (wrong, see the correction above). On macOS 26.7.3 the
 very first start after turning it on failed twice ("spawn failed", exit code 78); launchd's next try worked.
 **Not verified**: that macOS's refusal is gone. GitHub's Macs run with the protection off (`launch_constraints_enforced: 0`), so
 nothing is refused there; that takes a Mac like the user's, with this version released to it.
@@ -978,3 +983,104 @@ the installer's sha512, its name and version, and the Mac app's version, id and 
 to install.
 
 **The live server** still showed the earlier website after the release; only its owner updates it, as noted after 2.2.139.
+
+## 2026-12-24, Claude: the ways the packets take, timers in the background, and the agent, once more (after 2.2.147)
+
+The user: "nézd meg késés utvonalakat" (which way picture, sound and mouse go, and where time is lost).
+
+### The ways (`core/routes.h`, `direct.cpp`)
+
+Until 2.2.147 the way was chosen once, by what an address is called ("lan" before "internet" before the server), and hardly
+ever again. `route_test` on the released code: 6 failures. The viewer's address changes, or the direct way dies while the
+server's is there: picture and mouse stop for good. A direct way that opens after the first ten seconds is never used. An
+address nobody told, but the packets come from: no connection. Now every way is timed as long as the connection lives, and
+the quickest is used:
+
+- A search asks all of them every 100 ms, later every 2 s; the one in use every 100 ms. Better means quicker by 0.5 ms and
+  15 %, three rounds in a row. Dead means three probes overdue while another one answers. The server's relay counts 6 ms
+  more than it takes, TURN 8, and the WebSocket is used only while nothing goes over UDP.
+- After a change "connected" is sent again; with `"gap": true` the way before had died, and a new picture is asked for.
+- An earlier version at the other end works as before (it answers probes at once, as every version does). One that keeps
+  sending to a dead address is given up, so that a new connection is made.
+
+**Measured** (`route_test`: two real endpoints, a network that changes): the picture goes on 0.26 s after the viewer's address
+changed, 0.28 s after the direct way died; the mouse's longest pause at a change to a better way is 15 ms; a late direct way
+is used after 0.7 s. With counted time, on made-up networks: no change in ten minutes between two equal ways, none in half
+an hour on a bad line; a cable is taken although the Wi-Fi answered first; a slow VPN loses. Old and new versions with each
+other, 720p60 on one Mac, middle and 95 %: direct 1.2 and 1.8 ms, the server 1.5 and 2.3, the WebSocket 1.5 and 2.5.
+
+### Timers (`mac/at_work.h`, `windows/at_work.h`)
+
+A computer that is controlled from elsewhere has the app's window hidden, covered or minimized, and then the system slows the
+app down. macOS (App Nap, after about 35 s): what was 0.6 ms late is 96 ms late. Windows 11 takes `timeBeginPeriod` back
+after 5 s: 1 ms becomes 15.8 ms. Both are asked not to while somebody watches, and only then. Through the server, 40 Mbit/s,
+60 pictures a second, from a hidden Mac app, middle, 95 %, 99 %: 5.2, 8.3 and 13.4 ms before, 3.2, 4.4 and 6.4 now. Over the
+WebSocket it made no difference. Windows Server 2022 never slowed down, Windows Server 2025 does (`win_timers_test`).
+
+### Where the time goes, on the user's Mac
+
+M-series Mac, macOS 27.2.1, two displays at 60 Hz, a cable and Wi-Fi at the same time. Here and back, to the live server: cable
+7.1 ms (worst 7.8), Wi-Fi 17 to 21 (worst 47). To the router: 0.7 and 6. From the capture to the arrival on the same Mac: 6 to
+8 ms with 1080p60, 12 to 14 with 4K60. From the finished picture to the screen: 5 to 8 ms full screen or with nothing else
+moving, 16 to 48 where something is drawn over the window or beside it, about 40 in a window on the second display. Sound:
+6 ms, and the 20 ms blocks in which macOS hands it over. What the television itself adds the app cannot see.
+
+**Looked at and left out**: qWAVE on Windows, `SO_NET_SERVICE_TYPE` on the Mac, IPv6, telling new addresses over the
+connection itself, a direct way for browsers (they always go through the server).
+
+### The agent, once more (Mac)
+
+2.2.147 was installed on the user's Mac over 2.2.143 by the app's own button, and its agent did not start: killed by the kernel
+every ten seconds, exit code 78. It ran after "Állandó elérés" had been turned off and on by hand, a while later. **Why**: macOS
+keeps the code hash of the first program it saw under a login item's name (`lightweightRequirement` in the login items'
+database), whatever is turned off and on, until it has refused a start. GitHub's Macs do not enforce it; there one can only
+look at which hash is kept.
+
+- `native/mac/starter/`: launchd starts `Contents/MacOS/Zeylu`, a small program that becomes the app's (`execv`). The rule holds
+  for what launchd starts, not for what that goes on to. **The built file is in the repository and goes into every version
+  as it is. Never build it anew**: other bytes are another hash, and then the login item needs another name as well. The
+  workflow checks its sha256.
+- It has to be in `Contents/MacOS`. Started from `Contents/Resources` (tried, macOS 26.7.3 and 27.0.1) the agent has the app's
+  Screen Recording but not its Accessibility: macOS then does not count it as the app, and this Mac cannot be controlled.
+- Signing anew changes it too (codesign writes sizes into its header, and they differ from one macOS to the next). So the app
+  is signed **without `--deep`**, everywhere, and `sign_local.sh` first puts the untouched copy (`Contents/Resources/Zeylu`) in
+  place. Up to 2.2.147 the installed version's script signs an update with `--deep`: the new version sees that as it first starts
+  (`starterAsBuilt`), signs itself once more and starts again, before anything is registered.
+- The login item has a new name, `hu.mozizas.screenshare.always`. The earlier one, `….agent`, stays in the bundle only so that it
+  can be taken off: `renewLoginItem` does that at the first start and turns the new one on. An agent its owner had quit stays
+  quit until the next login; what is off, or not approved, is left alone.
+- Later updates: nothing is registered. The agent writes down which version it is (`agentRuns`); the app ends an earlier
+  version's once (SIGTERM), and launchd starts it again.
+- Refused all the same (`agentNow`, from launchd's job: the signature this Mac made for itself was made anew, for example): off
+  and on again, up to three times, then the app says so. Gépeim also says when the agent does not run because its owner quit it.
+- Only once the app is signed as it stays (`signLocallyFirst`), or macOS would keep the hash of a starter that is about to change.
+
+**Opening the app while its agent runs** started nothing, in every version with the agent: macOS takes the agent for the app,
+gives it a Dock icon and asks it for its windows. The agent now answers that (`applicationShouldHandleReopen`): the running app's
+window to the front, or the app started; and it goes back to the menu bar. After an update `sign_local.sh` starts the app with
+`open -n`. 2.2.147 still uses a plain `open`: **where its agent runs, the next update goes in, but the app does not come back by
+itself** (seen on macOS 26.7.3 and 27.0.1; not on 27.2.1). Then: the menu-bar icon, "Zeylu megnyitása". From there on all is well.
+
+**A copy of the app takes the login item along.** macOS ties the item to the copy that asks about it, even by reading its state,
+and removes it when that copy is gone. Two consequences. The app no longer asks from a disk image (`LoginItem::NotInstalled`).
+And whoever tests: never `--login-item …` from a second copy on a Mac whose owner uses "Állandó elérés". On 2026-12-24 a check
+of mine did that on the user's Mac, in a folder that the next restart emptied; the item was gone after it.
+
+**Tried on the user's Mac, which enforces the rule**, without a login item and without a permission (`Process.launchRequirement`): the
+app of one build tied to its own hash starts; the next build's tied to the earlier hash is killed ("Launch Constraint
+Violation"); through the starter, tied to the starter's hash, the next build's app starts. **On GitHub's Macs** (macOS 26.7.3 and
+27.0.1, branch `claude/agent-trial-2026-12-24`): `mac_agent_update.sh` puts four updates in, two of them with 2.2.147's own
+script; macOS keeps the starter's hash, and the running agent is always the installed version's. Screen Recording and
+Accessibility, given to the app, hold for the agent behind the starter too.
+
+**Results** (2026-12-24). On the user's Mac (M-series, macOS 27.2.1): 26 of 26 native tests, 110 server and website tests
+(one skipped), and the packaged app, started by its path as a viewer, showed 280 pictures in 6 s. GitHub's full run on these
+sources (51568121912): Linux, Windows and Mac (macOS 26.7.3) green, the update test among them; that test alone also on
+macOS 27.0.1 (51566633159). On GitHub's Mac the agent gave control to the paired phone and pressed 205 events.
+
+**Not verified**: the agent after a real update on a Mac that enforces the rule; any of the routes between two real computers;
+the Windows switch on a person's own Windows 11 PC.
+
+**Open**: nothing keeps a display or a computer awake while somebody watches. On Windows the tray menu of the always-available
+agent has no "Eszköz párosítása…" (the Mac's menu has it), and it does not answer a pairing request: for the first pairing the
+app has to be open there, with a "Távoli asztal" share. The user looked for the room's full link on the PC and did not find it.
