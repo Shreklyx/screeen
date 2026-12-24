@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+__attribute__((used)) static const char forApp[] = FOR; // (each trial its own bytes, its builds the same ones)
+
 int main(int argc, char** argv) {
   (void)argc;
   char own[PATH_MAX], real[PATH_MAX], app[PATH_MAX + 16];

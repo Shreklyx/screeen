@@ -1,7 +1,8 @@
 #!/bin/bash
 # After an update macOS refused the login item (an SMAppService agent) of 2.2.147 although the app had taken it off and
-# registered it again: "Launch Constraint Violation", on a Mac that enforces launch constraints. What helps? Told apart
-# by the kernel's own line about it, which is there on a Mac that does not enforce them, too.
+# registered it again: "Launch Constraint Violation", on a Mac that enforces launch constraints. What helps? GitHub's
+# Macs do not enforce them and cannot be told to, so everything starts there: what tells the ways apart is which code
+# hash macOS keeps for the login item (its database is a file that only root reads).
 # For GitHub's machines (thrown away afterwards): it puts apps in /Applications and registers login items.
 set -u
 [ "${GITHUB_ACTIONS:-}" = true ] || { echo "only on GitHub's machines"; exit 2; }
@@ -11,11 +12,10 @@ T0=$(date '+%Y-%m-%d %H:%M:%S')
 sw_vers | tr '\n' ' '
 echo
 csrutil status
-echo "== launch constraints: enforced here? (tried to turn on)"
-sudo sysctl security.mac.amfi.launch_constraints_enforced=1
+echo "== launch constraints: enforced here?"
 sysctl security.mac.amfi 2>&1 | grep launch
 clang -fobjc-arc -O1 -mmacosx-version-min=13.0 -framework AppKit -framework ServiceManagement trial.m -o "$W/trial" || exit 1
-clang -O1 -mmacosx-version-min=13.0 start.c -o "$W/start" || exit 1
+for s in A7 A8 A9; do clang -O1 -mmacosx-version-min=13.0 -DFOR="\"$s\"" start.c -o "$W/start-$s" || exit 1; done
 helper=../../native/mac/sign_local.sh
 
 plist() { # <app> <label> <program> <name> <comment>
@@ -34,13 +34,13 @@ plist() { # <app> <label> <program> <name> <comment>
 P
 }
 
-make() { # <name> <build> <same|own: the plist in each build> <trial|start: the program launchd starts> [<name of a plist> ...]
+make() { # <name> <build> <same|own: the plist in each build> <trial|start: the program launchd starts> [<name of a plist>[:<program>] ...]
   local name=$1 build=$2 text="the same in every build" program=$4 a="$W/$1-$2/$1.app" id="local.screeen.trial.$1" p
   [ "$3" = own ] && text="build $2"
   shift 4
   mkdir -p "$a/Contents/MacOS" "$a/Contents/Library/LaunchAgents" "$a/Contents/Resources"
   cp "$W/trial" "$a/Contents/MacOS/trial"
-  [ "$program" = start ] && cp "$W/start" "$a/Contents/MacOS/start"
+  case "$program $*" in *start*) cp "$W/start-$name" "$a/Contents/MacOS/start" ;; esac
   echo "$build" >"$a/Contents/Resources/build.txt"
   cat >"$a/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
@@ -53,7 +53,7 @@ make() { # <name> <build> <same|own: the plist in each build> <trial|start: the 
 </dict></plist>
 P
   if [ $# = 0 ]; then plist "$a" "$id" "$program" "$name" "$text"; fi
-  for p in "$@"; do plist "$a" "$id.$p" "$program" "$name" "$text"; done
+  for p in "$@"; do case "$p" in *:*) program=${p#*:} ;; esac; plist "$a" "$id.${p%%:*}" "$program" "$name" "$text"; done
   bash "$helper" sign "$a" >"$W/sign.log" 2>&1 || cat "$W/sign.log"
 }
 
@@ -68,8 +68,19 @@ now() { date +%H:%M:%S; }
 put() { # <name> <build>: the first one just goes there; the next ones as the app's own updater does it
   local app="/Applications/$1.app" s=""
   if [ ! -e "$app" ]; then mv "$W/$1-$2/$1.app" "$app"; else alone bash "$helper" swap 999999 "$app" "$W/$1-$2/$1.app" 0; fi
-  [ -e "$app/Contents/MacOS/start" ] && s=", the starter $(codesign -dvvv "$app/Contents/MacOS/start" 2>&1 | grep -E '^CDHash=' | cut -c1-19)"
-  echo "$(now) build $2 in place ($(codesign -dvvv "$app" 2>&1 | grep -E '^CDHash=' | cut -c1-19)$s)"
+  echo "build-$2 $(hash "$app")" >>"$W/$1.hashes"
+  if [ -e "$app/Contents/MacOS/start" ]; then
+    s=", the starter $(hash "$app/Contents/MacOS/start" | cut -c1-12)"
+    echo "the-starter-in-build-$2 $(hash "$app/Contents/MacOS/start")" >>"$W/$1.hashes"
+  fi
+  echo "$(now) build $2 in place ($(hash "$app" | cut -c1-12)$s)"
+}
+
+hash() { codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
+
+holds() { # <name>: which of its code hashes the login items' database keeps
+  sudo sh -c "cat \"\$(ls -t /private/var/db/com.apple.backgroundtaskmanagement/*.btm | head -1)\"" >"$W/$1.btm" 2>"$W/$1.btm.err"
+  echo "$(now)       macOS keeps: $(python3 db.py "$W/$1.btm" "$W/$1.hashes" "trial.$1" 2>&1 | tail -1)"
 }
 
 ask() { # <name> <what> [<plist>]: the app does it, started the way a person starts it
@@ -83,6 +94,7 @@ shows() { # <name> [<plist>]: what launchd has, and whether the agent runs
   p=$(launchctl print "gui/$UID/local.screeen.trial.$1${2:+.$2}" 2>&1 | grep -E '^[[:space:]](state|runs|last exit code|last terminating signal|parent bundle version) =|job state|needs LWCR' | sed 's/^[[:space:]]*//' | sed 's/^properties = .*needs LWCR update.*/NEEDS LWCR UPDATE/' | paste -sd, -)
   c=$(pgrep -f "^trial-$1 --agent" | wc -l | tr -d ' ')
   echo "$(now)     agent $([ "$c" = 0 ] && echo "DOES NOT RUN" || echo runs) | ${p:-not in launchd} | $(tail -1 "/tmp/local.screeen.trial.$1.agent" 2>/dev/null)"
+  holds "$1"
 }
 
 down() { # <name>: the agent ends as a crash would end it
@@ -100,6 +112,7 @@ A5() { first A5; ask A5 off; sleep 2; put A5 2; ask A5 on; sleep 5; shows A5; sl
 A6() { first A6 p1; put A6 2; ask A6 off p1; ask A6 on p2; sleep 5; shows A6 p2; sleep 20; shows A6 p2; down A6; sleep 14; shows A6 p2; }
 A7() { first A7; put A7 2; down A7; sleep 14; shows A7; ask A7 again; sleep 5; shows A7; }
 A8() { first A8; put A8 2; ask A8 again; sleep 5; shows A8; sleep 20; shows A8; put A8 3; down A8; sleep 14; shows A8; }
+A9() { first A9 p1; put A9 2; ask A9 off p1; ask A9 on p2; sleep 5; shows A9 p2; put A9 3; down A9; sleep 14; shows A9 p2; }
 
 for s in A1 A3 A4; do make $s 1 same trial; make $s 2 same trial; done
 for s in A2 A5; do make $s 1 own trial; make $s 2 own trial; done
@@ -110,14 +123,18 @@ make A7 2 same start
 make A8 1 same trial
 make A8 2 same start
 make A8 3 same start
-for s in A1 A2 A3 A4 A5 A6 A7 A8; do $s >"$W/$s.log" 2>&1 & done
+make A9 1 same trial p1
+make A9 2 same trial p1:trial p2:start
+make A9 3 same trial p1:trial p2:start
+for s in A1 A2 A3 A4 A5 A6 A7 A8 A9; do $s >"$W/$s.log" 2>&1 & done
 wait
 sudo /usr/bin/log show --style compact --start "$T0" --predicate '(process == "kernel" AND eventMessage CONTAINS "Launch Constraint Violation" AND eventMessage CONTAINS "/Applications/A") OR (process == "launchd" AND eventMessage CONTAINS "LWCR" AND eventMessage CONTAINS "screeen.trial") OR (process IN {"backgroundtaskmanagementd","smd","xpcproxy"} AND (eventMessage CONTAINS "aunchItem" OR eventMessage CONTAINS "LWCR"))' >"$W/log.txt" 2>&1
 titles=("" "on, updated, off and on (2.2.147's way), left alone, off and on once more; crashed" "the same, with another plist in each build"
   "on, updated, registered over it" "on, off, updated, on" "on, off, updated, on, with another plist in each build"
   "another plist name in each build: the earlier one off, the new one on; crashed" "a starter that is the same in every build: on, updated, crashed; off and on"
-  "from no starter to a starter: updated, off and on; updated again, crashed")
-for i in 1 2 3 4 5 6 7 8; do
+  "from no starter to a starter: updated, off and on; updated again, crashed"
+  "from no starter to a starter with a plist name of its own: updated, the old one off, the new one on; updated again, crashed")
+for i in 1 2 3 4 5 6 7 8 9; do
   echo
   echo "== A$i: ${titles[$i]}"
   { cat "$W/A$i.log"
@@ -126,8 +143,11 @@ for i in 1 2 3 4 5 6 7 8; do
   } | sort -s -k1,1
 done
 echo
-echo "== the login items' database, for A1 and A2"
-grep -E 'trial\.A[12]' "$W/log.txt" | grep -E 'found existing item|found item|changed|new item|Adding|added|updat' | sed -E 's/^[0-9-]+ //' | cut -c1-330 | head -40
+echo "== what an item of the login items' database is (A7's)"
+python3 db.py "$W/A7.btm" "$W/A7.hashes" trial.A7 all
+echo
+echo "== macOS about the rule it makes"
+grep -E 'LWCR|equirement' "$W/log.txt" | sed -E 's/^[0-9-]+ [0-9:.]+ +//; s/\[[0-9a-f:]+\]//; s/uuid=[0-9A-F-]+/uuid=…/g' | cut -c1-260 | sort | uniq -c | sort -rn | head -20
 echo
 echo "== crash reports"
 ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i trial | head -20
