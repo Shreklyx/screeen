@@ -16,7 +16,7 @@ static NSString* permissions(void) {
   dispatch_semaphore_t done = dispatch_semaphore_create(0);
   if (CGPreflightScreenCaptureAccess()) {
     [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* c, NSError* e) {
-      seen = e ? [NSString stringWithFormat:@"refused (%ld)", long(e.code)] : [NSString stringWithFormat:@"%lu displays", c.displays.count];
+      seen = e ? [NSString stringWithFormat:@"refused (%ld)", (long)e.code] : [NSString stringWithFormat:@"%lu displays", c.displays.count];
       dispatch_semaphore_signal(done);
     }];
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));

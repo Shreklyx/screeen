@@ -9,7 +9,7 @@ cd "$(dirname "$0")" || exit 1
 W=$(mktemp -d) || exit 1
 sw_vers | tr '\n' ' '; echo
 csrutil status
-clang -x objective-c++ -fobjc-arc -O1 -mmacosx-version-min=13.0 -framework AppKit -framework ServiceManagement -framework ScreenCaptureKit perm.m -o "$W/perm" || exit 1
+clang -fobjc-arc -O1 -mmacosx-version-min=13.0 -framework AppKit -framework ServiceManagement -framework ScreenCaptureKit perm.m -o "$W/perm" || exit 1
 clang -O1 -mmacosx-version-min=13.0 -DFOR='"perm"' ../agent/start.c -o "$W/start" || exit 1
 helper=../../native/mac/sign_local.sh
 db="/Library/Application Support/com.apple.TCC/TCC.db"
