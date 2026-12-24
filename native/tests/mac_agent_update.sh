@@ -86,7 +86,7 @@ keeps "$first" || { database=no; echo "::warning::the login items' database does
 
 echo "== updated, then the new version started: its own login item in the earlier one's place"
 update second 0
-second=$(hash_of "$app") starter=$(hash_of "$app/Contents/MacOS/Zeylu")
+second=$(hash_of "$app") starter=$(hash_of "$app/Contents/Resources/Zeylu")
 [ -n "$starter" ] && [ "$first" != "$second" ] || fail "the versions cannot be told apart"
 "$bin" --login-item status | tee "$W/status.log"
 grep -q '^LOGIN-ITEM on' "$W/status.log" || fail "the new version does not see the earlier one's login item"
@@ -109,7 +109,7 @@ quit_app
 update third 1
 third=$(hash_of "$app")
 [ "$second" != "$third" ] || fail "both versions have the same code hash"
-[ "$(hash_of "$app/Contents/MacOS/Zeylu")" = "$starter" ] || fail "the starter is another program after an update: macOS would not start it"
+cmp "$app/Contents/Resources/Zeylu" "$src/Contents/Resources/Zeylu" || fail "signing changed the starter: macOS would not start it"
 runs "$third" 25 || fail "after the second update the agent is still the earlier version's"
 
 echo "== the agent quit by its owner (until the next login), then another update: it stays so, and is the new version's then"

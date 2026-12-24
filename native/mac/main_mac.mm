@@ -1465,8 +1465,8 @@ static bool startAgent(bool quit, NSString** why) {
 }
 
 /** Does the agent start (another process than `before`)? Looked at for a quarter of a minute, as launchd tries again
- *  after ten seconds. macOS refuses it when the item was turned on with another starter (this Mac's own signature was
- *  made anew): once it has, off and on again makes it take the new one. Tried `times` times. */
+ *  after ten seconds. Should macOS refuse it all the same (it ever saw another program under the item's name): once it
+ *  has, off and on again makes it take this one. Tried `times` times. */
 API_AVAILABLE(macos(13.0)) static void seeAgentStart(bool quit, pid_t before, int times, double until, void (^over)(NSString* why)) {
   pid_t pid = 0;
   const Agent now = agentNow(kAgentPlist, &pid);
@@ -4415,7 +4415,7 @@ static void showOwnName() {
   bool _checking;
   bool _keepRooms; // the app goes away for a while (an update, the Mac restarting): every room stays
   bool _restored;  // (the account's rooms: once it is signed in)
-  bool _signed;    // signed as it stays (signLocallyFirst is over): only then may macOS see the login item's starter
+  bool _signed;    // signed as it stays: before that it quits in a moment, for a signed copy of itself (signLocallyFirst)
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)n {

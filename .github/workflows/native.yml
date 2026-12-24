@@ -1132,12 +1132,9 @@ jobs:
           cli=build-arm64/ss-cli
           job="dist/Screen Share.app/Contents/Library/LaunchAgents/hu.mozizas.screenshare.always.plist"
           plutil -lint "$job"
-          [ "$(plutil -extract BundleProgram raw "$job")" = "Contents/MacOS/Zeylu" ] || { echo "::error::the login item's job does not start this app"; exit 1; }
-          # the program it starts has to stay the same for good: macOS starts no other one under the login item's name
-          echo "8a4a0a9caca92f1fa39a6cdb00a09794bc4d9234e371a1b8fdba6c5834509146  native/mac/starter/Zeylu" | shasum -a 256 -c - || { echo "::error::the starter is another program now (native/mac/starter/starter.c)"; exit 1; }
-          cp "dist/Screen Share.app/Contents/MacOS/Zeylu" "$RUNNER_TEMP/in-the-app" && cp native/mac/starter/Zeylu "$RUNNER_TEMP/kept"
-          codesign --remove-signature "$RUNNER_TEMP/in-the-app" "$RUNNER_TEMP/kept"
-          cmp "$RUNNER_TEMP/in-the-app" "$RUNNER_TEMP/kept" || { echo "::error::the app has another starter"; exit 1; }
+          [ "$(plutil -extract BundleProgram raw "$job")" = "Contents/Resources/Zeylu" ] || { echo "::error::the login item's job does not start this app"; exit 1; }
+          # the program it starts stays the same for good, to the byte: macOS starts no other one under the login item's name
+          echo "8a1e8e8ab1ab6dd4877b1ed2000eb69ba36daedb664b3a0f9cfafc3558822f20  dist/Screen Share.app/Contents/Resources/Zeylu" | shasum -a 256 -c - || { echo "::error::the starter is another program now (native/mac/starter/starter.c)"; exit 1; }
           [ "$(plutil -extract ProgramArguments.1 raw "$job")" = "--agent" ] || { echo "::error::the login item does not start the agent"; exit 1; }
           "$app" --login-item status
           srv=http://127.0.0.1:8098

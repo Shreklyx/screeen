@@ -12,6 +12,10 @@
 		<data>
 		st/3TxYysnnRU+lFC2fmKM59vfs=
 		</data>
+		<key>Resources/Zeylu</key>
+		<data>
+		mnv9aqlRtaCvKMjB8ba9u38znO8=
+		</data>
 		<key>Resources/app.icns</key>
 		<data>
 		PaRQzscpWZ1egaVbdyTkMVOe5yU=
@@ -39,6 +43,13 @@
 			E55vwQ3kEwOA2TvcsJpNJjKcrou0N/2mcTKjDvOxc8I=
 			</data>
 		</dict>
+		<key>Library/LaunchAgents/hu.mozizas.screenshare.always.plist</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			RAAZWrZQT4Wk9d0oBWobMRlvUI9nuqjiaKTNLhbLW2U=
+			</data>
+		</dict>
 		<key>Resources/MenuBarTemplate.png</key>
 		<dict>
 			<key>hash2</key>
@@ -51,6 +62,13 @@
 			<key>hash2</key>
 			<data>
 			BtNGx+FkjZ5zaiaKiFuA98WowfBIb+4ctYLGgA8d6Lk=
+			</data>
+		</dict>
+		<key>Resources/Zeylu</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			ih6OirGrbdSHex7SAA62m6NtrttmSzoPnPr8NViCLyA=
 			</data>
 		</dict>
 		<key>Resources/app.icns</key>
