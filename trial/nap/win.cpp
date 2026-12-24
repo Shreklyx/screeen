@@ -1,5 +1,7 @@
 // How late Windows wakes a program that asked for 1 ms timers: its window shown, minimized, minimized and the timers
 // insisted on (SetProcessInformation, ProcessPowerThrottling).
+#define NOMINMAX
+#define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
 #include <windows.h>
 #include <timeapi.h>

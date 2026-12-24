@@ -1,0 +1,24 @@
+# Only a trial, only on this branch: how late a hidden app wakes on macOS and on Windows, and what helps.
+name: Nap trial, Windows
+on:
+  push:
+    branches: [claude/agent-trial-2026-12-24]
+    paths: [trial/nap/win.cpp, .github/workflows/nap-trial-win.yml]
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /nologo /EHsc /O2 /std:c++17 trial\nap\win.cpp /Fe:win.exe || exit /b 1
+          win.exe
