@@ -1,0 +1,19 @@
+# Only a trial, only on this branch: does a login item's agent keep its app's permissions behind a starter program?
+name: Permission trial
+on:
+  push:
+    branches: [claude/agent-trial-2026-12-24]
+    paths: [trial/perm/**]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash trial/perm/perm.sh
