@@ -19,7 +19,7 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a páro
 
 A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
-## Új név, javított hang és állandó elérés (a 2.2.143 után, 2026. december 23.)
+## Új név, javított hang és állandó elérés (2.2.147, kiadva 2026. december 24-én)
 
 - **Új név és kinézet.** A Screen Share új neve Zeylu, új logóval és ikonokkal, az appokban, a telepítőben és a weboldalon is. A fájlok neve a régi maradt, különben a telepített appok nem tudnának frissülni. A Mac ennek ellenére Zeyluként mutatja az appot (magyar, angol és német rendszernyelvvel próbálva).
 - **Telepítő (GitHub, valódi Windows-gép).** Egy korábbi változat helyére telepítve a parancsikonok és a telepített programok listája is Zeylura váltott, az eltávolítás után pedig semmi nem maradt.
@@ -29,7 +29,7 @@ A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két val
 - **Állandó elérés frissítés után (Windows).** A háttérben futó rész eddig a bekapcsoláskori verzión maradt. Most a Gépeim fülön és egy kérdésben is felajánlja a cserét.
 - **Leállás a kulcstartó miatt (Mac).** Az app a jelszavakat a macOS `security` programján keresztül menti. Ha az túl korán kilépett, az egész app leállt. Régi hiba, a 2.2.143-ban is benne van. A GitHub Mac-gépe találta meg. Az új teszt a régi kóddal összeomlik, a javítottal átmegy.
 - **Képkésés a weboldalon.** M4-es Macen, helyi szerverrel, 1080p-ben a rögzítéstől a kirajzolásig 12 ms a jellemző, és a képek 95 százaléka 16 ms-on belül megvan. A weboldal nem várakoztat semmit.
-- **Teljes teszt a GitHubon.** Macen, Windowson és a közös kódon is minden lépés sikeres (Native apps 146), a szerveré és a weboldalé is (Server and website 78).
+- **Teljes teszt a GitHubon.** A kiadott változaton Macen, Windowson és a közös kódon is minden lépés sikeres (Native apps 147), a szerveré és a weboldalé is (Server and website 79).
 - **Nincs kipróbálva:** a hang két valódi gép között, az új windowsos hangkezelés valódi hangkártyával, az új kinézet valódi windowsos PC-n, a weboldal Safariban és Firefoxban, valamint hogy a javított Mac-appot a bekapcsolt védelem sem állítja le.
 
 A csomagban lévő két lefordított app (`macOS`, `Windows`) ebből a forrásból készült. A windowsos csak lefordult, ezen a példányon nem indította el senki. Ugyanezt a forrást a GitHub gépe is lefordította, és ott elindult.

@@ -882,7 +882,7 @@ silently: the less delay of 2.2.143 does not reach it either.
 - For tests: Mac `--login-item renew`, Windows `--agent-copy <log>`; `native/tests/mac_agent_update.sh` (GitHub's Mac only: it
   installs the app and turns its login item on).
 
-Until this is released: turning it off and on again under Gépeim (Mac), off with "Eltávolítás" and on again (Windows).
+Before 2.2.147: turning it off and on again under Gépeim (Mac), off with "Eltávolítás" and on again (Windows).
 
 **Verified**: 25 of 25 native tests here. On GitHub Native apps 144 (f6e3231) all green, core, Windows and Mac: there an update is
 put in place the way the app does it, and the new version's agent runs, also after a crash; one its owner had quit stays
@@ -972,4 +972,9 @@ machine the glass is white, as in those of the released 2.2.143 (run 143): they 
 **Not verified**: the new look on a person's own Windows PC, and the built `Windows/ScreenShare.exe` itself: it was compiled here,
 nobody started it (GitHub built the same sources with another compiler, that one runs).
 
-**Not released yet.** The user is asked first: with it the app is called Zeylu for everybody.
+**Released** on 2026-12-24 at the user's request: `main` moved forward to b32450d, Native apps 147 and Server and website 79
+green, `desktop-latest` is 2.2.147, and with it the app is called Zeylu for everybody. Read back from there: the feed's number,
+the installer's sha512, its name and version, and the Mac app's version, id and name. Installed apps offer it, the user clicks
+to install.
+
+**The live server** still showed the earlier website after the release; only its owner updates it, as noted after 2.2.139.
