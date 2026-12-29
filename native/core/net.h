@@ -63,6 +63,9 @@ class Loop {
   void cancel(int id);
   void watch(SocketHandle s, std::function<void()> readable);
   void unwatch(SocketHandle s);
+  /** Tests and measurements, before start(): the timers of this process are never put off. macOS does that by up to
+   *  100 ms when nobody looks at the app; the app asks it not to only while it shares or watches (native/mac/at_work.h). */
+  static inline std::atomic<bool> exactTimers{false};
 
  private:
   void run();

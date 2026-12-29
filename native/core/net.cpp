@@ -28,6 +28,7 @@
 #endif
 #ifdef __APPLE__
 #include <pthread.h>
+#include <sys/event.h>
 #endif
 
 namespace ss {
@@ -235,9 +236,35 @@ static void aheadOfOthers() {
 #endif
 }
 
+#ifdef __APPLE__
+/** A timer that macOS never puts off, as something select() can wait for. */
+class ExactTimer {
+ public:
+  explicit ExactTimer(bool on) : queue_(on ? kqueue() : -1) {}
+  ~ExactTimer() { if (queue_ >= 0) close(queue_); }
+  /** Readable in `ms`; -1: not used. */
+  int set(double ms) {
+    struct kevent e;
+    EV_SET(&e, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_CRITICAL | NOTE_USECONDS, int64_t(ms * 1000), nullptr);
+    return queue_ < 0 || kevent(queue_, &e, 1, nullptr, 0, nullptr) < 0 ? -1 : queue_;
+  }
+  void clear() {
+    struct kevent e;
+    const timespec now{0, 0};
+    kevent(queue_, nullptr, 0, &e, 1, &now);
+  }
+
+ private:
+  const int queue_;
+};
+#endif
+
 void Loop::run() {
   threadId_ = std::this_thread::get_id();
   aheadOfOthers();
+#ifdef __APPLE__
+  ExactTimer exact(exactTimers);
+#endif
   std::vector<uint8_t> drain(64);
   while (running_) {
     // what other threads handed over
@@ -289,8 +316,18 @@ void Loop::run() {
     timeval tv;
     tv.tv_sec = long(waitMs / 1000);
     tv.tv_usec = long((waitMs - tv.tv_sec * 1000.0) * 1000);
+#ifdef __APPLE__
+    const int timerFd = waitMs > 0 ? exact.set(waitMs) : -1;
+    if (timerFd >= 0) {
+      FD_SET(timerFd, &set);
+      maxFd = std::max(maxFd, timerFd);
+    }
+#endif
     int r = select(int(maxFd + 1), &set, nullptr, nullptr, &tv);
     if (r <= 0) continue;
+#ifdef __APPLE__
+    if (timerFd >= 0 && FD_ISSET(timerFd, &set)) exact.clear();
+#endif
     if (FD_ISSET(wakeSock_.handle(), &set)) {
       std::string ip;
       uint16_t port;

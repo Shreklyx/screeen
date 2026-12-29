@@ -629,6 +629,8 @@ struct Frames {
   double loss = 0;                 // the most the viewer reported (%)
   int timer = 0, toSend = 0;
   uint32_t sent = 0;
+  double ticked = 0;
+  std::atomic<double> late{0};     // the longest that this computer let the loop wait beyond its time
   std::function<bool(uint32_t frame, uint16_t index)> lose; // (UDP: this packet is lost, the first time)
 
   explicit Frames(double socketDelay, bool olderSharer = false) {
@@ -684,6 +686,9 @@ struct Frames {
         });
       });
       timer = loop.setTimer(8, [this] {
+        const double t = nowMs();
+        if (ticked) late = std::max(late.load(), t - ticked - 8);
+        ticked = t;
         if (toSend <= 0) return;
         toSend--;
         const Bytes frame(size(sent), uint8_t(sent));
@@ -741,9 +746,34 @@ struct Frames {
   }
 };
 
+/** What a scenario with the WebSocket found. The sharer drops pictures on purpose when they pile up on their way there
+ *  (50 ms): on a computer that is busy with something else the line is not the one that is meant here. */
+struct Found {
+  std::vector<std::pair<bool, std::string>> checks;
+  double late = 0;
+  void check(bool ok, const std::string& what) { checks.push_back({ok, what}); }
+};
+
+/** Says what the scenario found. When something is wrong and the computer was late, it is played again – three times at
+ *  the most; the last one counts, late or not. */
+static void whenOnTime(const std::function<Found()>& scenario) {
+  for (int again = 3;; --again) {
+    const Found f = scenario();
+    const bool ok = std::all_of(f.checks.begin(), f.checks.end(), [](auto& c) { return c.first; }), late = f.late > 25;
+    if (!ok && late && again > 0) {
+      std::lock_guard<std::mutex> l(gOut);
+      std::printf("     (played again: this computer was %s late)\n", ms(f.late).c_str());
+      continue;
+    }
+    for (auto& c : f.checks) check(c.first, c.second + (c.first || !late ? "" : " [this computer was " + ms(f.late) + " late]"));
+    return;
+  }
+}
+
 /** 30 frames over UDP, 100 through the WebSocket, 30 over UDP again: nothing was lost, nothing may be asked for again –
  *  and a real loss still is. `older`: a sharer from before, whose numbers count what went through the WebSocket too. */
-static void numbers(bool older) {
+static Found numbers(bool older) {
+  Found found;
   const std::string who = older ? "an older sharer: " : "";
   Frames f(older ? 0 : 12, older);
   bool all = f.on("lan") && f.send(30);
@@ -754,8 +784,8 @@ static void numbers(bool older) {
   sleepMs(1200); // (the next report)
   {
     std::lock_guard<std::mutex> l(f.mu);
-    check(all && f.inOrder && f.next == 160 && f.udp > 0 && f.tcp == 100, who + "30 frames over UDP, 100 through the WebSocket, 30 over UDP: all 160 came, in order (" + std::to_string(f.next) + "; " + std::to_string(f.tcp) + " through the WebSocket)");
-    check(f.asked.empty() && f.loss == 0, who + "… nothing asked for again (" + std::to_string(f.asked.size()) + " packets asked for, a loss of " + std::to_string(int(std::lround(f.loss))) + "% reported)");
+    found.check(all && f.inOrder && f.next == 160 && f.udp > 0 && f.tcp == 100, who + "30 frames over UDP, 100 through the WebSocket, 30 over UDP: all 160 came, in order (" + std::to_string(f.next) + "; " + std::to_string(f.tcp) + " through the WebSocket)");
+    found.check(f.asked.empty() && f.loss == 0, who + "… nothing asked for again (" + std::to_string(f.asked.size()) + " packets asked for, a loss of " + std::to_string(int(std::lround(f.loss))) + "% reported)");
     // now really lost: the first packet of the first frame after the next change, a middle one, a whole frame, a last one
     f.lose = [](uint32_t frame, uint16_t index) {
       return (frame == 181 && index == 0) || (frame == 184 && index == 2) || frame == 186 || (frame == 190 && index == 4);
@@ -766,12 +796,15 @@ static void numbers(bool older) {
   f.open(true);
   all = all && f.on("lan", 15000) && f.send(20);
   std::lock_guard<std::mutex> l(f.mu);
-  check(all && f.inOrder && f.next == 201 && f.asked.size() == 4 && f.keyframes == 0, who + "packets really lost after it: asked for again, and every frame came (" + std::to_string(f.asked.size()) + " packets asked for, " + std::to_string(f.keyframes) + " keyframes)");
+  found.late = f.late;
+  found.check(all && f.inOrder && f.next == 201 && f.asked.size() == 4 && f.keyframes == 0, who + "packets really lost after it: asked for again, and every frame came (" + std::to_string(f.asked.size()) + " packets asked for, " + std::to_string(f.keyframes) + " keyframes)");
+  return found;
 }
 
 /** The frames go on while the way changes back to UDP: the last ones through the WebSocket come after the first ones over
  *  UDP – no reason to give the picture up. */
-static void numbersMeanwhile() {
+static Found numbersMeanwhile() {
+  Found found;
   Frames f(40);
   bool ok = f.on("lan") && f.send(10);
   f.open(false);
@@ -785,7 +818,9 @@ static void numbersMeanwhile() {
   f.onLoop([&] { end = f.sent; });
   ok = f.wait(2000, [&] { return f.next == end; }) && ok;
   std::lock_guard<std::mutex> l(f.mu);
-  check(ok && f.inOrder && f.asked.empty() && f.keyframes == 0, "the way changes from the WebSocket to UDP in the middle of the picture: every frame in order, nothing asked for (" + std::to_string(f.next) + " of " + std::to_string(end) + " frames, " + std::to_string(f.asked.size()) + " packets asked for, " + std::to_string(f.keyframes) + " keyframes)");
+  found.late = f.late;
+  found.check(ok && f.inOrder && f.asked.empty() && f.keyframes == 0, "the way changes from the WebSocket to UDP in the middle of the picture: every frame in order, nothing asked for (" + std::to_string(f.next) + " of " + std::to_string(end) + " frames, " + std::to_string(f.asked.size()) + " packets asked for, " + std::to_string(f.keyframes) + " keyframes)");
+  return found;
 }
 
 /** The server's UDP port cannot be reached at first (a firewall, the server started later); no direct way. Through the
@@ -812,6 +847,7 @@ static void serverLate() {
 
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
+  Loop::exactTimers = true; // (whether anybody looks at this Mac or not: the ways here are as fast as they say)
   std::vector<std::thread> all;
   // (side by side: each one has its own thread, and mostly waits)
   if (only.empty() || only == "choice") all.emplace_back(choice);
@@ -820,9 +856,9 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "late") all.emplace_back(directOpensLate);
   if (only.empty() || only == "told") all.emplace_back(addressNotTold);
   if (only.empty() || only == "none") all.emplace_back(nothingLeft);
-  if (only.empty() || only == "numbers") all.emplace_back(numbers, false);
-  if (only.empty() || only == "older") all.emplace_back(numbers, true);
-  if (only.empty() || only == "meanwhile") all.emplace_back(numbersMeanwhile);
+  if (only.empty() || only == "numbers") all.emplace_back(whenOnTime, [] { return numbers(false); });
+  if (only.empty() || only == "older") all.emplace_back(whenOnTime, [] { return numbers(true); });
+  if (only.empty() || only == "meanwhile") all.emplace_back(whenOnTime, numbersMeanwhile);
   if (only.empty() || only == "server") all.emplace_back(serverLate);
   for (auto& t : all) t.join();
   std::printf(failures ? "%d FAILED\n" : "all right\n", failures.load());

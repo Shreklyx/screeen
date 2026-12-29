@@ -63,6 +63,9 @@
 
 static const double kPi = 3.14159265358979323846;
 #include "ws_bench.h"
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 
 using namespace ss;
 
@@ -74,6 +77,18 @@ static std::string arg(int argc, char** argv, const char* name, const char* fall
 static bool flag(int argc, char** argv, const char* name) {
   for (int i = 1; i < argc; i++) if (std::strcmp(argv[i], name) == 0) return true;
   return false;
+}
+
+/** Waits this long and no longer. macOS wakes a program started from an app nobody looks at up to 100 ms late – the app
+ *  itself asks it not to (native/mac/at_work.h), and this kind of timer is never put off. */
+static void sleepExactly(double ms) {
+#ifdef __APPLE__
+  thread_local const int queue = kqueue();
+  struct kevent timer, fired;
+  EV_SET(&timer, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_CRITICAL | NOTE_USECONDS, int64_t(ms * 1000), nullptr);
+  if (queue >= 0 && kevent(queue, &timer, 1, &fired, 1, nullptr) == 1) return;
+#endif
+  std::this_thread::sleep_for(std::chrono::microseconds(long(ms * 1000)));
 }
 
 /** Which way and which cipher, when a test or a measurement wants one in particular. */
@@ -467,7 +482,7 @@ static int host(int argc, char** argv) {
       while (toneOn) {
         at += 2.5;
         double wait = at - nowMs();
-        if (wait > 0) std::this_thread::sleep_for(std::chrono::microseconds(long(wait * 1000)));
+        if (wait > 0) sleepExactly(wait);
         for (int i = 0; i < 120; i++, sample++) {
           pcm[size_t(i) * 2] = toneSample(sample, 0);
           pcm[size_t(i) * 2 + 1] = toneSample(sample, 1);
@@ -551,10 +566,12 @@ static int host(int argc, char** argv) {
     }
     // A tile is separately paced and recoverable. Keep the same frame identity
     // when sweeping the same still, so a later copy can fill a missing tile.
-    // (a sleep that ends late is made up for by the next one, so that the pictures a second come out right)
-    next = std::max(next, nowMs() - 100) + (tiled && lossless ? 2.5 : 1000.0 / fps);
+    // (H.265: a sleep that ended late is made up for, so that the pictures a second come out right – by one picture, not
+    // more: several at once are not what a screen gives, and the engine's queue asks for a new start at the fifth)
+    const double step = tiled && lossless ? 2.5 : 1000.0 / fps;
+    next = std::max(next, nowMs() - (lossless ? 0 : step)) + step;
     double wait = next - nowMs();
-    if (wait > 0) std::this_thread::sleep_for(std::chrono::microseconds(long(wait * 1000)));
+    if (wait > 0) sleepExactly(wait);
     if (!streaming) continue;
     if (!lossless) {
       if (key.exchange(false)) u = 0; // (the stream again from its first access unit: VPS/SPS/PPS + IDR)
@@ -852,7 +869,7 @@ static int view(int argc, char** argv) {
       double at = nowMs();
       for (int i = 0; i < std::max(controlMoves, 200); ++i) {
         at += 1.0;
-        while (nowMs() < at) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        while (nowMs() < at) sleepExactly(0.1);
         ev(input::kMoveRel, 1, -1);
         ++sentDx;
       }
@@ -861,7 +878,7 @@ static int view(int argc, char** argv) {
       ev(input::kWheel, 120, 0);
       for (int i = 1; i <= padMoves; ++i) { // a controller at 1000 Hz: each state its own packet
         at += 1.0;
-        while (nowMs() < at) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        while (nowMs() < at) sleepExactly(0.1);
         input::Event p;
         p.type = input::kPad;
         p.a = 0;
@@ -994,6 +1011,7 @@ int main(int argc, char** argv) {
     std::printf("usage: ss-cli host|view …\n");
     return 2;
   }
+  Loop::exactTimers = true; // (as the app while it shares or watches)
   std::string mode = argv[1];
   if (mode == "host") return host(argc, argv);
   if (mode == "view") return view(argc, argv);
