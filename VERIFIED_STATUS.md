@@ -19,6 +19,17 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a páro
 
 A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
+## Stabilabb kapcsolat, egérgombok és fejlesztői mód (a 2.2.152 utáni kiadás, 2026. december 29.)
+
+- **Egérgombok a böngészőben.** Több gomb egyszerre is helyesen megy át, és minden lenyomás pontosan egyszer. Megszakadt érintéskor minden gomb felenged. A kép melletti fekete sávból nem indul kattintás.
+- **Megszakított képernyőválasztás.** Ha a böngésző képernyőválasztóját bezárod, a másik lapon futó megosztás megy tovább. Eddig leállt.
+- **Hamis veszteség.** A WebSocketen átvitt képek után az app elveszettnek hitte a csomagokat, és újra kérte őket. Mérve: 30 UDP-, 100 WebSocket-, majd 30 UDP-kép után egyetlen kérés sem ment ki.
+- **UDP-relé.** Ha a relé csak az indulás után válik elérhetővé, az app most észreveszi és átvált rá.
+- **Szüneteltetés és kiléptetés.** Szünetben a nézők a szobában maradnak. A megosztó külön művelettel minden nézőt kiléptethet, és a kiléptetett eszköz nem jön vissza magától. A weboldalon gomb is van hozzá, az appokban egyelőre csak a motor tudja. A nyilvános szerver frissítése után használható.
+- **Régi és új változat együtt.** Mind a 12 párosítás hibátlan képet adott: régi és új megosztó, régi és új néző, régi és új szerver, közvetlen, relés és WebSocketes úton.
+- **Fejlesztői mód (devkit).** Külön eszköz a saját Windows-tesztgéphez, saját MCP-szerverrel a Claude Code-hoz. Nincs benne az appokban, a telepítőben és a weboldalon, és alapból kikapcsolt.
+- **Nincs kipróbálva:** a fejlesztői mód valódi Windows-gépen. A Windows-telepítője és a GPU-, hang- és bemeneti próbaprogramjai még készülnek. Eddig a Macen futó szimulációval, saját OpenSSH-kiszolgálóval és valódi Claude Code-dal futott végig.
+
 ## A késés útvonalai és az állandó elérés (a 2.2.147 utáni kiadás, 2026. december 24.)
 
 - **Melyik úton megy a kép, a hang és az egér.** A kiadott app a kapcsolódáskor egyszer választott utat, és utána szinte soha nem váltott. Az új végig méri az összes lehetséges utat, és mindig a leggyorsabbat használja.

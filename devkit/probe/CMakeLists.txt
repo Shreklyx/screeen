@@ -1,0 +1,16 @@
+# The smallest program of the developer mode: proves that what was edited on the Mac is what was compiled and run on
+# the test computer. Nothing of the app is in it, so it is built in a moment.
+cmake_minimum_required(VERSION 3.20)
+project(ZeyluProbe LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(SS_SOURCE "" CACHE STRING "the source version this is built from")
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  add_compile_options(/utf-8 /W4)
+endif()
+add_executable(zeylu_probe probe.cpp)
+target_compile_definitions(zeylu_probe PRIVATE ZEYLU_SOURCE_ID="${SS_SOURCE}")
+enable_testing()
+add_test(NAME proba_szamitas COMMAND zeylu_probe --selftest)
+add_test(NAME proba_ekezetek COMMAND zeylu_probe --text)

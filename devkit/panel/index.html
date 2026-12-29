@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zeylu fejlesztői mód</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/panel.css">
+</head>
+<body>
+<header class="bar">
+  <h1>Zeylu fejlesztői mód</h1>
+  <label class="switch"><input type="checkbox" id="enabled"><span>Bekapcsolva ezen a Macen</span></label>
+</header>
+<p id="notice" class="notice" role="alert" hidden></p>
+<main>
+  <section id="top" class="card" aria-label="A tesztgép állapota" hidden>
+    <div class="who">
+      <span id="dot" class="dot"></span>
+      <div><h2 id="machine">–</h2><p id="evidence" class="soft"></p></div>
+      <select id="machines" aria-label="Tesztgép" hidden></select>
+      <button id="refresh" class="plain">Frissítés</button>
+    </div>
+    <dl class="facts">
+      <div><dt>Windows-munkamenet</dt><dd id="seat">–</dd></div>
+      <div><dt>Projekt</dt><dd id="project">–</dd></div>
+      <div><dt>Forrásváltozat</dt><dd id="source">–</dd></div>
+      <div><dt>Utolsó sikeres fordítás</dt><dd id="built">–</dd></div>
+      <div><dt>Hozzáférés</dt><dd id="access">–</dd></div>
+    </dl>
+    <p id="missing" class="soft" hidden></p>
+    <div class="actions" id="actions">
+      <button data-do="sync" class="main">Szinkronizálás</button>
+      <button data-do="build">Fordítás</button>
+      <button data-do="quick">Gyors teszt</button>
+      <button data-do="full">Teljes teszt</button>
+      <button data-do="gpu">GPU és hang</button>
+      <button data-do="hid">HID és driver</button>
+      <button data-do="bench">Sebességpróba</button>
+      <button data-do="session">Élőkép</button>
+      <button data-do="log">Napló</button>
+      <button data-do="stop" class="danger">Leállítás</button>
+    </div>
+    <fieldset class="modes"><legend>Mentés után</legend>
+      <label><input type="radio" name="mode" value="manual" checked> Kézi</label>
+      <label><input type="radio" name="mode" value="save"> Mentéskor</label>
+      <label><input type="radio" name="mode" value="full"> Teljes ellenőrzés</label>
+      <span id="mode-text" class="soft">Csak az fut, amit te indítasz.</span>
+    </fieldset>
+  </section>
+
+  <section id="ask" class="card ask" aria-live="assertive" hidden>
+    <h2 id="ask-title"></h2>
+    <pre id="ask-text"></pre>
+    <details id="ask-more" hidden><summary>Az eltérések fájlonként</summary><div id="ask-files"></div></details>
+    <div class="actions"><button id="ask-yes" class="main">Igen, futhat</button><button id="ask-always" hidden>Igen, és ezt a parancsot máskor se kérdezd</button><button id="ask-no">Nem</button></div>
+  </section>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="runs" aria-selected="true">Futások</button>
+    <button role="tab" data-tab="powershell">PowerShell</button>
+    <button role="tab" data-tab="cmd">CMD</button>
+    <button role="tab" data-tab="preview">Mi menne át?</button>
+    <button role="tab" data-tab="varazslo">Beállítás</button>
+  </nav>
+
+  <section id="runs" class="split" role="tabpanel">
+    <div class="card list"><h2>Futások</h2><ol id="run-list"></ol></div>
+    <div class="card detail">
+      <div id="run-head"><p class="soft">Válassz egy futást, vagy indíts egyet.</p></div>
+      <div class="filters" id="filters" hidden>
+        <select id="level" aria-label="Szint"><option value="">Minden sor</option><option value="warning">Figyelmeztetés és hiba</option><option value="error">Csak hiba</option></select>
+        <select id="stream" aria-label="Forrás"><option value="">Minden kimenet</option><option value="out">Kimenet</option><option value="err">Hibakimenet</option><option value="info">Futtató</option></select>
+        <input id="contains" type="search" placeholder="Keresés a naplóban" aria-label="Keresés a naplóban">
+        <label><input type="checkbox" id="follow" checked> A végén marad</label>
+      </div>
+      <pre id="log" tabindex="0" aria-label="Napló"></pre>
+      <div id="run-more"></div>
+    </div>
+  </section>
+
+  <section id="powershell" class="card shell" role="tabpanel" hidden></section>
+  <section id="cmd" class="card shell" role="tabpanel" hidden></section>
+
+  <section id="preview" class="card" role="tabpanel" hidden><h2>Mi menne át a következő szinkronnal?</h2><div id="preview-body" class="soft">Betöltés…</div></section>
+
+  <section id="varazslo" role="tabpanel" hidden>
+    <ol class="steps">
+      <li class="card"><h2>1. A projekt</h2>
+        <p class="soft">Ennek a mappának a tartalma kerül át a tesztgépre: a mentett, még nem commitolt módosítások és az új fájlok is. A <code>.git</code>, a <code>.env</code>, a kulcsok és a gyorsítótárak itthon maradnak.</p>
+        <ul id="w-projects" class="things"></ul>
+        <div class="row"><button id="w-pick">Mappa választása…</button></div></li>
+      <li class="card"><h2>2. Ennek a Macnek a kulcsa</h2>
+        <p class="soft">Külön SSH-kulcs, csak ehhez a kapcsolathoz. A jelmondata a Kulcskarikába kerül. A tesztgépen ezzel a kulccsal csak a fejlesztői futtató indítható, más program nem.</p>
+        <p id="w-key"></p>
+        <div class="row"><button id="w-make-key">Kulcs készítése</button></div></li>
+      <li class="card"><h2>3. A tesztgép</h2>
+        <p class="soft">Vidd át ezt a csomagot a Windows PC-re, bontsd ki, és indítsd el benne a <b>Telepites.cmd</b> fájlt. Előbb megmutatja, mit állít be, és csak az igened után változtat. A végén kiír egy címet és egy ujjlenyomatot.</p>
+        <div class="row"><button id="w-package">Telepítőcsomag készítése</button><span id="w-package-out" class="soft"></span></div>
+        <div class="row form"><label>A tesztgép címe <input id="w-address" autocomplete="off" spellcheck="false"></label><label>Port <input id="w-port" value="22" size="5" inputmode="numeric"></label><button id="w-ask">Azonosító lekérése</button></div>
+        <div id="w-finger" hidden><p>Ez az ujjlenyomat szerepel a tesztgépen is?</p><p><code id="w-fingerprint"></code></p><div class="row"><button id="w-same" class="main">Igen, ugyanaz</button><button id="w-other">Nem</button></div></div>
+        <ul id="w-machines" class="things"></ul></li>
+      <li class="card"><h2>4. Ellenőrzés</h2>
+        <div class="row"><button id="w-check" class="main">Kapcsolat ellenőrzése</button></div>
+        <div id="w-result"></div></li>
+      <li class="card"><h2>5. Claude Code</h2>
+        <p class="soft">Ezt futtasd a projekt mappájában. Ettől kezdve Claude Code eléri a fenti műveleteket. Ellenőrzés: <code>claude mcp get zeylu-dev</code>, eltávolítás: <code>claude mcp remove zeylu-dev</code></p>
+        <pre id="w-mcp"></pre></li>
+      <li class="card"><h2>Próba Windows PC nélkül</h2>
+        <p class="soft">A futtató ezen a Macen is elindítható a tesztgép helyett. Így a teljes folyamat kipróbálható, de az eredménye mindenhol helyi szimulációként szerepel, nem Windows-eredményként.</p>
+        <div class="row"><button id="w-sim">Helyi szimuláció felvétele</button></div></li>
+      <li class="card"><h2>Jóváhagyott parancsok</h2><ul id="w-approvals" class="things"></ul></li>
+    </ol>
+  </section>
+</main>
+<script src="/panel.js" type="module"></script>
+</body>
+</html>
