@@ -157,6 +157,12 @@ if(SS_TESTS)
   # how a server is typed in, and – once the app is built – that a test build and the released one have no name in common
   add_executable(channel_test tests/channel_test.cpp)
   target_link_libraries(channel_test PRIVATE sscore)
+  # what the developer kit's program starts on the test computer's desktop, and what it does not
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../devkit/windows/rules_test.cpp)
+    add_executable(devkit_rules_test ../devkit/windows/rules_test.cpp ../devkit/windows/rules.cpp)
+    target_link_libraries(devkit_rules_test PRIVATE sscore)
+    add_test(NAME devkit_rules_test COMMAND devkit_rules_test)
+  endif()
   # … and the viewer's control panel: its words, and the log of what was switched, when and why
   add_executable(control_panel_test tests/control_panel_test.cpp)
   target_include_directories(control_panel_test PRIVATE common)

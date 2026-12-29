@@ -1,9 +1,15 @@
 // One program run for a job: its output in lines, its exit code, a time limit, and an end that takes everything it
 // started along with it.
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { LineSplitter } from './text.mjs';
 
 const GRACE = 3000; // from "please stop" to "stopped"
+
+/** Windows' own programs by their full path: a bare name would be looked for in the working folder first – the synced source. */
+export const system32 = (name) => path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', name);
+export const POWERSHELL = system32('WindowsPowerShell\\v1.0\\powershell.exe');
+export const CMD = system32('cmd.exe');
 
 /** One argument as a Windows program reads it back (the C runtime's rules). */
 export function quoteWindows(arg) {
@@ -25,7 +31,7 @@ export function start({ file, args = [], line = null, cwd, env, timeoutMs = 0, o
     const tail = line !== null ? [line] : args.map(quoteWindows);
     if (helper) {
       command = helper;
-      list = ['--job', '--', quoteWindows(file), ...tail];
+      list = ['--', quoteWindows(file), ...tail];
       options.stdio[0] = 'pipe'; // (closing it asks the helper to stop)
     } else list = tail;
     options.windowsVerbatimArguments = true;
@@ -45,7 +51,7 @@ export function start({ file, args = [], line = null, cwd, env, timeoutMs = 0, o
     }
     if (!windows) { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } return; }
     if (helper) child.kill();
-    else spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
+    else spawn(system32('taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
   };
   const stop = (reason) => {
     if (state.reason || !child.pid) return;

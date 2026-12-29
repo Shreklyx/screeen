@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ask } from './process.mjs';
+import { ask, system32, POWERSHELL, CMD } from './process.mjs';
 import { readJson } from './workspace.mjs';
 
 const WINDOWS = process.platform === 'win32';
@@ -11,7 +11,7 @@ const version = (s) => s.match(/\d+(?:\.\d+)+/)?.[0] ?? null;
 const exists = (p) => { try { fs.accessSync(p); return true; } catch { return false; } };
 
 async function onPath(name) {
-  const r = WINDOWS ? await ask('where.exe', [name]) : await ask('/usr/bin/which', [name]);
+  const r = WINDOWS ? await ask(system32('where.exe'), [`$PATH:${name}`]) : await ask('/usr/bin/which', [name]);
   return r.ok ? firstLine(r.out) : null;
 }
 
@@ -20,12 +20,12 @@ async function tool({ name, title, file = null, args = ['--version'], also = [],
   if (!at) at = also.find(exists) ?? null;
   if (!at) return { id: name, title, found: false, version: null, path: null, neededFor, howTo };
   // (npm and the like are .cmd files on Windows: those go through cmd.exe)
-  const r = /\.(cmd|bat)$/i.test(at) ? await ask(process.env.ComSpec || 'cmd.exe', [], { line: `/d /s /c ""${at}" ${args.join(' ')}"` }) : await ask(at, args);
+  const r = /\.(cmd|bat)$/i.test(at) ? await ask(CMD, [], { line: `/d /s /c ""${at}" ${args.join(' ')}"` }) : await ask(at, args);
   return { id: name, title, found: true, version: read(`${r.out}\n${r.err}`), path: at, neededFor, howTo: null };
 }
 
 async function registry(key, value) {
-  const r = await ask('reg.exe', ['query', key, '/v', value]);
+  const r = await ask(system32('reg.exe'), ['query', key, '/v', value]);
   return r.ok ? r.out.match(/REG_\w+\s+(.*)$/m)?.[1]?.trim() ?? null : null;
 }
 
@@ -85,7 +85,7 @@ async function graphics() {
     } catch { return []; }
   }
   const script = 'Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,PNPDeviceID,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate | ConvertTo-Json -Compress';
-  const r = await ask('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { timeoutMs: 20000 });
+  const r = await ask(POWERSHELL, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { timeoutMs: 20000 });
   try {
     return [].concat(JSON.parse(r.out)).map((g) => ({ name: g.Name, driver: g.DriverVersion,
       virtual: !/^PCI\\/i.test(g.PNPDeviceID ?? ''), mode: g.CurrentHorizontalResolution ? `${g.CurrentHorizontalResolution}×${g.CurrentVerticalResolution}@${g.CurrentRefreshRate}` : null }));
@@ -149,7 +149,7 @@ export async function msvcEnvironment(vs, base) {
   const known = environments.get(vs.path + vs.version);
   if (known) return known;
   const bat = path.join(vs.path, 'VC', 'Auxiliary', 'Build', 'vcvars64.bat');
-  const r = await ask(process.env.ComSpec || 'cmd.exe', [], { env: base, timeoutMs: 60000, line: `/d /s /c ""${bat}" >nul && chcp 65001 >nul && set"` });
+  const r = await ask(CMD, [], { env: base, timeoutMs: 60000, line: `/d /s /c ""${bat}" >nul && chcp 65001 >nul && set"` });
   if (!r.ok) throw new Error('A vcvars64.bat nem futott le.');
   const env = {};
   for (const line of r.out.split('\n')) { const i = line.indexOf('=', 1); if (i > 0) env[line.slice(0, i)] = line.slice(i + 1); }

@@ -1,15 +1,27 @@
 #!/usr/bin/env node
-// On the test computer:  node main.mjs daemon STATE_DIR   the runner itself (a service there)
-//                        node main.mjs bridge STATE_DIR   what the owner's SSH connection starts – nothing else
+// On the test computer:  node main.mjs daemon STATE_DIR [POLICY]   the runner itself (a service there)
+//                        node main.mjs bridge STATE_DIR            what the owner's SSH connection starts – nothing else
+//                        node main.mjs hello STATE_DIR             does it answer? (the setup asks)
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { Decoder, encode, PROTOCOL } from './wire.mjs';
 import { Service, listen, bridge, pipeName, VERSION } from './service.mjs';
 
-const [mode, state] = process.argv.slice(2);
-if (!state || !['daemon', 'bridge'].includes(mode)) {
-  console.error('Használat: node main.mjs daemon|bridge MAPPA');
+const [mode, state, policy = null] = process.argv.slice(2);
+if (!state || !['daemon', 'bridge', 'hello'].includes(mode)) {
+  console.error('Használat: node main.mjs daemon|bridge|hello MAPPA [ENGEDÉLYEK]');
   process.exit(2);
+}
+if (mode === 'hello') {
+  const socket = net.connect(pipeName(state));
+  const end = (code, text) => { console.log(text); process.exit(code); };
+  setTimeout(() => end(1, 'A futtató nem válaszolt.'), 5000).unref();
+  const decoder = new Decoder();
+  socket.on('error', () => end(1, 'A futtató nem fut.'));
+  socket.on('connect', () => socket.write(encode({ secret: fs.readFileSync(path.join(state, 'link', 'secret'), 'utf8') }) + encode({ id: 1, op: 'hello', params: { protocol: PROTOCOL, name: 'telepítő' } })));
+  socket.on('data', (d) => { for (const m of decoder.push(d)) end(m.ok ? 0 : 1, m.ok ? JSON.stringify(m.result) : m.error.message); });
+  await new Promise(() => {});
 }
 if (mode === 'bridge') process.exit(await bridge(path.resolve(state)));
 
@@ -36,7 +48,7 @@ for (;;) {
   }
 }
 process.on('exit', () => { try { if (fs.readFileSync(pidFile, 'utf8') === String(process.pid)) fs.rmSync(pidFile); } catch { /* gone */ } });
-const service = new Service({ state: path.resolve(state), log });
+const service = new Service({ state: path.resolve(state), policy, log });
 const server = await listen(service);
 log(`a futtató elindult (${VERSION}, ${service.machine.name})`);
 console.log('READY');

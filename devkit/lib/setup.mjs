@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Refusal } from '../runner/wire.mjs';
 import { Link, startLocalRunner } from './link.mjs';
 import { newMachineId } from './config.mjs';
+import { HELPERS, makeHelpers } from './helpers.mjs';
 
 const run = promisify(execFile);
 export const DEVKIT = fileURLToPath(new URL('..', import.meta.url));
@@ -138,7 +139,7 @@ export function removeProject(config, id) { config.change((c) => { c.projects = 
 /* ---- what the test computer's owner runs there ---- */
 
 /** The folder to take over to the test computer: the runner, the setup, this Mac's public key. Nothing secret. */
-export async function makePackage(config, { out = config.path('csomag'), helper = null } = {}) {
+export async function makePackage(config, { out = config.path('csomag'), helpers = null } = {}) {
   const pub = publicKey();
   if (!pub) throw new Refusal('no-key', 'Előbb készüljön el ennek a Macnek a kulcsa.');
   const name = 'Zeylu-fejlesztoi-tesztgep';
@@ -146,10 +147,10 @@ export async function makePackage(config, { out = config.path('csomag'), helper 
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(path.join(dir, 'runner'), { recursive: true });
   for (const f of fs.readdirSync(path.join(DEVKIT, 'runner'))) if (f.endsWith('.mjs')) fs.copyFileSync(path.join(DEVKIT, 'runner', f), path.join(dir, 'runner', f));
-  for (const f of ['Telepites.cmd', 'Telepites.ps1', 'Eltavolitas.cmd', 'OLVASSEL.txt']) fs.copyFileSync(path.join(DEVKIT, 'windows', f), path.join(dir, f));
-  const exe = helper ?? path.join(DEVKIT, 'windows', 'ZeyluFejlesztoi.exe');
-  if (!fs.existsSync(exe)) throw new Refusal('no-helper', 'A Windows-segédprogram (ZeyluFejlesztoi.exe) nincs lefordítva.');
-  fs.copyFileSync(exe, path.join(dir, 'ZeyluFejlesztoi.exe'));
+  // (Windows' own line ends: cmd.exe and the Notepad of an older Windows want them)
+  for (const f of ['Telepites.cmd', 'Telepites.ps1', 'Eltavolitas.cmd', 'OLVASSEL.txt']) fs.writeFileSync(path.join(dir, f), fs.readFileSync(path.join(DEVKIT, 'windows', f), 'utf8').replace(/\r?\n/g, '\r\n'));
+  if (helpers) for (const f of HELPERS) fs.copyFileSync(path.join(helpers, f), path.join(dir, f));
+  else await makeHelpers(dir);
   const c = config.read();
   fs.writeFileSync(path.join(dir, 'beallitas.json'), JSON.stringify({ version: 1, publicKey: pub, macName: os.hostname().replace(/\.local$/, ''), projects: c.projects.map(({ id, name: title, recipe }) => ({ id, name: title, recipe })) }, null, 2) + '\n');
   const zip = path.join(out, `${name}.zip`);

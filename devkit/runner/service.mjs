@@ -20,17 +20,18 @@ const NEEDS = { sync: 'sync', check: 'build', configure: 'build', build: 'build'
 // (a pair is led from the Mac: its half needs the way to the other computer, which only the Mac has)
 const ALL_KINDS = { ...KINDS, ...pairKinds(() => import('../lib/controller.mjs')) };
 
-export function readPolicy(state) {
-  const p = readJson(path.join(state, 'policy.json'));
+/** What the owner allows. On the test computer the file is where only an administrator can change it, not in `state`. */
+export function readPolicy(state, file = null) {
+  const p = readJson(file ?? path.join(state, 'policy.json'));
   if (!p || p.version !== 1 || !/^[\w-]{4,60}$/.test(p.machineId ?? '') || !MACHINE_KINDS.includes(p.kind)) throw new Error('A policy.json hiányzik vagy hibás.');
   return { allow: {}, projects: [], limits: {}, tools: {}, ...p };
 }
 
 export class Service {
-  constructor({ state, log = () => {} }) {
+  constructor({ state, policy = null, log = () => {} }) {
     this.state = state;
     this.log = log;
-    this.policy = readPolicy(state);
+    this.policy = readPolicy(state, policy);
     this.machine = { id: this.policy.machineId, name: this.policy.machineName, kind: this.policy.kind };
     this.workspaces = new Map(this.policy.projects.map((project) => [project.id, new Workspace({ dir: path.join(state, 'work', project.id), project })]));
     fs.mkdirSync(path.join(state, 'desk'), { recursive: true });

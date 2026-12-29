@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { JobBlocked, JobFailure } from './jobs.mjs';
 import { binaryInfo, channelOf } from './binary.mjs';
+import { POWERSHELL, CMD } from './process.mjs';
 import { readJUnit } from './findings.mjs';
 import { probe, msvcEnvironment, desktop } from './probe.mjs';
 import { hashFile, readJson, writeJson } from './workspace.mjs';
@@ -239,7 +240,7 @@ export async function nodeModules(ctx, tc) {
   const mark = path.join(ctx.src, 'node_modules', '.zeylu-lock');
   const want = await hashFile(lock);
   if (!fs.existsSync(mark) || fs.readFileSync(mark, 'utf8') !== want) {
-    await ctx.must(WINDOWS ? { file: process.env.ComSpec || 'cmd.exe', line: `/d /s /c ""${npm.path}" ci --no-audit --no-fund"`, env: tc.env } : { file: npm.path, args: ['ci', '--no-audit', '--no-fund'], env: tc.env }, 'A függőségek telepítése (npm ci) nem sikerült.');
+    await ctx.must(WINDOWS ? { file: CMD, line: `/d /s /c ""${npm.path}" ci --no-audit --no-fund"`, env: tc.env } : { file: npm.path, args: ['ci', '--no-audit', '--no-fund'], env: tc.env }, 'A függőségek telepítése (npm ci) nem sikerült.');
     fs.writeFileSync(mark, want);
   }
 }
@@ -311,11 +312,11 @@ async function runCommand(ctx, shell) {
     // (a file: more than one line, and none of the quoting surprises of a command line)
     const file = path.join(dir, 'parancs.cmd');
     fs.writeFileSync(file, `@echo off\r\nchcp 65001 >nul\r\n${ctx.params.command.replace(/\r?\n/g, '\r\n')}\r\nexit /b %errorlevel%\r\n`);
-    options = { file: process.env.ComSpec || 'cmd.exe', line: `/d /s /c ""${file}""` };
+    options = { file: CMD, line: `/d /s /c ""${file}""` };
   } else {
     const file = path.join(dir, 'parancs.ps1');
     fs.writeFileSync(file, `\ufeff[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\r\n$OutputEncoding = [Console]::OutputEncoding\r\n${ctx.params.command.replace(/\r?\n/g, '\r\n')}\r\n$zeyluOk = $?\r\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\r\nif (-not $zeyluOk) { exit 1 }\r\nexit 0\r\n`);
-    options = { file: 'powershell.exe', args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file] };
+    options = { file: POWERSHELL, args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file] };
   }
   const r = await ctx.exec({ ...options, cwd, title: `${shell}> ${ctx.params.command.split('\n')[0]}${ctx.params.command.includes('\n') ? ' …' : ''}`, findErrors: shell === 'powershell' });
   ctx.job.exitCode = r.code;
@@ -435,7 +436,7 @@ export const KINDS = {
         if (!wdk?.found) throw new JobBlocked('Az illesztőprogram fordításához a Windows Driver Kit (WDK) kell, ez nincs a gépen. A többi feladatot nem érinti.', ['wdk']);
         const tc = await toolchain(ctx);
         const out = path.join(ctx.workspace.dir, 'build', 'vinput');
-        await ctx.step('driver', 'Illesztőprogram fordítása és INF-ellenőrzés', () => ctx.must({ file: 'powershell.exe', args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(ctx.src, 'native', 'windows', 'vinput', 'build.ps1'), '-Out', out], env: tc.env }, 'Az illesztőprogram fordítása hibás.'));
+        await ctx.step('driver', 'Illesztőprogram fordítása és INF-ellenőrzés', () => ctx.must({ file: POWERSHELL, args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(ctx.src, 'native', 'windows', 'vinput', 'build.ps1'), '-Out', out], env: tc.env }, 'Az illesztőprogram fordítása hibás.'));
         for (const n of fs.readdirSync(out).filter((n) => /\.(sys|inf|cat|pdb)$/i.test(n))) await ctx.artifact(path.join(out, n), { kind: 'driver' });
         return 'Az illesztőprogram lefordult. Ez még nem igazolja, hogy telepíthető: az aláírás és a betöltés külön próba.';
       }

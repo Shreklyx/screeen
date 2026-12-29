@@ -1,0 +1,27 @@
+Zeylu fejlesztői tesztgép
+
+Ezzel a csomaggal a kiválasztott Maced ezen a Windows-gépen tudja fordítani és tesztelni a Zeylut.
+
+Telepítés
+  1. Csomagold ki ezt a mappát bárhová.
+  2. Kattints duplán a Telepites.cmd fájlra, és engedélyezd a Windows kérését.
+  3. Minden lépés előtt elolvashatod, mit változtat. Enterrel vagy i betűvel engeded, n betűvel megállítod.
+  4. A végén kiírt címet és ujjlenyomatot add meg a Macen, a fejlesztői panel varázslójában.
+
+Mit kap a Mac?
+  - Csak azt a projektet és azokat a műveleteket, amelyeket itt engedélyezel.
+  - Rendszergazdai jogot nem kap. A saját mappáidat nem látja.
+  - PowerShell- vagy CMD-parancs csak akkor fut, ha a pontos szövegét előtte jóváhagytad a Macen.
+  - Kép- és hangpróba csak akkor indul az asztalodon, ha a kis fejlesztői ablakban bekapcsoltad.
+    Ilyenkor a frissen fordított tesztprogram a te jogaiddal fut. A kapcsoló 4 óra múlva magától kikapcsol.
+
+Hogyan látom és állítom le?
+  Az óra melletti ikon és a tálcán megjelenő ablak mutatja, ki csatlakozik és mi fut.
+  A „Futó feladatok leállítása” mindent megállít. A „Fejlesztői hozzáférés” kikapcsolása után a Mac semmit sem indíthat.
+
+Ellenőrzés:  Telepites.cmd -Ellenorzes
+Visszavonás: Eltavolitas.cmd  (visszaállítja, amit a telepítő változtatott)
+
+Hol vannak a fájlok?
+  C:\ZeyluDev\program   a segédprogram és az engedélyek (csak rendszergazda írhatja)
+  C:\ZeyluDev\adat      az átmásolt forrás, a fordítások és a naplók
