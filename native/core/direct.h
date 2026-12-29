@@ -152,6 +152,7 @@ class DirectEndpoint {
   // packet "lost" on its way in (true: dropped)
   int forceFec = 0;
   bool noAcks = false; // tests: a viewer that does not confirm its frames (as an older one)
+  bool commonNumbers = false; // tests: a sharer that numbers its packets the same for every viewer (as an older one)
   std::function<bool(uint8_t type, const uint8_t* body, size_t n)> dropIncoming;
   /** Viewer: packets rebuilt from parity (without waiting for them again). */
   uint64_t fecRebuilt() const { return fecRebuilt_; }
@@ -192,7 +193,7 @@ class DirectEndpoint {
   void onFec(Peer& p, const uint8_t* body, size_t n, double t);
   bool rebuild(Peer& p, uint32_t frameId, uint16_t first);
   int fecGroup(const Peer& p, double t) const;
-  void trackSequence(Peer& p, uint32_t seq, double t);
+  void trackSequence(Peer& p, uint32_t seq, uint16_t index, double t);
   double giveUpMs(Peer& p);
   void deliver(Peer& p, double t);
   void requestKeyframe(Peer& p, double t);
@@ -200,7 +201,8 @@ class DirectEndpoint {
   void sendNacks(Peer& p, double t);
   void sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId, const uint8_t* data, size_t n);
   void pumpParts();
-  void enqueue(Peer& p, std::shared_ptr<const Bytes> payload, bool urgent, uint8_t type);
+  void enqueue(Peer& p, std::shared_ptr<const Bytes> payload, uint8_t type);
+  void sendNumbered(Peer& p, uint8_t type, const Bytes& payload);
   size_t sendIndependentPacket(Peer& p);
   void drain();
   void onNack(Peer& p, const uint8_t* body, size_t n);

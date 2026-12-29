@@ -24,6 +24,9 @@ enum T : uint8_t { PROBE = 1, PROBE_ACK = 2, MEDIA = 3, NACK = 4, PLI = 5, PING 
 const uint8_t INDEPENDENT = 8;
 const uint8_t WHOLE = 4; // media flag: the whole frame in this one packet (the WebSocket path)
 const uint8_t PARTS = 16; // media flag (with WHOLE): one part of a frame sent in parts, in order, one after the other
+// media flag (with WHOLE): this frame took none of the numbers of the packets sent over UDP. (An older sharer numbers
+// its packets the same for every viewer: what it sends through the WebSocket takes numbers too – see trackSequence.)
+const uint8_t OWN_NUMBERS = 32;
 // The WebSocket path: a frame bigger than this goes in parts, each its own message – the sound, the
 // confirmations and the pings get through between them (they wait for one part, not a whole frame), and the
 // viewer hears from the sharer all the while a big frame is on its way.
@@ -37,6 +40,11 @@ constexpr size_t kPartsLowMin = 128 * 1024, kPartsLowMax = 16u << 20;
 // it needs it. kTcpQueueMax: what may wait in the socket in any case (memory).
 const double kTcpQueueMs = 50, kKeyQueueMs = 300;
 const double kInFlightGone = 1000; // (a frame not confirmed for this long beyond the path's time: not coming)
+// The server's UDP port: asked every 250 ms at the start, and the connection waits for its answer this many times (a
+// port that nothing gets to must not hold up the picture). Not answered: asked again every few seconds, for as long as
+// the connection lives – a server that started later, a firewall opened, another network.
+const double kRegisterMs = 250, kRegisterLaterMs = 4000;
+const int kRegisterWait = 4, kRegisterTries = 10;
 constexpr size_t kTcpQueueMax = 16u << 20;
 // UDP: how fast a frame's packets leave for a viewer (bit/s) – its line's speed: from kPaceStart (the internet;
 // kPaceLan on the local network) up while the line takes them as fast as they go (to kPaceMax / kPaceLanMax), down
@@ -659,8 +667,9 @@ struct DirectEndpoint::Peer {
   Rinfo from;      // where its last packet came from
   Rinfo mediaFrom; // … and the picture's last one
   std::optional<Candidate> publicAddr;
+  uint16_t serverPort = 0; // the server's UDP port (0: not used)
   int regTimer = 0, regTries = 0, failTimer = 0;
-  double regAt = -1e9; // when it was registered once more, for want of an answer on the way in use
+  double regAt = -1e9; // when it was registered once more, for want of an answer (on the way in use; at the start)
   std::function<void()> onRegistered;
   bool tcpOnly = false;
   std::unique_ptr<WebSocket> tcp;
@@ -684,6 +693,14 @@ struct DirectEndpoint::Peer {
   uint64_t droppedVideo = 0, droppedAudio = 0;
   bool opusAudio = false; // (host) its sound: Opus packets only (else FLAC only)
   std::deque<std::pair<uint8_t, std::shared_ptr<const Bytes>>> out; // (type, payload)
+  // The packets in `out` are every viewer's (ring_) and carry the common number. On its way each gets this viewer's own
+  // one: only what really goes to it over UDP takes a number, so a gap is a loss – not a frame that went through the
+  // WebSocket meanwhile. `numbers`: from which number on the common one is how far ahead (for what is asked for again).
+  struct Ahead {
+    uint32_t from, by;
+  };
+  uint32_t nextSeq = 0;
+  std::deque<Ahead> numbers;
   double fecUntil = 0, fecLoss = 0; // parity for this viewer: while it loses packets (and a while after)
   size_t outBytes = 0;
   double tokens = 0, lastFill = nowMs();
@@ -696,9 +713,12 @@ struct DirectEndpoint::Peer {
   std::deque<Bytes> partsOut;
   size_t partsOutBytes = 0, partsLow = kPartsLowMin;
   bool partsGiven = false;
-  // the WebSocket path, receiving: the frame coming in parts, and its next part
+  // the WebSocket path, receiving: the frame coming in parts, its next part, and the bytes of it so far
   std::optional<uint32_t> partsFrame;
   uint16_t partsNext = 0;
+  size_t partsBytes = 0;
+  // an older sharer: the numbers its frames through the WebSocket took since the last packet over UDP
+  uint64_t wholeNumbers = 0;
   // the WebSocket path to a viewer that confirms its frames (ACK): the frames still on their way – a
   // queue anywhere between (the server, its proxy, the sockets) shows as frames confirmed late
   struct Sent {
@@ -910,14 +930,17 @@ void DirectEndpoint::registerPeer(const std::string& id, std::function<void()> d
     finish();
   };
   p->regTries = 0;
-  p->regTimer = loop_.setTimer(250, [this, id, sendReg, finish] {
+  p->regAt = nowMs();
+  p->regTimer = loop_.setTimer(kRegisterMs, [this, id, sendReg, finish] {
     auto pi = peers_.find(id);
     if (pi == peers_.end()) return finish();
-    if (pi->second->publicAddr) return;
-    if (++pi->second->regTries > 10) {
-      loop_.cancel(pi->second->regTimer);
-      return finish();
-    }
+    Peer& q = *pi->second;
+    if (q.publicAddr) return;
+    if (++q.regTries >= kRegisterWait) finish(); // (its answer may still come: used then)
+    pi = peers_.find(id);
+    if (pi == peers_.end() || pi->second.get() != &q) return;
+    if (q.regTries > kRegisterTries) return loop_.cancel(q.regTimer); // (seldom from now on: see look)
+    q.regAt = nowMs();
     sendReg();
   }, true);
   sendReg();
@@ -960,6 +983,7 @@ void DirectEndpoint::addPeer(const std::string& id, const PeerInfo& info, std::f
   p->id = id;
   p->session = info.session;
   p->secret = base64Decode(info.secret);
+  if (!forceTurn) p->serverPort = info.port;
   Peer* peer = p.get();
   peers_[id] = std::move(p);
   // the server's UDP port and the TURN server, side by side
@@ -985,7 +1009,9 @@ void DirectEndpoint::addPeer(const std::string& id, const PeerInfo& info, std::f
   if (info.port && !forceTurn) {
     resolveServer(info.port, [this, id, step](bool ok) {
       if (!ok) {
-        log("direct: server not reachable over UDP");
+        log("direct: the server's address was not found");
+        auto it = peers_.find(id);
+        if (it != peers_.end()) it->second->regTries = kRegisterTries + 1; // (looked for again: see look)
         return step();
       }
       registerPeer(id, step);
@@ -1185,11 +1211,16 @@ void DirectEndpoint::look(Peer& p, double t) {
   std::vector<Routes::Ask> asks;
   const Routes::Change change = p.routes.tick(t, usable, asks);
   for (const Routes::Ask& a : asks) sendTo(p, a.address, a.port, PROBE, a.id.data(), a.id.size());
-  // the way in use is silent: perhaps this computer's address changed – the server's relay has to know the new one
-  if (server_ && p.publicAddr && p.routes.silent(t) && t - p.regAt > 1000) {
+  // the way in use is silent: perhaps this computer's address changed – the server's relay has to know the new one. Or
+  // the server's port has not answered yet at all (its name may not have been found either)
+  if (p.serverPort && (p.publicAddr ? p.routes.silent(t) && t - p.regAt > 1000 : p.regTries > kRegisterTries && t - p.regAt > kRegisterLaterMs)) {
     p.regAt = t;
-    const Bytes r = registration(role_ == Role::Host ? 1 : 2, p.session, p.secret);
-    socket_.sendTo(server_->address, server_->port, r.data(), r.size());
+    resolveServer(p.serverPort, [this, id = p.id, session = p.session](bool ok) {
+      auto it = peers_.find(id);
+      if (!ok || it == peers_.end() || it->second->session != session) return;
+      const Bytes r = registration(role_ == Role::Host ? 1 : 2, session, it->second->secret);
+      socket_.sendTo(server_->address, server_->port, r.data(), r.size());
+    });
   }
   const Routes::Route* used = p.routes.used();
   if (change != Routes::Change::None || (used && p.path && p.path->kind != used->kind())) moved(p, change, t);
@@ -1237,7 +1268,15 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
     if (!p) return;
     Bytes mac = hmac16(p->secret, msg, 21);
     if (std::memcmp(mac.data(), msg + 21, 16) != 0) return;
+    const bool late = !p->publicAddr && p->sendKey;
     p->publicAddr = Candidate{ipString(msg + 15), getU16(msg + 19), false};
+    if (late) {
+      // (it did not answer at the start: from now on the server passes our packets on – as soon as it knows the other
+      // end too, which asks it as often)
+      const double t = nowMs();
+      p->routes.add(server_->address, server_->port, Routes::By::Relay, false, t);
+      p->routes.search(t, 2 * kRegisterLaterMs);
+    }
     if (p->onRegistered) {
       auto cb = std::move(p->onRegistered);
       p->onRegistered = nullptr;
@@ -1413,13 +1452,16 @@ void DirectEndpoint::onMedia(Peer& p, const uint8_t* body, size_t n, double t) {
     if (parts && index == 0 && !next) {
       p.partsFrame = frameId;
       p.partsNext = 0;
+      p.partsBytes = 0;
       next = true;
     }
     if (parts && !next) return; // (the rest of a frame already gone)
+    p.partsBytes = parts ? p.partsBytes + len : len;
+    if (!(flags & (OWN_NUMBERS | INDEPENDENT)) && (!parts || index + 1 == count)) p.wholeNumbers += std::max<size_t>(1, (p.partsBytes + kMaxData - 1) / kMaxData);
     if (parts && ++p.partsNext == count) p.partsFrame.reset();
   }
   if (!whole) {
-    trackSequence(p, seq, t);
+    trackSequence(p, seq, index, t);
   } else if (!noAcks && (!parts || index + 1 == count)) {
     // the WebSocket path: the sharer learns how far the frames have come (see onAck) – a frame in parts once
     // all of it is here
@@ -1598,12 +1640,23 @@ int DirectEndpoint::fecGroup(const Peer& p, double t) const {
   return p.fecLoss >= 1.0 ? 5 : 10;
 }
 
-void DirectEndpoint::trackSequence(Peer& p, uint32_t seq, double t) {
+/** A packet over UDP, its frame's `index`th: the numbers skipped before it are packets lost (or late) – asked for again. */
+void DirectEndpoint::trackSequence(Peer& p, uint32_t seq, uint16_t index, double t) {
   if (!p.expect) {
     p.expect = seq + 1;
+    p.wholeNumbers = 0;
     return;
   }
   int32_t d = int32_t(seq - *p.expect);
+  if (d >= 0) {
+    // an older sharer, and frames came through the WebSocket since the last packet: they took the numbers skipped. Of
+    // this frame only what was before the packet is missing
+    if (d > 0 && p.wholeNumbers && uint64_t(d) >= p.wholeNumbers) {
+      d = std::min<int32_t>(d, index);
+      p.expect = seq - uint32_t(d);
+    }
+    p.wholeNumbers = 0;
+  }
   if (d == 0) {
     p.expect = seq + 1;
   } else if (d > 0) {
@@ -1704,12 +1757,17 @@ void DirectEndpoint::deliver(Peer& p, double t) {
     }
     // A later frame is here but this one is not complete: packets were lost. Wait for the
     // retransmission, but not long. (Without a later frame it is simply still arriving.)
-    bool later = false;
-    for (auto& kv : p.frames) if (int32_t(kv.first - *p.next) > 0) { later = true; break; }
+    bool later = false, socket = false;
+    for (auto& kv : p.frames) {
+      if (int32_t(kv.first - *p.next) <= 0) continue;
+      later = true;
+      socket |= !kv.second.numbered;
+    }
     if (!later) return;
     if (!p.waitSince) p.waitSince = t;
-    // over the WebSocket nothing comes late: a missing frame was dropped on purpose
-    if (!(p.path && p.path->kind == "tcp") && t - p.waitSince < giveUpMs(p)) return;
+    // over the WebSocket nothing comes late: a frame missing before one that came through it was dropped on purpose.
+    // (Before one over UDP it may still be on its way there: the picture just went back to UDP)
+    if (!socket && t - p.waitSince < giveUpMs(p)) return;
     p.stats.skips++;
     p.minNext = *p.next + 1;
     p.next.reset();
@@ -1899,13 +1957,18 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
     if (!video && p.opusAudio != (meta.sub == ((2 << 4) | 4))) continue; // (not this viewer's sound format: Opus / FLAC)
     if (p.path->kind == "tcp") sendWhole(p, meta, frameId, data, n);
     else if (!video && count > 1) p.droppedAudio++; // UDP audio has one packet per block
-    else {
+    else if (video && p.outBytes > (8u << 20)) {
+      // the viewer's path cannot keep up: start over from the next keyframe
+      p.out.clear();
+      p.outBytes = 0;
+      if (ev_.keyframe) ev_.keyframe(p.id);
+    } else {
       if (video) p.videoGiven += n;
       ready.push_back(&p);
     }
   }
-  if (ready.empty() && video) {
-    videoSeq_ += uint32_t(count); // the numbering stays the same for UDP viewers
+  if (ready.empty()) {
+    if (video) videoSeq_ += uint32_t(count); // (tests: as an older sharer – see commonNumbers)
     return;
   }
   // parity for the viewers that lose packets (see fecGroup)
@@ -1939,7 +2002,8 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
     }
     if (fec) pkts.push_back(p);
     for (Peer* peer : ready) {
-      enqueue(*peer, p, !video, MEDIA);
+      if (video) enqueue(*peer, p, MEDIA);
+      else send(*peer, MEDIA, b.data(), b.size()); // (the sound jumps the queue)
     }
   }
   // the parity right after the frame's packets, in the same queue (made once for each group size)
@@ -1948,9 +2012,7 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
     if (groups[r] <= 0) continue;
     auto& par = parity[groups[r]];
     if (par.empty()) par = makeParity(pkts, frameId, seq0, meta, groups[r]);
-    for (auto& b : par) {
-      enqueue(*ready[r], b, false, FEC);
-    }
+    for (auto& b : par) enqueue(*ready[r], b, FEC);
   }
   drain();
 }
@@ -2073,7 +2135,7 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
     size_t from = i * kPart, len = std::min(n, from + kPart) - from;
     Bytes b(kMediaHeader + len);
     b[0] = video ? 0 : 1;
-    b[1] = uint8_t((meta.key ? 1 : 0) | WHOLE | (count > 1 ? PARTS : 0) | (meta.independent ? INDEPENDENT : 0));
+    b[1] = uint8_t((meta.key ? 1 : 0) | WHOLE | (count > 1 ? PARTS : 0) | (meta.independent ? INDEPENDENT : 0) | (commonNumbers ? 0 : OWN_NUMBERS));
     b[2] = uint8_t(meta.sub);
     b[3] = 0;
     putU32(&b[4], ++p.wholeSeq);
@@ -2172,21 +2234,31 @@ void DirectEndpoint::onAck(Peer& p, const uint8_t* body, size_t n, double t) {
   }
 }
 
-void DirectEndpoint::enqueue(Peer& p, std::shared_ptr<const Bytes> payload, bool urgent, uint8_t type) {
-  if (urgent) {
-    // audio and retransmissions jump the queue
-    send(p, type, payload->data(), payload->size());
-    return;
-  }
-  if (p.outBytes > (8u << 20)) {
-    // the viewer's path cannot keep up: start over from the next keyframe
-    p.out.clear();
-    p.outBytes = 0;
-    if (ev_.keyframe) ev_.keyframe(p.id);
-    return;
-  }
+void DirectEndpoint::enqueue(Peer& p, std::shared_ptr<const Bytes> payload, uint8_t type) {
   p.outBytes += payload->size();
   p.out.push_back({type, std::move(payload)});
+}
+
+/** One of the common packets to this viewer over UDP, with this viewer's own number (see Peer::numbers). */
+void DirectEndpoint::sendNumbered(Peer& p, uint8_t type, const Bytes& payload) {
+  uint8_t own[kMtu];
+  if (payload.size() < kMediaHeader || payload.size() > sizeof own) return;
+  std::memcpy(own, payload.data(), payload.size());
+  uint8_t* number = own + (type == FEC ? 10 : 4); // (parity: its group's first packet's)
+  const uint32_t common = getU32(number);
+  if (type == MEDIA) {
+    const uint32_t seq = commonNumbers ? common : p.nextSeq;
+    if (p.numbers.empty() || p.numbers.back().by != common - seq) p.numbers.push_back({seq, common - seq});
+    if (p.numbers.size() > 64) p.numbers.pop_front();
+    p.nextSeq = seq + 1;
+    putU32(number, seq);
+    p.tailDue = getU16(own + 12) + 1 == getU16(own + 14); // (its frame's last packet)
+    p.tailSeq = seq;
+    p.tailAt = nowMs();
+  } else if (!p.numbers.empty()) {
+    putU32(number, common - p.numbers.back().by); // (the group went just before it)
+  }
+  send(p, type, own, payload.size());
 }
 
 void DirectEndpoint::drain() {
@@ -2195,7 +2267,10 @@ void DirectEndpoint::drain() {
   for (auto& kv : peers_) {
     Peer& p = *kv.second;
     if (!p.path || p.path->kind == "tcp") {
-      if (p.active) ++p.droppedVideo;
+      if (p.active) {
+        ++p.droppedVideo;
+        p.nextIndependentSeq = p.active->seq + uint32_t(p.index); // (the rest of its numbers were not sent)
+      }
       if (p.latest) ++p.droppedVideo;
       p.active.reset();
       p.latest.reset();
@@ -2228,13 +2303,7 @@ void DirectEndpoint::drain() {
         p.out.pop_front();
         bytes = packet.second->size();
         p.outBytes -= bytes;
-        send(p, packet.first, packet.second->data(), bytes);
-        if (packet.first == MEDIA && bytes >= kMediaHeader) {
-          const uint8_t* h = packet.second->data();
-          p.tailDue = getU16(h + 12) + 1 == getU16(h + 14); // (its frame's last packet)
-          p.tailSeq = getU32(h + 4);
-          p.tailAt = t;
-        }
+        sendNumbered(p, packet.first, *packet.second);
       }
       p.tokens -= double(bytes + kHeader + kTag + 28);
       p.sentBytes += bytes;
@@ -2274,9 +2343,14 @@ void DirectEndpoint::onNack(Peer& p, const uint8_t* body, size_t n) {
     if (found) {
       p.repairs.push_back(found->fragment(seq - found->seq, true));
     } else {
-      auto& b = ring_[seq & (RING - 1)];
-      if (!b || ringSeq_[seq & (RING - 1)] != seq) continue;
+      // (this viewer's number: which of the common packets it was)
+      auto run = std::find_if(p.numbers.rbegin(), p.numbers.rend(), [&](const Peer::Ahead& a) { return int32_t(seq - a.from) >= 0; });
+      if (run == p.numbers.rend() || int32_t(p.nextSeq - seq) <= 0) continue;
+      const uint32_t common = seq + run->by;
+      auto& b = ring_[common & (RING - 1)];
+      if (!b || ringSeq_[common & (RING - 1)] != common) continue;
       p.repairs.push_back(*b);
+      putU32(&p.repairs.back()[4], seq);
       p.repairs.back()[1] |= 2;
     }
   }

@@ -2,8 +2,9 @@
 // which way it takes, how soon it leaves a dead one, and that it does not run to and fro. Then two real endpoints
 // (core/direct.cpp), and between them a stand-in for what a network does – an address that changes (another network, a
 // router that gave the connection a new port), a direct way that dies while the server's still works, one that opens
-// late, an address the other end never told. The picture and the mouse have to go on by themselves, and soon: no waiting
-// for a new connection, no picture that stands still for good.
+// late, an address the other end never told, a server that answers only later. The picture and the mouse have to go on by
+// themselves, and soon: no waiting for a new connection, no picture that stands still for good. And what went through the
+// WebSocket meanwhile is not taken for lost once the picture goes over UDP again.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,6 +28,7 @@
 #include "direct.h"
 #include "net.h"
 #include "routes.h"
+#include "websocket.h"
 
 using namespace ss;
 
@@ -303,6 +306,8 @@ class Server {
   }
   ~Server() { loop_.unwatch(socket_.handle()); }
   uint16_t port() const { return socket_.port(); }
+  /** Whether anything gets through to it (a firewall; the server not running). */
+  void open(bool on) { open_ = on; }
   int passed = 0;
 
  private:
@@ -311,6 +316,7 @@ class Server {
     std::string ip;
     uint16_t port;
     for (int n; (n = socket_.recvFrom(buf.data(), buf.size(), ip, port)) >= 0;) {
+      if (!open_) continue;
       if (n >= 30 && buf[0] == 0x52) {
         ends_[buf[1]] = port;
         uint8_t ack[37] = {0x41, buf[1]}, mac[32];
@@ -334,7 +340,60 @@ class Server {
   }
   Loop& loop_;
   UdpSocket socket_;
+  bool open_ = true;
   std::map<int, uint16_t> ends_; // 1: the sharer's port, 2: the viewer's
+};
+
+/** The server's WebSocket path, as much of it as the ends need: what one end sends, the other one gets – in order, and
+ *  `delay` later. (Everything on the loop's thread.) */
+class Sockets {
+ public:
+  Sockets(Loop& loop, double delayMs) : loop_(loop), delay_(delayMs) {}
+  WebSocketFactory factory(int side) {
+    return [this, side](const std::string&, WebSocketEvents ev) -> std::unique_ptr<WebSocket> {
+      ends_[side] = std::make_shared<End>();
+      ends_[side]->ev = std::move(ev);
+      auto end = ends_[side];
+      loop_.post([end] { if (!end->closed && end->ev.open) end->ev.open(); });
+      return std::make_unique<Socket>(*this, side, end);
+    };
+  }
+
+ private:
+  struct End {
+    WebSocketEvents ev;
+    bool ready = false, closed = false;
+  };
+  struct Socket : WebSocket {
+    Sockets& bus;
+    int side;
+    std::shared_ptr<End> end;
+    Socket(Sockets& b, int s, std::shared_ptr<End> e) : bus(b), side(s), end(std::move(e)) {}
+    ~Socket() override { close(); }
+    void sendText(const std::string&) override {
+      auto e = end;
+      bus.loop_.post([e] {
+        if (e->closed) return;
+        e->ready = true;
+        e->ev.text("ok");
+      });
+    }
+    void sendBinary(const uint8_t* d, size_t n) override {
+      auto kept = std::make_shared<Bytes>(d, d + n);
+      Sockets* b = &bus;
+      const int other = 1 - side;
+      bus.loop_.setTimer(bus.delay_, [b, other, kept] {
+        auto to = b->ends_[other];
+        if (to && to->ready && !to->closed) to->ev.binary(kept->data(), kept->size());
+      });
+    }
+    size_t bufferedAmount() const override { return 0; }
+    bool isOpen() const override { return end->ready && !end->closed; }
+    void close() override { end->closed = true; }
+  };
+  Loop& loop_;
+  double delay_;
+  std::shared_ptr<End> ends_[2]; // 0: the sharer's, 1: the viewer's
 };
 
 /** A sharer and a viewer: a small picture every 10 ms one way, the mouse every 10 ms the other way – and when each of
@@ -343,6 +402,7 @@ struct Pair {
   Loop loop;
   std::unique_ptr<Middle> middle, second;
   std::unique_ptr<Server> server;
+  std::unique_ptr<Sockets> sockets;
   std::unique_ptr<DirectEndpoint> sharer, viewer;
   std::mutex mu;
   std::condition_variable cv;
@@ -384,6 +444,8 @@ struct Pair {
     bool tellViewers = true;  // the sharer is told where the viewer is (else a wrong port)
     double delay = 0;         // of the direct way (each way, ms)
     double secondDelay = -1;  // another direct way, if there is one
+    bool sockets = false;     // the server's WebSocket path is there too
+    bool serverOpen = true;   // the server's UDP port, at first
   };
   void start(const Setup& s) {
     loop.start();
@@ -391,6 +453,9 @@ struct Pair {
       middle.reset(new Middle(loop, s.delay));
       if (s.secondDelay >= 0) second.reset(new Middle(loop, s.secondDelay));
       if (s.server) server.reset(new Server(loop));
+      if (server) server->open(s.serverOpen);
+      if (s.sockets) sockets.reset(new Sockets(loop, 15));
+      const std::string url = s.sockets ? "ws://stand-in/direct" : "";
       middle->open(s.open);
       DirectEndpoint::Events he, ve;
       he.state = [this](const std::string&, const Json& i) { state(i, sharerState, sharerPath, true); };
@@ -406,8 +471,8 @@ struct Pair {
         took.push_back(pictures.back() - m.capture);
         cv.notify_all();
       };
-      sharer.reset(new DirectEndpoint(loop, DirectEndpoint::Role::Host, kHere, "", nullptr, he));
-      viewer.reset(new DirectEndpoint(loop, DirectEndpoint::Role::Viewer, kHere, "", nullptr, ve));
+      sharer.reset(new DirectEndpoint(loop, DirectEndpoint::Role::Host, kHere, url, sockets ? sockets->factory(0) : nullptr, he));
+      viewer.reset(new DirectEndpoint(loop, DirectEndpoint::Role::Viewer, kHere, url, sockets ? sockets->factory(1) : nullptr, ve));
       sharer->open();
       viewer->open();
       middle->between(sharer->port(), viewer->port());
@@ -548,6 +613,203 @@ static void nothingLeft() {
   check(lost, "no way left: both give the connection up" + (lost ? " (after " + ms(nowMs() - t) + ")" : std::string(" – NOT")));
 }
 
+/** A picture whose frames need the one before them (H.265's), sent one by one – and what is asked for again. */
+struct Frames {
+  Loop loop;
+  std::unique_ptr<Middle> middle;
+  std::unique_ptr<Sockets> sockets;
+  std::unique_ptr<DirectEndpoint> sharer, viewer;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::string paths[2];
+  uint32_t next = 0;               // the frame that has to come now
+  bool inOrder = true;             // … and every one did, whole
+  std::set<uint32_t> asked;        // the packets asked for again
+  int keyframes = 0, udp = 0, tcp = 0;
+  double loss = 0;                 // the most the viewer reported (%)
+  int timer = 0, toSend = 0;
+  uint32_t sent = 0;
+  std::function<bool(uint32_t frame, uint16_t index)> lose; // (UDP: this packet is lost, the first time)
+
+  explicit Frames(double socketDelay, bool olderSharer = false) {
+    loop.start();
+    onLoop([&] {
+      middle.reset(new Middle(loop));
+      sockets.reset(new Sockets(loop, socketDelay));
+      DirectEndpoint::Events he, ve;
+      he.state = [this](const std::string&, const Json& i) { path(0, i); };
+      ve.state = [this](const std::string&, const Json& i) { path(1, i); };
+      he.keyframe = [this](const std::string&) {
+        std::lock_guard<std::mutex> l(mu);
+        if (next > 0) keyframes++; // (the first one is asked for as soon as there is a connection)
+      };
+      he.report = [this](const std::string&, const Json& r) {
+        std::lock_guard<std::mutex> l(mu);
+        loss = std::max(loss, r["lossRaw"].num(0));
+      };
+      ve.media = [this](const MediaMeta& m, const uint8_t* d, size_t n) {
+        std::lock_guard<std::mutex> l(mu);
+        inOrder = inOrder && m.id == next && n == size(m.id) && std::all_of(d, d + n, [&](uint8_t b) { return b == uint8_t(m.id); });
+        next = m.id + 1;
+        cv.notify_all();
+      };
+      sharer.reset(new DirectEndpoint(loop, DirectEndpoint::Role::Host, kHere, "ws://stand-in/direct", sockets->factory(0), he));
+      viewer.reset(new DirectEndpoint(loop, DirectEndpoint::Role::Viewer, kHere, "ws://stand-in/direct", sockets->factory(1), ve));
+      sharer->commonNumbers = olderSharer;
+      sharer->open();
+      viewer->open();
+      sharer->dropIncoming = [this](uint8_t type, const uint8_t* d, size_t n) {
+        std::lock_guard<std::mutex> l(mu);
+        if (type == 4) for (size_t i = 0; i + 4 <= n; i += 4) asked.insert(getU32(d + i));
+        return false;
+      };
+      viewer->dropIncoming = [this](uint8_t type, const uint8_t* d, size_t n) {
+        if (type != 3 || n < 32 || d[0] != 0) return false;
+        std::lock_guard<std::mutex> l(mu);
+        if (d[1] & 4) return tcp++, false;
+        if (!(d[1] & 2) && lose && lose(getU32(d + 8), getU16(d + 12))) return true;
+        return udp++, false;
+      };
+      middle->between(sharer->port(), viewer->port());
+      PeerInfo info;
+      info.session = 78;
+      info.secret = base64Encode(kSecret, 16);
+      sharer->addPeer("v", info, [this, info](bool, Offer offer) {
+        viewer->addPeer("host", info, [this, offer](bool, Offer answer) {
+          Offer o = offer, a = answer;
+          o.cands = {{kHere, middle->forViewer(), false}};
+          a.cands = {{kHere, middle->forSharer(), false}};
+          viewer->connectPeer("host", o);
+          sharer->connectPeer("v", a);
+        });
+      });
+      timer = loop.setTimer(8, [this] {
+        if (toSend <= 0) return;
+        toSend--;
+        const Bytes frame(size(sent), uint8_t(sent));
+        MediaMeta m;
+        m.key = sent == 0;
+        m.hevc = true;
+        m.capture = nowMs();
+        sharer->sendMedia(m, frame.data(), frame.size());
+        sent++;
+      }, true);
+    });
+  }
+  ~Frames() {
+    onLoop([&] {
+      loop.cancel(timer);
+      viewer.reset();
+      sharer.reset();
+      middle.reset();
+    });
+    loop.stop();
+  }
+  /** One packet, or a few (a picture that moves). */
+  static size_t size(uint32_t frame) { return frame % 3 == 1 ? 5200 : 900; }
+  void path(int side, const Json& i) {
+    std::lock_guard<std::mutex> l(mu);
+    paths[side] = i["path"].str("");
+    cv.notify_all();
+  }
+  void onLoop(const std::function<void()>& fn) {
+    std::mutex m;
+    std::condition_variable c;
+    bool done = false;
+    loop.post([&] {
+      fn();
+      std::lock_guard<std::mutex> l(m);
+      done = true;
+      c.notify_all();
+    });
+    std::unique_lock<std::mutex> l(m);
+    c.wait(l, [&] { return done; });
+  }
+  bool wait(double ms, const std::function<bool()>& what) {
+    std::unique_lock<std::mutex> l(mu);
+    return cv.wait_for(l, std::chrono::duration<double, std::milli>(ms), what);
+  }
+  bool on(const std::string& way, double ms = 9000) {
+    return wait(ms, [&] { return paths[0] == way && paths[1] == way; });
+  }
+  void open(bool direct) { onLoop([&] { middle->open(direct); }); }
+  /** So many more frames; true when all of them came. */
+  bool send(int n) {
+    onLoop([&] { toSend += n; });
+    const uint32_t end = [&] { uint32_t e = 0; onLoop([&] { e = sent + uint32_t(toSend); }); return e; }();
+    return wait(3000 + 10.0 * n, [&] { return next == end; });
+  }
+};
+
+/** 30 frames over UDP, 100 through the WebSocket, 30 over UDP again: nothing was lost, nothing may be asked for again –
+ *  and a real loss still is. `older`: a sharer from before, whose numbers count what went through the WebSocket too. */
+static void numbers(bool older) {
+  const std::string who = older ? "an older sharer: " : "";
+  Frames f(older ? 0 : 12, older);
+  bool all = f.on("lan") && f.send(30);
+  f.open(false);
+  all = all && f.on("tcp") && f.send(100);
+  f.open(true);
+  all = all && f.on("lan", 15000) && f.send(30);
+  sleepMs(1200); // (the next report)
+  {
+    std::lock_guard<std::mutex> l(f.mu);
+    check(all && f.inOrder && f.next == 160 && f.udp > 0 && f.tcp == 100, who + "30 frames over UDP, 100 through the WebSocket, 30 over UDP: all 160 came, in order (" + std::to_string(f.next) + "; " + std::to_string(f.tcp) + " through the WebSocket)");
+    check(f.asked.empty() && f.loss == 0, who + "… nothing asked for again (" + std::to_string(f.asked.size()) + " packets asked for, a loss of " + std::to_string(int(std::lround(f.loss))) + "% reported)");
+    // now really lost: the first packet of the first frame after the next change, a middle one, a whole frame, a last one
+    f.lose = [](uint32_t frame, uint16_t index) {
+      return (frame == 181 && index == 0) || (frame == 184 && index == 2) || frame == 186 || (frame == 190 && index == 4);
+    };
+  }
+  f.open(false);
+  all = f.on("tcp") && f.send(21); // (160 … 180)
+  f.open(true);
+  all = all && f.on("lan", 15000) && f.send(20);
+  std::lock_guard<std::mutex> l(f.mu);
+  check(all && f.inOrder && f.next == 201 && f.asked.size() == 4 && f.keyframes == 0, who + "packets really lost after it: asked for again, and every frame came (" + std::to_string(f.asked.size()) + " packets asked for, " + std::to_string(f.keyframes) + " keyframes)");
+}
+
+/** The frames go on while the way changes back to UDP: the last ones through the WebSocket come after the first ones over
+ *  UDP – no reason to give the picture up. */
+static void numbersMeanwhile() {
+  Frames f(40);
+  bool ok = f.on("lan") && f.send(10);
+  f.open(false);
+  ok = ok && f.on("tcp") && f.send(20);
+  f.onLoop([&] { f.toSend = 1000000; });
+  f.open(true);
+  ok = ok && f.on("lan", 15000);
+  sleepMs(700);
+  f.onLoop([&] { f.toSend = 0; });
+  uint32_t end = 0;
+  f.onLoop([&] { end = f.sent; });
+  ok = f.wait(2000, [&] { return f.next == end; }) && ok;
+  std::lock_guard<std::mutex> l(f.mu);
+  check(ok && f.inOrder && f.asked.empty() && f.keyframes == 0, "the way changes from the WebSocket to UDP in the middle of the picture: every frame in order, nothing asked for (" + std::to_string(f.next) + " of " + std::to_string(end) + " frames, " + std::to_string(f.asked.size()) + " packets asked for, " + std::to_string(f.keyframes) + " keyframes)");
+}
+
+/** The server's UDP port cannot be reached at first (a firewall, the server started later); no direct way. Through the
+ *  WebSocket then – and through the server's UDP port once that answers, without a new connection. */
+static void serverLate() {
+  Pair p;
+  Pair::Setup s;
+  s.server = true;
+  s.open = false;
+  s.sockets = true;
+  s.serverOpen = false;
+  p.start(s);
+  const double t0 = nowMs();
+  check(p.connected(9000) && p.sharerPath == "tcp" && p.viewerPath == "tcp", "the server's UDP port unreachable: through the WebSocket at first (after " + ms(nowMs() - t0) + ")");
+  check(nowMs() - t0 < 5500, "… without waiting for it for long");
+  sleepMs(std::max(0.0, t0 + 7000 - nowMs())); // (every attempt of the start is over)
+  const double t = nowMs();
+  p.onLoop([&] { p.server->open(true); });
+  const bool found = p.wait(20000, [&] { return p.sharerPath == "relay" && p.viewerPath == "relay"; });
+  check(found && p.losts == 0, "… the port answers later: both use it, in the same connection" + (found ? " (after " + ms(nowMs() - t) + ")" : std::string(" – NOT")));
+  auto picture = p.pause(p.pictures, t), mouse = p.pause(p.moves, t);
+  check(picture.goesOn && picture.ms < 400 && mouse.goesOn && mouse.ms < 400, "… and nothing stops while they change (longest " + ms(std::max(picture.ms, mouse.ms)) + ")");
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   std::vector<std::thread> all;
@@ -558,6 +820,10 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "late") all.emplace_back(directOpensLate);
   if (only.empty() || only == "told") all.emplace_back(addressNotTold);
   if (only.empty() || only == "none") all.emplace_back(nothingLeft);
+  if (only.empty() || only == "numbers") all.emplace_back(numbers, false);
+  if (only.empty() || only == "older") all.emplace_back(numbers, true);
+  if (only.empty() || only == "meanwhile") all.emplace_back(numbersMeanwhile);
+  if (only.empty() || only == "server") all.emplace_back(serverLate);
   for (auto& t : all) t.join();
   std::printf(failures ? "%d FAILED\n" : "all right\n", failures.load());
   return failures ? 1 : 0;
