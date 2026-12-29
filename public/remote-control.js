@@ -295,8 +295,8 @@
 
   /* ------------------------------------------------ the controller (one page, while control is given) */
 
-  // pointer buttons → input.h: 1 left, 2 right, 3 middle, 4 back, 5 forward
-  const BUTTON = { 0: 1, 1: 3, 2: 2, 3: 4, 4: 5 };
+  // ev.buttons' bits (left, right, middle, back, forward) → input.h's: the same order, from bit 1
+  const heldBits = (ev) => (ev.buttons & 31) << 1;
 
   /**
    * element: the picture (a canvas, its intrinsic size the shared picture's); send(body) → bool: the INPUT packet
@@ -306,6 +306,8 @@
    */
   function createController({ element, send, offset, pads = 0, mode = 'remote', onLock = () => {} }) {
     const doc = root.document;
+    // (macOS tells no keyup of a key pressed with Cmd – see onKey)
+    const mac = /Mac/.test(String(root.navigator?.platform || '')) || /Mac OS X/.test(String(root.navigator?.userAgent || ''));
     const packer = new InputPacker();
     const keys = new Uint8Array(32);
     let buttons = 0;
@@ -348,6 +350,7 @@
     };
     const releaseAll = () => {
       const events = [];
+      for (const p of pointers.values()) { p.skip |= p.down; p.down = 0; } // (still held here: a press again only after its release)
       for (let u = 4; u < 256; u++) if (held(u)) events.push({ type: EV.key, a: u, b: 0 });
       for (let b = 1; b <= 5; b++) if (buttons & (1 << b)) events.push({ type: EV.button, a: b, b: 0 });
       for (let i = 0; i < MAX_PADS; i++) if ((used & (1 << i)) && !samePad(padNow[i], NEUTRAL)) { padNow[i] = NEUTRAL; events.push({ type: EV.pad, a: i, pad: NEUTRAL }); }
@@ -374,10 +377,59 @@
       return { type: EV.moveAbs, a: at(x), b: at(y) };
     }
 
+    // What each pointer holds. Taken from ev.buttons, on every one of its events: while one button is down the
+    // browser tells the others' presses and releases as moves, not as pointerdown / pointerup (Pointer Events:
+    // chorded buttons). down: pressed on the computer too; skip: pressed where it does not count (the black bar
+    // beside the picture, the click that captures the pointer, held through a lost focus) – until it is let go.
+    const pointers = new Map(); // pointerId → { down, skip, at } (bits as input.h's state)
+    function syncButtons(ev, cancelled = false) {
+      let p = pointers.get(ev.pointerId);
+      const now = cancelled ? 0 : heldBits(ev);
+      if (!p) {
+        if (!now) return false;
+        pointers.set(ev.pointerId, p = { down: 0, skip: 0, at: 0 });
+      }
+      const moved = ev.type === 'pointermove' || ev.type === 'pointerrawupdate';
+      if (moved && ev.timeStamp < p.at) return false; // (a move held back for the frame, older than what is known)
+      if (Number.isFinite(ev.timeStamp)) p.at = ev.timeStamp;
+      p.skip &= now;
+      const fresh = now & ~(p.down | p.skip);
+      let press = 0;
+      if (fresh) {
+        // (a move with a button down where none was: pressed outside this page and dragged in)
+        const elsewhere = moved && !(p.down | p.skip);
+        if (!elsewhere && (locked() || (mode !== 'gaming' && ev.target === element && absolute(ev)))) press = fresh;
+        else p.skip |= fresh;
+      }
+      p.down = (p.down & now) | press;
+      if (!now) pointers.delete(ev.pointerId);
+      let want = 0;
+      for (const q of pointers.values()) want |= q.down;
+      if (want === buttons) return false;
+      // where it happens first: a press always (the computer's own mouse may have moved the pointer since), a
+      // release where the drag ended
+      if (!locked() && mode !== 'gaming') moveTo(absolute(ev, true), press !== 0);
+      if (press && !locked()) { try { element.setPointerCapture(ev.pointerId); } catch { /* (a pointer that is gone) */ } }
+      const events = [];
+      for (let b = 1; b <= 5; b++) if ((buttons & ~want) & (1 << b)) events.push({ type: EV.button, a: b, b: 0 });
+      for (let b = 1; b <= 5; b++) if ((want & ~buttons) & (1 << b)) events.push({ type: EV.button, a: b, b: 1 });
+      push(...events);
+      return true;
+    }
+
+    let lastAbs = null;
+    function moveTo(e, always = true) {
+      if (!e || (!always && lastAbs && lastAbs.a === e.a && lastAbs.b === e.b)) return;
+      lastAbs = e;
+      push(e);
+    }
+
     // the pointer's moves as they come from the device (pointerrawupdate: not held for the next frame, as
     // pointermove is); a browser without it – or before its first – pointermove
     let raw = false;
     const onMove = (ev) => {
+      const changed = syncButtons(ev); // (and its place is sent with it)
+      if (changed) ev.preventDefault();
       if (ev.type === 'pointerrawupdate') raw = true;
       else if (raw) return;
       if (mode === 'gaming' && locked()) {
@@ -393,37 +445,21 @@
         }
         if (events.length) push(...events);
       } else if (mode !== 'gaming' && ev.target === element) {
-        const e = absolute(ev, buttons !== 0);
-        if (e) push(e);
+        moveTo(absolute(ev, buttons !== 0), !changed);
       }
     };
     const onDown = (ev) => {
-      const b = BUTTON[ev.button];
-      if (!b) return;
-      if (mode === 'gaming' && !locked()) {
-        if (ev.target !== element) return;
-        ev.preventDefault();
-        lock();
-        return;
-      }
+      syncButtons(ev); // (gaming, not captured yet: this click only captures the pointer)
       if (!locked() && ev.target !== element) return;
       ev.preventDefault();
-      if (!locked()) {
-        const e = absolute(ev);
-        if (e) push(e);
-        try { element.setPointerCapture(ev.pointerId); } catch { /* (a pointer that is gone) */ }
-      }
-      push({ type: EV.button, a: b, b: 1 });
+      if (mode === 'gaming' && !locked()) lock();
     };
-    const onUp = (ev) => {
-      const b = BUTTON[ev.button];
-      if (!b || !(buttons & (1 << b))) return;
-      ev.preventDefault();
-      push({ type: EV.button, a: b, b: 0 });
-    };
+    const onUp = (ev) => { if (syncButtons(ev)) ev.preventDefault(); };
+    const onCancel = (ev) => { syncButtons(ev, true); };
     const onWheel = (ev) => {
       if (!locked() && ev.target !== element) return;
       ev.preventDefault();
+      if (!locked() && !absolute(ev)) return; // (the black bar beside the picture)
       // in 1/120 of a notch, up positive (Windows' WHEEL_DELTA): a browser's pixels – 100 to a notch – or lines
       const k = ev.deltaMode === 1 ? 40 : ev.deltaMode === 2 ? 120 : 1.2;
       wheelY -= ev.deltaY * k;
@@ -441,9 +477,17 @@
       ev.preventDefault();
       ev.stopImmediatePropagation(); // (the page's own shortcuts do nothing while the computer is controlled)
       const down = ev.type === 'keydown';
-      if (down && ev.repeat) return; // (the computer makes its own repeats)
-      if (held(u) === (down ? 1 : 0)) return;
+      const modifier = u >= 224;
+      // With Cmd held macOS tells no keyup of the other keys: such a key is a tap (one more for each repeat), and
+      // what was down when Cmd is let go is let go with it – else it would stay held on the computer.
+      if (mac && down && ev.metaKey && !modifier) {
+        push({ type: EV.key, a: u, b: 1 }, { type: EV.key, a: u, b: 0 });
+        return;
+      }
+      if (held(u) === (down ? 1 : 0)) return; // (a repeat: the computer makes its own)
       push({ type: EV.key, a: u, b: down ? 1 : 0 });
+      if (mac && !down && (u === 227 || u === 231))
+        for (let k = 4; k < 224; k++) if (held(k)) push({ type: EV.key, a: k, b: 0 });
     };
     const onContext = (ev) => { if (ev.target === element || locked()) ev.preventDefault(); };
     const onAux = (ev) => { if (ev.target === element || locked()) ev.preventDefault(); }; // (back / forward: not the page's history)
@@ -477,20 +521,34 @@
     };
 
     const listeners = [
-      [doc, 'pointerrawupdate', onMove], [doc, 'pointermove', onMove], [doc, 'pointerdown', onDown], [doc, 'pointerup', onUp], [element, 'wheel', onWheel],
-      [root, 'keydown', onKey], [root, 'keyup', onKey], [element, 'contextmenu', onContext], [doc, 'auxclick', onAux], [doc, 'mouseup', onMouseUp],
+      [doc, 'pointerrawupdate', onMove], [doc, 'pointermove', onMove], [doc, 'pointerdown', onDown], [doc, 'pointerup', onUp], [doc, 'pointercancel', onCancel],
+      [root, 'keydown', onKey], [root, 'keyup', onKey], [doc, 'auxclick', onAux], [doc, 'mouseup', onMouseUp],
       [root, 'blur', onBlur], [doc, 'visibilitychange', onVisible], [doc, 'pointerlockchange', onLockChange],
     ];
-    for (const [t, n, f] of listeners) t.addEventListener(n, f, { capture: true, passive: false });
+    const pictureListeners = [['wheel', onWheel], ['contextmenu', onContext]];
+    const listen = (on, list) => { for (const [t, n, f] of list) t[on ? 'addEventListener' : 'removeEventListener'](n, f, { capture: true, passive: false }); };
+    const onPicture = (on) => {
+      listen(on, pictureListeners.map(([n, f]) => [element, n, f]));
+      element.style.cursor = on && mode === 'gaming' ? 'crosshair' : '';
+      if (on && mode === 'gaming') element.style.touchAction = 'none';
+    };
+    listen(true, listeners);
+    onPicture(true);
     const beat = root.setInterval(heartbeat, STATE_EVERY_MS);
     if (pads > 0 && root.navigator.getGamepads) padTimer = root.setInterval(pollPads, 4); // (the browser's own rate is the limit)
-    element.style.cursor = mode === 'gaming' ? 'crosshair' : '';
-    if (mode === 'gaming') element.style.touchAction = 'none';
 
     return {
       lock,
       get sent() { return sent; },
       get usedPads() { return padSlots.length; },
+      /** The picture is on another canvas now (the drawing context of the old one was lost): control goes on there. */
+      attach(fresh) {
+        if (stopped || fresh === element) return;
+        releaseAll();
+        onPicture(false);
+        element = fresh;
+        onPicture(true);
+      },
       /** Everything let go (sent at once), the listeners gone. */
       stop() {
         if (stopped) return;
@@ -498,11 +556,11 @@
         heartbeat(); // (and what is held now: nothing)
         flush();
         stopped = true;
-        for (const [t, n, f] of listeners) t.removeEventListener(n, f, { capture: true });
+        listen(false, listeners);
+        onPicture(false);
         root.clearInterval(beat);
         if (padTimer) root.clearInterval(padTimer);
         if (locked()) doc.exitPointerLock();
-        element.style.cursor = '';
       },
     };
   }

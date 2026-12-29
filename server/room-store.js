@@ -113,10 +113,12 @@ function decode(raw, limit, viewersLimit = 20) {
           !validAccess(access) ||
           !['screen', 'cinema', 'remote', 'gaming'].includes(kind) ||
           (entry.inviteOnly !== undefined && typeof entry.inviteOnly !== 'boolean') ||
+          (entry.epoch !== undefined && !(Number.isSafeInteger(entry.epoch) && entry.epoch >= 0)) ||
           (entry.owner !== undefined && (typeof entry.owner !== 'string' || !/^[a-z0-9._-]{3,32}$/.test(entry.owner))))
         throw new Error('Invalid persisted room or access hash');
       records.set(code, { code, nonce, permanent, access: access && { salt: access.salt, hash: access.hash }, kind,
-        invites: decodeInvites(entry.invites, viewersLimit), inviteOnly: entry.inviteOnly === true, owner: entry.owner || null });
+        invites: decodeInvites(entry.invites, viewersLimit), inviteOnly: entry.inviteOnly === true, owner: entry.owner || null,
+        epoch: entry.epoch || 0 });
     }
   }
   return records.values();
@@ -138,12 +140,13 @@ export function openRoomStore(config, limit, viewersLimit = 20) {
     },
     save(rooms) {
       const db = { version: 2, rooms: [], temporary: [] };
-      for (const { code, nonce, access, permanent, kind, invites, inviteOnly, owner } of rooms) {
+      for (const { code, nonce, access, permanent, kind, invites, inviteOnly, owner, epoch } of rooms) {
         const entry = kind && kind !== 'screen' ? { code, nonce, access, kind } : { code, nonce, access };
         if (owner) entry.owner = owner; // (the account whose computer shares it)
         const list = encodeInvites(invites);
         if (list.length) entry.invites = list;
         if (inviteOnly) entry.inviteOnly = true;
+        if (epoch) entry.epoch = epoch; // (how many times everyone was sent out)
         (permanent ? db.rooms : db.temporary).push(entry);
       }
       if (!file) {

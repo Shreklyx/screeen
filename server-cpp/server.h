@@ -147,6 +147,7 @@ struct Room {
   std::map<std::string, Invite> invites;
   bool inviteOnly = false;
   std::string owner; // the account whose computer shares it: in a control room only its signed-in devices come in
+  int64_t epoch = 0; // how many times everyone was sent out (see Rooms::dismiss)
 };
 // Accounts and their computers (server/account-store.js: the same accounts.json)
 struct AccountSession { std::string hash; int64_t expires; std::string label; };
@@ -183,6 +184,7 @@ class Rooms {
   void leave(Client&);
   std::string tokenFor(const Room&) const;
   void close(Room&, const char* reason);
+  void dismiss(Room&, const char* reason);
   bool save(const Room* omit = nullptr) const;
   void invite(Client&, Room&, const Object&);
   void dropInvite(Room&, std::string id, const char* reason); // (a copy: the invitation it names is erased)

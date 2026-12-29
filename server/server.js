@@ -439,6 +439,7 @@ export function createApp(config = loadConfig()) {
     invites: new Map(), // id → temporary invitation (see invitations)
     inviteOnly: false, // only invited guests come in (the code alone, or the code and password, do not)
     owner: null, // the account whose computer shares it: in a control room only its signed-in devices come in
+    epoch: 0, // how many times everyone was sent out (see dismissViewers)
   });
 
   for (const record of store.records) {
@@ -459,7 +460,7 @@ export function createApp(config = loadConfig()) {
 
   const roomRecord = (room, changes = {}) => ({
     code: room.code, nonce: room.nonce, permanent: room.permanent, access: room.access, kind: room.kind,
-    invites: room.invites, inviteOnly: room.inviteOnly, owner: room.owner, ...changes,
+    invites: room.invites, inviteOnly: room.inviteOnly, owner: room.owner, epoch: room.epoch, ...changes,
   });
 
   // Save the rooms as they would be with `room` changed (nothing changes in memory unless that worked).
@@ -1025,6 +1026,19 @@ export function createApp(config = loadConfig()) {
     return true;
   }
 
+  // Everyone watching is sent out, and nobody's app brings them back by itself: each was told the room's epoch
+  // when it came in and says it when it returns after a broken line (join) – an older one is turned away. Their
+  // users may open the room again. In force at once, even when the file cannot be written (that is retried).
+  function dismissViewers(room, reason) {
+    const epoch = room.epoch + 1;
+    if (!persistWith(room, { epoch })) dirty = true;
+    room.epoch = epoch;
+    for (const v of [...room.viewers.values()]) {
+      leave(v);
+      send(v, { t: 'closed', reason });
+    }
+  }
+
   function leave(conn) {
     const room = conn.room;
     if (!room) return;
@@ -1164,6 +1178,7 @@ export function createApp(config = loadConfig()) {
       const code = String(msg.code || '').toLowerCase().slice(0, 6);
       const room = rooms.get(code);
       if (!room || room.pending) return send(conn, { t: 'error', code: 'notfound' });
+      if (Number.isSafeInteger(msg.epoch) && msg.epoch < room.epoch) return send(conn, { t: 'error', code: 'dismissed' });
       let invited = null;
       if (msg.invite !== undefined) {
         // an invitation stands in for the room's password; it is checked first, and alone
@@ -1218,6 +1233,7 @@ export function createApp(config = loadConfig()) {
         live: room.live,
         hostPresent: Boolean(room.host),
         kind: room.kind,
+        epoch: room.epoch,
         name: conn.name,
         chat: room.chat,
         ...(invited ? { guest: guestToken, inviteExpires: invited.inv.expires } : {}),
@@ -1326,10 +1342,20 @@ export function createApp(config = loadConfig()) {
     close(conn, msg) {
       const room = conn.room;
       if (!room || conn.role !== 'host' || room.host !== conn) return;
-      // a permanent room stays (its sharer is away, as when it left) – unless it is given up
-      if (room.permanent && msg.forget !== true) leave(conn);
-      else if (!closeRoom(room)) return send(conn, { t: 'error', code: 'storage' });
+      // a permanent room stays, empty (its sharer is away, as when it left) – unless it is given up
+      if (room.permanent && msg.forget !== true) {
+        dismissViewers(room, 'closed');
+        leave(conn);
+      } else if (!closeRoom(room)) return send(conn, { t: 'error', code: 'storage' });
       if (msg.ack === true) send(conn, { t: 'close-ok' });
+    },
+
+    // the sharer sends everyone out (a pause does not: see state)
+    dismiss(conn, msg) {
+      const room = conn.room;
+      if (!room || conn.role !== 'host' || room.host !== conn) return;
+      dismissViewers(room, 'dismissed');
+      if (msg.ack === true) send(conn, { t: 'dismiss-ok' });
     },
 
     leave(conn) {

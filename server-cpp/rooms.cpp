@@ -248,6 +248,8 @@ Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signK
         throw std::runtime_error("invalid room entry");
       if (e.contains("invites") && (!field(e,"invites").is_array() || field(e,"invites").as_array().size()>size_t(kInvitesPerRoom)))
         throw std::runtime_error("invalid persisted invitation");
+      auto epoch=whole(e,"epoch",0,INT64_MAX,0);
+      if (!epoch) throw std::runtime_error("invalid room entry");
       if (!validCode(code) || rooms.size()>=100 || rooms.contains(code) || !e.contains("access") ||
           !(access.is_null() || (access.is_object() && validAccess(access.as_object()))))
         throw std::runtime_error("invalid persisted room or access hash");
@@ -262,6 +264,7 @@ Rooms::Rooms(const Config& cfg,Relay& relay):cfg(cfg),relay(relay),signing(signK
       room.kind=kind;
       room.inviteOnly=yes(e,"inviteOnly");
       room.owner=owner;
+      room.epoch=*epoch;
       if (e.contains("invites")) {
         auto now=nowMs();
         for (const auto& v:field(e,"invites").as_array()) {
@@ -301,6 +304,7 @@ bool Rooms::save(const Room* omit) const {
       }
       if (r.inviteOnly) entry["inviteOnly"]=true;
       if (!r.owner.empty()) entry["owner"]=r.owner; // (the account whose computer shares it)
+      if (r.epoch) entry["epoch"]=r.epoch;
       (r.permanent ? permanent : temporary).emplace_back(std::move(entry));
     }
     auto data=json::serialize(Object{{"version",2},{"rooms",permanent},{"temporary",temporary}});
@@ -331,6 +335,19 @@ void Rooms::close(Room& r,const char* why) {
     v->wire.message({{"t","closed"},{"reason",why}});
   }
   rooms.erase(code);
+}
+// Everyone watching is sent out, and nobody's app brings them back by itself: each was told the room's epoch when
+// it came in and says it when it returns after a broken line (join) – an older one is turned away. In force at
+// once, even when the file cannot be written (later sweeps retry it).
+void Rooms::dismiss(Room& r,const char* why) {
+  ++r.epoch;
+  if (!save()) pendingExpirySave=true;
+  std::vector<Client*> out;
+  for (auto& [id,v]:r.viewers) out.push_back(v);
+  for (auto* v:out) {
+    leave(*v);
+    v->wire.message({{"t","closed"},{"reason",why}});
+  }
 }
 void Rooms::leave(Client& c) {
   if (c.room.empty()) return;
@@ -473,6 +490,7 @@ void Rooms::join(Client& c,const Object& m) {
   auto it=rooms.find(code);
   if (it==rooms.end() || it->second.awaitingHost || Clock::now()>=it->second.expires) return error(c,"notfound");
   auto& r=it->second;
+  if (auto epoch=whole(m,"epoch",INT64_MIN,INT64_MAX,INT64_MAX); epoch && *epoch<r.epoch) return error(c,"dismissed");
   Invite* inv=nullptr;
   std::string guest;
   if (m.contains("invite")) {
@@ -565,7 +583,7 @@ void Rooms::join(Client& c,const Object& m) {
   if (c.name.empty()) c.name="Néző "+std::to_string(++r.viewerSeq);
   r.viewers[c.id]=&c;
   Object joined{{"t","joined"},{"id",c.id},{"code",code},{"iceServers",iceServers(cfg)},{"live",r.live},
-    {"hostPresent",bool(r.host)},{"name",c.name},{"chat",r.chat},{"kind",r.kind}};
+    {"hostPresent",bool(r.host)},{"name",c.name},{"chat",r.chat},{"kind",r.kind},{"epoch",r.epoch}};
   if (inv) { joined["guest"]=guest; joined["inviteExpires"]=inv->expires ? json::value(inv->expires) : json::value(nullptr); }
   c.wire.message(joined);
   if (r.host) {
@@ -634,10 +652,13 @@ void Rooms::message(Wire& w,const Object& m,size_t bytes) {
     r.live=yes(m,"live");
     broadcast(r,{{"t","state"},{"live",r.live}},false);
   } else if (t=="close" && c.host) {
-    if (r.permanent && !yes(m,"forget")) leave(c);
+    if (r.permanent && !yes(m,"forget")) { dismiss(r,"closed"); leave(c); }
     else if (!save(&r)) return error(c,"storage");
     else close(r,"closed");
     if (yes(m,"ack")) w.message({{"t","close-ok"}});
+  } else if (t=="dismiss" && c.host) {
+    dismiss(r,"dismissed");
+    if (yes(m,"ack")) w.message({{"t","dismiss-ok"}});
   } else if (t=="leave" && !c.host) leave(c);
   else if (t=="invite" && c.host) invite(c,r,m);
   else if (t=="revoke" && c.host) {

@@ -668,7 +668,8 @@ test('a permanent room keeps its password and survives host departure until expl
   await expectError(v, { t: 'join', code, access: 'rossz' }, 'access');
   v.send({ t: 'join', code, access: 'mozi-este' });
   await v.next(is('joined'));
-  h.send({ t: 'close' });
+  // its sharer's line breaks: the viewer waits for it (that ends nothing)
+  h.close();
   await v.next(is('host-away'));
 
   await store.start();
@@ -694,6 +695,83 @@ test('a permanent room keeps its password and survives host departure until expl
   await expectError(v3, { t: 'host', resume }, 'auth');
   v3.send({ t: 'host', resume: { code: kept.code, token: kept.token } });
   assert.equal((await v3.next(is('hosted'))).code, kept.code, 'other tokens still work');
+});
+
+test('a permanent room: a pause keeps its viewers; whoever was sent out does not see the next sharing by itself', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  h.send({ t: 'host', password: 'titok123', permanent: true });
+  const { code, token } = await h.next(is('hosted'));
+  const v = await store.connect();
+  const broken = await store.connect();
+  v.send({ t: 'join', code });
+  broken.send({ t: 'join', code });
+  assert.equal((await v.next(is('joined'))).epoch, 0);
+  const { epoch } = await broken.next(is('joined'));
+
+  // paused: they stay, and see it go on
+  for (const live of [true, false, true]) {
+    h.send({ t: 'state', live });
+    assert.equal((await v.next(is('state'))).live, live);
+  }
+  await v.nothing(is('closed'), 50);
+
+  // everyone out (one viewer's line happens to be broken just then: its app would come back by itself)
+  broken.close();
+  await h.next(is('viewer-left'));
+  h.send({ t: 'dismiss', ack: true });
+  await h.next(is('dismiss-ok'));
+  assert.equal((await v.next(is('closed'))).reason, 'dismissed');
+  assert.equal((await h.next(m => m.t === 'count' && m.n === 0)).n, 0);
+  h.send({ t: 'state', live: false });
+  h.send({ t: 'state', live: true });
+  await v.nothing(m => ['state', 'host-back', 'direct', 'signal'].includes(m.t), 100);
+  await expectError(await store.connect(), { t: 'join', code, epoch }, 'dismissed');
+  // whoever opens the room again is welcome (and no other error is hidden by it)
+  v.send({ t: 'join', code });
+  assert.equal((await v.next(is('joined'))).epoch, 1);
+  await expectError(await store.connect(), { t: 'join', code: 'zzzzzz', epoch: 0 }, 'notfound');
+
+  // the sharing ended (the permanent room stays): out too, and after a restart of the server as well
+  h.send({ t: 'close', ack: true });
+  await h.next(is('close-ok'));
+  assert.equal((await v.next(is('closed'))).reason, 'closed');
+  await store.start();
+  const h2 = await store.connect();
+  h2.send({ t: 'host', resume: { code, token } });
+  assert.deepEqual((await h2.next(is('hosted'))).viewers, []);
+  for (const old of [0, 1]) await expectError(await store.connect(), { t: 'join', code, epoch: old }, 'dismissed');
+  const back = await store.connect();
+  back.send({ t: 'join', code, epoch: 2 });
+  assert.equal((await back.next(is('joined'))).epoch, 2);
+  // (a viewer cannot send anyone out)
+  back.send({ t: 'dismiss', ack: true });
+  await back.nothing(is('dismiss-ok'), 50);
+  await h2.nothing(is('viewer-left'), 50);
+});
+
+test('everyone sent out: also while the room cannot be saved (and it is saved later)', async (t) => {
+  const store = roomStore(t);
+  await store.start();
+  const h = await store.connect();
+  const v = await store.connect();
+  h.send({ t: 'host', password: 'titok123', permanent: true });
+  const { code } = await h.next(is('hosted'));
+  v.send({ t: 'join', code });
+  await v.next(is('joined'));
+  const backup = store.dir + '.saved';
+  fs.renameSync(store.dir, backup);
+  fs.writeFileSync(store.dir, '');
+  try {
+    h.send({ t: 'dismiss', ack: true });
+    await h.next(is('dismiss-ok'));
+    assert.equal((await v.next(is('closed'))).reason, 'dismissed');
+    await expectError(v, { t: 'join', code, epoch: 0 }, 'dismissed');
+  } finally {
+    fs.unlinkSync(store.dir);
+    fs.renameSync(backup, store.dir);
+  }
 });
 
 test('failed writes reject creation, password changes and deletion without changing the live room', async (t) => {
@@ -798,6 +876,8 @@ test('corrupt room records cannot silently remove password protection or downgra
     JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ id: 'x', hash: 'bad' }] }], temporary: [] }),
     JSON.stringify({ version: 2, rooms: [{ ...entry, invites: {} }], temporary: [] }),
     JSON.stringify({ version: 2, rooms: [{ ...entry, inviteOnly: 'yes' }], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [{ ...entry, epoch: -1 }], temporary: [] }),
+    JSON.stringify({ version: 2, rooms: [{ ...entry, epoch: '1' }], temporary: [] }),
     // Missing uses cannot mean unlimited. Remaining uses plus already admitted guests must fit the limit.
     JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [invite] }], temporary: [] }),
     JSON.stringify({ version: 2, rooms: [{ ...entry, invites: [{ ...invite, uses: 1000, guests: [invite.hash] }] }], temporary: [] }),

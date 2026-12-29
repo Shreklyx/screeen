@@ -66,6 +66,7 @@ const ERROR_TEXT = {
   rate: 'Túl sok próbálkozás. Várj egy kicsit, és próbáld újra.',
   full: 'A szerver vagy a szoba megtelt. Próbáld újra később.',
   notfound: 'Ez a szoba nem létezik, vagy már bezárult.',
+  dismissed: 'A megosztó minden nézőt kiléptetett. Ha újra nézni szeretnéd, nyisd meg ismét a szobát.',
   access: 'Ebbe a szobába jelszóval lehet belépni.',
   invite: 'Ez a meghívó lejárt, elfogyott vagy visszavonták. Kérj újat a megosztótól.',
   'invite-access': 'Ehhez a meghívóhoz jelszó vagy belépőkód tartozik.',
@@ -391,6 +392,7 @@ const host = {
   dims: '',
   previewOn: true,
   active: false,
+  starting: false, // the screen picker is open, or the room is being asked for
   leaving: false, // signed out: the sharing is being ended
   tick: 0,
 };
@@ -569,10 +571,21 @@ async function requestRoom(signal, room) {
   }
 }
 
-async function openRoom() {
+/** The connection the room will be opened on, signed in – nothing of the room itself yet. */
+async function connectHost() {
   const signal = hostSignal();
   await signal.whenOpen(8000);
   await ACCOUNT.signIn(signal);
+  return signal;
+}
+
+/** Nothing is shared from this tab after all: its connection goes, the tab can watch. */
+function dropHostSignal() {
+  host.signal?.close();
+  host.signal = null;
+}
+
+async function openRoom(signal) {
   // the last room, if it can still be there (the server keeps one 10 minutes for its sharer): the same
   // code and link again – after a reload, a closed tab, the browser started again
   // a permanent room: always the same one (its code, token and key kept on this computer for good)
@@ -588,7 +601,6 @@ async function openRoom() {
   host.permanent = permanent;
   if (!permanent) store.remove('ss-permanent-room');
   applyHosted(res);
-  return Boolean(resume && res.code === resume.code);
 }
 
 // After a lost server connection: take the room back with its token (the account – or the password – opens a new one if it is gone).
@@ -626,6 +638,8 @@ function applyHosted(res) {
   $('#roomCode').textContent = res.code;
   $('#roomLink').value = `${SITE_URL}#${res.code}.${base32(host.key)}`;
   $('#btnCopy').disabled = false;
+  $('#btnDismiss').disabled = false;
+  $('#btnClose').textContent = host.permanent ? 'Megosztás befejezése' : 'Szoba bezárása';
   setSignalStatus(serverPlays() ? 'Kapcsolódva. A linkkel vagy a kóddal az nézheti, akinek van fiókja.' : `A nézők nem kapnak képet: ${WHY_TEXT.server}`, serverPlays() ? 'ok' : 'warn');
   host.signal.send({ t: 'state', live: isLive() });
   const present = new Set((res.viewers || []).map((v) => v.id));
@@ -705,34 +719,38 @@ function renderInvites(list = [], only = false) {
 
 async function startHosting(e) {
   e?.preventDefault();
+  if (host.starting) return; // (the picker is open already)
+  host.starting = true;
+  try {
+    await startSharing();
+  } finally {
+    host.starting = false;
+  }
+}
+
+async function startSharing() {
   $('#shareError').hidden = true;
   ensureAudioCtx(); // must happen inside the click gesture
   const capture = captureScreen(); // the screen picker needs the gesture: start it right away
-  const room = openRoom();
-  // The server can reject the request while the screen picker is still open.
-  room.catch(() => {}); // handled below once the picker settles
+  // Meanwhile the connection and the sign-in. The room is asked for only once there is a picture to share: taking
+  // it ends the sharing another tab runs in the same room – a picker left with Cancel must change nothing.
+  const connected = connectHost();
+  connected.catch(() => {}); // handled below once the picker settles
 
   let tracks;
   try {
     tracks = await capture;
   } catch (err) {
-    $('#ask').close(''); // (asking for the sharing password meanwhile: not needed now)
-    room.then((resumed) => {
-      for (const id of [...host.viewers.keys()]) dropViewer(id);
-      if (resumed) return; // viewers of a resumed room keep waiting ("szünetel")
-      host.signal.send({ t: 'close' });
-      host.code = null;
-      host.token = null;
-      store.remove('ss-host-room');
-    }, () => {});
+    dropHostSignal();
     showCaptureError(err, showShareError);
     return;
   }
   try {
-    await room;
+    await openRoom(await connected);
   } catch (err) {
     tracks.video.stop();
     tracks.audio?.stop();
+    dropHostSignal();
     if (err.code === 'account-auth') signInAgain();
     else if (!err.left) showShareError(errorText(err));
     return;
@@ -744,6 +762,7 @@ async function startHosting(e) {
   showView('view-host');
   window.addEventListener('beforeunload', confirmLeave);
   setHostTracks(tracks);
+  if (!isLive()) pauseSharing(); // (stopped in the browser's own bar meanwhile)
   if (!host.statsTimer) host.statsTimer = setInterval(hostStatsTick, 1000);
 }
 
@@ -793,6 +812,7 @@ function onHostMessage(msg) {
     case 'count': $('#viewerCount').textContent = String(msg.n); break;
     case 'replaced':
       host.code = null;
+      $('#btnDismiss').disabled = true;
       stopTracks();
       for (const id of [...host.viewers.keys()]) dropViewer(id);
       window.removeEventListener('beforeunload', confirmLeave);
@@ -932,10 +952,31 @@ async function switchSource() {
   }
 }
 
+/** Everyone watching is sent out; the sharing goes on, in an empty room. (A pause leaves them in: they see it go on.)
+ *  Nobody comes back by itself – the server turns their pages away until they open the room again. */
+async function dismissViewers() {
+  if (!host.code || !host.signal) return;
+  if (!(await ask({
+    title: 'Kilépteted az összes nézőt?',
+    text: 'Mindenki azonnal kilép, és a megosztásod folytatását sem látja magától: ahhoz újra be kell lépnie. (Szüneteltetéskor a nézők bent maradnak.)',
+    ok: 'Mindenki kiléptetése', danger: true,
+  }))) return;
+  const button = $('#btnDismiss');
+  button.disabled = true;
+  try {
+    await host.signal.request({ t: 'dismiss', ack: true }, ['dismiss-ok']);
+    toast('Minden néző kilépett.');
+  } catch (err) {
+    toast(`A nézőket nem sikerült kiléptetni. ${errorText(err)}`, 'error', 8000);
+  } finally {
+    button.disabled = !host.code;
+  }
+}
+
 /** The sharing ends, the room with it. `signedOut`: the account it ran with is gone – no question then, and the gate says so. */
 async function closeRoom(signedOut = '') {
   if (!signedOut && host.viewers.size && !(await ask(host.permanent
-    ? { title: 'Leállítod a megosztást?', text: 'Minden néző kilép. Az állandó szoba megmarad.', ok: 'Leállítás', danger: true }
+    ? { title: 'Befejezed a megosztást?', text: 'Minden néző kilép, és a következő megosztásodat csak akkor látja, ha újra belép. Az állandó szoba kódja megmarad.', ok: 'Megosztás befejezése', danger: true }
     : { title: 'Bezárod a szobát?', text: 'Minden néző kilép.', ok: 'Szoba bezárása', danger: true }))) return;
   if (signedOut) store.set(GATE_NOTE, signedOut, 'session');
   const button = $('#btnClose');
@@ -1233,6 +1274,7 @@ async function initHostUi() {
   $('#btnResume').addEventListener('click', switchSource);
   $('#btnStop').addEventListener('click', pauseSharing);
   $('#btnPreview').addEventListener('click', togglePreview);
+  $('#btnDismiss').addEventListener('click', dismissViewers);
   $('#btnClose').addEventListener('click', () => closeRoom());
   $('#btnCopy').addEventListener('click', copyLink);
   $('#roomLink').addEventListener('focus', (e) => e.target.select());
@@ -1937,6 +1979,7 @@ const viewer = {
   direct: null, // the connection to the sharer, see "DIRECT MODE: the viewer"
   key: null, // the room's key from the link (see room-key.js): the sharer has to prove it holds it
   access: '', // the room's entry password (when it has one)
+  epoch: null, // how many times everyone had been sent out of the room when we came in (the server's count)
   tick: 0,
   unread: 0, // chat messages that came while the panel was closed
   kind: 'screen', // the room's kind (the server's): remote / gaming – only a paired device, which may control
@@ -2106,7 +2149,10 @@ async function joinRoom() {
     // (only accounts watch – this connection signs in first, every time; a guest's invitation stands in for that)
     if (!viewer.invite) await ACCOUNT.signIn(viewer.signal);
     const device = viewer.device ? { device: viewer.device.pub } : {};
-    const res = await viewer.signal.request({ t: 'join', code: viewer.code, caps: viewer.caps, name: chatName(), ...pass, ...device }, ['joined']);
+    // (coming back after a broken line: if everyone was sent out meanwhile, we were too)
+    const again = viewer.epoch === null ? {} : { epoch: viewer.epoch };
+    const res = await viewer.signal.request({ t: 'join', code: viewer.code, caps: viewer.caps, name: chatName(), ...pass, ...device, ...again }, ['joined']);
+    if (Number.isSafeInteger(res.epoch)) viewer.epoch = res.epoch;
     viewer.kind = typeof res.kind === 'string' ? res.kind : 'screen';
     syncControlUi();
     if (viewer.access && !viewer.invite) roomAccess.set(viewer.code, viewer.access); // (it let us in: kept for this room)
@@ -2126,6 +2172,7 @@ async function joinRoom() {
   } catch (err) {
     if (err.code === 'offline') return; // reconnect will call joinRoom again
     if (err.code === 'account-auth' || err.code === 'account') return signInAgain(); // (then this room opens)
+    if (err.code === 'dismissed') return viewingEnded('dismissed');
     if (err.code === 'access' || err.code === 'invite-access') {
       askAccess();
       return;
@@ -2260,24 +2307,31 @@ function onViewerMessage(msg) {
     case 'chat-limit':
       chatTooFast();
       break;
-    case 'closed':
-      viewer.closed = true;
-      if (msg.reason === 'account' || msg.reason === 'owner') ACCOUNT.forget(); // (signed out, on another tab or device)
-      clearTimeout(viewer.retryTimer);
-      clearTimeout(viewer.offerTimer);
-      closeDirectView();
-      setLive(false);
-      setOverlay(CLOSED_TEXT[msg.reason] || 'A megosztó befejezte a megosztást. Köszi, hogy néztél!', {
-        spinner: false,
-        actions: [{ label: 'Vissza a főoldalra', onClick: goHome, primary: true }],
-      });
-      viewer.signal?.close();
-      break;
+    case 'closed': viewingEnded(msg.reason); break;
     default: break;
   }
 }
 
+/** It is over for this viewer: nothing here comes back by itself. */
+function viewingEnded(reason) {
+  viewer.closed = true;
+  // (signed out, on another tab or device: signed in again, this room opens. Else the room goes from the address: a
+  // reload, or the browser opened again with its tabs, does not bring its next sharing here unasked)
+  if (reason === 'account' || reason === 'owner') ACCOUNT.forget();
+  else history.replaceState(null, '', location.pathname);
+  clearTimeout(viewer.retryTimer);
+  clearTimeout(viewer.offerTimer);
+  closeDirectView();
+  setLive(false);
+  setOverlay(CLOSED_TEXT[reason] || 'A megosztó befejezte a megosztást. Köszi, hogy néztél!', {
+    spinner: false,
+    actions: [{ label: 'Vissza a főoldalra', onClick: goHome, primary: true }],
+  });
+  viewer.signal?.close();
+}
+
 const CLOSED_TEXT = {
+  dismissed: ERROR_TEXT.dismissed,
   timeout: 'A megosztó nem tért vissza, a szoba bezárult.',
   revoked: 'A megosztó visszavonta a meghívódat.',
   expired: 'A meghívód lejárt.',
@@ -3069,6 +3123,7 @@ function drawDirectFrame(d, frame) {
         if (r?.kind !== 'gl') throw err;
         console.warn('webgl picture', err);
         target = freshCanvas(target); // (and drawn again, in 2D)
+        viewer.control.ctl?.attach(target);
       }
     }
   } catch (err) {
