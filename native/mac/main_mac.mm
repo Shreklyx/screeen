@@ -50,6 +50,7 @@
 #include "capture_mac.h"
 #include "channel.h"
 #include "update_feed.h"
+#include "view_mode.h"
 #include "inject_mac.h"
 #include "player_mac.h"
 #include "ws_bench.h"
@@ -700,6 +701,7 @@ static NSView* glassCapsule(NSView* content, CGFloat radius) {
 @interface SSVideoView : NSView
 @property(copy) void (^onDoubleClick)(void);
 @property(copy) void (^onMouseMove)(void);
+@property(copy) void (^onPointer)(void); // the pointer came over it, moved there or left it
 @end
 @implementation SSVideoView {
   NSTrackingArea* _tracking;
@@ -718,11 +720,18 @@ static NSView* glassCapsule(NSView* content, CGFloat radius) {
 - (void)updateTrackingAreas {
   [super updateTrackingAreas];
   if (_tracking) [self removeTrackingArea:_tracking];
-  _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil];
+  _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil];
   [self addTrackingArea:_tracking];
+}
+- (void)mouseEntered:(NSEvent*)e {
+  if (self.onPointer) self.onPointer();
+}
+- (void)mouseExited:(NSEvent*)e {
+  if (self.onPointer) self.onPointer();
 }
 - (void)mouseMoved:(NSEvent*)e {
   if (self.onMouseMove) self.onMouseMove();
+  if (self.onPointer) self.onPointer();
 }
 - (void)mouseDown:(NSEvent*)e {
   if (e.clickCount == 2 && self.onDoubleClick) self.onDoubleClick();
@@ -1894,7 +1903,17 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   std::unique_ptr<MacInputCapture> _capture;
   std::unique_ptr<MacPadReader> _pads; // this Mac's game controllers while capturing
   int _viewPads;                       // the computer watched: its virtual game controllers (0: ours are not sent)
-  bool _capturing, _rawKeys, _rawMouse, _cursorHidden;
+  bool _capturing, _rawKeys, _rawMouse;
+  uint32_t _heldButtons;  // the mouse buttons that are down over there
+  view::FullScreen _screen;
+  view::WayBack _wayBack;
+  bool _arrowHidden;      // this Mac's arrow (refreshArrow),
+  bool _pointerHeld;      // … and apart from it: the pointer stands still, only its motion goes there
+  bool _cameBack;         // the way back was pressed: the arrow shows, though the window is not back yet
+  bool _driveAfter;       // the window goes over the whole screen while the other computer is driven: it still is, there
+  bool _atTop;            // the pointer is at the top edge, where macOS lets its menu down
+  double _coverAt;        // when it was last asked whose window is under the pointer
+  NSButton* _fullButton;
   double _fracX, _fracY, _scrollY, _scrollX;
   uint32_t _heldFlags;
 }
@@ -1964,18 +1983,22 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (NSEvent*)key:(NSEvent*)e {
   if (e.modifierFlags & NSEventModifierFlagCommand) return e;
   if (e.window != _window || _window.attachedSheet || _current != _viewer) return e;
-  if ([_window.firstResponder isKindOfClass:NSText.class]) return e; // (typing in the chat)
+  const bool typing = [_window.firstResponder isKindOfClass:NSText.class]; // (in the chat)
+  if (e.keyCode == 0x35 && _screen.on()) { // Esc is no way out of the whole screen: left Control + left Option is
+    if (typing) [_window makeFirstResponder:_video];
+    return nil;
+  }
+  if (typing) return e;
   NSString* k = e.charactersIgnoringModifiers.lowercaseString;
+  if (e.isARepeat && k.length && [@"ckfsmh" containsString:k]) return nil; // (held down: once)
   if ([k isEqualToString:@"c"]) [self setChatOpen:!_chatOpen focus:YES];
   else if ([k isEqualToString:@"k"]) [self setPanelOpen:!_panelOpen];
-  else if ([k isEqualToString:@"f"]) [_window toggleFullScreen:nil];
+  else if ([k isEqualToString:@"f"]) [self enterFullScreen];
   else if ([k isEqualToString:@"s"]) {
     _stats = !_stats;
     [self tick];
   } else if ([k isEqualToString:@"m"]) [self setMuted:!_muted];
-  else if ([k isEqualToString:@"h"]) {
-    if (!e.isARepeat) [self toggleSpatial];
-  }
+  else if ([k isEqualToString:@"h"]) [self toggleSpatial];
   else return e;
   [self moved];
   return nil;
@@ -2014,7 +2037,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 /** The compact window as tall as what it shows, its top edge (and centre) where it was. */
 - (void)fitWindow:(BOOL)animate {
   NSStackView* content = [self compactContent];
-  if (!content || (_window.styleMask & NSWindowStyleMaskFullScreen)) return;
+  if (!content || _screen.phase() != view::FullScreen::Phase::Window) return;
   NSSize fit = content.fittingSize;
   NSSize sz = NSMakeSize(fit.width + 2 * kSide, fit.height + kTop + kBottom);
   NSRect old = _window.frame;
@@ -2074,7 +2097,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     [self setWindowFrame:[self viewerFrame] animate:YES];
     [_window makeFirstResponder:_video];
     _bar.alphaValue = 1;
-    _barHidden = false;
+    _barHidden = _bar.hidden = NO;
     _lastMove = nowMs();
   } else {
     if (fromViewer) {
@@ -2800,7 +2823,8 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _viewer.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]; // over the picture: always dark
   _video = [[SSVideoView alloc] initWithFrame:NSZeroRect];
   _video.onDoubleClick = ^{ [weak pictureDoubleClicked]; };
-  _video.onMouseMove = ^{ [weak moved]; };
+  _video.onMouseMove = ^{ [weak pointerMoved]; };
+  _video.onPointer = ^{ [weak refreshArrow]; };
   [_viewer addSubview:_video];
   _video.translatesAutoresizingMaskIntoConstraints = NO;
   // the chat panel at the right (pushed out of the window when closed); the picture beside it
@@ -2877,8 +2901,9 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _volume = [NSSlider sliderWithValue:100 minValue:0 maxValue:100 target:self action:@selector(volumeChanged)];
   _volume.controlSize = NSControlSizeSmall;
   sizeTo(_volume, 96, 0);
-  NSButton* full = iconButton(@"arrow.up.left.and.arrow.down.right", self, @selector(fullScreen));
+  NSButton* full = _fullButton = iconButton(@"arrow.up.left.and.arrow.down.right", self, @selector(fullScreen));
   full.toolTip = @"Teljes képernyő (F)";
+  [full setAccessibilityLabel:@"Teljes képernyő"];
   _muteButton.toolTip = @"Némítás (M)";
   _spatial = [NSUserDefaults.standardUserDefaults boolForKey:@"spatial"];
   _spatialButton = iconButton(@"headphones", self, @selector(toggleSpatial));
@@ -2886,9 +2911,9 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [_spatialButton setAccessibilityLabel:@"Térhang fejhallgatóhoz"];
   NSButton* more = iconButton(@"plus.rectangle.on.rectangle", self, @selector(newWindow));
   more.toolTip = @"Új ablak – még egy szoba nézése (⌘N)";
-  NSButton* leave = button(@"Kilépés", nil, self, @selector(stopToHome));
+  NSButton* leave = button(@"Kapcsolat bontása", nil, self, @selector(stopToHome));
   leave.hasDestructiveAction = YES;
-  leave.toolTip = @"Kilépés a szobából";
+  leave.toolTip = @"Csak a te nézésed ér véget: a megosztás és a többi néző marad";
   _panelButton = iconButton(@"switch.2", self, @selector(togglePanel:));
   _panelButton.toolTip = @"Kezelőpult: melyik gépet irányítod, mi van bekapcsolva (K)";
   [_panelButton setAccessibilityLabel:@"Kezelőpult"];
@@ -3014,7 +3039,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   in.pictureText = _picture ? _pictureText : U(_overlayText.stringValue);
   in.delayMs = _pictureDelay;
   in.wayMs = _pictureWay;
-  in.window = !(_window.styleMask & NSWindowStyleMaskFullScreen);
+  in.window = !_screen.on();
   in.sound = _audioOut && !_audioOut->status().empty();
   in.muted = _muted || _volume.doubleValue <= 0;
   in.unpaired = _unpaired;
@@ -3051,7 +3076,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _controlButton.toolTip = a.id == "pair" ? @"Ezt a Macet párosítja a géppel (a gép tulajdonosa engedélyezi; a szoba linkjével)"
                                           : @"Vissza a saját gépedre bármikor: bal Control + bal Option";
   // (in full screen a game's picture may go straight to the display: nothing is laid over it there)
-  _frame.hidden = !_capturing || (_viewKind == "gaming" && (_window.styleMask & NSWindowStyleMaskFullScreen));
+  _frame.hidden = !_capturing || (_viewKind == "gaming" && _screen.on());
   if (_panel.switches() != _noteAt) {
     _noteAt = _panel.switches();
     if (_noteAt) [self showNote:v];
@@ -3060,11 +3085,15 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 
 - (void)showNote:(const panel::View&)v {
   const bool remote = v.tone == panel::Tone::Remote;
-  _noteIcon.image = symbol(remote ? @"desktopcomputer" : @"laptopcomputer", 19, NSFontWeightSemibold);
-  _noteIcon.contentTintColor = toneColor(v.tone);
-  _noteTitle.stringValue = S(v.title);
-  _noteTitle.textColor = toneColor(v.tone);
-  _noteSub.stringValue = S(_panel.switchText());
+  [self note:S(v.title) sub:S(_panel.switchText()) icon:remote ? @"desktopcomputer" : @"laptopcomputer" color:toneColor(v.tone)];
+}
+
+- (void)note:(NSString*)title sub:(NSString*)sub icon:(NSString*)icon color:(NSColor*)color {
+  _noteIcon.image = symbol(icon, 19, NSFontWeightSemibold);
+  _noteIcon.contentTintColor = color;
+  _noteTitle.stringValue = title;
+  _noteTitle.textColor = color;
+  _noteSub.stringValue = sub;
   _noteSub.preferredMaxLayoutWidth = std::clamp<CGFloat>(_video.bounds.size.width - 110, 120, 440);
   _note.hidden = NO;
   animateAlpha(_note, 1, 0.15);
@@ -3311,24 +3340,83 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   if (_engine) _engine->setName(U([NSUserDefaults.standardUserDefaults stringForKey:@"chatName"] ?: @""));
 }
 
+/** The controls show (again), for a while. */
 - (void)moved {
   _lastMove = nowMs();
   if (_barHidden) {
     _barHidden = false;
+    _bar.hidden = NO;
     animateAlpha(_bar, 1, 0.18);
-    if (!(_window.styleMask & NSWindowStyleMaskFullScreen)) animateAlpha([self titlebar], 1, 0.18);
+    if (!_screen.on()) animateAlpha([self titlebar], 1, 0.18);
   }
 }
 
+/** The mouse moved over the picture. Over the whole screen that brings nothing of ours up, except at the bottom, where
+ *  the controls are – and not even there while the other computer is driven: its taskbar is there. */
+- (void)pointerMoved {
+  if (_screen.on()) {
+    if (_capturing) return;
+    const NSPoint at = [_viewer convertPoint:_window.mouseLocationOutsideOfEventStream fromView:nil]; // (y down)
+    const NSRect near = NSInsetRect(_bar.frame, -60, -24);
+    if (at.y < NSMinY(near) || at.x < NSMinX(near) || at.x > NSMaxX(near)) return;
+  }
+  [self moved];
+}
+
+/** The controls out of the way at once. Hidden, not only faded: nothing of them takes a click or shows the arrow. */
+- (void)tuckBar {
+  _barHidden = true;
+  _bar.alphaValue = 0;
+  _bar.hidden = YES;
+}
+
+/** This Mac's own arrow: hidden over the other computer's picture, there everywhere else. This is the only place that
+ *  hides it (view_mode.h says when), so each hiding is undone exactly once. */
+- (void)refreshArrow {
+  view::Pointer p;
+  p.front = _current == _viewer && _window.isKeyWindow && !_window.attachedSheet;
+  p.picture = _picture;
+  p.driving = _capturing;
+  p.held = _pointerHeld;
+  p.full = _screen.on();
+  p.cameBack = _cameBack;
+  if (p.front && p.picture && !p.held) {
+    const NSPoint at = _window.mouseLocationOutsideOfEventStream;
+    const NSSize size = _window.frame.size;
+    const double down = size.height - at.y; // (from the top edge)
+    _atTop = p.full && at.x >= 0 && at.x < size.width && down >= -1 && (down < 1.5 || (_atTop && down < 64)); // (its menu, and our title under it)
+    p.over = !_atTop && NSPointInRect(at, [_viewer convertRect:_viewer.bounds toView:nil]) &&
+             [_viewer hitTest:[_viewer.superview convertPoint:at fromView:nil]] == _video;
+    p.onPicture = p.over && NSPointInRect([_video convertPoint:at fromView:nil], [self pictureRect]);
+  }
+  bool hide = view::arrowHidden(p);
+  if (hide && !p.held && (!_arrowHidden || nowMs() - _coverAt > 50)) { // (another app's window over ours: a notification, a call)
+    _coverAt = nowMs();
+    hide = [NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0] == _window.windowNumber;
+  }
+  [self hideArrow:hide];
+}
+
+- (void)hideArrow:(bool)hide {
+  if (hide == _arrowHidden) return;
+  _arrowHidden = hide;
+  if (hide) [NSCursor hide];
+  else [NSCursor unhide];
+}
+
 - (void)barTick {
+  [self refreshArrow]; // (what changed without a word: a menu closed, a panel slid in)
   // the bar (and the window's buttons) fade away while the picture plays and the mouse rests
   if (_current != _viewer || !_picture || _barHidden || _window.attachedSheet) return;
   NSPoint m = [_bar convertPoint:_window.mouseLocationOutsideOfEventStream fromView:nil];
   if (NSPointInRect(m, _bar.bounds) || nowMs() - _lastMove < 2600) return;
   _barHidden = true;
-  animateAlpha(_bar, 0, 0.5);
-  if (!(_window.styleMask & NSWindowStyleMaskFullScreen)) animateAlpha([self titlebar], 0, 0.5);
-  if (_window.styleMask & NSWindowStyleMaskFullScreen) [NSCursor setHiddenUntilMouseMoves:YES];
+  __weak SSWin* weak = self;
+  animateAlpha(_bar, 0, 0.5, ^{
+    SSWin* win = weak;
+    if (win && win->_barHidden && win->_screen.on()) win->_bar.hidden = YES;
+  });
+  if (!_screen.on()) animateAlpha([self titlebar], 0, 0.5);
 }
 
 /* ---- sessions */
@@ -3375,6 +3463,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _player.reset();
   _audioOut.reset();
   _picture = false;
+  [self refreshArrow];
 }
 
 - (void)share {
@@ -3528,9 +3617,9 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [self endSession];
   _window.title = kAppName;
   [_overlaySpinner stopAnimation:nil];
-  if (_window.styleMask & NSWindowStyleMaskFullScreen) {
+  if (_screen.phase() != view::FullScreen::Phase::Window) {
     _homeAfterFullScreen = true; // the window first leaves full screen, then shrinks
-    [_window toggleFullScreen:nil];
+    if (_screen.leave(nowMs())) [_window toggleFullScreen:nil];
     return;
   }
   [self show:_home];
@@ -3721,13 +3810,29 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   });
 }
 
+/** The bar's button: over the whole screen, and back. */
 - (void)fullScreen {
-  [_window toggleFullScreen:nil];
+  if (_screen.on()) [self comeBack:panel::Stop::Button];
+  else [self enterFullScreen];
 }
 
-/** Full screen – but not while the other computer is driven: the clicks are its. */
+- (void)enterFullScreen {
+  if (_current == _viewer && _screen.enter()) [_window toggleFullScreen:nil];
+}
+
+/** The way back to this Mac. Its keyboard, mouse and arrow first, whatever the network or an animation does; then the
+ *  window, if the picture is over the whole screen. The room, the picture and the sound go on. */
+- (void)comeBack:(panel::Stop)why {
+  _driveAfter = false;
+  _cameBack = _screen.on();
+  [self stopCapture:why];
+  [self refreshArrow];
+  if (_screen.leave(nowMs())) [_window toggleFullScreen:nil];
+}
+
+/** Over the whole screen – but not while the other computer is driven: the clicks are its. Never the way out. */
 - (void)pictureDoubleClicked {
-  if (!_capturing) [self fullScreen];
+  if (!_capturing) [self enterFullScreen];
 }
 
 - (void)volumeChanged {
@@ -3958,6 +4063,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
         animateAlpha(_overlay, 1, 0.25);
         [self moved];
       }
+      [self refreshArrow];
     }
     [self updatePanel];
   } else if (type == "view-stats") {
@@ -4150,11 +4256,15 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   return NSMakeRect(NSMinX(r) + (r.size.width - w) / 2, NSMinY(r) + (r.size.height - h) / 2, w, h);
 }
 
+- (bool)onVideo:(NSEvent*)e {
+  return [_viewer hitTest:[_viewer.superview convertPoint:e.locationInWindow fromView:nil]] == _video;
+}
+
 - (bool)onPicture:(NSEvent*)e {
   // The floating controls and chat notification overlap the video. Their clicks stay on this Mac.
-  if (!_picture || [_viewer hitTest:[_viewer.superview convertPoint:e.locationInWindow fromView:nil]] != _video) return false;
+  if (!_picture || ![self onVideo:e]) return false;
   // So do the window's own buttons, while they show (the picture goes under the title bar).
-  if (!_barHidden && !(_window.styleMask & NSWindowStyleMaskFullScreen))
+  if (!_barHidden && !_screen.on())
     for (NSWindowButton b : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
       NSView* own = [_window standardWindowButton:b];
       if (NSPointInRect([own convertPoint:e.locationInWindow fromView:nil], own.bounds)) return false;
@@ -4180,9 +4290,9 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     dispatch_async(dispatch_get_main_queue(), ^{
       SSWin* win = weak;
       if (!win || generation != win->_captureGeneration || !win->_capture) return;
-      [win stopCapture:win->_capture->mouseLost()    ? panel::Stop::Mouse
-                       : win->_capture->deviceLost() ? panel::Stop::Device
-                                                     : panel::Stop::Keys];
+      if (win->_capture->mouseLost()) [win stopCapture:panel::Stop::Mouse];
+      else if (win->_capture->deviceLost()) [win stopCapture:panel::Stop::Device];
+      else if (win->_wayBack.take()) [win comeBack:panel::Stop::Keys];
     });
   }));
   if (MacInputCapture::keyboardAccess() == "unknown") MacInputCapture::requestKeyboardAccess(); // (macOS asks once)
@@ -4209,14 +4319,16 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     _pads->start();
   }
   _capturing = true;
-  _heldFlags = 0;
+  _cameBack = _driveAfter = false;
+  _heldFlags = _heldButtons = 0;
   _fracX = _fracY = _scrollX = _scrollY = 0;
   _window.acceptsMouseMovedEvents = YES;
   if (gaming) {
     CGAssociateMouseAndMouseCursorPosition(false); // (the pointer stays; the motion goes there)
-    [NSCursor hide];
-    _cursorHidden = true;
+    _pointerHeld = true;
   }
+  if (_screen.on()) [self tuckBar];
+  [self refreshArrow];
   NSLog(@"CAPTURE raw=%s keyboard-access=%s", got.c_str(), MacInputCapture::keyboardAccess().c_str());
   [self tick];
 }
@@ -4237,11 +4349,12 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _capture.reset();
   if (_pads) _pads->stop(); // (before the release below: nothing from them after it)
   _pads.reset();
-  if (_cursorHidden) {
+  _heldButtons = 0;
+  if (_pointerHeld) {
     CGAssociateMouseAndMouseCursorPosition(true);
-    [NSCursor unhide];
-    _cursorHidden = false;
+    _pointerHeld = false;
   }
+  [self refreshArrow];
   input::Event none; // nothing held any more: the computer lets go of every key and button
   none.type = input::kState;
   [self sendRemote:none];
@@ -4269,7 +4382,6 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     const bool down = (flags & m.mask) != 0;
     if (bool(_heldFlags & m.mask) == down) return;
     _heldFlags = down ? (_heldFlags | m.mask) : (_heldFlags & ~m.mask);
-    if ((_heldFlags & 0x0001) && (_heldFlags & 0x0020)) return [self stopCapture:panel::Stop::Keys]; // (both left: back to this Mac)
     k.a = m.usage;
     k.b = down;
     return [self sendRemote:k];
@@ -4279,11 +4391,18 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (NSEvent*)input:(NSEvent*)e {
   if (e.window != _window || _current != _viewer) return e;
   const NSEventType t = e.type;
+  if (t == NSEventTypeFlagsChanged && _wayBack.flags(uint32_t(e.modifierFlags)) && (_capturing || _screen.on())) {
+    // Option went there first: let go of alone, it would open the menu of the program there. With Control after it, it does not.
+    if (_capturing && !_rawKeys && e.keyCode == 0x3B && (_heldFlags & view::kLeftOption)) [self remoteFlags:e];
+    [self comeBack:panel::Stop::Keys];
+    return nil;
+  }
   if (_capturing && _capture && _capture->mouseLost()) {
     [self stopCapture:panel::Stop::Mouse];
     return e;
   }
   if (!_capturing) {
+    if (t == NSEventTypeLeftMouseDown && _screen.moving()) return nil; // (still the game's click: it takes nothing back)
     if (t == NSEventTypeLeftMouseDown && _viewControl == "granted" && !_window.attachedSheet && [self onPicture:e]) {
       [self startCapture];
       return _capturing ? nil : e; // (the click that starts it is this Mac's)
@@ -4344,7 +4463,9 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
       }
       return nil;
     }
-    if (!inside) return e;
+    [self refreshArrow];
+    // (a drag goes on beside the picture, and over the whole screen the pointer slides along its edge)
+    if (!inside && !_heldButtons && !(_screen.on() && [self onVideo:e])) return e;
     const NSRect r = [self pictureRect];
     const NSPoint p = [_video convertPoint:e.locationInWindow fromView:nil];
     ev.type = input::kMoveAbs;
@@ -4354,8 +4475,10 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     return nil;
   }
   if (button) {
-    // (a press outside the picture is this window's own – a release always goes, so nothing stays down there)
-    if (down && !inside) return e;
+    // (a press beside the picture is this window's own, and so is its release; what went down there comes up there)
+    const uint32_t bit = 1u << button;
+    if (down ? !inside : !(_heldButtons & bit)) return e;
+    _heldButtons = down ? _heldButtons | bit : _heldButtons & ~bit;
     ev.type = input::kButton;
     ev.a = button;
     ev.b = down;
@@ -4398,17 +4521,75 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   return NO;
 }
 
+- (void)windowWillEnterFullScreen:(NSNotification*)n {
+  _screen.willEnter();
+  _cameBack = false;
+  _driveAfter = _capturing;
+  [self tuckBar];
+  [self refreshArrow];
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification*)n {
+  const bool back = _screen.didEnter();
+  _fullButton.toolTip = @"Vissza ablakba (bal Control + bal Option)";
+  [_fullButton setAccessibilityLabel:@"Vissza ablakba"];
+  const bool drive = _driveAfter;
+  if (back || _homeAfterFullScreen) return [self comeBack:panel::Stop::Keys];
+  if (drive && !_capturing) [self startCapture];
+  _driveAfter = false;
+  [self updatePanel];
+  [self note:@"Vissza ablakba – bal ⌃ + bal ⌥"
+         sub:_capturing ? @"A bal Control és a bal Option együtt. A kép, a hang és a kapcsolat megmarad."
+                        : @"A bal Control és a bal Option együtt. A vezérlőkhöz vidd az egeret a kép aljára."
+        icon:@"arrow.down.right.and.arrow.up.left"
+       color:NSColor.labelColor];
+  [self refreshArrow];
+}
+
+- (void)windowDidFailToEnterFullScreen:(NSWindow*)w {
+  _screen.couldNotEnter();
+  [self backInWindow];
+}
+
+- (void)windowWillExitFullScreen:(NSNotification*)n {
+  // (macOS' own ways out too: the green button, the menu. Our mouse and keyboard stay this Mac's until they are taken again)
+  _screen.willLeave();
+  [self stopCapture:panel::Stop::Window];
+  [self refreshArrow];
+}
+
+/** It stays over the whole screen: with this Mac's mouse and keyboard, and its arrow, if they were asked back. */
+- (void)windowDidFailToExitFullScreen:(NSWindow*)w {
+  _screen.couldNotLeave();
+  [self moved];
+  [self refreshArrow];
+}
+
+- (void)backInWindow {
+  _cameBack = _driveAfter = false;
+  _fullButton.toolTip = @"Teljes képernyő (F)";
+  [_fullButton setAccessibilityLabel:@"Teljes képernyő"];
+  [self moved];
+  [self updatePanel];
+  [self refreshArrow];
+}
+
+- (void)windowDidBecomeKey:(NSNotification*)n {
+  [self refreshArrow];
+}
+
 - (void)windowDidExitFullScreen:(NSNotification*)n {
+  _screen.didLeave();
+  [self backInWindow];
   if (_homeAfterFullScreen) {
     _homeAfterFullScreen = false;
     if (!_engine) [self show:_home];
-    return;
   }
-  [self moved];
 }
 
 - (void)windowDidResignKey:(NSNotification*)n {
   [self stopCapture:panel::Stop::Window]; // (another window or app: the keyboard and mouse are this Mac's again)
+  [self refreshArrow];
 }
 
 - (void)windowWillClose:(NSNotification*)n {
@@ -4417,6 +4598,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [self endSession];
   [_tickTimer invalidate];
   [_barTimer invalidate];
+  [self hideArrow:false];
   [(SSApp*)NSApp.delegate windowClosed:self];
 }
 

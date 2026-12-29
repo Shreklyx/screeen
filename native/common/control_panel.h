@@ -198,7 +198,7 @@ class Panel {
     if (!control || (in.capturing && in.kind == "gaming")) return v; // (a game holds the pointer: the keys give it back)
     if (in.capturing) v.main = {"back", "Vissza a saját gépemre"};
     else if (!in.picture) (in.unpaired ? v.main : v.second) = {"pair", "Párosítás a géppel"};
-    else if (granted) v.main = {"start", "Távoli gép irányítása"};
+    else if (granted) v.main = {"start", last_.empty() ? "Távoli gép irányítása" : "Irányítás folytatása"};
     else if (asked) v.main = {"cancel", "Kérés visszavonása"};
     else v.main = {"ask", "Irányítás kérése"};
     if (granted && in.picture) v.second = {"give-up", "Irányítás leadása"};

@@ -223,7 +223,11 @@ struct MacInputCapture::Impl {
       if (usage < 0x04 || usage > 0xE7) return; // (0–3: the keyboard's error states)
       const bool down = v != 0;
       if (!group.changed(device, usage, down)) return;
-      if (keyboard.held(0xE0) && keyboard.held(0xE2)) return endCapture(); // left Ctrl + left Option
+      if (keyboard.held(0xE0) && keyboard.held(0xE2)) { // left Ctrl + left Option
+        // (Option let go of alone would open the menu of the program there; with Ctrl after it, it does not)
+        if (usage == 0xE0) out([] { input::Event k; k.type = input::kKey; k.a = 0xE0; k.b = true; return k; }());
+        return endCapture();
+      }
       e.type = input::kKey;
       e.a = int(usage);
       e.b = down;

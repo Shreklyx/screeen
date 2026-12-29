@@ -336,6 +336,9 @@ int main(int argc, char** argv) {
     [win stopCapture:panel::Stop::Keys];
     check(says(@"A saját gépedet irányítod") && says(@"Kikapcsolt ") && says(@"mert megnyomtad: bal Control + bal Option") && view(@"frame").hidden, "back: when and why");
     check([((NSTextField*)view(@"noteSub")).stringValue hasPrefix:@"Minden visszakapcsolt"], "… the note says the same");
+    check(named(view(@"panelView"), @"Irányítás folytatása") && !named(view(@"panelView"), @"Távoli gép irányítása") && [((NSButton*)view(@"controlButton")).title isEqualToString:@"Irányítás folytatása"],
+          "… and it can go on, in the panel and in the bar");
+    check(named(view(@"bar"), @"Kapcsolat bontása") != nil, "leaving is a button of its own");
     shot(win, @"mac-12-sajat-gep");
     [win setValue:@YES forKey:@"capturing"];
     [win updatePanel];

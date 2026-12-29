@@ -117,6 +117,38 @@ struct MacInputCaptureTest {
     return releases == 1 && sent.size() == 3 && sent.back().type == kState && !held.any();
   }
 
+  // Left Control + left Option in either order, on one keyboard or across two: the reading ends at the second key, once,
+  // and nothing stays held there. The right-hand ones and one of each side (Windows' AltGr) are only keys.
+  static bool wayBack() {
+    using namespace input;
+    int ids[2];
+    IOHIDDeviceRef boards[] = {reinterpret_cast<IOHIDDeviceRef>(&ids[0]), reinterpret_cast<IOHIDDeviceRef>(&ids[1])};
+    for (uint32_t first : {0xE0, 0xE2, 0xE4, 0xE6}) for (uint32_t second : {0xE0, 0xE2, 0xE4, 0xE6}) for (int other : {0, 1}) {
+      if (first == second) continue;
+      std::vector<Event> sent;
+      int releases = 0;
+      MacInputCapture capture([&](const Event& e) { sent.push_back(e); }, [&] { ++releases; });
+      auto& d = *capture.impl_;
+      Capabilities caps;
+      caps.note(kPageKeyboard, 4, false);
+      for (auto board : boards) d.keyboard.add(board, caps);
+      d.onValue(d.keyboard, boards[0], kPageKeyboard, first, false, 1, 1);
+      if (releases || sent.size() != 1 || sent[0].a != int(first) || !sent[0].b) return false; // (alone, each is its own key)
+      d.onValue(d.keyboard, boards[other], kPageKeyboard, second, false, 1, 2);
+      const bool back = (first == 0xE0 && second == 0xE2) || (first == 0xE2 && second == 0xE0);
+      if (releases != back) return false;
+      if (!back) continue;
+      // Option went first: Control follows it before everything is let go of, or a menu would open there.
+      if (sent.size() != (first == 0xE2 ? 3 : 2) || sent.back().type != kState) return false;
+      if (first == 0xE2 && (sent[1].type != kKey || sent[1].a != 0xE0 || !sent[1].b)) return false;
+      const size_t before = sent.size();
+      d.onValue(d.keyboard, boards[other], kPageKeyboard, second, false, 0, 3);
+      d.onValue(d.keyboard, boards[other], kPageKeyboard, second, false, 1, 4);
+      if (releases != 1 || sent.size() != before) return false;
+    }
+    return true;
+  }
+
   // A controller's state arrives as it is, and what is held on it is let go when the reading stops.
   static bool controller() {
     using namespace input;
@@ -144,6 +176,10 @@ struct MacInputCaptureTest {
 int main() {
   if (!ss::MacInputCaptureTest::controller()) {
     std::fprintf(stderr, "Mac game controller test failed\n");
+    return 1;
+  }
+  if (!ss::MacInputCaptureTest::wayBack()) {
+    std::fprintf(stderr, "Mac way back (left Control + left Option) test failed\n");
     return 1;
   }
   if (!ss::MacInputCaptureTest::explicitSource() || !ss::MacInputCaptureTest::run(true) || !ss::MacInputCaptureTest::run(false)) {
