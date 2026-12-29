@@ -52,6 +52,7 @@
 
 #include "audio.h"
 #include "capture.h"
+#include "channel.h"
 #include "clock.h"
 #include "control_panel.h"
 #include "bytes.h"
@@ -102,8 +103,12 @@ const UINT WM_ACCOUNT_KEPT = WM_APP + 10;    // from another window: somebody si
 
 const UINT_PTR TIMER_TICK = 1, TIMER_ANIM = 3, TIMER_HID = 4, TIMER_MOUSE_TEST = 5;
 
-const char* kServer = "https://mozizas.hu";
-const wchar_t* kSite = L"https://mozizas.hu";
+// (a test build has names of its own for everything the computer knows an app by: core/channel.h)
+const wchar_t* kSite = SS_PICK(L"https://mozizas.hu", L""); // (a test build: its own server's)
+const wchar_t* kAppName = SS_PICK(L"Zeylu", L"Zeylu Teszt");
+const wchar_t* kAgentName = SS_PICK(L"Zeylu – állandó elérés", L"Zeylu Teszt – állandó elérés");
+const wchar_t* kWindowClass = SS_PICK(L"ScreenShare", L"ZeyluTeszt"); // (the installer closes the windows of this class)
+const wchar_t* kAgentClass = SS_PICK(L"ScreeenAgent", L"ZeyluTesztAgent");
 const wchar_t* kVersion = WIDEN(SS_VERSION);
 const wchar_t* kBuild = WIDEN(SS_BUILD);
 const wchar_t* kCopyright = L"Copyright © 2026 mozizas.hu.\nMinden jog fenntartva.";
@@ -126,7 +131,7 @@ enum Id {
   ID_NONE = 0,
   ID_CODE = 100, ID_CHAT, ID_NAME, ID_MODAL_EDIT, ID_ACC_USER, ID_ACC_PASS, ID_ACC_AGAIN, ID_ACC_CODE, ID_GUEST_LINK,
   B_SHARE = 200, B_JOIN, B_AUDIO, B_UPDATE, B_ABOUT, B_COPY, B_PAUSE, B_STOP, B_FULL, B_LEAVE, B_VOLUME, B_MUTE,
-  B_CHECK, B_SITE, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
+  B_CHECK, B_SITE, B_SERVER, B_MODAL_OK, B_MODAL_CANCEL, B_TAB0, B_TAB1, B_MONITOR, B_QUALITY, B_NEW, B_CHAT, B_CHAT_SEND, B_CHAT_CLOSE, B_PERMANENT, B_SPATIAL, B_LOSSLESS,
   B_KIND, B_PAIR, B_TAKE_CONTROL, B_CONTROL, B_INVITE, B_TAB2, B_ACC_LOGIN, B_ACC_LOGOUT, B_AGENT, B_AGENT_UNATTENDED, B_AGENT_UPDATE,
   B_LOCAL_HID, B_MOUSE_TEST, B_MOUSE_PRIORITY,
   B_GATE_NEW, B_GATE_HAVE, B_GATE_OTHER, B_GUEST, // the gate: a new account, one made before, another than the one kept; a guest
@@ -386,7 +391,7 @@ struct App {
   bool keepRooms = false; // the app goes away but its room stays (the server keeps it 10 minutes)
 
   bool shots = false;            // --ui-shot, --ui-watch (CI): no update check
-  std::string server = kServer;  // (CI: a local server)
+  std::string server = kDefaultServer;  // (CI: a local server)
 };
 
 App g;
@@ -532,7 +537,8 @@ void refreshAbout() {
 
 /* ------------------------------------------------ settings (HKCU\Software\ScreenShare) */
 
-const wchar_t* kKey = L"Software\\ScreenShare";
+#define SS_KEY SS_PICK(L"Software\\ScreenShare", L"Software\\ZeyluTeszt")
+const wchar_t* kKey = SS_KEY;
 
 DWORD loadDword(const wchar_t* name, DWORD fallback) {
   DWORD v = 0, size = sizeof v;
@@ -552,9 +558,20 @@ void saveString(const wchar_t* name, const std::wstring& v) {
   RegSetKeyValueW(HKEY_CURRENT_USER, kKey, name, REG_SZ, v.c_str(), DWORD((v.size() + 1) * sizeof(wchar_t)));
 }
 
+/** Which server: the live one, or another that SS_SERVER tells (tests, troubleshooting). A test build remembers what it was
+ *  told, or what was typed in: Windows starts its background part, which gets nothing told. */
+std::string serverToUse() {
+  const char* told = std::getenv("SS_SERVER");
+  if (!kTestBuild) return told ? told : kDefaultServer;
+  if (told) saveString(L"Server", widen(told));
+  const std::string kept = narrow(loadString(L"Server").c_str());
+  return kept.empty() ? kDefaultServer : kept;
+}
+
 /* ---- the rooms this app is in: Rooms\<code> = "h<kind>|w;<process>;<time>;<token>" */
 
-const wchar_t* kRoomsKey = L"Software\\ScreenShare\\Rooms";
+const std::wstring kRoomsName = std::wstring(SS_KEY) + L"\\Rooms";
+const wchar_t* kRoomsKey = kRoomsName.c_str();
 const long long kRoomKeepS = 600; // the server keeps a room this long for its sharer
 
 struct SavedRoom {
@@ -642,8 +659,9 @@ std::wstring loadSecret(const wchar_t* name) {
 
 /* ---- remote control: this computer's device key (DPAPI, as the passwords) and the paired ones */
 
-const wchar_t* kPairedKey = L"Software\\ScreenShare\\Paired";      // sharing: the devices that may control this computer
-const wchar_t* kComputersKey = L"Software\\ScreenShare\\Computers"; // watching: the computers this device may control
+const std::wstring kPairedName = std::wstring(SS_KEY) + L"\\Paired", kComputersName = std::wstring(SS_KEY) + L"\\Computers";
+const wchar_t* kPairedKey = kPairedName.c_str();       // sharing: the devices that may control this computer
+const wchar_t* kComputersKey = kComputersName.c_str(); // watching: the computers this device may control
 
 /** This computer's long-term device key: made once, kept encrypted for this Windows user. */
 DeviceIdentity deviceIdentity() {
@@ -1065,6 +1083,10 @@ std::wstring computerState(const Json& c) {
  *  of its own, which an update of the app does not touch (empty: it is this version, or there is none). */
 std::wstring olderAgent() {
   const std::wstring runs = svc::hostVersion();
+  if (kTestBuild) { // (every test build has the same version: told apart by what it was made from)
+    const std::wstring from = svc::hostSource();
+    return !runs.empty() && from != widen(kSource) ? from.empty() ? runs : from : L"";
+  }
   return !runs.empty() && newerVersion(SS_VERSION, narrow(runs.c_str())) ? runs : L"";
 }
 
@@ -1083,7 +1105,7 @@ void refreshAgent() {
   std::wstring said = loadString(L"AgentState");
   g.agentText = st == svc::State::NotInstalled ? L"A háttérszolgáltatás nincs telepítve – kapcsold ki és be újra."
                 : st != svc::State::Running    ? L"A háttérszolgáltatás nem fut."
-                : FindWindowW(L"ScreeenAgent", nullptr) == nullptr ? L"Indul…"
+                : FindWindowW(kAgentClass, nullptr) == nullptr ? L"Indul…"
                 : !said.empty()                ? said
                                                : L"Fut.";
 }
@@ -1214,8 +1236,13 @@ float drawHome(float W, float) {
     if (!g.measuring) c.appIcon({std::floor(W / 2 - 42), y, 84, 84});
     y += 84 + 12;
   }
-  if (!g.measuring) c.text(L"Zeylu", {x0, y, cw, 28}, 22, Bold, cWhite, Center);
+  if (!g.measuring) c.text(kAppName, {x0, y, cw, 28}, 22, Bold, cWhite, Center);
   y += 28;
+  if (kTestBuild) { // (where it goes is plain to see, and changed here)
+    button(B_SERVER, {x0 + 40, y + 4, cw - 80, 24}, L"Kiszolgáló: " + widen(g.server), Style::Ghost, true, Icon::Link);
+    tip(B_SERVER, L"Tesztváltozat – kattints a kiszolgáló átállításához");
+    y += 28;
+  }
   if (in) {
     y += 16;
     segmented({std::floor(W / 2 - 165), y, 330, 28}, {{B_TAB0, L"Megosztás"}, {B_TAB1, L"Nézés"}, {B_TAB2, L"Gépeim"}}, g.tab, "tabpos");
@@ -1818,16 +1845,19 @@ void drawAboutWindow(float W, float H) {
   float y = 26;
   c.appIcon({std::floor(W / 2 - 38), y, 76, 76});
   y += 76 + 16;
-  c.text(L"Zeylu", {0, y, W, 24}, 17, Bold, cWhite, Center);
+  c.text(kAppName, {0, y, W, 24}, 17, Bold, cWhite, Center);
   y += 26;
-  c.text(std::wstring(L"Verzió ") + kVersion + L" (" + kBuild + L")", {0, y, W, 18}, 12, Regular, cMuted, Center);
+  c.text(kTestBuild ? L"Forrás: " + (*kSource ? widen(kSource) : std::wstring(L"nincs megadva")) : std::wstring(L"Verzió ") + kVersion + L" (" + kBuild + L")",
+         {0, y, W, 18}, 12, Regular, cMuted, Center);
   y += 30;
   float th = 0;
   c.measure(kCopyright, 11.5f, Regular, W - 56, &th);
   c.text(kCopyright, {28, y, W - 56, th + 4}, 11.5f, Regular, cFaint, Center, false, true);
   y += th + 22;
   Rect r{std::floor(W / 2 - 105), y, 210, 30};
-  if (g.updating && g.updateProgress >= 0) {
+  if (kTestBuild) {
+    c.text(L"Tesztváltozat – nem frissíti magát", r, 12.5f, Regular, cMuted, Center);
+  } else if (g.updating && g.updateProgress >= 0) {
     float k = A().to("updateBar", float(g.updateProgress) / 100.0f, 250);
     c.fillRound(r, r.h / 2, rgb(0xFFFFFF, 0.12f));
     c.fillRound({r.x, r.y, std::max(r.h, r.w * k), r.h}, r.h / 2, cAccent);
@@ -1840,7 +1870,7 @@ void drawAboutWindow(float W, float H) {
   y += 30 + 10;
   c.text(g.updateNote, {0, y, W, 18}, 12, Regular, g.update.version.empty() ? cMuted : cOk, Center);
   y += 24;
-  button(B_SITE, {std::floor(W / 2 - 70), y, 140, 28}, L"mozizas.hu", Style::Ghost, true, Icon::Link);
+  button(B_SITE, {std::floor(W / 2 - 70), y, 140, 28}, SS_PICK(L"mozizas.hu", L"Tesztoldal"), Style::Ghost, true, Icon::Link);
   y += 40;
   const wchar_t* credits = L"NVIDIA Video Codec SDK (MIT)";
   c.measure(credits, 10.5f, Regular, W - 40, &th);
@@ -2432,7 +2462,7 @@ void newWindow(bool watch = true, const std::string& restore = "") {
 
 /** The title (on the taskbar, Alt+Tab): which room this window shows. */
 void setTitle(const std::wstring& what) {
-  SetWindowTextW(g.wnd, what.empty() ? L"Zeylu" : (what + L" – Zeylu").c_str());
+  SetWindowTextW(g.wnd, what.empty() ? kAppName : (what + L" – " + kAppName).c_str());
 }
 
 /** The other Zeylu windows (other processes of this program). */
@@ -2443,7 +2473,7 @@ std::vector<HWND> otherWindows() {
         wchar_t cls[32];
         DWORD pid = 0;
         GetWindowThreadProcessId(h, &pid);
-        if (pid != GetCurrentProcessId() && GetClassNameW(h, cls, 32) && std::wstring(cls) == L"ScreenShare") reinterpret_cast<std::vector<HWND>*>(lp)->push_back(h);
+        if (pid != GetCurrentProcessId() && GetClassNameW(h, cls, 32) && std::wstring(cls) == kWindowClass) reinterpret_cast<std::vector<HWND>*>(lp)->push_back(h);
         return TRUE;
       },
       LPARAM(&out));
@@ -3803,9 +3833,31 @@ void setVolumeAt(float x) {
   setMuted(false);
 }
 
+/** The website – a test build's is its own server's. */
+void openSite(HWND over) { ShellExecuteW(over, L"open", kTestBuild ? widen(g.server).c_str() : kSite, nullptr, nullptr, SW_SHOWNORMAL); }
+
+/** (a test build) Another server: another account too, so the app starts anew with it. */
+void askServer() {
+  askText(L"Melyik kiszolgálóhoz csatlakozzon?", L"A saját tesztkiszolgálód címe, például 192.168.1.20:8080. Ott másik fiókod van, ezért a tesztváltozat újraindul, és be kell lépned.",
+          L"Átállítás", Typed::Text, L"127.0.0.1:8080", widen(g.server), [](const std::wstring& typed) {
+            const std::string to = serverAddress(narrow(typed.c_str()));
+            if (to.empty()) {
+              ask(L"Ez nem egy kiszolgáló címe", L"Így add meg: gépnév vagy IP-cím, utána kettőspont és a port. Például 192.168.1.20:8080.", L"OK", L"", false, nullptr);
+              return;
+            }
+            if (to == g.server) return;
+            saveString(L"Server", widen(to));
+            saveSecret(L"AccountToken", L"");
+            SetEnvironmentVariableW(L"SS_SERVER", nullptr); // (the new window would get the earlier one told)
+            newWindow(false);
+            PostMessageW(g.wnd, WM_CLOSE, 0, 0);
+          });
+}
+
 /* ------------------------------------------------ updates */
 
 void checkUpdatesLater() {
+  if (kTestBuild) return; // (the updates are the released app's)
   HWND wnd = g.wnd;
   std::thread([wnd] {
     Sleep(5000);
@@ -3978,7 +4030,7 @@ LRESULT CALLBACK aboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (id != ID_NONE && id == was) {
         if (id == B_CHECK) checkUpdatesNow();
         else if (id == B_UPDATE) installUpdate();
-        else if (id == B_SITE) ShellExecuteW(h, L"open", kSite, nullptr, nullptr, SW_SHOWNORMAL);
+        else if (id == B_SITE) openSite(h);
       }
       InvalidateRect(h, nullptr, FALSE);
       return 0;
@@ -4076,7 +4128,7 @@ void agentTurnOn() {
 
 void agentTurnOff() {
   saveDword(L"AgentEnabled", 0);
-  if (HWND a = FindWindowW(L"ScreeenAgent", nullptr)) PostMessageW(a, WM_CLOSE, 0, 0);
+  if (HWND a = FindWindowW(kAgentClass, nullptr)) PostMessageW(a, WM_CLOSE, 0, 0);
   g.agentCheckedAt = 0;
   relayout();
   if (svc::query() == svc::State::NotInstalled) return;
@@ -4103,7 +4155,7 @@ void onClick(int id) {
     case B_AGENT_UNATTENDED:
       g.agentUnattended = !g.agentUnattended;
       saveDword(L"AgentUnattended", g.agentUnattended);
-      if (HWND a = FindWindowW(L"ScreeenAgent", nullptr)) PostMessageW(a, WM_AGENT_RELOAD, 0, 0); // (it starts again with it)
+      if (HWND a = FindWindowW(kAgentClass, nullptr)) PostMessageW(a, WM_AGENT_RELOAD, 0, 0); // (it starts again with it)
       break;
     case B_ACC_LOGOUT:
       ask(L"Kijelentkezel a fiókból?", L"Amíg újra be nem lépsz, innen nem oszthatsz meg, nem nézhetsz és nem irányíthatsz semmit. Ami most fut, az véget ér.", L"Kijelentkezés", L"Mégse", false,
@@ -4171,7 +4223,8 @@ void onClick(int id) {
     case B_SPATIAL: setSpatial(!g.spatial); break;
     case B_UPDATE: installUpdate(); break;
     case B_CHECK: checkUpdatesNow(); break;
-    case B_SITE: ShellExecuteW(g.wnd, L"open", kSite, nullptr, nullptr, SW_SHOWNORMAL); break;
+    case B_SERVER: askServer(); break;
+    case B_SITE: openSite(g.wnd); break;
     default:
       if (id >= B_COMPUTER0 && id < B_COMPUTER0 + kMaxComputers && g.account.isObject()) {
         const Json& list = g.account["computers"];
@@ -4347,7 +4400,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (HMENU sys = GetSystemMenu(h, FALSE)) {
         AppendMenuW(sys, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sys, MF_STRING, kSysNew, L"Új ablak\tCtrl+N");
-        AppendMenuW(sys, MF_STRING, kSysAbout, L"A Zeylu névjegye");
+        AppendMenuW(sys, MF_STRING, kSysAbout, SS_PICK(L"A Zeylu névjegye", L"A Zeylu Teszt névjegye"));
       }
       SetTimer(h, TIMER_TICK, 1000, nullptr);
       if (!g.shots) checkUpdatesLater();
@@ -4907,7 +4960,7 @@ int uiShots(const std::wstring& dir) {
   g.live = true;
   g.kind = 0;
   g.roomCode = L"x7k2pd";
-  g.roomLink = "https://mozizas.hu/#x7k2pd";
+  g.roomLink = std::string(kDefaultServer) + "/#x7k2pd";
   g.statusText = L"Kapcsolódva. A nézők a linkkel vagy a kóddal csatlakozhatnak.";
   g.statusKind = "ok";
   g.info = L"Kép: 2560×1440 · SLP1 RGB lossless · 60 FPS · 2,1 ms/kép · hang: sztereó";
@@ -5275,12 +5328,12 @@ void agentTray(DWORD op, const std::wstring& balloon = L"") {
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
   nid.uCallbackMessage = WM_AGENT_TRAY;
   nid.hIcon = LoadIconW(g.inst, MAKEINTRESOURCEW(1));
-  std::wstring tip = L"Zeylu – állandó elérés\n" + agent.state;
+  std::wstring tip = std::wstring(kAgentName) + L"\n" + agent.state;
   wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
   if (!balloon.empty()) {
     nid.uFlags |= NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
-    wcsncpy_s(nid.szInfoTitle, L"Zeylu", _TRUNCATE);
+    wcsncpy_s(nid.szInfoTitle, kAppName, _TRUNCATE);
     wcsncpy_s(nid.szInfo, balloon.c_str(), _TRUNCATE);
   }
   if (op == NIM_ADD) {
@@ -5328,6 +5381,7 @@ void agentStart() {
   agentStop();
   KillTimer(agent.wnd, TIMER_AGENT_RETRY);
   agent.token = agent.smoke ? agent.smokeToken : narrow(loadSecret(L"AccountToken").c_str());
+  if (kTestBuild && !agent.smoke) agent.server = serverToUse(); // (it may have been changed in the app, with the account)
   if (agent.token.empty()) {
     agentState(L"Szünetel: lépj be a Zeylu appban");
     SetTimer(agent.wnd, TIMER_AGENT_TOKEN, 30000, nullptr);
@@ -5450,7 +5504,7 @@ void agentEvent(const Json& e) {
   } else if (type == "control-request") {
     // the owner wants to be asked: whoever is at this computer says yes or no
     std::wstring who = toW(e["name"].str("Egy eszköz"));
-    int answer = MessageBoxW(nullptr, (who + L" szeretné irányítani ezt a gépet. Engeded?").c_str(), L"Zeylu – állandó elérés", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+    int answer = MessageBoxW(nullptr, (who + L" szeretné irányítani ezt a gépet. Engeded?").c_str(), kAgentName, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
     if (agent.engine) agent.engine->allowControl(e["id"].str(), answer == IDYES, e["prompt"].str());
   } else if (type == "control-locked") {
     agentLog(std::string("LOCKED ") + (e["locked"].b() ? "on" : "off"));
@@ -5553,16 +5607,16 @@ int runAgent(int argc, wchar_t** argv) {
     agent.log = _wfopen(argv[5], L"w");
   } else {
     // one for each user's session; only for whoever turned it on
-    HANDLE one = CreateMutexW(nullptr, TRUE, L"Local\\ScreeenAgent");
+    HANDLE one = CreateMutexW(nullptr, TRUE, SS_PICK(L"Local\\ScreeenAgent", L"Local\\ZeyluTesztAgent"));
     if (!one || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     if (loadDword(L"AgentEnabled", 0) == 0) return 0;
   }
   WNDCLASSEXW wc{sizeof wc};
   wc.lpfnWndProc = agentProc;
   wc.hInstance = g.inst;
-  wc.lpszClassName = L"ScreeenAgent";
+  wc.lpszClassName = kAgentClass;
   RegisterClassExW(&wc);
-  agent.wnd = CreateWindowExW(0, L"ScreeenAgent", L"Zeylu – állandó elérés", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, g.inst, nullptr);
+  agent.wnd = CreateWindowExW(0, kAgentClass, kAgentName, WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, g.inst, nullptr);
   if (!agent.wnd) return 1;
   agent.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
   WTSRegisterSessionNotification(agent.wnd, NOTIFY_FOR_THIS_SESSION);
@@ -5697,7 +5751,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
   wc.hIconSm = icon;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   wc.hbrBackground = CreateSolidBrush(kBgGdi);
-  wc.lpszClassName = L"ScreenShare";
+  wc.lpszClassName = kWindowClass;
   RegisterClassExW(&wc);
   WNDCLASSEXW vc{sizeof vc};
   vc.style = CS_DBLCLKS;
@@ -5760,7 +5814,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
     std::fclose(log);
     return 0;
   }
-  if (const char* e = std::getenv("SS_SERVER")) g.server = e; // (tests, troubleshooting: another server)
+  g.server = serverToUse();
   // the always-available host: the service (its manager starts it), its setup (as an administrator), its agent
   if (argc == 2 && std::wstring(argv[1]) == L"--service") return svc::run();
   if (argc == 2 && std::wstring(argv[1]) == L"--install-service") return svc::install();
@@ -5788,7 +5842,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
   }
   darkMenus();
   // compact (as the Mac's): as tall as the home screen, not resized by hand; watching makes it large
-  HWND wnd = CreateWindowExW(0, L"ScreenShare", L"Zeylu", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+  HWND wnd = CreateWindowExW(0, kWindowClass, kAppName, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                              480, 640, nullptr, nullptr, inst, nullptr);
   styleTitleBar(wnd);
   g.contentHeight = measureScreen(Screen::Home);

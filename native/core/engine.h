@@ -16,6 +16,7 @@
 #include "../common/pixel_tiles.h"
 #include <string>
 
+#include "channel.h"
 #include "crypto.h"
 #include "direct.h"
 #include "json.h"
@@ -58,7 +59,7 @@ struct EngineConfig {
   // viewer: the room's own kind decides (the server says it when we join): a control room makes this a control
   // session (our device key goes with the join), a watching room a watching one. false: sessionType alone.
   bool followRoomKind = false;
-  std::string server = "https://mozizas.hu"; // http(s)://host[:port]
+  std::string server = kDefaultServer; // http(s)://host[:port]
   // The account this app is signed in to: the token a sign-in gave (kept by the app, encrypted – DPAPI / the
   // Keychain). Every connection to the server resumes it first, before the room: a computer's room is then its
   // account's, and a control room of an account lets in only that account's devices. Empty: no account.

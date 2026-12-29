@@ -48,6 +48,7 @@
 #include "../common/control_panel.h"
 #include "../common/hid_keys.h"
 #include "capture_mac.h"
+#include "channel.h"
 #include "inject_mac.h"
 #include "player_mac.h"
 #include "ws_bench.h"
@@ -67,9 +68,21 @@ using namespace ss;
 static NSString* S(const std::string& s) { return [NSString stringWithUTF8String:s.c_str()] ?: @""; }
 static std::string U(NSString* s) { return s.UTF8String ?: ""; }
 
-static const char* const kServer = "https://mozizas.hu";
-static NSString* const kFeed = @"https://github.com/Shreklyx/screeen/releases/download/desktop-latest";
-static NSString* const kSite = @"https://mozizas.hu";
+// (a test build has names of its own for everything this Mac knows an app by: core/channel.h, CMakeLists.txt)
+static NSString* const kFeed = SS_PICK(@"https://github.com/Shreklyx/screeen/releases/download/desktop-latest", @"");
+static NSString* const kSite = SS_PICK(@"https://mozizas.hu", @""); // (a test build: its own server's)
+static NSString* const kAppName = SS_PICK(@"Zeylu", @"Zeylu Teszt");
+
+/** Which server: the live one, or another that SS_SERVER tells (tests, troubleshooting). A test build remembers what it was
+ *  told, or what was typed in: launchd starts its background part, which gets nothing told. */
+static std::string serverToUse() {
+  const char* told = getenv("SS_SERVER");
+  if (!kTestBuild) return told ? told : kDefaultServer;
+  NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+  if (told) [ud setObject:S(told) forKey:@"server"];
+  NSString* kept = [ud stringForKey:@"server"];
+  return kept.length ? U(kept) : kDefaultServer;
+}
 // closing the sharing's window, quitting while sharing: its room waits for the app
 static NSString* const kKeptText = @"A szoba 10 percig megmarad, a nézők várnak benne: ha addig újra elindítod a Zeylut, ugyanott folytatódik a megosztás. "
                                    @"Végleg a Megosztás vége gombbal zárhatod be.";
@@ -209,6 +222,7 @@ static NSString* loadPassword(NSString* account = @"share") {
  *  never read, which is what asked for the login password. Without any question: where it would
  *  take one, it stays. */
 static void dropOldPassword() {
+  if (kTestBuild) return; // (the released app's)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   Boolean ui = true;
@@ -1288,6 +1302,13 @@ static void setText(NSTextField* l, const std::string& text) {
 - (bool)busy;
 - (void)ask:(NSString*)title text:(NSString*)text ok:(NSString*)ok cancel:(NSString*)cancel danger:(BOOL)danger action:(void (^)(void))action;
 - (void)ask:(NSString*)title text:(NSString*)text ok:(NSString*)ok cancel:(NSString*)cancel danger:(BOOL)danger action:(void (^)(void))action otherwise:(void (^)(void))otherwise;
+- (void)askFor:(NSString*)title
+          text:(NSString*)text
+   placeholder:(NSString*)placeholder
+        secret:(BOOL)secret
+            ok:(NSString*)ok
+        action:(void (^)(NSString* typed))action
+     otherwise:(void (^)(void))otherwise;
 - (void)showUpdate:(NSString*)version;
 - (void)updateBusy:(BOOL)busy failed:(BOOL)failed;
 // the room kept (the app goes back into it when it starts again)
@@ -1328,7 +1349,7 @@ static const NSInteger kInviteTag0 = 4000, kInviteOnlyTag = 4090, kRevokeTag0 = 
 // invitation). One for the app (every window shows it): its token in the keychain, resumed on every connection;
 // this Mac is then in the account's "Gépeim", the rooms it shares are the account's.
 static NSString* const kAccountChanged = @"SSAccountChanged";
-static NSString* const kShowApp = @"hu.mozizas.screenshare.show"; // (from the agent; object: the app's pid) the app was opened: its window to the front
+static NSString* const kShowApp = SS_PICK(@"hu.mozizas.screenshare.show", @"hu.mozizas.screenshare.teszt.show"); // (from the agent; object: the app's pid) the app was opened: its window to the front
 static std::unique_ptr<Engine> gAccountEngine;
 static Json gAccount;                 // signed in: {user, computers, computer, totp}; null: signed out
 static bool gAccountBusy = false, gAccountCodeNeeded = false;
@@ -1374,10 +1395,10 @@ static std::string macComputerName() {
 // turned it on under Gépeim, and only for this user) and again if it crashes; quitting it ends it until the
 // next login. The owner can see and switch it off in Rendszerbeállítások › Általános › Bejelentkezési elemek.
 // What launchd starts is a small program that is the same in every version and becomes the app's: starter/starter.c.
-static NSString* const kAgentPlist = @"hu.mozizas.screenshare.always.plist";
+static NSString* const kAgentPlist = SS_PICK(@"hu.mozizas.screenshare.always.plist", @"hu.mozizas.screenshare.teszt.always.plist");
 // Up to 2.2.147 it was the app's own program, under this name: macOS keeps the code hash of the first version it saw
 // under a name, and lets no other one start. So this one is only taken off, and the one above takes its place.
-static NSString* const kEarlierAgentPlist = @"hu.mozizas.screenshare.agent.plist";
+static NSString* const kEarlierAgentPlist = SS_PICK(@"hu.mozizas.screenshare.agent.plist", @"hu.mozizas.screenshare.teszt.agent.plist"); // (a test build never had one)
 
 enum class LoginItem { Off, On, NeedsApproval, Unavailable, NotInstalled };
 
@@ -1861,7 +1882,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
                                           backing:NSBackingStoreBuffered
                                             defer:NO];
   _window.releasedWhenClosed = NO; // (this object keeps it)
-  _window.title = @"Zeylu";
+  _window.title = kAppName;
   _window.titlebarAppearsTransparent = YES;
   _window.titleVisibility = NSWindowTitleHidden;
   _window.movableByWindowBackground = YES;
@@ -1879,7 +1900,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   [root addSubview:_stage];
   pin(_stage, root);
   _live = true;
-  if (const char* e = getenv("SS_SERVER")) _server = e; // (tests, troubleshooting: another server)
+  _server = serverToUse();
   _viewKind = "screen";
   _viewControl = "off";
   [self makeHome];
@@ -2103,7 +2124,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
   _homeIcon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
   _homeIcon.imageScaling = NSImageScaleProportionallyUpOrDown;
   sizeTo(_homeIcon, 84, 84);
-  _homeTitle = label(@"Zeylu", 22, NSFontWeightBold, NSColor.labelColor);
+  _homeTitle = label(kAppName, 22, NSFontWeightBold, NSColor.labelColor);
   _homeSub = label(@"", 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
   _tabs = [NSSegmentedControl segmentedControlWithLabels:@[ @"Megosztás", @"Nézés", @"Gépeim" ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(tabChanged)];
   _tabs.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2200,7 +2221,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 }
 
 - (std::string)server {
-  return _server.empty() ? kServer : _server;
+  return _server.empty() ? serverToUse() : _server;
 }
 
 /** A compact screen: the content at a fixed width, centred, below the title bar. */
@@ -3481,7 +3502,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
 - (void)stopToHome {
   [self forgetSaved];
   [self endSession];
-  _window.title = @"Zeylu";
+  _window.title = kAppName;
   [_overlaySpinner stopAnimation:nil];
   if (_window.styleMask & NSWindowStyleMaskFullScreen) {
     _homeAfterFullScreen = true; // the window first leaves full screen, then shrinks
@@ -3794,7 +3815,7 @@ static std::string codeOnly(const std::string& room) { return room.substr(0, std
     if (_restoring && refused) text = @"A korábbi szoba közben bezárult. Indítsd újra a megosztást.";
     if (c != "storage") [self forgetSaved];
     [self endSession];
-    _window.title = @"Zeylu";
+    _window.title = kAppName;
     [self show:_home];
     [self setError:_shareError text:text];
   } else if (type == "invite") {
@@ -4509,7 +4530,7 @@ static void showOwnName() {
     }
   }
   if (_menuBarItem) return;
-  _menuBarItem = menuBarItem(@"Zeylu");
+  _menuBarItem = menuBarItem(kAppName);
   NSMenu* menu = [NSMenu new];
   [menu addItemWithTitle:@"Zeylu megnyitása" action:@selector(showMainWindow:) keyEquivalent:@""].target = self;
   [menu addItemWithTitle:@"Új ablak" action:@selector(newMenuBarWindow:) keyEquivalent:@"n"].target = self;
@@ -4628,6 +4649,7 @@ static void showOwnName() {
  *  is not as it was built: before anything is asked, the app signs itself and starts again – a second. Tried once
  *  per build. */
 - (BOOL)signLocallyFirst {
+  if (kTestBuild) return NO; // (it stays as it was built, and the released app's signing is left alone)
   NSString* app = NSBundle.mainBundle.bundlePath;
   NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
   NSString* build = [NSString stringWithFormat:@"%s-%s", SS_VERSION, SS_BUILD];
@@ -4638,6 +4660,38 @@ static void showOwnName() {
   if (!swapAfterQuit(nil)) return NO;
   [NSApp terminate:nil];
   return YES;
+}
+
+/** (a test build) Another server: another account too, so the app starts anew with it. */
+- (void)askServer {
+  if (!_windows.count) [self newWindowFrom:nil watch:NO];
+  SSWin* front = [self front];
+  [front.window makeKeyAndOrderFront:nil];
+  [front askFor:@"Melyik kiszolgálóhoz csatlakozzon?"
+              text:[NSString stringWithFormat:@"Most: %@\n\nA saját tesztkiszolgálód címe kell, például 192.168.1.20:8080. Ott másik fiókod van, ezért a tesztváltozat újraindul, és be kell lépned.",
+                                              S(serverToUse())]
+       placeholder:@"127.0.0.1:8080"
+            secret:NO
+                ok:@"Átállítás"
+            action:^(NSString* typed) {
+              const std::string to = serverAddress(U(typed));
+              if (to.empty()) {
+                [front ask:@"Ez nem egy kiszolgáló címe" text:@"Így add meg: gépnév vagy IP-cím, utána kettőspont és a port. Például 192.168.1.20:8080." ok:@"OK" cancel:nil danger:NO action:nil];
+                return;
+              }
+              if (to == serverToUse()) return;
+              unsetenv("SS_SERVER");
+              [NSUserDefaults.standardUserDefaults setObject:S(to) forKey:@"server"];
+              [NSUserDefaults.standardUserDefaults synchronize];
+              for (NSString* kept in @[ @"account-token", @"agent-room" ]) savePassword(@"", nil, kept);
+              NSWorkspaceOpenConfiguration* c = [NSWorkspaceOpenConfiguration configuration];
+              c.createsNewApplicationInstance = YES;
+              [NSWorkspace.sharedWorkspace openApplicationAtURL:NSBundle.mainBundle.bundleURL configuration:c completionHandler:^(NSRunningApplication*, NSError* e) {
+                if (e) NSLog(@"the test build did not start again: %@", e.localizedDescription);
+                dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+              }];
+            }
+         otherwise:nil];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)a {
@@ -4679,8 +4733,9 @@ static void showOwnName() {
   NSMenuItem* appItem = [NSMenuItem new];
   [bar addItem:appItem];
   NSMenu* app = [NSMenu new];
-  [app addItemWithTitle:@"A Zeylu névjegye" action:@selector(showAbout) keyEquivalent:@""];
-  [app addItemWithTitle:@"Frissítések keresése…" action:@selector(checkUpdatesNow) keyEquivalent:@""];
+  [app addItemWithTitle:SS_PICK(@"A Zeylu névjegye", @"A Zeylu Teszt névjegye") action:@selector(showAbout) keyEquivalent:@""];
+  if (kTestBuild) [app addItemWithTitle:@"Tesztkiszolgáló…" action:@selector(askServer) keyEquivalent:@""];
+  else [app addItemWithTitle:@"Frissítések keresése…" action:@selector(checkUpdatesNow) keyEquivalent:@""];
   [app addItem:[NSMenuItem separatorItem]];
   [app addItemWithTitle:@"A Zeylu elrejtése" action:@selector(hide:) keyEquivalent:@"h"];
   [app addItemWithTitle:@"A többi elrejtése" action:@selector(hideOtherApplications:) keyEquivalent:@"h"].keyEquivalentModifierMask =
@@ -4735,10 +4790,12 @@ static void showOwnName() {
   };
   NSMutableAttributedString* credits = [NSMutableAttributedString new];
   NSMutableDictionary* link = [small mutableCopy];
-  link[NSLinkAttributeName] = [NSURL URLWithString:kSite];
-  [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"mozizas.hu" attributes:link]];
+  link[NSLinkAttributeName] = [NSURL URLWithString:kTestBuild ? S(serverToUse()) : kSite];
+  [credits appendAttributedString:[[NSAttributedString alloc] initWithString:kTestBuild ? S(serverToUse()) : @"mozizas.hu" attributes:link]];
+  if (kTestBuild)
+    [credits appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"\nTesztváltozat – nem frissíti magát\nForrás: %@", *kSource ? S(kSource) : @"nincs megadva"] attributes:small]];
   [NSApp orderFrontStandardAboutPanelWithOptions:@{
-    NSAboutPanelOptionApplicationName : @"Zeylu",
+    NSAboutPanelOptionApplicationName : kAppName,
     NSAboutPanelOptionApplicationVersion : @SS_VERSION,
     NSAboutPanelOptionVersion : @SS_BUILD,
     NSAboutPanelOptionCredits : credits
@@ -4749,6 +4806,7 @@ static void showOwnName() {
 /* ---- updates: native-latest.json → the zip → the app replaced, started again */
 
 - (void)checkUpdatesLater {
+  if (kTestBuild) return; // (the updates are the released app's)
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
     [self checkUpdates:NO];
   });
@@ -4759,7 +4817,7 @@ static void showOwnName() {
 }
 
 - (void)checkUpdates:(BOOL)asked {
-  if (_checking) return;
+  if (_checking || kTestBuild) return;
   _checking = true;
   NSURL* url = [NSURL URLWithString:[kFeed stringByAppendingString:@"/native-latest.json"]];
   NSURLRequest* req = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
@@ -5127,7 +5185,7 @@ static std::mutex gAgentPairedMu;
 
 - (instancetype)initSmoke:(NSArray<NSString*>*)args {
   if (!(self = [super init])) return nil;
-  _server = getenv("SS_SERVER") ? getenv("SS_SERVER") : kServer;
+  _server = serverToUse();
   if (args) { // --smoke-agent <server> <token file> <seconds> <log>
     _smoke = true;
     _server = U(args[2]);
@@ -5147,7 +5205,7 @@ static std::mutex gAgentPairedMu;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)n {
-  _item = menuBarItem(@"Zeylu – állandó elérés");
+  _item = menuBarItem(SS_PICK(@"Zeylu – állandó elérés", @"Zeylu Teszt – állandó elérés"));
   NSMenu* menu = [NSMenu new];
   menu.delegate = self;
   menu.autoenablesItems = NO;
@@ -5240,6 +5298,7 @@ static std::mutex gAgentPairedMu;
 - (void)start {
   [self stop];
   if (!_smoke) _token = U(loadPassword(@"account-token"));
+  if (kTestBuild && !_smoke) _server = serverToUse(); // (it may have been changed in the app, with the account)
   _signedOut = _token.empty();
   if (_token.empty()) return [self setState:@"Szünetel: lépj be a fiókodba a Zeylu appban"];
   std::vector<MacDisplay> displays = listDisplays();

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { JobBlocked, JobFailure } from './jobs.mjs';
-import { binaryInfo } from './binary.mjs';
+import { binaryInfo, channelOf } from './binary.mjs';
 import { readJUnit } from './findings.mjs';
 import { probe, msvcEnvironment, desktop } from './probe.mjs';
 import { hashFile, readJson, writeJson } from './workspace.mjs';
@@ -138,7 +138,7 @@ async function programs(build) {
 }
 
 async function build(ctx, tc) {
-  const { build: dir, stamp } = parts(ctx);
+  const { build: dir, stamp, recipe } = parts(ctx);
   // (from here on nothing of an earlier build counts)
   fs.rmSync(stamp, { force: true });
   const args = ['--build', dir, '--parallel', ...(ctx.params.targets?.length ? ['--target', ...ctx.params.targets] : [])];
@@ -149,6 +149,12 @@ async function build(ctx, tc) {
   if (!list.length) throw new JobFailure('A fordítás nem hozott létre programot.');
   const wrong = WINDOWS ? list.filter((p) => p.arch !== 'x64') : [];
   if (wrong.length) throw new JobFailure(`Nem x64 program készült: ${wrong.map((p) => `${p.path} (${p.arch})`).join(', ')}`);
+  if (recipe === RECIPES.zeylu && ctx.params.part !== 'probe') {
+    // (the app must be a test build: the released one would go to the live server, and be replaced by the next update)
+    const isApp = (p) => /(^|\/)ScreenShare\.exe$|\.app\/Contents\/MacOS\/(?!Zeylu$)[^/]+$/.test(p.path);
+    const bad = list.find((p) => { p.channel = channelOf(path.join(dir, p.path)); return p.channel === 'kiadott' || (isApp(p) && p.channel !== 'teszt'); });
+    if (bad) throw new JobFailure(`Nem tesztváltozat készült: ${bad.path}. A forrásnak ismernie kell a tesztcsatornát (native/core/channel.h, SS_CHANNEL).`);
+  }
   const cache = fs.readFileSync(path.join(dir, 'CMakeCache.txt'), 'utf8');
   const compiler = fs.readdirSync(path.join(dir, 'CMakeFiles')).map((n) => path.join(dir, 'CMakeFiles', n, 'CMakeCXXCompiler.cmake')).find((f) => fs.existsSync(f));
   const about = compiler ? fs.readFileSync(compiler, 'utf8') : '';

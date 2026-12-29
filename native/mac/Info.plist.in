@@ -9,17 +9,18 @@
     <string>hu</string>
   </array>
   <!-- The name shown is Zeylu (hu.lproj/InfoPlist.strings). macOS shows it in Finder, the Dock and System Settings only
-       when the name here is the file's: that stays "Screen Share.app", as every update goes in the old one's place. -->
+       when the name here is the file's: that stays "Screen Share.app", as every update goes in the old one's place.
+       (A test build is "Zeylu Teszt.app", with an identifier of its own: CMakeLists.txt.) -->
   <key>CFBundleDisplayName</key>
-  <string>Screen Share</string>
+  <string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
   <key>LSHasLocalizedDisplayName</key>
   <true/>
   <key>CFBundleName</key>
-  <string>Zeylu</string>
+  <string>${MACOSX_BUNDLE_BUNDLE_NAME}</string>
   <key>CFBundleExecutable</key>
   <string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
   <key>CFBundleIdentifier</key>
-  <string>hu.mozizas.screenshare.native</string>
+  <string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundlePackageType</key>

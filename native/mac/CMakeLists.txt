@@ -6,25 +6,64 @@
 set(SS_VERSION "2.2.0" CACHE STRING "version shown and compared for updates")
 set(SS_BUILD "0" CACHE STRING "build number (CI run), shown in the About panel")
 
+# what this Mac knows the app by. A test build has names of its own (core/channel.h): the same files, with those in them
+set(SS_APP_FILE "Screen Share")
+set(SS_APP_NAME "Zeylu")
+set(SS_APP_ID "hu.mozizas.screenshare.native")
+set(SS_LOGIN_ITEMS hu.mozizas.screenshare.always.plist hu.mozizas.screenshare.agent.plist)
+set(SS_STRINGS hu.lproj/InfoPlist.strings)
+set(SS_STARTER starter/Zeylu)
+if(SS_TEST_BUILD)
+  set(SS_APP_FILE "Zeylu Teszt")
+  set(SS_APP_NAME "Zeylu Teszt")
+  set(SS_APP_ID "hu.mozizas.screenshare.teszt")
+  set(SS_LOGIN_ITEMS "${CMAKE_CURRENT_BINARY_DIR}/hu.mozizas.screenshare.teszt.always.plist")
+  set(SS_STRINGS "${CMAKE_CURRENT_BINARY_DIR}/hu.lproj/InfoPlist.strings")
+  foreach(file hu.mozizas.screenshare.always.plist hu.lproj/InfoPlist.strings)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${file})
+    file(READ ${file} text)
+    string(REPLACE "hu.mozizas.screenshare.native" "${SS_APP_ID}" text "${text}")
+    string(REPLACE "hu.mozizas.screenshare.always" "${SS_APP_ID}.always" text "${text}")
+    string(REPLACE "<string>Screen Share</string>" "<string>${SS_APP_FILE}</string>" text "${text}")
+    string(REPLACE "\"Zeylu\"" "\"${SS_APP_NAME}\"" text "${text}")
+    string(REPLACE "hu.mozizas.screenshare.always" "${SS_APP_ID}.always" out "${file}")
+    file(CONFIGURE OUTPUT "${out}" CONTENT "${text}" @ONLY)
+  endforeach()
+  # (made with the app, not ahead of it: a new compiler may cost a test build its login item, no more)
+  add_executable(zeylu_test_starter starter/starter.c)
+  target_compile_definitions(zeylu_test_starter PRIVATE SS_PROGRAM="${SS_APP_FILE}")
+  set(SS_STARTER)
+endif()
+
 add_executable(ScreenShareMac MACOSX_BUNDLE
   main_mac.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm ../common/pixel_lossless.cpp sign_local.sh
-  hu.mozizas.screenshare.always.plist hu.mozizas.screenshare.agent.plist starter/Zeylu MenuBarTemplate.png MenuBarTemplate@2x.png app.icns hu.lproj/InfoPlist.strings)
+  ${SS_LOGIN_ITEMS} ${SS_STARTER} MenuBarTemplate.png MenuBarTemplate@2x.png app.icns ${SS_STRINGS})
 # the icon (icon.png is the same picture at 1024 px), its one-coloured form for the menu bar, and the name shown
 set_source_files_properties(MenuBarTemplate.png MenuBarTemplate@2x.png app.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-set_source_files_properties(hu.lproj/InfoPlist.strings PROPERTIES MACOSX_PACKAGE_LOCATION Resources/hu.lproj)
+set_source_files_properties(${SS_STRINGS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources/hu.lproj)
 # signs the app (and its updates) with this Mac's own identity, so that macOS remembers the permissions
 set_source_files_properties(sign_local.sh PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 # always available: launchd's job for the login item (SMAppService), in Contents/Library/LaunchAgents, and the program it
 # starts, which is never built with the app (starter/starter.c says why): beside the app's own, and once more among the
 # resources, where no signing touches it. "agent" is the login item of the versions up to 2.2.147: only there so that it
 # can be taken off.
-set_source_files_properties(hu.mozizas.screenshare.always.plist hu.mozizas.screenshare.agent.plist PROPERTIES
+set_source_files_properties(${SS_LOGIN_ITEMS} PROPERTIES
   MACOSX_PACKAGE_LOCATION Library/LaunchAgents)
-set_source_files_properties(starter/Zeylu PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-add_custom_command(TARGET ScreenShareMac POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy
-  "${CMAKE_CURRENT_SOURCE_DIR}/starter/Zeylu" "$<TARGET_BUNDLE_CONTENT_DIR:ScreenShareMac>/MacOS/Zeylu" VERBATIM)
+if(SS_TEST_BUILD)
+  add_dependencies(ScreenShareMac zeylu_test_starter)
+  foreach(place MacOS Resources)
+    add_custom_command(TARGET ScreenShareMac POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy
+      "$<TARGET_FILE:zeylu_test_starter>" "$<TARGET_BUNDLE_CONTENT_DIR:ScreenShareMac>/${place}/Zeylu" VERBATIM)
+  endforeach()
+else()
+  set_source_files_properties(starter/Zeylu PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+  add_custom_command(TARGET ScreenShareMac POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy
+    "${CMAKE_CURRENT_SOURCE_DIR}/starter/Zeylu" "$<TARGET_BUNDLE_CONTENT_DIR:ScreenShareMac>/MacOS/Zeylu" VERBATIM)
+endif()
 set_target_properties(ScreenShareMac PROPERTIES
-  OUTPUT_NAME "Screen Share"
+  OUTPUT_NAME "${SS_APP_FILE}"
+  MACOSX_BUNDLE_GUI_IDENTIFIER ${SS_APP_ID}
+  MACOSX_BUNDLE_BUNDLE_NAME "${SS_APP_NAME}"
   MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in
   MACOSX_BUNDLE_BUNDLE_VERSION ${SS_BUILD}
   MACOSX_BUNDLE_SHORT_VERSION_STRING ${SS_VERSION})

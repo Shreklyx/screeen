@@ -22,3 +22,12 @@ export function binaryInfo(file) {
     return { format: null, arch: null };
   } finally { fs.closeSync(fd); }
 }
+
+/** Which Zeylu this program is, by the names in it (native/core/channel.h): 'teszt', 'kiadott' (it would go to the live
+ *  server, or be updated from there), or null: it says nothing of itself. */
+export function channelOf(file) {
+  const all = fs.readFileSync(file);
+  const has = (text) => all.includes(Buffer.from(text, 'latin1')) || all.includes(Buffer.from(text, 'utf16le'));
+  if (has('https://mozizas.hu') || has('releases/download/desktop-latest')) return 'kiadott';
+  return has('Software\\ZeyluTeszt') || has('hu.mozizas.screenshare.teszt') ? 'teszt' : null;
+}

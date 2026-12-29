@@ -1,6 +1,8 @@
 // The always-available host's service: see service.h.
 #include "service.h"
 
+#include "channel.h"
+
 #include <windows.h>
 #include <sddl.h>
 #include <shellapi.h>
@@ -16,12 +18,13 @@
 
 namespace svc {
 
-const wchar_t* const kName = L"ScreeenHost";
-const wchar_t* const kStopEvent = L"Global\\ScreeenAgentStop";
+const wchar_t* const kName = SS_PICK(L"ScreeenHost", L"ZeyluTesztHost");
+const wchar_t* const kStopEvent = SS_PICK(L"Global\\ScreeenAgentStop", L"Global\\ZeyluTesztAgentStop");
 
 namespace {
 
-const wchar_t* kDisplayName = L"Zeylu – állandó elérés";
+const wchar_t* kDisplayName = SS_PICK(L"Zeylu – állandó elérés", L"Zeylu Teszt – állandó elérés");
+const wchar_t* kFolder = SS_PICK(L"\\Screeen", L"\\ZeyluTeszt"); // in %ProgramData% and %ProgramFiles%
 const wchar_t* kDescription =
     L"Elindítja a Zeylu háttérben futó megosztóját annak a felhasználónak, aki bekapcsolta az állandó elérést, "
     L"hogy a gép a fiókja többi gépéről elérhető legyen. Kikapcsolható a Zeylu appban (Gépeim lap).";
@@ -43,7 +46,7 @@ std::wstring folder(REFKNOWNFOLDERID id) {
 /* ---- the service's log: %ProgramData%\Screeen\service.log (what happened; never a secret), at most ~256 KB */
 
 void log(const std::wstring& what) {
-  std::wstring dir = folder(FOLDERID_ProgramData) + L"\\Screeen";
+  std::wstring dir = folder(FOLDERID_ProgramData) + kFolder;
   CreateDirectoryW(dir.c_str(), nullptr);
   std::wstring path = dir + L"\\service.log";
   WIN32_FILE_ATTRIBUTE_DATA a{};
@@ -260,18 +263,31 @@ bool kick() {
   return ok;
 }
 
-std::wstring hostExe() { return folder(FOLDERID_ProgramFiles) + L"\\Screeen\\ScreeenHost.exe"; }
+std::wstring hostExe() { return folder(FOLDERID_ProgramFiles) + kFolder + L"\\" + kName + L".exe"; }
 
-std::wstring hostVersion() {
+/** The version information of the service's copy (empty: there is none). */
+static std::vector<BYTE> hostInfo() {
   const std::wstring exe = hostExe();
   DWORD ignored = 0;
-  const DWORD size = GetFileVersionInfoSizeW(exe.c_str(), &ignored);
-  if (!size) return L"";
-  std::vector<BYTE> info(size);
+  std::vector<BYTE> info(GetFileVersionInfoSizeW(exe.c_str(), &ignored));
+  if (!info.empty() && !GetFileVersionInfoW(exe.c_str(), 0, DWORD(info.size()), info.data())) info.clear();
+  return info;
+}
+
+std::wstring hostVersion() {
+  const std::vector<BYTE> info = hostInfo();
   VS_FIXEDFILEINFO* v = nullptr;
   UINT n = 0;
-  if (!GetFileVersionInfoW(exe.c_str(), 0, size, info.data()) || !VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&v), &n) || !v || n < sizeof *v) return L"";
+  if (info.empty() || !VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&v), &n) || !v || n < sizeof *v) return L"";
   return std::to_wstring(HIWORD(v->dwFileVersionMS)) + L"." + std::to_wstring(LOWORD(v->dwFileVersionMS)) + L"." + std::to_wstring(HIWORD(v->dwFileVersionLS));
+}
+
+std::wstring hostSource() {
+  const std::vector<BYTE> info = hostInfo();
+  const wchar_t* text = nullptr;
+  UINT n = 0;
+  if (info.empty() || !VerQueryValueW(info.data(), L"\\StringFileInfo\\040e04b0\\SourceId", reinterpret_cast<void**>(const_cast<wchar_t**>(&text)), &n) || !text || !n) return L"";
+  return text;
 }
 
 int install() {

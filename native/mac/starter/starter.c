@@ -23,6 +23,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef SS_PROGRAM
+#define SS_PROGRAM "Screen Share" // (a test build has a starter of its own, made with it: it starts only itself)
+#endif
+
 int main(int argc, char** argv) {
   (void)argc;
   char own[PATH_MAX], real[PATH_MAX], app[PATH_MAX + 32];
@@ -33,7 +37,7 @@ int main(int argc, char** argv) {
     if (!slash) return 1;
     *slash = 0;
   }
-  snprintf(app, sizeof app, "%s/MacOS/Screen Share", real);
+  snprintf(app, sizeof app, "%s/MacOS/" SS_PROGRAM, real);
   execv(app, argv);
   perror(app); // (the app is being replaced just now: launchd tries again)
   return 1;

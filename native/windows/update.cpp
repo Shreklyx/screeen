@@ -8,12 +8,13 @@
 #include <vector>
 #include <cstdint>
 
+#include "channel.h"
 #include "gpu.h"
 #include "json.h"
 
 namespace ss {
 
-const char* kFeed = "https://github.com/Shreklyx/screeen/releases/download/desktop-latest";
+const char* kFeed = SS_PICK("https://github.com/Shreklyx/screeen/releases/download/desktop-latest", ""); // (a test build has none)
 
 namespace {
 
@@ -79,6 +80,7 @@ bool newerVersion(const std::string& a, const std::string& b) {
 }
 
 bool checkForUpdate(const std::string& current, UpdateInfo& out) {
+  if (kTestBuild) return false; // (the updates are the released app's)
   std::string text;
   if (!httpGet(std::string(kFeed) + "/native-latest.json", [&](const uint8_t* d, size_t n, uint64_t) {
         text.append(reinterpret_cast<const char*>(d), n);
@@ -92,6 +94,7 @@ bool checkForUpdate(const std::string& current, UpdateInfo& out) {
 }
 
 bool downloadAndInstall(const UpdateInfo& info, const std::function<void(int)>& progress) {
+  if (kTestBuild) return false;
   wchar_t dir[MAX_PATH];
   GetTempPathW(MAX_PATH, dir);
   std::wstring path = std::wstring(dir) + L"ScreenShare-Setup-" + widen(info.version) + L".exe";
