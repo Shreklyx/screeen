@@ -380,7 +380,7 @@ struct Engine::Impl {
     return hostProfile();
   }
   std::atomic<int> audioMask{0}; // what the connected viewers take: kAudioFlac | kAudioOpus (Engine::audioWanted)
-  int hostTimer = 0;
+  int hostTimer = 0, dismissTimer = 0;
   std::map<std::string, Viewer> viewers;
   int seq = 0;
   std::unique_ptr<DirectEndpoint> ep;
@@ -427,6 +427,9 @@ struct Engine::Impl {
   /* ---- viewer */
   std::string viewCode, viewSession;
   bool everJoined = false; // (a "notfound" after it: the server started again)
+  // how many times the sharer had sent everyone out when we came in (the server's count): said when we come back after
+  // a broken line – if it is more now, we are out too
+  std::optional<double> roomEpoch;
   bool viewClosed = false, joinPending = false;
   int joinTimer = 0, retryJoin = 0;
   struct View {
@@ -1323,6 +1326,7 @@ struct Engine::Impl {
     else if (t == "signal") onViewerSignal(msg["from"].str(), msg["data"]);
     else if (t == "direct") onDirectSession(msg);
     else if (t == "count") emitViewers(int(msg["n"].num()));
+    else if (t == "dismiss-ok") dismissed(true);
     else if (t == "replaced") {
       clearHost();
       status("A szobát egy másik ablak vette át.", "warn");
@@ -1411,6 +1415,19 @@ struct Engine::Impl {
     else if (!pw.empty()) m.set("access", pw);
     if (!label.empty()) m.set("label", label);
     send(m);
+  }
+
+  /** Everyone watching is sent out (a pause leaves them in): they see no more of this room by themselves. */
+  void dismissViewers() {
+    if (mode != "host" || code.empty() || !wsOpen) return dismissed(false);
+    if (dismissTimer) return;
+    dismissTimer = loop.setTimer(6000, [this] { dismissed(false); }); // (an older server does not know it: it says nothing)
+    send(Json::object().set("t", "dismiss").set("ack", true));
+  }
+  void dismissed(bool ok) {
+    loop.cancel(dismissTimer);
+    dismissTimer = 0;
+    emit(Json::object().set("type", "dismissed").set("ok", ok));
   }
 
   void renameViewer(const std::string& id, const std::string& name) {
@@ -1816,6 +1833,8 @@ struct Engine::Impl {
     for (auto& id : ids) dropViewer(id);
     loop.cancel(statsTimer);
     statsTimer = 0;
+    loop.cancel(dismissTimer);
+    dismissTimer = 0;
     loop.cancel(hostTimer);
     loop.cancel(keyTimer);
     keyTimer = 0;
@@ -1841,6 +1860,7 @@ struct Engine::Impl {
     pairedHost.clear();
     mode = "viewer";
     everJoined = false;
+    roomEpoch.reset();
     // "code.key" from the link: the code goes to the server, the key never
     viewCode = c.substr(0, std::min(c.find('.'), c.find('~')));
     roomKey = roomkey::fromRoom(c);
@@ -1889,6 +1909,7 @@ struct Engine::Impl {
       if (!access.empty()) m.set("access", access);
     }
     if (!myName.empty()) m.set("name", myName);
+    if (roomEpoch) m.set("epoch", *roomEpoch);
     send(m);
   }
 
@@ -1896,6 +1917,7 @@ struct Engine::Impl {
     if (t == "joined") {
       joinPending = false;
       everJoined = true;
+      if (msg["epoch"].isNumber()) roomEpoch = msg["epoch"].num();
       iceServers = msg["iceServers"];
       viewLive = msg["live"].b(false);
       Json e = Json::object();
@@ -1921,6 +1943,7 @@ struct Engine::Impl {
     } else if (t == "error" && joinPending) {
       joinPending = false;
       std::string c = msg["code"].str();
+      if (c == "dismissed") return viewOver(c); // (sent out while our line was broken)
       Json je = Json::object();
       // (an invitation's own password is asked as the room's is: the apps ask for "access")
       je.set("type", "join-error").set("code", c == "invite-access" ? "access" : c); // (an app going back into a room it had: notfound – gone)
@@ -1965,26 +1988,31 @@ struct Engine::Impl {
       pairHostDev.clear();
       if (!(view && view->state == "connected" && view->picture)) viewState("A megosztó kapcsolata megszakadt. Várakozás…");
     } else if (t == "closed") {
-      clearPairRequest();
-      viewClosed = true;
-      closeView();
-      Json e = Json::object();
-      e.set("type", "closed").set("reason", msg["reason"].str("closed"));
-      emit(e);
-      const std::string why = msg["reason"].str();
-      viewState(why == "timeout"       ? "A megosztó nem tért vissza, a szoba bezárult."
-                : why == "revoked"     ? "A megosztó visszavonta a meghívódat."
-                : why == "expired"     ? "A meghívód lejárt."
-                : why == "ended"       ? "A megosztó befejezte a megosztást, ezzel a meghívód is megszűnt."
-                : why == "attempts"    ? "Túl sok hibás belépőkód miatt a meghívó megszűnt."
-                : why == "invite-only" ? "A szobába ezentúl csak meghívóval lehet belépni."
-                : why == "kind"        ? "A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be."
-                : why == "owner"       ? "Kijelentkeztél a fiókból, ezért a gép vezérlése is véget ért."
-                : why == "account"     ? "Kijelentkeztél a fiókból, ezért a nézés is véget ért."
-                                       : "A megosztó befejezte a megosztást. Köszi, hogy néztél!");
-      mode.clear();
-      closeUnlessSignedIn();
+      viewOver(msg["reason"].str("closed"));
     }
+  }
+
+  /** It is over for this viewer: nothing here comes back by itself. */
+  void viewOver(const std::string& why) {
+    clearPairRequest();
+    viewClosed = true;
+    closeView();
+    Json e = Json::object();
+    e.set("type", "closed").set("reason", why);
+    emit(e);
+    viewState(why == "timeout"       ? "A megosztó nem tért vissza, a szoba bezárult."
+              : why == "dismissed"   ? "A megosztó minden nézőt kiléptetett. Ha újra nézni szeretnéd, nyisd meg ismét a szobát."
+              : why == "revoked"     ? "A megosztó visszavonta a meghívódat."
+              : why == "expired"     ? "A meghívód lejárt."
+              : why == "ended"       ? "A megosztó befejezte a megosztást, ezzel a meghívód is megszűnt."
+              : why == "attempts"    ? "Túl sok hibás belépőkód miatt a meghívó megszűnt."
+              : why == "invite-only" ? "A szobába ezentúl csak meghívóval lehet belépni."
+              : why == "kind"        ? "A szoba távoli vezérlésre váltott: ide csak párosított eszközök léphetnek be."
+              : why == "owner"       ? "Kijelentkeztél a fiókból, ezért a gép vezérlése is véget ért."
+              : why == "account"     ? "Kijelentkeztél a fiókból, ezért a nézés is véget ért."
+                                     : "A megosztó befejezte a megosztást. Köszi, hogy néztél!");
+    mode.clear();
+    closeUnlessSignedIn();
   }
 
   void sendToHost(Json data) {
@@ -2267,6 +2295,11 @@ void Engine::stopHosting(bool forget) {
     impl->mode.clear();
     impl->closeUnlessSignedIn();
   });
+}
+
+void Engine::dismissViewers() {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl] { impl->dismissViewers(); });
 }
 
 void Engine::setRoomOptions(bool permanent, const std::string& access) {

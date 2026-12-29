@@ -101,6 +101,8 @@ struct EngineCallbacks {
    *   hosted       {code, link, token, changed}            the room is ready (token: to take it back later)
    *   host-error   {code: account|auth|rate|full|offline|…} sharing could not start (account: sign in first)
    *   viewers      {list: [{id, n, state, path, fps, kbps, rtt, lat, why}], count}
+   *   dismissed    {ok}                                    dismissViewers: everyone was sent out (false: not reached,
+   *                                                         or the server is too old for it)
    *   joined       {code, kind, guest, inviteExpires}      in the room; a guest came with an invitation (0: until
    *                                                         the sharing ends)
    *   view-state   {text, picture, unpaired}               the viewer's overlay text (unpaired: that computer lets
@@ -176,7 +178,10 @@ class Engine {
   void keepRoom();
   /** Sharer: the picture is paused (true) or goes on (false); viewers see "szünetel". */
   void setLive(bool live);
-  /** Sharer: ends the share. A permanent room stays (its sharer is away) unless forget: then it is gone. */
+  /** Sharer: everyone watching is sent out, the share goes on. They do not see it again by themselves – they may open the
+   *  room again (after setLive(false) they stay in, and see it go on). The "dismissed" event says whether it is done. */
+  void dismissViewers();
+  /** Sharer: ends the share. A permanent room stays, empty (its sharer is away) unless forget: then it is gone. */
   void stopHosting(bool forget = false);
   /** Sharer: the room's options – permanent (the server keeps it, also after it starts again, and it does
    *  not close while the sharer is away) and an entry password viewers have to give ("" = none). Before

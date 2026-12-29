@@ -19,6 +19,7 @@
 //         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
 //         [--lock-at S --unlock-at S (the screen locked: nobody controls it meanwhile)]
+//         [--pause-at S --live-at S (the picture paused, then going on)] [--dismiss-at S (everyone watching sent out)]
 //         [--pair-answer-delay-ms N (simulate the owner reading the pairing dialog)]
 //         [--no-input (this computer cannot apply input: control is refused, "unsupported")]
 //         [--input-blocked WHY (input not allowed here now, as a Mac without the Accessibility permission: control
@@ -480,6 +481,9 @@ static int host(int argc, char** argv) {
   // --lock-at S / --unlock-at S: the screen locked (as the always-available host does on the system's lock)
   const double lockAt = std::stod(arg(argc, argv, "--lock-at", "0")), unlockAt = std::stod(arg(argc, argv, "--unlock-at", "0"));
   bool locked = false, unlocked = false;
+  const double pauseAt = std::stod(arg(argc, argv, "--pause-at", "0")), liveAt = std::stod(arg(argc, argv, "--live-at", "0"));
+  const double dismissAt = std::stod(arg(argc, argv, "--dismiss-at", "0"));
+  bool paused = false, live = false, dismissed = false;
   std::signal(SIGINT, onStopSignal);
   std::signal(SIGTERM, onStopSignal);
   while (nowMs() - start < seconds * 1000 && !gStop) {
@@ -500,6 +504,21 @@ static int host(int argc, char** argv) {
       unlocked = true;
       engine.setControlLocked(false);
       line("UNLOCKED");
+    }
+    if (pauseAt > 0 && !paused && nowMs() - start >= pauseAt * 1000) {
+      paused = true;
+      engine.setLive(false);
+      line("PAUSED");
+    }
+    if (liveAt > 0 && !live && nowMs() - start >= liveAt * 1000) {
+      live = true;
+      engine.setLive(true);
+      line("LIVE");
+    }
+    if (dismissAt > 0 && !dismissed && nowMs() - start >= dismissAt * 1000) {
+      dismissed = true;
+      engine.dismissViewers();
+      line("DISMISS");
     }
     if (revokeAfter > 0 && !revoked && nowMs() - start >= revokeAfter * 1000) {
       std::lock_guard<std::mutex> l(inviteMu);
