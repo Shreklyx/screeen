@@ -49,6 +49,7 @@
 #include "../common/hid_keys.h"
 #include "capture_mac.h"
 #include "channel.h"
+#include "update_feed.h"
 #include "inject_mac.h"
 #include "player_mac.h"
 #include "ws_bench.h"
@@ -363,8 +364,31 @@ static NSString* signingHelper() {
   return src && [NSFileManager.defaultManager copyItemAtPath:src toPath:dst error:nil] ? dst : nil;
 }
 
+/** What sign_local.sh and the app leave for each other around an update. */
+static NSString* updateState(NSString* name) {
+  NSString* dir = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+  return [[dir stringByAppendingPathComponent:@"Screen Share"] stringByAppendingPathComponent:name];
+}
+
+/** Why the last update did not go in (nil: it did, or there was none). Told once. */
+static NSString* updateOutcome() {
+  NSString* file = updateState(@"update-outcome");
+  NSString* why = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil];
+  if (why) [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+  return [why stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static NSString* updateFailureText(NSString* why) {
+  NSString* what = [why isEqualToString:@"package"]     ? @"A letöltött csomag sérült, vagy nem a Zeylu csomagja."
+                   : [why isEqualToString:@"signature"] ? @"Az új verziót nem sikerült aláírni ezen a Macen."
+                   : [why isEqualToString:@"place"]     ? @"Az új verzió nem fért el a lemezen, vagy a Zeylu fájljai zárolva vannak."
+                   : [why isEqualToString:@"start"]     ? @"Az új verzió nem indult el."
+                                                        : @"Az új verzió nem került a helyére.";
+  return [NSString stringWithFormat:@"%@ Megmaradt az eddigi, működő verzió (%@).", what, @SS_VERSION];
+}
+
 /** Once the app has quit: `fresh` (an update; nil: a signed copy of this one) in its place, signed with
- *  this Mac's identity; then started again. */
+ *  this Mac's identity; then started again. If that cannot be done, this version stays and starts again. */
 static bool swapAfterQuit(NSString* fresh) {
   NSString* helper = signingHelper();
   if (!helper) return false;
@@ -4444,7 +4468,8 @@ static void showOwnName() {
   NSMutableArray<SSWin*>* _windows;
   NSStatusItem* _menuBarItem;
   NSArray<NSRunningApplication*>* _menuBarPeers;
-  NSString *_updateFile, *_updateVersion;
+  NSString* _updateVersion;
+  feed::Update _update; // the newer version found
   bool _checking;
   bool _keepRooms; // the app goes away for a while (an update, the Mac restarting): every room stays
   bool _restored;  // (the account's rooms: once it is signed in)
@@ -4462,6 +4487,10 @@ static void showOwnName() {
   [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(showMainWindow:) name:kShowApp object:@(getpid()).stringValue suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
   [NSWorkspace.sharedWorkspace addObserver:self forKeyPath:@"runningApplications" options:NSKeyValueObservingOptionInitial context:&menuBarObservation];
   [NSApp activateIgnoringOtherApps:YES];
+  if (!kTestBuild) {
+    [NSFileManager.defaultManager removeItemAtPath:updateState(@"update-waits") error:nil]; // (this version has come up)
+    if (NSString* why = updateOutcome()) [self updateFailed:updateFailureText(why) again:@selector(checkUpdatesNow)];
+  }
   [self checkUpdatesLater];
   __weak SSApp* weak = self;
   // keys and the mouse go to their window first: its shortcuts, and remote control's capture while it is on
@@ -4805,11 +4834,17 @@ static void showOwnName() {
 
 /* ---- updates: native-latest.json → the zip → the app replaced, started again */
 
+static bool answered(NSURLResponse* r) {
+  return [r isKindOfClass:NSHTTPURLResponse.class] && ((NSHTTPURLResponse*)r).statusCode == 200;
+}
+
 - (void)checkUpdatesLater {
   if (kTestBuild) return; // (the updates are the released app's)
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
     [self checkUpdates:NO];
   });
+  __weak SSApp* weak = self;
+  [NSTimer scheduledTimerWithTimeInterval:3 * 3600 repeats:YES block:^(NSTimer*) { [weak checkUpdates:NO]; }];
 }
 
 - (void)checkUpdatesNow {
@@ -4823,27 +4858,20 @@ static void showOwnName() {
   NSURLRequest* req = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
   [[NSURLSession.sharedSession dataTaskWithRequest:req
                                  completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
-                                   NSString* version = nil;
-                                   NSString* file = nil;
-                                   if (data && !error) {
-                                     Json j = Json::parse(std::string(static_cast<const char*>(data.bytes), data.length));
-                                     std::string v = j["version"].str(""), f = j["mac"].str("");
-                                     if (!v.empty() && !f.empty() && [S(v) compare:@SS_VERSION options:NSNumericSearch] == NSOrderedDescending) {
-                                       version = S(v);
-                                       file = S(f);
-                                     }
-                                   }
+                                   const bool came = data && !error && answered(response);
+                                   const feed::Update found = came ? feed::read(std::string(static_cast<const char*>(data.bytes), data.length), "mac", SS_VERSION) : feed::Update{};
                                    dispatch_async(dispatch_get_main_queue(), ^{
-                                     [self updateChecked:version file:file failed:error != nil asked:asked];
+                                     [self updateChecked:found asked:asked];
                                    });
                                  }] resume];
 }
 
-- (void)updateChecked:(NSString*)version file:(NSString*)file failed:(BOOL)failed asked:(BOOL)asked {
+- (void)updateChecked:(const feed::Update&)found asked:(BOOL)asked {
   _checking = false;
+  NSString* version = found.state == feed::State::Available ? S(found.version) : nil;
   if (version) {
     _updateVersion = version;
-    _updateFile = file;
+    _update = found;
     for (SSWin* w in _windows) [w showUpdate:version];
   }
   if (!asked) return;
@@ -4858,14 +4886,25 @@ static void showOwnName() {
        action:^{
          [weak installUpdate];
        }];
-  else if (failed)
-    [front ask:@"Nem érem el a frissítéseket" text:@"Ellenőrizd az internetkapcsolatot, és próbáld újra később." ok:@"OK" cancel:nil danger:NO action:nil];
+  else if (found.state == feed::State::Unknown)
+    [front ask:@"Nem sikerült ellenőrizni" text:@"Nem érem el a frissítéseket, ezért nem tudom, van-e újabb verzió. Nézd meg az internetkapcsolatot, és próbáld újra." ok:@"Újra" cancel:@"Később" danger:NO action:^{
+      [weak checkUpdates:YES];
+    }];
   else
     [front ask:@"Ez a legújabb verzió" text:[NSString stringWithFormat:@"A Zeylu %@ a legfrissebb.", @SS_VERSION] ok:@"OK" cancel:nil danger:NO action:nil];
 }
 
+/** The update did not go in: said, with another try. */
+- (void)updateFailed:(NSString*)why again:(SEL)again {
+  for (SSWin* w in _windows) [w updateBusy:NO failed:YES];
+  __weak SSApp* weak = self;
+  [[self front] ask:@"A frissítés nem sikerült" text:why ok:@"Újra" cancel:@"Később" danger:NO action:^{
+    if (SSApp* app = weak) [NSApp sendAction:again to:app from:nil];
+  }];
+}
+
 - (void)installUpdate {
-  if (!_updateFile) return;
+  if (_update.file.empty()) return;
   // the app starts again: what the other windows show ends too – asked first
   int busy = 0;
   for (SSWin* w in _windows) busy += [w busy] ? 1 : 0;
@@ -4885,17 +4924,21 @@ static void showOwnName() {
 }
 
 - (void)downloadUpdate {
-  NSString* file = _updateFile;
-  if (!file) return;
+  if (_update.file.empty()) return;
+  const std::string sum = _update.sha256;
   for (SSWin* w in _windows) [w updateBusy:YES failed:NO];
-  NSURL* url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/%@", kFeed, file]];
+  NSURL* url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/%@", kFeed, S(_update.file)]];
   [[NSURLSession.sharedSession downloadTaskWithURL:url
                                   completionHandler:^(NSURL* location, NSURLResponse* response, NSError* error) {
                                     NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ScreenShareUpdate"];
                                     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
                                     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
                                     NSString* zip = [dir stringByAppendingPathComponent:@"update.zip"];
-                                    bool ok = location && !error && [NSFileManager.defaultManager moveItemAtPath:location.path toPath:zip error:nil];
+                                    bool ok = location && !error && answered(response) && [NSFileManager.defaultManager moveItemAtPath:location.path toPath:zip error:nil];
+                                    if (ok) {
+                                      NSData* came = [NSData dataWithContentsOfFile:zip options:NSDataReadingMappedIfSafe error:nil];
+                                      ok = came && feed::arrived(static_cast<const uint8_t*>(came.bytes), came.length, sum);
+                                    }
                                     if (ok) {
                                       NSTask* unzip = [NSTask launchedTaskWithLaunchPath:@"/usr/bin/ditto" arguments:@[ @"-x", @"-k", zip, dir ]];
                                       [unzip waitUntilExit];
@@ -4904,23 +4947,12 @@ static void showOwnName() {
                                     NSString* fresh = [dir stringByAppendingPathComponent:@"Screen Share.app"];
                                     ok = ok && [NSFileManager.defaultManager fileExistsAtPath:fresh];
                                     dispatch_async(dispatch_get_main_queue(), ^{
-                                      if (!ok) {
-                                        for (SSWin* w in self->_windows) [w updateBusy:NO failed:YES];
-                                        [[self front] ask:@"A frissítés nem sikerült" text:@"Nem tudtam letölteni az új verziót. Próbáld újra később." ok:@"OK" cancel:nil danger:NO action:nil];
-                                        return;
-                                      }
+                                      if (!ok) return [self updateFailed:@"Az új verzió nem töltődött le hibátlanul. A mostani verzió változatlanul működik." again:@selector(downloadUpdate)];
                                       // after we quit: the new app (signed with this Mac's identity) in place of this one, then start it
                                       self->_keepRooms = true; // (the new version goes back into the rooms)
-                                      if (swapAfterQuit(fresh)) {
-                                        [NSApp terminate:nil];
-                                        return;
-                                      }
-                                      NSString* target = NSBundle.mainBundle.bundlePath;
-                                      NSString* script = [NSString
-                                          stringWithFormat:@"while kill -0 %d 2>/dev/null; do sleep 0.2; done; rm -rf \"%@\" && mv \"%@\" \"%@\" && xattr -dr com.apple.quarantine \"%@\" 2>/dev/null; open -n \"%@\"",
-                                                           NSProcessInfo.processInfo.processIdentifier, target, fresh, target, target, target];
-                                      [NSTask launchedTaskWithLaunchPath:@"/bin/sh" arguments:@[ @"-c", script ]];
-                                      [NSApp terminate:nil];
+                                      if (swapAfterQuit(fresh)) return [NSApp terminate:nil];
+                                      self->_keepRooms = false;
+                                      [self updateFailed:@"Az új verziót nem tudtam előkészíteni. A mostani verzió változatlanul működik." again:@selector(downloadUpdate)];
                                     });
                                   }] resume];
 }

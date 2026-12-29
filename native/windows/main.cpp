@@ -91,7 +91,7 @@ using namespace ss::ui;
 namespace {
 
 const UINT WM_ENGINE = WM_APP + 1; // wParam: session, lParam: std::string* (an event as JSON)
-const UINT WM_UPDATE = WM_APP + 2; // wParam: 1 asked for; lParam: UpdateInfo* (nullptr: no newer version)
+const UINT WM_UPDATE = WM_APP + 2; // wParam: 1 asked for, 2 asked for but it could not be checked; lParam: UpdateInfo* (nullptr: no newer version)
 const UINT WM_UPDATE_PROGRESS = WM_APP + 3;
 const UINT WM_UPDATE_DONE = WM_APP + 4; // wParam: ok
 const UINT WM_ACCOUNT = WM_APP + 7; // wParam: which connection (accountRun), lParam: std::string* (the account's event as JSON)
@@ -1087,7 +1087,7 @@ std::wstring olderAgent() {
     const std::wstring from = svc::hostSource();
     return !runs.empty() && from != widen(kSource) ? from.empty() ? runs : from : L"";
   }
-  return !runs.empty() && newerVersion(SS_VERSION, narrow(runs.c_str())) ? runs : L"";
+  return !runs.empty() && feed::newer(SS_VERSION, narrow(runs.c_str())) ? runs : L"";
 }
 
 /** The always-available host, as it is now: on for this user, the service there and running, what the agent says. */
@@ -3863,7 +3863,7 @@ void checkUpdatesLater() {
     Sleep(5000);
     for (;;) {
       UpdateInfo u;
-      if (checkForUpdate(SS_VERSION, u)) {
+      if (checkForUpdate(SS_VERSION, u) == feed::State::Available) {
         PostMessageW(wnd, WM_UPDATE, 0, LPARAM(new UpdateInfo(u)));
         return;
       }
@@ -3880,8 +3880,8 @@ void checkUpdatesNow() {
   HWND wnd = g.wnd;
   std::thread([wnd] {
     UpdateInfo u;
-    bool found = checkForUpdate(SS_VERSION, u);
-    PostMessageW(wnd, WM_UPDATE, 1, LPARAM(found ? new UpdateInfo(u) : nullptr));
+    const feed::State s = checkForUpdate(SS_VERSION, u);
+    PostMessageW(wnd, WM_UPDATE, s == feed::State::Unknown ? 2 : 1, LPARAM(s == feed::State::Available ? new UpdateInfo(u) : nullptr));
   }).detach();
   animate();
 }
@@ -4606,12 +4606,12 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_UPDATE: {
       std::unique_ptr<UpdateInfo> u(reinterpret_cast<UpdateInfo*>(lp));
-      if (wp == 1) g.checking = false;
+      if (wp) g.checking = false;
       if (u) {
         g.update = *u;
         g.updateNote = L"Új verzió érhető el.";
       } else {
-        g.updateNote = L"Ez a legújabb verzió.";
+        g.updateNote = wp == 2 ? L"Nem sikerült ellenőrizni. Próbáld újra." : L"Ez a legújabb verzió.";
       }
       refreshAbout();
       animate();
@@ -4628,7 +4628,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       } else {
         g.updating = false;
         g.updateProgress = -1;
-        g.updateNote = L"A frissítés nem sikerült – próbáld újra.";
+        g.updateNote = L"A frissítés nem sikerült, ez a verzió maradt. Próbáld újra.";
         refreshAbout();
         animate();
       }

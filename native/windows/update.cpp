@@ -66,52 +66,46 @@ bool httpGet(const std::string& url, const std::function<bool(const uint8_t*, si
 
 }  // namespace
 
-bool newerVersion(const std::string& a, const std::string& b) {
-  size_t i = 0, j = 0;
-  while (i < a.size() || j < b.size()) {
-    unsigned long x = 0, y = 0;
-    while (i < a.size() && a[i] != '.') x = x * 10 + unsigned(a[i++] - '0');
-    while (j < b.size() && b[j] != '.') y = y * 10 + unsigned(b[j++] - '0');
-    if (x != y) return x > y;
-    i++;
-    j++;
-  }
-  return false;
-}
-
-bool checkForUpdate(const std::string& current, UpdateInfo& out) {
-  if (kTestBuild) return false; // (the updates are the released app's)
+feed::State checkForUpdate(const std::string& current, UpdateInfo& out) {
+  if (kTestBuild) return feed::State::Current; // (the updates are the released app's)
   std::string text;
   if (!httpGet(std::string(kFeed) + "/native-latest.json", [&](const uint8_t* d, size_t n, uint64_t) {
         text.append(reinterpret_cast<const char*>(d), n);
         return text.size() < 65536;
       }))
-    return false;
-  Json j = Json::parse(text);
-  out.version = j["version"].str("");
-  out.url = std::string(kFeed) + "/" + j["windows"].str("ScreenShare-Setup.exe");
-  return !out.version.empty() && newerVersion(out.version, current);
+    return feed::State::Unknown;
+  const feed::Update found = feed::read(text, "windows", current);
+  if (found.state == feed::State::Available) out = {found.version, std::string(kFeed) + "/" + found.file, found.sha256};
+  return found.state;
 }
 
 bool downloadAndInstall(const UpdateInfo& info, const std::function<void(int)>& progress) {
   if (kTestBuild) return false;
-  wchar_t dir[MAX_PATH];
-  GetTempPathW(MAX_PATH, dir);
-  std::wstring path = std::wstring(dir) + L"ScreenShare-Setup-" + widen(info.version) + L".exe";
-  HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return false;
-  uint64_t got = 0;
+  // whole in memory first (a few MB): nothing is started, or left on the disk, that did not arrive as it should
+  std::vector<uint8_t> file;
+  uint64_t expected = 0;
   int lastPct = -1;
-  bool ok = httpGet(info.url, [&](const uint8_t* d, size_t n, uint64_t total) {
-    DWORD written = 0;
-    if (!WriteFile(f, d, DWORD(n), &written, nullptr) || written != n) return false;
-    got += n;
-    int pct = total ? int(got * 100 / total) : -1;
+  const bool came = httpGet(info.url, [&](const uint8_t* d, size_t n, uint64_t total) {
+    if (file.size() + n > 256u << 20) return false;
+    file.insert(file.end(), d, d + n);
+    expected = total;
+    int pct = total ? int(file.size() * 100 / total) : -1;
     if (pct != lastPct && progress) progress(lastPct = pct);
     return true;
   });
+  if (!came || file.size() < 100000 || (expected && file.size() != expected) || !feed::arrived(file.data(), file.size(), info.sha256)) return false;
+  wchar_t dir[MAX_PATH];
+  if (!GetTempPathW(MAX_PATH, dir)) return false;
+  std::wstring path = std::wstring(dir) + L"ScreenShare-Setup-" + widen(info.version) + L".exe";
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  DWORD written = 0;
+  const bool kept = WriteFile(f, file.data(), DWORD(file.size()), &written, nullptr) && written == file.size();
   CloseHandle(f);
-  if (!ok || got < 100000) return false;
+  if (!kept) { // (no room on the disk)
+    DeleteFileW(path.c_str());
+    return false;
+  }
   // silent install; the installer starts the new version when it is done
   std::wstring cmd = L"\"" + path + L"\" /S /run";
   STARTUPINFOW si{sizeof si};

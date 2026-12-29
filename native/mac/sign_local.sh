@@ -5,14 +5,20 @@
 # an ad-hoc signature is another identity for every version: macOS would ask again after each update.
 #
 #   sign_local.sh sign <app>                               signs <app>
-#   sign_local.sh swap <pid> <app> <new app | -> <0 | 1>   once <pid> has quit: <new app> (signed if it
-#                                                          can be) or a signed copy of <app> in place of
-#                                                          <app>; 1: then starts it
+#   sign_local.sh swap <pid> <app> <new app | -> <0 | 1>   once <pid> has quit: <new app> or a signed copy of
+#                                                          <app> in place of <app>; 1: then starts it
+#
+# An update goes in only if it is this app, whole, signed, and it comes up. Otherwise the version that was there stays
+# (or comes back) and starts again, and says why.
 set -u
 NAME="Screen Share Local Signing"
 DIR="$HOME/Library/Application Support/Screen Share/Signing"
 KC="$DIR/signing.keychain-db"
 PWF="$DIR/password"
+# between this and the app (main_mac.mm)
+STATE="$HOME/Library/Application Support/Screen Share"
+OUTCOME="$STATE/update-outcome" # why an update did not go in, one word: the version that starts again tells it
+WAITS="$STATE/update-waits"     # there until the new version has come up: it takes this away
 
 log() { echo "$(date '+%F %T') $*"; }
 
@@ -77,6 +83,52 @@ sign() {
   return $r
 }
 
+ident() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null; }
+
+# what came is this app, and whole: its identifier, and every file as it was sealed (the builds are signed ad hoc)
+genuine() { # <the installed app> <what came>
+  local id
+  id=$(ident "$1" CFBundleIdentifier)
+  if [ -z "$id" ] || [ "$(ident "$2" CFBundleIdentifier)" != "$id" ]; then log "this is another app: $(ident "$2" CFBundleIdentifier)"; return 1; fi
+  codesign --verify --deep --strict "$2" || { log "what came is not whole"; return 1; }
+}
+
+# The new one beside the app first: a full disk stops it there, with the app untouched. Then two renames; the app that
+# was there waits as $kept until the new one has come up.
+put() { # <app> <new app>
+  local beside="$1.new-$$"
+  if ! ditto "$2" "$beside" || ! codesign --verify --deep "$beside"; then
+    log "the new version could not be put beside the app"
+    rm -rf "$beside"
+    return 1
+  fi
+  xattr -dr com.apple.quarantine "$beside" 2>/dev/null
+  kept="$1.old-$$"
+  if mv "$1" "$kept"; then
+    mv "$beside" "$1" && return 0
+    mv "$kept" "$1"
+  fi
+  kept=""
+  log "the app is locked: it stays"
+  rm -rf "$beside"
+  return 1
+}
+
+# The new version came up: it took $WAITS away. One from before that runs on. One that quit, or that macOS did not start,
+# did not come up.
+came_up() { # <app>
+  local i bin seen=""
+  bin="$1/Contents/MacOS/$(ident "$1" CFBundleExecutable)"
+  for ((i = 0; i < 100; i++)); do
+    [ -f "$WAITS" ] || return 0
+    if pgrep -f "^$bin\$" >/dev/null; then seen=1
+    elif [ -n "$seen" ] || [ $i -ge 50 ]; then return 1
+    fi
+    sleep 0.2
+  done
+  return 0
+}
+
 case "${1:-}" in
   sign)
     sign "$2"
@@ -86,28 +138,33 @@ case "${1:-}" in
     mkdir -p "$HOME/Library/Logs"
     exec >>"$HOME/Library/Logs/Screen Share.log" 2>&1
     while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
-    tmp=""
+    why="" tmp="" kept=""
     if [ "$new" = "-" ]; then
-      tmp=$(mktemp -d) && new="$tmp/Screen Share.app" && ditto "$app" "$new" && sign "$new"
-      ok=$?
-    else
-      sign "$new" # an update goes in even if this fails (signed ad hoc, as it came)
-      ok=0
+      tmp=$(mktemp -d) && new="$tmp/Screen Share.app" && ditto "$app" "$new" && sign "$new" || why=signature
+    elif ! genuine "$app" "$new"; then why=package
+    elif ! sign "$new"; then why=signature
     fi
-    if [ $ok = 0 ]; then
-      old="$app.old-$$"
-      if mv "$app" "$old"; then
-        if mv "$new" "$app"; then rm -rf "$old"; else mv "$old" "$app"; fi
-      fi
-      xattr -dr com.apple.quarantine "$app" 2>/dev/null
-      log "in place: $app"
-    else
-      log "not signed, the app stays as it was"
-    fi
+    [ -n "$why" ] || put "$app" "$new" || why=place
     [ -n "$tmp" ] && rm -rf "$tmp"
-    # (-n: while the always-available agent runs, macOS may take it for the app, and start nothing)
+    if [ "$start" = 1 ] && [ -z "$why" ]; then
+      mkdir -p "$STATE" && : >"$WAITS"
+      # (-n: while the always-available agent runs, macOS may take it for the app, and start nothing)
+      if ! open -n "$app" || ! came_up "$app"; then
+        why=start
+        log "the new version did not start: the one before it comes back"
+        mv "$app" "$app.failed-$$" && mv "$kept" "$app" && rm -rf "$app.failed-$$"
+      fi
+      rm -f "$WAITS"
+    fi
+    if [ -z "$why" ]; then
+      log "in place: $app"
+      [ -n "$kept" ] && rm -rf "$kept"
+      exit 0
+    fi
+    log "the app stays as it was ($why)"
+    [ "$4" = "-" ] || { mkdir -p "$STATE" && echo "$why" >"$OUTCOME"; }
     if [ "$start" = 1 ]; then open -n "$app"; fi
-    [ $ok = 0 ]
+    exit 1
     ;;
   *)
     echo "usage: $0 sign <app> | swap <pid> <app> <new app|-> <0|1>" >&2

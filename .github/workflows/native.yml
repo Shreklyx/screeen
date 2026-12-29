@@ -1298,7 +1298,9 @@ jobs:
           printf 'version: %s\nfiles:\n  - url: ScreenShare-Setup.exe\n    sha512: %s\n    size: %s\npath: ScreenShare-Setup.exe\nsha512: %s\nreleaseDate: '"'"'%s'"'"'\n' \
             "$VERSION" "$sha" "$size" "$sha" "$date" > latest.yml
           printf 'version: %s\nfiles:\n  - url: ScreenShare-mac.dmg\npath: ScreenShare-mac.dmg\nreleaseDate: '"'"'%s'"'"'\n' "$VERSION" "$date" > latest-mac.yml
-          printf '{"version":"%s","windows":"ScreenShare-Setup.exe","mac":"ScreenShare-Native-Mac.zip"}\n' "$VERSION" > native-latest.json
+          sum() { sha256sum "$1" | cut -d' ' -f1; } # (the apps check what they download against these: common/update_feed.h)
+          printf '{"version":"%s","windows":"ScreenShare-Setup.exe","mac":"ScreenShare-Native-Mac.zip","sha256":{"windows":"%s","mac":"%s"}}\n' \
+            "$VERSION" "$(sum ScreenShare-Setup.exe)" "$(sum ScreenShare-Native-Mac.zip)" > native-latest.json
           cat latest.yml latest-mac.yml native-latest.json
           # the files first, the version files after them: no updater sees a version before its file
           gh release upload desktop-latest ScreenShare-Setup.exe ScreenShare-Native-Setup.exe ScreenShare-mac.dmg ScreenShare-Native-Mac.zip --clobber
