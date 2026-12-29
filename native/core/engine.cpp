@@ -1250,6 +1250,8 @@ struct Engine::Impl {
     ep->forceTurn = cfg.forceTurn;
     ep->forceTcp = cfg.forceTcp;
     ep->preferChaCha = cfg.preferChaCha;
+    ep->directOnly = cfg.directOnly;
+    ep->onlyAead = cfg.onlyAead;
     ep->noAcks = cfg.noAcks;
     if (!ep->open()) status("A közvetlen átvitel nem indult el (UDP).", "error");
   }

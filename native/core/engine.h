@@ -88,8 +88,9 @@ struct EngineConfig {
   // The lossless format: opt in only with a matching tiled capture or receive surface.
   std::optional<tiles::Format> tileFormat;
   // tests / troubleshooting (noAcks: a viewer that does not confirm its frames, as an older one)
-  bool forceRelay = false, forceTurn = false, forceTcp = false, noAcks = false;
+  bool forceRelay = false, forceTurn = false, forceTcp = false, directOnly = false, noAcks = false;
   bool preferChaCha = false; // (tests: ChaCha20-Poly1305 first – as a browser)
+  std::string onlyAead;      // measuring: this cipher alone ("aegis-128l", "aes-128-gcm", "chacha20-poly1305")
   // tests only: this viewer sends INPUT packets without having control (a hostile viewer: the sharer must refuse them)
   bool testInputWithoutControl = false;
 };

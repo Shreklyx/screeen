@@ -231,7 +231,7 @@ test('STUN encoding: XOR addresses round-trip, attributes parse back', () => {
 });
 
 // Against a real TURN server (coturn), when it is installed: the path when only the TURN port is open.
-const { execFileSync, spawn } = await import('node:child_process');
+const { execFileSync, spawn, spawnSync } = await import('node:child_process');
 let turnserver = null;
 try { turnserver = execFileSync('which', ['turnserver'], { encoding: 'utf8' }).trim(); } catch { /* not installed */ }
 
@@ -242,9 +242,12 @@ test('TURN: direct mode through the TURN server (coturn) when nothing else gets 
   await new Promise((r) => free.bind(0, '127.0.0.1', r));
   const turnPort = free.address().port;
   free.close();
-  const proc = spawn(turnserver, ['-n', '--no-cli', '--log-file=stdout', `--listening-port=${turnPort}`, '--listening-ip=127.0.0.1', '--relay-ip=127.0.0.1',
+  // (coturn 4.19 has DTLS off by itself, and does not start with a switch it does not know)
+  const help = spawnSync(turnserver, ['--help'], { encoding: 'utf8' });
+  const off = ['--no-cli', '--no-dtls'].filter((flag) => `${help.stdout}${help.stderr}`.includes(flag));
+  const proc = spawn(turnserver, ['-n', ...off, '--log-file=stdout', `--listening-port=${turnPort}`, '--listening-ip=127.0.0.1', '--relay-ip=127.0.0.1',
     '--min-port=51000', '--max-port=51100', '--use-auth-secret', '--static-auth-secret=s3cret', '--realm=test', '--fingerprint',
-    '--no-tls', '--no-dtls', '--no-tcp-relay', '--allow-loopback-peers', `--pidfile=/tmp/turn-${turnPort}.pid`], { stdio: 'ignore' });
+    '--no-tls', '--no-tcp-relay', '--allow-loopback-peers', `--pidfile=/tmp/turn-${turnPort}.pid`], { stdio: 'ignore' });
   await sleep(1500); // coturn starting up
   const relay = createRelay({ port: 0, host: '127.0.0.1' });
   const port = await relay.listen();

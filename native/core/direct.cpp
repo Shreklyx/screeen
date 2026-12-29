@@ -268,6 +268,7 @@ const char* const kAes128Gcm = "aes-128-gcm";
 const char* const kChaCha20Poly1305 = "chacha20-poly1305";
 
 std::vector<std::string> DirectEndpoint::aeadList() const {
+  if (!onlyAead.empty()) return {onlyAead};
   if (preferChaCha || !crypto::hasAesInstructions()) return {kChaCha20Poly1305, kAes128Gcm};
   return {kAegis128L, kAes128Gcm, kChaCha20Poly1305};
 }
@@ -1201,13 +1202,13 @@ void DirectEndpoint::look(Peer& p, double t) {
     switch (r.by) {
       case Routes::By::Direct: return !forced;
       // (through somebody else only after a moment: most of the time the other end answers directly by then)
-      case Routes::By::Relay: return forceRelay || (!forced && since > 500);
-      case Routes::By::Turn: return (forceTurn || (!forced && since > 800)) && turn_ && turn_->bound(r.address, r.port);
-      default: return (tcpNow || !forced) && p.tcp && p.tcpReady;
+      case Routes::By::Relay: return forceRelay || (!forced && !directOnly && since > 500);
+      case Routes::By::Turn: return (forceTurn || (!forced && !directOnly && since > 800)) && turn_ && turn_->bound(r.address, r.port);
+      default: return (tcpNow || (!forced && !directOnly)) && p.tcp && p.tcpReady;
     }
   };
   // no UDP gets through (yet, or any more): the WebSocket (opened once, asked like the others)
-  if (!tcpUrl_.empty() && (tcpNow || (!forced && since > 1500 && !p.routes.udpAnswers(t)))) openTcp(p);
+  if (!tcpUrl_.empty() && (tcpNow || (!forced && !directOnly && since > 1500 && !p.routes.udpAnswers(t)))) openTcp(p);
   std::vector<Routes::Ask> asks;
   const Routes::Change change = p.routes.tick(t, usable, asks);
   for (const Routes::Ask& a : asks) sendTo(p, a.address, a.port, PROBE, a.id.data(), a.id.size());

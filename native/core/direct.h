@@ -147,7 +147,9 @@ class DirectEndpoint {
   bool forceRelay = false;
   bool forceTurn = false;
   bool forceTcp = false;
+  bool directOnly = false;   // never through anybody else: straight to the other end, or not at all
   bool preferChaCha = false; // (tests: ChaCha20-Poly1305 first, as a browser)
+  std::string onlyAead;      // measuring: this cipher alone is offered (the other end must know it too)
   // tests: parity for every viewer, one per this many packets (0: as the viewers' losses say); a
   // packet "lost" on its way in (true: dropped)
   int forceFec = 0;

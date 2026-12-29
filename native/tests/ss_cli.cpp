@@ -24,7 +24,9 @@
 //         [--no-input (this computer cannot apply input: control is refused, "unsupported")]
 //         [--input-blocked WHY (input not allowed here now, as a Mac without the Accessibility permission: control
 //          is refused with WHY, e.g. "permission")]
-//   both: [--chacha] (ChaCha20-Poly1305 first, as a browser – else AES-128-GCM between two apps)
+//   both: [--chacha] (ChaCha20-Poly1305 first, as a browser – else AEGIS-128L between two apps)
+//         [--aead NAME (measuring: this cipher alone: aegis-128l, aes-128-gcm, chacha20-poly1305)]
+//         [--no-relay (straight to the other end only)] [--relay] [--turn] [--tcp] (that way only)
 //   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
 //         [--verify-pattern [--bars] (every picture exactly the host's fixture)]
 //         [--opus (plays Opus: lists "hevc-opus-v1")] [--verify-tone (FLAC: bit for bit; Opus: SNR ≥ 15 dB)]
@@ -72,6 +74,15 @@ static std::string arg(int argc, char** argv, const char* name, const char* fall
 static bool flag(int argc, char** argv, const char* name) {
   for (int i = 1; i < argc; i++) if (std::strcmp(argv[i], name) == 0) return true;
   return false;
+}
+
+/** Which way and which cipher, when a test or a measurement wants one in particular. */
+static void routeArgs(int argc, char** argv, EngineConfig& cfg) {
+  cfg.forceRelay = flag(argc, argv, "--relay");
+  cfg.forceTurn = flag(argc, argv, "--turn");
+  cfg.forceTcp = flag(argc, argv, "--tcp");
+  cfg.directOnly = flag(argc, argv, "--no-relay");
+  cfg.onlyAead = arg(argc, argv, "--aead");
 }
 
 // A reproducible full-range BGRA raster. Keep generation independent of the codec.
@@ -351,9 +362,8 @@ static int host(int argc, char** argv) {
   if (tiled) cfg.tileFormat = pq8k();
   cfg.losslessVideo = lossless;
   cfg.encoderName = !lossless ? "ss-cli H.265" : tiled ? "SLP2 RGB10A2" : "SLP1 BGRA8";
-  cfg.forceTcp = flag(argc, argv, "--tcp");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
-  cfg.forceRelay = flag(argc, argv, "--relay");
+  routeArgs(argc, argv, cfg);
   Chat chat(argc, argv);
   cfg.sessionType = kindArg(argc, argv);
   cfg.audioCodec = arg(argc, argv, "--audio", "auto"); // (auto: Opus in gaming sessions, to the viewers that play it)
@@ -541,7 +551,8 @@ static int host(int argc, char** argv) {
     }
     // A tile is separately paced and recoverable. Keep the same frame identity
     // when sweeping the same still, so a later copy can fill a missing tile.
-    next = std::max(next, nowMs()) + (tiled && lossless ? 2.5 : 1000.0 / fps);
+    // (a sleep that ends late is made up for by the next one, so that the pictures a second come out right)
+    next = std::max(next, nowMs() - 100) + (tiled && lossless ? 2.5 : 1000.0 / fps);
     double wait = next - nowMs();
     if (wait > 0) std::this_thread::sleep_for(std::chrono::microseconds(long(wait * 1000)));
     if (!streaming) continue;
@@ -626,7 +637,7 @@ static int view(int argc, char** argv) {
   double skips = 0; // frames the transport could not complete (it went on from a keyframe)
   std::string aead;  // the connection's cipher
   bool firstKey = false, sawFrame = false;
-  double lastFrameAt = 0, maxGap = 0; // (a picture that stood still: the longest time without a frame)
+  double firstFrameAt = 0, lastFrameAt = 0, maxGap = 0; // (a picture that stood still: the longest time without a frame)
   std::vector<double> lat, audioLat, arrivalSkew;
   double latestAudioAge = NAN, latestAudioAt = 0;
   std::vector<std::pair<double, double>> latAt; // (when, latency): the second half of the run, settled
@@ -638,8 +649,8 @@ static int view(int argc, char** argv) {
   cfg.hevcDecode = flag(argc, argv, "--hevc") || !hevcUnits.empty();
   cfg.opusDecode = flag(argc, argv, "--opus");
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
-  cfg.forceTcp = flag(argc, argv, "--tcp");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
+  routeArgs(argc, argv, cfg);
   cfg.noAcks = flag(argc, argv, "--no-acks");
   cfg.sessionType = kindArg(argc, argv);
   cfg.audioCodec = arg(argc, argv, "--audio", "auto"); // (auto: Opus in gaming sessions, to the viewers that play it)
@@ -737,6 +748,7 @@ static int view(int argc, char** argv) {
       bytes += n;
       if (file) file.write(reinterpret_cast<const char*>(d), std::streamsize(n));
       double at = nowMs();
+      if (!firstFrameAt) firstFrameAt = at;
       if (lastFrameAt) maxGap = std::max(maxGap, at - lastFrameAt);
       lastFrameAt = at;
       double off = enginePtr ? enginePtr->clockOffset() : NAN;
@@ -807,6 +819,7 @@ static int view(int argc, char** argv) {
     keys += m.key;
     bytes += n;
     double at = nowMs();
+    if (!firstFrameAt) firstFrameAt = at;
     if (lastFrameAt) maxGap = std::max(maxGap, at - lastFrameAt);
     lastFrameAt = at;
     double off = enginePtr ? enginePtr->clockOffset() : NAN;
@@ -894,6 +907,8 @@ static int view(int argc, char** argv) {
     r.set("lateMedian", std::round(late[late.size() / 2] * 10) / 10).set("lateP99", std::round(late[late.size() * 99 / 100] * 10) / 10);
   r.set("maxGap", std::round(maxGap)).set("lastGap", lastFrameAt ? Json(std::round(nowMs() - lastFrameAt)) : Json()).set("skips", skips);
   r.set("aead", aead);
+  // (from asking to enter the room until the first whole picture is here – before it is decoded)
+  r.set("firstFrameMs", firstFrameAt ? Json(std::round((firstFrameAt - start) * 10) / 10) : Json());
   r.set("control", controlState).set("inputSent", double(inputSent)).set("sentDx", double(sentDx));
   if (padMoves) r.set("padSent", double(padSent)).set("padsAllowed", double(padsAllowed));
   if (!pairedPub.empty()) r.set("paired", pairedPub);
