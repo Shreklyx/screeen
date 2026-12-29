@@ -48,9 +48,9 @@ jobs:
         run: native/tests/pairing_session.sh build 8132 3532
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         run: native/tests/input_bench.sh build 8124 3524
-      # Gaming sound: Opus to the viewers whose session has it, FLAC (bit for bit) to the others of the same sharer
       - name: "The test card: every picture exact, every click answered, over every route"
         run: native/tests/card_session.sh build 8180 3580 lossless
+      # Gaming sound: Opus to the viewers whose session has it, FLAC (bit for bit) to the others of the same sharer
       - name: "Gaming sound: Opus and FLAC side by side, lost packets from the copies"
         run: native/tests/audio_session.sh build 8121 3521
       - name: "Temporary invitations: guests watch only, single use, revoke, invite-only"
