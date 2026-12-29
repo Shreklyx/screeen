@@ -61,7 +61,7 @@ const SITE_URL = `${location.origin}${location.pathname}`;
 
 const ERROR_TEXT = {
   auth: 'Hibás megosztási jelszó.',
-  account: 'A szerver nem fogadta el a belépésedet. Jelentkezz ki a Gépeim résznél, majd lépj be újra.',
+  account: 'A szerver nem fogadta el a belépésedet. Jelentkezz ki a profilodnál, majd lépj be újra.',
   storage: 'A szerver nem tudta menteni a szoba beállításait. A korábbi beállítások maradtak érvényben. Ellenőrizd a szerver adattárát.',
   rate: 'Túl sok próbálkozás. Várj egy kicsit, és próbáld újra.',
   full: 'A szerver vagy a szoba megtelt. Próbáld újra később.',
@@ -2096,10 +2096,10 @@ const roomAccess = {
 };
 
 /** `invite`: a temporary viewing link's token: no account is needed with it, and a guest only watches.
- *  `computer`: one of the account's own (its list's entry) – in a control room control is asked for at once. */
-async function startViewing(code, key = null, invite = null, computer = null) {
+ *  `computer`: one of the account's own, by its name. `control`: it is asked for at once ("Irányítás") – else only watched. */
+async function startViewing(code, key = null, invite = null, computer = '', control = false) {
   showView('view-viewer');
-  $('#viewerRoom').textContent = computer ? `${computer.name} (${code})` : code;
+  $('#viewerRoom').textContent = computer ? `${computer} (${code})` : code;
   // (the key – and an invitation – stay in the address: a reload keeps them)
   const room = (key ? `${code}.${base32(key)}` : code) + (invite ? `~${invite}` : '');
   if (location.hash.slice(1) !== room) history.replaceState(null, '', `#${room}`);
@@ -2110,7 +2110,7 @@ async function startViewing(code, key = null, invite = null, computer = null) {
   viewer.guest = invite ? store.get(`ss-guest-${invite}`, '', 'session') : '';
   viewer.access = invite ? '' : roomAccess.get(code);
   viewer.computer = computer;
-  viewer.control.want = Boolean(computer && CONTROL_KINDS.has(computer.kind));
+  viewer.control.want = control;
   setOverlay('Csatlakozás a szobához…');
   await directReady;
   if (!canDirect.ok) {
@@ -3486,11 +3486,70 @@ function onSignedIn() {
   if (host.active || viewer.code) return;
   const code = parseCode(location.hash);
   if (code) startViewing(code, parseRoomKey(location.hash));
-  else showView('view-home');
+  else showView('view-home', () => showTab(store.get(TAB, HOME_TABS[0], 'session')));
+}
+
+/* ---- home: the three tabs, and the profile */
+
+const TAB = 'ss-tab'; // the one shown (in this browser tab: signing in starts at the first)
+const HOME_TABS = ['computers', 'rooms', 'share'];
+
+function showTab(name) {
+  const known = [...HOME_TABS, 'profile'].includes(name) ? name : HOME_TABS[0];
+  for (const tab of HOME_TABS) {
+    const on = tab === known;
+    $(`#tab-${tab}`).setAttribute('aria-selected', String(on));
+    $(`#tab-${tab}`).tabIndex = on || (known === 'profile' && tab === HOME_TABS[0]) ? 0 : -1;
+    $(`#pane-${tab}`).hidden = !on;
+  }
+  $('#pane-profile').hidden = known !== 'profile';
+  $('#profileButton').setAttribute('aria-pressed', String(known === 'profile'));
+  store.set(TAB, known, 'session');
+  if (known === 'share') shareStep('choices');
+}
+
+/** Sharing step by step: what for – a game: who plays –, then the picture and the start. What a browser cannot do is said. */
+function shareStep(step) {
+  const app = {
+    remote: ['Távoli asztal', 'Böngészőből nem megy: a böngésző nem engedi, hogy más eszköz irányítsa a gépet. Telepítsd a Zeylu alkalmazást arra a gépre, amelyiket irányítani szeretnéd, lépj be rajta ebbe a fiókba, és kapcsold be az állandó elérést.'],
+    remoteGame: ['Távoli játék', 'Böngészőből nem megy. Telepítsd a Zeylu alkalmazást arra a Windowsos gépre, amelyiken a játék fut, és ott indítsd el a Távoli játékot.'],
+  }[step];
+  const setup = {
+    screen: ['Képernyőmegosztás', 'Te használod a gépet, a többiek nézik.'],
+    localGame: ['Helyi játék – csak nézés', 'Te játszol ezen a gépen. A nézők látják és hallják, de az egeret és a kontrollert nem vehetik át.'],
+  }[step];
+  $('#shareChoices').hidden = step !== 'choices';
+  $('#shareGames').hidden = step !== 'game';
+  $('#shareNeedsApp').hidden = !app;
+  $('#shareSetup').hidden = !setup;
+  $('#shareBack').hidden = step === 'choices';
+  $('#shareBack').onclick = () => shareStep(/Game$/.test(step) ? 'game' : 'choices');
+  if (app) [$('#needsAppTitle').textContent, $('#needsAppText').textContent] = app;
+  if (setup) [$('#shareTitle').textContent, $('#shareWho').textContent] = setup;
+}
+
+function initHome() {
+  for (const [i, tab] of HOME_TABS.entries()) {
+    const el = $(`#tab-${tab}`);
+    el.addEventListener('click', () => showTab(tab));
+    el.addEventListener('keydown', (e) => { // (as tabs work everywhere: the arrows go from one to the next)
+      const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: HOME_TABS.length - 1 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      const next = HOME_TABS[(to + HOME_TABS.length) % HOME_TABS.length];
+      showTab(next);
+      $(`#tab-${next}`).focus();
+    });
+  }
+  $('#profileButton').addEventListener('click', () => showTab($('#pane-profile').hidden ? 'profile' : HOME_TABS[0]));
+  for (const id of ['#getApp', '#needsAppGet']) $(id).addEventListener('click', () => { showTab('profile'); $('#downloads').scrollIntoView({ block: 'center' }); });
+  const steps = { shareScreen: 'screen', shareRemote: 'remote', shareGame: 'game', shareRemoteGame: 'remoteGame', shareLocalGame: 'localGame' };
+  for (const [id, step] of Object.entries(steps)) $(`#${id}`).addEventListener('click', () => shareStep(step));
 }
 
 /** Signed out – here, in another tab, on another device, or the sign-in ran out: what the account opened ends. */
 function onSignedOut(text) {
+  store.remove(TAB, 'session'); // (whoever signs in next starts at their computers)
   if (host.active) {
     if (host.leaving) return; // (each of the page's connections hears it)
     host.leaving = true;
@@ -3537,16 +3596,26 @@ function init() {
   }
   initHostUi();
   initViewerUi();
+  initHome();
   glassLight();
 
-  // the Nézek card keeps what was typed in it (in this browser: after a reload, a restart too)
+  // the room's field keeps what was typed in it (in this browser: after a reload, a restart too)
   $('#joinCode').value = store.get('ss-join-code', '');
-  $('#joinCode').addEventListener('input', () => store.set('ss-join-code', $('#joinCode').value));
+  const joinError = (text) => {
+    $('#joinError').textContent = text;
+    $('#joinError').hidden = !text;
+  };
+  $('#joinCode').addEventListener('input', () => { store.set('ss-join-code', $('#joinCode').value); joinError(''); });
   store.remove('ss-join-access'); // (its password field, of an earlier version)
   $('#joinForm').addEventListener('submit', (e) => {
     e.preventDefault();
     const code = parseCode($('#joinCode').value);
-    if (code.length < 4) { toast('Érvénytelen szobakód.', 'warn'); shake($('#joinCode')); return; }
+    if (code.length < 4) {
+      joinError(code ? 'Ez a kód túl rövid. Másold be újra a teljes kódot vagy linket.' : 'Írd be a szobakódot, vagy illeszd be a linket.');
+      shake($('#joinCode'));
+      $('#joinCode').focus();
+      return;
+    }
     startViewing(code, parseRoomKey($('#joinCode').value), parseInvite($('#joinCode').value));
   });
   $('#guestForm').addEventListener('submit', watchAsGuest);
@@ -3555,7 +3624,7 @@ function init() {
 
   // nothing shows before there is an account: the gate (a kept sign-in opens it by itself). A room's link goes straight
   // there when signed in; a temporary viewing link needs no account
-  ACCOUNT.init({ onSignedIn, onSignedOut, onOpen: (computer) => startViewing(computer.room, null, null, computer) });
+  ACCOUNT.init({ onSignedIn, onSignedOut, onOpen: (name, room, control) => startViewing(room.code, null, null, name, control) });
   const code = parseCode(location.hash);
   const invite = parseInvite(location.hash);
   const note = store.get(GATE_NOTE, '', 'session');

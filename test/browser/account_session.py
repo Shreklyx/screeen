@@ -60,7 +60,14 @@ def sign_in(page, user, password=ACCOUNT_PASSWORD):
     page.locator("#accountSubmit").click()
 
 
+def profile(page):
+    """The account itself: behind the profile button, not on a tab."""
+    if page.locator("#pane-profile").is_hidden():
+        page.locator("#profileButton").click()
+
+
 def sign_out(page):
+    profile(page)
     page.locator("#accountLogout").click()
     page.locator("#askOk").click()
     expect(page.locator("#view-gate")).to_be_visible(timeout=10000)
@@ -120,10 +127,14 @@ def main():
                 code = page.evaluate(COMPUTER, token)
                 item = page.locator("#computerList li")
                 expect(item).to_contain_text("Irodai gép", timeout=10000)
-                expect(item).to_contain_text("képernyőt oszt meg")
-                expect(item.locator("button", has_text="Megnézem")).to_be_visible()
+                expect(item).to_contain_text("Képernyőt oszt meg")
+                expect(item.get_by_role("button", name="Nézés: Irodai gép")).to_be_enabled()
+                # (only a screen is shared there: why it cannot be controlled, and what helps, is said)
+                expect(item.get_by_role("button", name="Irányítás: Irodai gép")).to_be_disabled()
+                expect(item).to_contain_text("Az irányításhoz kapcsold be rajta az állandó elérést.")
 
                 # a passkey (the password again), then an authenticator app
+                profile(page)
                 page.locator(".account-security summary").click()
                 page.locator("#securityPassword").fill(ACCOUNT_PASSWORD)
                 page.locator("#passkeyAdd").click()
@@ -170,6 +181,7 @@ def main():
                 second = page.context.new_page()
                 second.goto(url)
                 expect(second.locator("#accountUser")).to_have_text("anna", timeout=10000)
+                profile(second)
                 second.locator(".account-security summary").click()
                 second.locator("#accountLogoutAll").click()
                 expect(second.locator("#securityError")).to_have_text("Add meg a jelszavadat.")

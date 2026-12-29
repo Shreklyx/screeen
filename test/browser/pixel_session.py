@@ -110,6 +110,8 @@ def main():
                 create_account(host, "anna")
                 expect(host.locator("#view-home")).to_be_visible(timeout=10000)
                 # the lossless picture (pixel exact): the sharer's choice ("Kép: veszteségmentes RGB")
+                host.locator("#tab-share").click()
+                host.locator("#shareScreen").click()
                 host.locator("#shareFormat").select_option("lossless")
                 host.locator("#btnShare").click()
                 expect(host.locator("#roomLink")).to_have_value(re.compile(r"http://127\.0\.0\.1:.+#"), timeout=10000)
@@ -138,6 +140,7 @@ def main():
                 # signed out in another tab: the sharing ends there too, for everybody
                 tab = host.context.new_page()
                 tab.goto(url)
+                tab.locator("#profileButton").click()
                 tab.locator("#accountLogout").click()
                 tab.locator("#askOk").click()
                 expect(tab.locator("#view-gate")).to_be_visible(timeout=10000)

@@ -1308,6 +1308,22 @@ test('My Computers: an account\'s computer is listed online with its room; its c
   const withRoom = await phone.next((m) => m.t === 'computers' && m.list[0].room);
   assert.equal(withRoom.list[0].room, hosted.code);
   assert.equal(withRoom.list[0].kind, 'remote');
+  assert.deepEqual(withRoom.list[0].rooms, [{ code: hosted.code, kind: 'remote' }]);
+
+  // … and shares its screen beside that, from the app: both rooms are told, to watch or to control
+  const app = await store.connect();
+  app.send({ t: 'account-resume', token: acc.token });
+  await app.next(is('account'));
+  app.send({ t: 'computer', id: pcKey, name: 'Irodai gép', os: 'windows' });
+  await app.next(is('account'));
+  app.send({ t: 'host', kind: 'screen' });
+  const shown = await app.next(is('hosted'));
+  const both = await phone.next((m) => m.t === 'computers' && m.list[0].rooms.length === 2);
+  assert.deepEqual(both.list[0].rooms, [{ code: hosted.code, kind: 'remote' }, { code: shown.code, kind: 'screen' }]);
+  assert.equal(both.list[0].room, hosted.code);
+  app.close();
+  const one = await phone.next((m) => m.t === 'computers' && m.list[0].rooms.length === 1);
+  assert.deepEqual([one.list[0].online, one.list[0].rooms], [true, [{ code: hosted.code, kind: 'remote' }]]);
 
   const device = () => crypto.randomBytes(32).toString('base64');
   const stranger = await store.connect();

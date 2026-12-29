@@ -398,19 +398,26 @@ Array Rooms::computerList(const Account& a) const {
   auto conns = accountConns.find(a.user);
   for (const auto& c : a.computers) {
     // (an app can be the computer on more than one connection – its sign-in and the session it shares)
+    // … and share in more than one room: its always-available one (first), and what its user shares beside it
     bool online = false;
-    const Room* room = nullptr;
+    std::vector<const Room*> shares;
     if (conns != accountConns.end())
       for (auto* x : conns->second) {
         if (x->computer != c.id) continue;
         online = true;
-        if (!room && x->host && !x->room.empty()) {
-          auto it = rooms.find(x->room);
-          if (it != rooms.end() && it->second.host == x) room = &it->second;
-        }
+        if (!x->host || x->room.empty()) continue;
+        auto it = rooms.find(x->room);
+        if (it != rooms.end() && it->second.host == x) shares.push_back(&it->second);
       }
+    std::sort(shares.begin(), shares.end(), [](const Room* x, const Room* y) {
+      const bool a = controlKind(x->kind), b = controlKind(y->kind);
+      return a != b ? a : x->code < y->code;
+    });
+    Array shared;
+    for (auto* r : shares) shared.emplace_back(Object{{"code", r->code}, {"kind", r->kind}});
+    const Room* first = shares.empty() ? nullptr : shares.front(); // (room, kind: what the apps before `rooms` know)
     out.emplace_back(Object{{"id", c.id}, {"name", c.name}, {"os", c.os}, {"added", c.added}, {"online", online},
-      {"room", room ? json::value(room->code) : json::value(nullptr)}, {"kind", room ? json::value(room->kind) : json::value(nullptr)}});
+      {"room", first ? json::value(first->code) : json::value(nullptr)}, {"kind", first ? json::value(first->kind) : json::value(nullptr)}, {"rooms", shared}});
   }
   return out;
 }

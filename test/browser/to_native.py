@@ -54,6 +54,8 @@ def main():
                 page.locator('#askInput').fill(password)
                 page.locator('#askOk').click()
                 expect(page.locator('#view-home')).to_be_visible(timeout=10000)
+                page.locator('#tab-share').click()
+                page.locator('#shareScreen').click()
                 page.locator('#shareFormat').select_option('lossless')  # (pixel exact: SLP1, not H.265)
                 page.locator('#btnShare').click()
                 expect(page.locator('#roomLink')).to_have_value(re.compile('^' + re.escape(url) + '/#'), timeout=10000)

@@ -1,7 +1,7 @@
 """Remote control from a browser, against the real native sharer (ss-cli: the apps' C++ engine).
 
 The computer is signed in to an account (REQUIRE_ACCOUNT, no password anywhere). A Chromium page signs in to the same
-account, finds the computer under "Gépeim" and opens it to control it: not paired yet, it asks for the computer's full
+account, finds the computer under "Gépek" and opens it to control it: not paired yet, it asks for the computer's full
 link, then to pair (the computer's owner says yes), connects as the paired device (its device key proved, mixed into
 the connection's keys), gets control and sends mouse, wheel, keys and a game controller. The sharer counts what it
 applied: every press has its release, nothing stays held. Then the page comes back as the paired device with no pairing
@@ -117,7 +117,7 @@ def main():
                 # 1. the account's computer, opened to control it. Not paired: it takes the computer's full link (the
                 #    key in it proves the computer) – the code alone is not enough
                 item = page.locator('#computerList li', has_text='Gamer PC')
-                expect(item).to_contain_text('távoli asztalt oszt meg', timeout=10000)
+                expect(item).to_contain_text('Elérhető', timeout=10000)
                 item.get_by_role('button', name='Irányítás').click()
                 expect(page.locator('#overlayText')).to_contain_text('Erre csak egyszer van szükség', timeout=20000)
                 expect(page.locator('#btnControl')).to_be_hidden()
@@ -127,7 +127,7 @@ def main():
                 pair.click()
                 expect(page.locator('#toast')).to_contain_text('a teljes link kell')
                 expect(link).to_be_visible()
-                ok('a computer of the account: found under Gépeim, not opened before it is paired by its full link')
+                ok('a computer of the account: found under Gépek, not opened before it is paired by its full link')
                 link.fill(f'{url}/#{room}')
                 pair.click()
                 page.wait_for_function("() => window.__overlay.some((t) => /állnia: \\d{6}/.test(t))", timeout=10000)

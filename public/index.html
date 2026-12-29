@@ -93,75 +93,6 @@
         <p id="guestError" class="hint error" role="alert" hidden></p>
         <p class="hint">Fiók nélkül csak az nézhet, akinek a megosztó ideiglenes linket küldött. Irányítani ezzel nem lehet.</p>
       </form>
-    </section>
-
-    <!-- ============ HOME: the account's computers, sharing, watching ============ -->
-    <section id="view-home" data-view class="home" hidden>
-      <section id="account" class="account box" aria-labelledby="account-title">
-        <h2 id="account-title">Gépeim</h2>
-        <ul id="computerList" class="computer-list"></ul>
-        <p id="computerEmpty" class="computer-empty">Még nincs géped a fiókban.</p>
-        <p class="hint">Egy géped akkor jelenik meg itt, ha azon a Zeylu alkalmazásban belépsz ugyanebbe a fiókba. Irányítani akkor tudod, ha ott be van kapcsolva az állandó elérés, vagy fut a Távoli asztal vagy a Távoli játék megosztás. Az első irányítás előtt a két gépet egyszer párosítani kell.</p>
-        <div class="account-who">
-          <div class="computer-text"><strong id="accountUser"></strong><span id="accountState">belépve</span></div>
-          <button id="accountLogout" class="btn" type="button">Kijelentkezés</button>
-        </div>
-        <details class="account-security">
-          <summary>Biztonság és passkey</summary>
-          <p class="hint">A módosításokhoz add meg a jelszavadat.</p>
-          <input id="securityPassword" type="password" autocomplete="current-password" placeholder="Jelszó" aria-label="Jelszó a módosításokhoz">
-          <h3>Passkey</h3>
-          <ul id="passkeyList" class="passkey-list"></ul>
-          <button id="passkeyAdd" class="btn" type="button">Passkey hozzáadása</button>
-          <p id="passkeyUnsupported" class="hint" hidden>Ez a böngésző vagy ez a cím nem tud passkey-t használni (HTTPS kell).</p>
-          <h3>Hitelesítő alkalmazás</h3>
-          <p id="totpState" class="hint"></p>
-          <div id="totpSetup" hidden>
-            <p class="hint">Add hozzá a hitelesítő alkalmazásodhoz ezt a kulcsot, majd írd be az első kódot. A kulcsot csak most látod.</p>
-            <code id="totpSecret" class="totp-secret"></code>
-            <a id="totpLink" class="hint" href="#">Megnyitás a hitelesítő alkalmazásban</a>
-          </div>
-          <input id="securityCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Hitelesítő kód" aria-label="Hitelesítő kód" hidden>
-          <button id="totpButton" class="btn" type="button">Bekapcsolás</button>
-          <h3>Elveszett eszköz</h3>
-          <p class="hint">Minden eszközön véget ér a belépés, ezen is. Utána a jelszavaddal lépsz be újra.</p>
-          <button id="accountLogoutAll" class="btn" type="button">Kijelentkezés mindenhol</button>
-          <p id="securityError" class="hint error" role="alert" hidden></p>
-        </details>
-      </section>
-
-      <div class="cards">
-        <article class="card">
-          <div class="card-head">
-            <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 20.5h8M12 17v3.5"/></svg></span>
-            <h2>Megosztok</h2>
-          </div>
-          <p>Válaszd ki a képernyőt, kapsz egy linket – küldd el a többieknek. A linkkel az nézheti, akinek van fiókja. Akinek nincs, annak megosztás közben az Ideiglenes nézés résznél készíthetsz lejáró linket.</p>
-          <form id="shareForm" class="share-form">
-            <label class="check"><input id="permanentRoom" type="checkbox"> Állandó szoba – mindig ugyanaz a kód, a szerver újraindulása után is</label>
-            <select id="shareFormat" class="share-format" aria-label="Képformátum">
-              <option value="hevc">Kép: H.265 (ajánlott, bármilyen hálózaton)</option>
-              <option value="lossless">Kép: veszteségmentes RGB (gyors hálózathoz)</option>
-            </select>
-            <button id="btnShare" class="btn btn-primary btn-lg" type="submit">Képernyő megosztása</button>
-            <p id="shareError" class="hint error" role="alert" hidden></p>
-          </form>
-          <p id="macHint" class="hint" hidden>Mac: első megosztáskor engedélyezd a böngészőnek a képernyőfelvételt (Rendszerbeállítások → Adatvédelem és biztonság → Képernyőfelvétel), majd indítsd újra a böngészőt.</p>
-          <p id="shareUnsupported" class="hint warn" hidden>Ez a böngésző nem tud képernyőt megosztani. Számítógépen használj friss Chrome-ot, Edge-et, Firefoxot vagy Safarit.</p>
-        </article>
-
-        <article class="card">
-          <div class="card-head">
-            <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M10 8.5v7l6-3.5z"/></svg></span>
-            <h2>Nézek</h2>
-          </div>
-          <p>Írd be a kapott kódot, vagy egyszerűen nyisd meg a linket.</p>
-          <form id="joinForm" class="join" autocomplete="off">
-            <input id="joinCode" type="text" autocapitalize="off" spellcheck="false" placeholder="Szobakód, pl. k7x2pq" aria-label="Szobakód vagy link" required>
-            <button class="btn btn-secondary btn-lg" type="submit">Csatlakozás</button>
-          </form>
-        </article>
-      </div>
 
       <ul class="features">
         <li><strong>Akár 120 FPS</strong><span>A géptől és a hálózattól függően</span></li>
@@ -169,36 +100,155 @@
         <li><strong>Alacsony késleltetés</strong><span>Titkosított átvitel WebRTC nélkül</span></li>
         <li><strong>H.265 vagy veszteségmentes kép</strong><span>H.265 bármilyen hálózatra, pontos RGB gyors hálózatra</span></li>
       </ul>
+    </section>
 
-      <section id="downloads" class="downloads" hidden aria-labelledby="dl-title">
-        <div>
-          <h2 id="dl-title">Asztali alkalmazás</h2>
-          <p class="hint">Az asztali alkalmazás a képet H.265 formátumban továbbítja, vagy ha a minőségnél az „Eredeti RGB · veszteségmentes” lehetőséget választod, képpontra pontosan. A felbontás, a képkockaszám és a bitráta a géptől és a hálózattól függ. Windowson 5.1 és 7.1 hangot is megoszthatsz. Macen a teljes rendszerhanghoz macOS 13 vagy újabb kell.</p>
+    <!-- ============ HOME: Gépek, Szobák, Megosztás – and, behind the profile button, the account itself ============ -->
+    <section id="view-home" data-view class="home" hidden>
+      <div class="home-nav">
+        <div class="tabs home-tabs" role="tablist" aria-label="Fő részek">
+          <button id="tab-computers" type="button" role="tab" aria-controls="pane-computers" aria-selected="true">Gépek</button>
+          <button id="tab-rooms" type="button" role="tab" aria-controls="pane-rooms" aria-selected="false" tabindex="-1">Szobák</button>
+          <button id="tab-share" type="button" role="tab" aria-controls="pane-share" aria-selected="false" tabindex="-1">Megosztás</button>
         </div>
-        <div class="dl-buttons">
-          <a id="dlWin" class="btn btn-lg" href="https://github.com/Shreklyx/screeen/releases/download/desktop-latest/ScreenShare-Setup.exe">Windows (64 bites)</a>
-          <a id="dlMac" class="btn btn-lg" href="https://github.com/Shreklyx/screeen/releases/download/desktop-latest/ScreenShare-mac.dmg">Mac (macOS 12.3+)</a>
+        <button id="profileButton" class="btn profile-button" type="button" aria-controls="pane-profile" aria-pressed="false" aria-label="Profil és beállítások" title="Profil és beállítások">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="4"/><path d="M4.5 20c1-4 4-6 7.5-6s6.5 2 7.5 6"/></svg>
+        </button>
+      </div>
+
+      <section id="pane-computers" class="account box" role="tabpanel" aria-labelledby="tab-computers">
+        <ul id="computerList" class="computer-list"></ul>
+        <div id="computerEmpty" class="computer-empty">
+          <p>Még nincs géped a fiókban. Egy géped akkor jelenik meg itt, ha azon a Zeylu alkalmazásban belépsz ugyanebbe a fiókba.</p>
+          <button id="getApp" class="btn" type="button">Asztali alkalmazás</button>
         </div>
       </section>
 
-      <section id="iosInstall" class="downloads" hidden aria-labelledby="ios-title">
-        <div>
-          <h2 id="ios-title">iPhone / iPad</h2>
-          <p class="hint"><b>Nézéshez</b> elég a főképernyő: Safariban koppints a <b>Megosztás</b> gombra (négyzet felfelé nyíllal), majd a <b>Főképernyőhöz adás</b>-ra. Megosztani számítógépről lehet (az Apple böngészőből nem enged képernyőt megosztani).</p>
-        </div>
+      <section id="pane-rooms" class="account box" role="tabpanel" aria-labelledby="tab-rooms" hidden>
+        <form id="joinForm" class="join" autocomplete="off" novalidate>
+          <label for="joinCode">Szobakód vagy meghívólink</label>
+          <div class="join-row">
+            <input id="joinCode" type="text" autocapitalize="off" spellcheck="false" placeholder="pl. k7x2pq vagy a teljes link">
+            <button class="btn btn-primary btn-lg" type="submit">Belépés</button>
+          </div>
+          <p id="joinError" class="hint error" role="alert" hidden></p>
+          <p class="hint">A kódot vagy a linket a megosztótól kapod. Ideiglenes meghívót teljes linkként illessz be.</p>
+        </form>
+        <h2 id="rooms-title">Szobáim</h2>
+        <ul id="roomList" class="computer-list" aria-labelledby="rooms-title"></ul>
+        <p id="roomEmpty" class="computer-empty">Most egyik géped sem oszt meg képernyőt.</p>
       </section>
 
-      <section class="howto" aria-labelledby="howto-title">
-        <h2 id="howto-title">Így megy a hang Windows 10 / 11 alatt</h2>
-        <ol>
-          <li>Nyisd meg az oldalt <b>Chrome</b>-ban vagy <b>Edge</b>-ben, és kattints a <b>Képernyő megosztása</b> gombra.</li>
-          <li>A felugró ablakban válaszd a <b>Teljes képernyő</b> lehetőséget, és pipáld be a <b>Rendszerhang megosztása</b> négyzetet.</li>
-          <li>Csak egy böngészőfül hangja kell (pl. egy film)? Válaszd a <b>Chrome-lap</b> fület, és kapcsold be a <b>lap hangjának megosztását</b>.</li>
-          <li><b>Mac:</b> a teljes rendszerhanghoz használd a Mac alkalmazást (fent, macOS 13 vagy újabb) – semmit nem kell mellé telepíteni. Böngészőből egy Chrome-lap hangja megosztható; a Safari nem tud hangot megosztani.</li>
-          <li>Két asztali alkalmazás közvetlenül is kapcsolódhat egymáshoz. Böngészőben a szerver továbbítja a titkosított adatokat. A néző az <b>S</b> billentyűvel megnyithatja a statisztikát.</li>
-          <li>Az 5.1 vagy 7.1 hanghoz megfelelő hangkimenet szükséges. Fejhallgatóval kapcsold be a térhatást.</li>
-        </ol>
-        <p class="hint">Ha egyetlen ablak megosztásakor nincs hang, oszd meg inkább a teljes képernyőt. H.265 képhez a nézőnek H.265-öt lejátszó böngésző kell, a veszteségmentes képhez nem.</p>
+      <section id="pane-share" role="tabpanel" aria-labelledby="tab-share" hidden>
+        <div id="shareChoices" class="choices">
+          <button id="shareScreen" class="card choice" type="button">
+            <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 20.5h8M12 17v3.5"/></svg></span>
+            <strong>Képernyőmegosztás</strong><span>Te használod a gépet, a többiek nézik.</span>
+          </button>
+          <button id="shareRemote" class="card choice" type="button">
+            <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="m9.5 7.5 6 3-2.5 1-1 2.5z"/><path d="M8 20.5h8"/></svg></span>
+            <strong>Távoli asztal</strong><span>Az engedélyezett eszközről használhatod ezt a gépet.</span>
+          </button>
+          <button id="shareGame" class="card choice" type="button">
+            <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="11" rx="5.5"/><path d="M7.5 10.5v4M5.5 12.5h4M15.5 11.5h.01M18 13.5h.01"/></svg></span>
+            <strong>Játék</strong><span>Válaszd ki, ki játszik.</span>
+          </button>
+        </div>
+
+        <div id="shareGames" class="choices two" hidden>
+          <button id="shareRemoteGame" class="card choice" type="button">
+            <strong>Távoli játék</strong><span>A távoli játékos irányít, kis késésű hanggal.</span>
+          </button>
+          <button id="shareLocalGame" class="card choice" type="button">
+            <strong>Helyi játék – csak nézés</strong><span>Te játszol ezen a gépen. A nézők látják és hallják, de az egeret és a kontrollert nem vehetik át.</span>
+          </button>
+        </div>
+
+        <!-- what a browser cannot do: the app can -->
+        <article id="shareNeedsApp" class="card share-setup" hidden>
+          <h2 id="needsAppTitle"></h2>
+          <p id="needsAppText"></p>
+          <button id="needsAppGet" class="btn btn-primary btn-lg" type="button">Asztali alkalmazás</button>
+        </article>
+
+        <article id="shareSetup" class="card share-setup" hidden>
+          <h2 id="shareTitle">Képernyőmegosztás</h2>
+          <p id="shareWho">Te használod a gépet, a többiek nézik.</p>
+          <form id="shareForm" class="share-form">
+            <select id="shareFormat" class="share-format" aria-label="Képformátum">
+              <option value="hevc">Kép: H.265 (ajánlott, bármilyen hálózaton)</option>
+              <option value="lossless">Kép: veszteségmentes RGB (gyors hálózathoz)</option>
+            </select>
+            <label class="check"><input id="permanentRoom" type="checkbox"> Állandó szoba – mindig ugyanaz a kód, a szerver újraindulása után is</label>
+            <p class="hint">Indítás után a böngésző megkérdezi, melyik képernyőt, ablakot vagy lapot osztod meg. A linkkel az nézheti, akinek van fiókja. Akinek nincs, annak megosztás közben az Ideiglenes nézés résznél készíthetsz lejáró linket.</p>
+            <button id="btnShare" class="btn btn-primary btn-lg" type="submit">Indítás</button>
+            <p id="shareError" class="hint error" role="alert" hidden></p>
+          </form>
+          <p id="macHint" class="hint" hidden>Mac: első megosztáskor engedélyezd a böngészőnek a képernyőfelvételt (Rendszerbeállítások → Adatvédelem és biztonság → Képernyőfelvétel), majd indítsd újra a böngészőt.</p>
+          <p id="shareUnsupported" class="hint warn" hidden>Ez a böngésző nem tud képernyőt megosztani. Számítógépen használj friss Chrome-ot, Edge-et, Firefoxot vagy Safarit.</p>
+          <details class="howto">
+            <summary>Így megy a hang Windows 10 / 11 alatt</summary>
+            <ol>
+              <li>Nyisd meg az oldalt <b>Chrome</b>-ban vagy <b>Edge</b>-ben, és kattints az <b>Indítás</b> gombra.</li>
+              <li>A felugró ablakban válaszd a <b>Teljes képernyő</b> lehetőséget, és pipáld be a <b>Rendszerhang megosztása</b> négyzetet.</li>
+              <li>Csak egy böngészőfül hangja kell (pl. egy film)? Válaszd a <b>Chrome-lap</b> fület, és kapcsold be a <b>lap hangjának megosztását</b>.</li>
+              <li><b>Mac:</b> a teljes rendszerhanghoz használd a Mac alkalmazást (a profilodnál letöltheted; macOS 13 vagy újabb) – semmit nem kell mellé telepíteni. Böngészőből egy Chrome-lap hangja megosztható; a Safari nem tud hangot megosztani.</li>
+              <li>Két asztali alkalmazás közvetlenül is kapcsolódhat egymáshoz. Böngészőben a szerver továbbítja a titkosított adatokat. A néző az <b>S</b> billentyűvel megnyithatja a statisztikát.</li>
+              <li>Az 5.1 vagy 7.1 hanghoz megfelelő hangkimenet szükséges. Fejhallgatóval kapcsold be a térhatást.</li>
+            </ol>
+            <p class="hint">Ha egyetlen ablak megosztásakor nincs hang, oszd meg inkább a teljes képernyőt. H.265 képhez a nézőnek H.265-öt lejátszó böngésző kell, a veszteségmentes képhez nem.</p>
+          </details>
+        </article>
+
+        <button id="shareBack" class="btn btn-ghost share-back" type="button" hidden>‹ Vissza</button>
+      </section>
+
+      <section id="pane-profile" role="region" aria-label="Profil és beállítások" hidden>
+        <div class="account box">
+          <h2>Fiók</h2>
+          <div class="account-who">
+            <div class="computer-text"><strong id="accountUser"></strong><span id="accountState">belépve</span></div>
+            <button id="accountLogout" class="btn" type="button">Kijelentkezés</button>
+          </div>
+          <details class="account-security">
+            <summary>Biztonság és passkey</summary>
+            <p class="hint">A módosításokhoz add meg a jelszavadat.</p>
+            <input id="securityPassword" type="password" autocomplete="current-password" placeholder="Jelszó" aria-label="Jelszó a módosításokhoz">
+            <h3>Passkey</h3>
+            <ul id="passkeyList" class="passkey-list"></ul>
+            <button id="passkeyAdd" class="btn" type="button">Passkey hozzáadása</button>
+            <p id="passkeyUnsupported" class="hint" hidden>Ez a böngésző vagy ez a cím nem tud passkey-t használni (HTTPS kell).</p>
+            <h3>Hitelesítő alkalmazás</h3>
+            <p id="totpState" class="hint"></p>
+            <div id="totpSetup" hidden>
+              <p class="hint">Add hozzá a hitelesítő alkalmazásodhoz ezt a kulcsot, majd írd be az első kódot. A kulcsot csak most látod.</p>
+              <code id="totpSecret" class="totp-secret"></code>
+              <a id="totpLink" class="hint" href="#">Megnyitás a hitelesítő alkalmazásban</a>
+            </div>
+            <input id="securityCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Hitelesítő kód" aria-label="Hitelesítő kód" hidden>
+            <button id="totpButton" class="btn" type="button">Bekapcsolás</button>
+            <h3>Elveszett eszköz</h3>
+            <p class="hint">Minden eszközön véget ér a belépés, ezen is. Utána a jelszavaddal lépsz be újra.</p>
+            <button id="accountLogoutAll" class="btn" type="button">Kijelentkezés mindenhol</button>
+            <p id="securityError" class="hint error" role="alert" hidden></p>
+          </details>
+        </div>
+        <section id="downloads" class="downloads" hidden aria-labelledby="dl-title">
+          <div>
+            <h2 id="dl-title">Asztali alkalmazás</h2>
+            <p class="hint">Az asztali alkalmazás a képet H.265 formátumban továbbítja, vagy ha a minőségnél az „Eredeti RGB · veszteségmentes” lehetőséget választod, képpontra pontosan. A felbontás, a képkockaszám és a bitráta a géptől és a hálózattól függ. Windowson 5.1 és 7.1 hangot is megoszthatsz. Macen a teljes rendszerhanghoz macOS 13 vagy újabb kell.</p>
+          </div>
+          <div class="dl-buttons">
+            <a id="dlWin" class="btn btn-lg" href="https://github.com/Shreklyx/screeen/releases/download/desktop-latest/ScreenShare-Setup.exe">Windows (64 bites)</a>
+            <a id="dlMac" class="btn btn-lg" href="https://github.com/Shreklyx/screeen/releases/download/desktop-latest/ScreenShare-mac.dmg">Mac (macOS 12.3+)</a>
+          </div>
+        </section>
+
+        <section id="iosInstall" class="downloads" hidden aria-labelledby="ios-title">
+          <div>
+            <h2 id="ios-title">iPhone / iPad</h2>
+            <p class="hint"><b>Nézéshez</b> elég a főképernyő: Safariban koppints a <b>Megosztás</b> gombra (négyzet felfelé nyíllal), majd a <b>Főképernyőhöz adás</b>-ra. Megosztani számítógépről lehet (az Apple böngészőből nem enged képernyőt megosztani).</p>
+          </div>
+        </section>
       </section>
     </section>
 

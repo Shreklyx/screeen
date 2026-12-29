@@ -601,8 +601,11 @@ export function createApp(config = loadConfig()) {
     return a.computers.map((c) => {
       // (an app can be the computer on more than one connection – its sign-in and the session it shares)
       const agents = conns.filter((x) => x.computer === c.id);
-      const room = agents.map((x) => (x.role === 'host' && x.room?.host === x ? x.room : null)).find(Boolean) || null;
-      return { id: c.id, name: c.name, os: c.os, added: c.added, online: agents.length > 0, room: room?.code || null, kind: room?.kind || null };
+      // … and share in more than one room: its always-available one (first), and what its user shares beside it
+      const rooms = agents.map((x) => (x.role === 'host' && x.room?.host === x ? { code: x.room.code, kind: x.room.kind } : null)).filter(Boolean)
+        .sort((x, y) => CONTROL_KINDS.has(y.kind) - CONTROL_KINDS.has(x.kind) || (x.code < y.code ? -1 : 1));
+      // (room, kind: the first of them – what the apps before `rooms` know)
+      return { id: c.id, name: c.name, os: c.os, added: c.added, online: agents.length > 0, room: rooms[0]?.code || null, kind: rooms[0]?.kind || null, rooms };
     });
   }
 

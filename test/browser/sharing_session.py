@@ -73,6 +73,8 @@ def main():
                 a.goto(url)
                 create_account(a, "anna")
                 expect(a.locator("#view-home")).to_be_visible(timeout=10000)
+                a.locator("#tab-share").click()
+                a.locator("#shareScreen").click()
                 a.locator("#shareFormat").select_option("lossless")
                 a.locator("#permanentRoom").check()
                 a.locator("#btnShare").click()
@@ -90,6 +92,8 @@ def main():
                 b.goto(url)
                 expect(b.locator("#view-home")).to_be_visible(timeout=10000)
                 b.evaluate(CANCEL)
+                b.locator("#tab-share").click()
+                b.locator("#shareScreen").click()
                 b.locator("#btnShare").click()
                 time.sleep(1)
                 assert a.evaluate("() => isLive() && host.code === %r" % code), "A's sharing was touched"
@@ -98,6 +102,7 @@ def main():
                 expect(b.locator("#view-home")).to_be_visible()
                 assert b.evaluate("() => host.code === null && host.signal === null"), "tab B still holds something of the room"
                 # and B watches in that same tab
+                b.locator("#tab-rooms").click()
                 b.locator("#joinCode").fill(link)
                 b.locator("#joinForm button[type=submit]").click()
                 check_picture(b, "Tab B")
@@ -148,6 +153,7 @@ def main():
                 a.locator("#askOk").click()
                 expect(viewer.locator("#overlayText")).to_contain_text("befejezte a megosztást", timeout=10000)
                 expect(a.locator("#view-home")).to_be_visible(timeout=10000)
+                a.locator("#shareScreen").click()  # (the tab is kept, and starts from the choices again)
                 a.locator("#btnShare").click()
                 expect(a.locator("#roomCode")).to_have_text(code, timeout=10000)
                 time.sleep(1.5)

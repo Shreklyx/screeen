@@ -1,6 +1,6 @@
 // The account. Nothing of the page shows before there is one: the gate stands in front of it – a new account, or
 // signing in (password, authenticator code, passkey). Only a temporary viewing link opens without one (app.js).
-// Then: My Computers ("Gépeim") and the account's security settings.
+// Then: the account's computers ("Gépek"), the rooms they share ("Szobák") and, in the profile, its security settings.
 // Loaded before app.js, which starts it (init); its helpers ($, store, createSignal, ask, toast …) are used only then.
 // The sign-in token stays in this browser (localStorage); the server keeps only its hash.
 window.ScreenShareAccount = (() => {
@@ -39,11 +39,10 @@ window.ScreenShareAccount = (() => {
     return err?.name === 'NotAllowedError' ? 'A passkey használata megszakadt.' : err?.message || 'Ismeretlen hiba.';
   }
   const OS = { windows: 'Windows', mac: 'Mac', linux: 'Linux', web: 'Böngésző' };
-  const SHARES = { remote: 'távoli asztalt oszt meg', gaming: 'játékot oszt meg', cinema: 'mozit vetít' };
   const CONTROL = new Set(['remote', 'gaming']); // (rooms to control – the others are only watched)
   const passkeys = Boolean(window.PublicKeyCredential && navigator.credentials && window.isSecureContext);
 
-  // what the page does with it (app.js): onSignedIn(), onSignedOut(text), onOpen(computer)
+  // what the page does with it (app.js): onSignedIn(), onSignedOut(text), onOpen(name, room, control)
   let page = { onSignedIn() {}, onSignedOut() {}, onOpen() {} };
   let signal = null; // the account's own connection
   let state = null; // the last {t: 'account'} from the server: signed in
@@ -294,44 +293,87 @@ window.ScreenShareAccount = (() => {
     });
   }
 
-  /* ---- My Computers ---- */
+  /* ---- the computers, and the rooms they share ---- */
 
-  const stateOf = (c) => (!c.online ? 'nincs bekapcsolva (vagy nem fut rajta az app)' : !c.room ? 'elérhető, most nem oszt meg' : SHARES[c.kind] || 'képernyőt oszt meg');
+  /** A computer's rooms: its always-available one and what is shared on it can go on side by side (an older server tells one). */
+  const roomsOf = (c) => (!c.online ? [] : Array.isArray(c.rooms) ? c.rooms : c.room ? [{ code: c.room, kind: c.kind }] : []);
 
-  function renderComputers() {
-    const button = (text, cls, run) => {
-      const b = document.createElement('button');
-      b.className = `btn ${cls}`;
-      b.type = 'button';
-      b.textContent = text;
-      b.addEventListener('click', run);
-      return b;
-    };
-    const rows = (state.computers || []).map((c) => {
-      const li = document.createElement('li');
-      li.className = !c.online ? '' : c.room ? 'online sharing' : 'online';
-      const dot = document.createElement('span');
-      dot.className = 'computer-dot';
-      const text = document.createElement('div');
-      text.className = 'computer-text';
-      const name = document.createElement('strong');
-      name.textContent = c.name;
-      const what = document.createElement('span');
-      what.textContent = `${OS[c.os] || c.os} · ${stateOf(c)}`;
-      text.append(name, what);
-      li.append(dot, text);
-      // a watching room opens to watch; a control room (remote desktop, gaming) to control – from a paired device
-      // only (this browser paired with the computer once, over its full link: the computer checks)
-      if (c.online && c.room) li.append(CONTROL.has(c.kind) ? button('Irányítás', 'btn-primary', () => page.onOpen(c)) : button('Megnézem', '', () => page.onOpen(c)));
-      li.append(button('Eltávolítás', 'btn-ghost btn-sm', async () => {
+  /** What a computer is doing, which of its rooms can be watched and controlled – and when one cannot, why, and what
+   *  helps. (The apps say the same: native/common/computers.h.) */
+  function cardOf(c) {
+    const rooms = roomsOf(c);
+    const control = rooms.find((r) => CONTROL.has(r.kind));
+    const watch = control || rooms[0];
+    if (!c.online) return { look: '', state: 'Offline', help: 'Kapcsold be a gépet, és indítsd el rajta a Zeylut.' };
+    if (!watch) return { look: 'online', state: 'Online', help: 'Most nem érhető el innen. Kapcsold be rajta az állandó elérést, vagy indíts rajta megosztást.' };
+    if (!control) return { look: 'online sharing', state: watch.kind === 'cinema' ? 'Mozit vetít' : 'Képernyőt oszt meg', watch, help: 'Most csak nézhető. Az irányításhoz kapcsold be rajta az állandó elérést.' };
+    return { look: 'online sharing', state: control.kind === 'gaming' ? 'Elérhető, távoli játékra' : 'Elérhető', watch, control, help: '' };
+  }
+
+  function element(tag, cls, ...inside) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    el.append(...inside);
+    return el;
+  }
+
+  function button(text, cls, run) {
+    const b = element('button', `btn ${cls}`, text);
+    b.type = 'button';
+    if (run) b.addEventListener('click', run);
+    else b.disabled = true;
+    return b;
+  }
+
+  const opened = new Set(); // whose details are open (the list is drawn again whenever something changes)
+
+  function computerRow(c) {
+    const card = cardOf(c);
+    const text = element('div', 'computer-text', element('strong', '', c.name), element('span', '', `${OS[c.os] || c.os} · ${card.state}`));
+    if (card.help) text.append(element('span', 'computer-help', card.help));
+    // watching sends nothing there; controlling asks for control at once. A control room lets in paired devices only
+    // (this browser paired with the computer once, over its full link: the computer checks)
+    const watch = button('Nézés', '', card.watch && (() => page.onOpen(c.name, card.watch, false)));
+    const control = button('Irányítás', 'btn-primary', card.control && (() => page.onOpen(c.name, card.control, true)));
+    for (const b of [watch, control]) {
+      b.setAttribute('aria-label', `${b.textContent}: ${c.name}`);
+      if (b.disabled) b.title = card.help;
+    }
+    const more = button('⋯', 'btn-ghost computer-more', () => {
+      if (!opened.delete(c.id)) opened.add(c.id);
+      details.hidden = !opened.has(c.id);
+      more.setAttribute('aria-expanded', String(!details.hidden));
+    });
+    const details = element('div', 'computer-details',
+      element('span', 'hint', c.added ? `A fiókban ${new Date(c.added).toLocaleDateString('hu-HU')} óta.` : ''),
+      button('Eltávolítás a fiókból', 'btn-danger btn-sm', async () => {
         if (await ask({ title: `Eltávolítod a fiókból: ${c.name}?`, text: 'A gép újra megjelenik, ha azon ismét belépnek ebbe a fiókba.', ok: 'Eltávolítás', danger: true }))
           socket().send({ t: 'computer-remove', id: c.id });
       }));
-      return li;
-    });
+    details.hidden = !opened.has(c.id);
+    more.setAttribute('aria-label', `Részletek: ${c.name}`);
+    more.setAttribute('aria-expanded', String(!details.hidden));
+    return element('li', card.look, element('span', 'computer-dot'), text, element('div', 'computer-buttons', watch, control, more), details);
+  }
+
+  function roomRow(c, room) {
+    const text = element('div', 'computer-text', element('strong', '', c.name), element('span', '', `${room.kind === 'cinema' ? 'Mozi' : 'Képernyőmegosztás'} · csak nézés · kód: ${room.code}`));
+    const go = button('Belépés', '', () => page.onOpen(c.name, room, false));
+    go.setAttribute('aria-label', `Belépés: ${c.name}, ${room.code}`);
+    return element('li', 'online sharing', element('span', 'computer-dot'), text, element('div', 'computer-buttons', go));
+  }
+
+  function renderComputers() {
+    const computers = state.computers || [];
+    const rows = computers.map(computerRow);
     $('#computerList').replaceChildren(...rows);
     $('#computerList').hidden = !rows.length;
     $('#computerEmpty').hidden = Boolean(rows.length);
+    // (a computer's own background connection is no room to go in to: that is under Gépek)
+    const rooms = computers.flatMap((c) => roomsOf(c).filter((r) => !CONTROL.has(r.kind)).map((r) => roomRow(c, r)));
+    $('#roomList').replaceChildren(...rooms);
+    $('#roomList').hidden = !rooms.length;
+    $('#roomEmpty').hidden = Boolean(rooms.length);
   }
 
   async function signOut() {
