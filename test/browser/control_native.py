@@ -44,6 +44,11 @@ navigator.getGamepads = () => {
 """
 
 
+# the computer's picture: the test card, which says which picture it is and counts the clicks on its target
+RUN = 'run-browser-control'
+CARD = Path(__file__).with_name('card.js').read_text()
+
+
 def wait_line(path, prefix, timeout=15):
     end = time.time() + timeout
     while time.time() < end:
@@ -93,7 +98,7 @@ def main():
             assert token.exists() and token.read_text().strip(), made.stdout + made.stderr
             with open(log, 'w') as out:
                 host = subprocess.Popen([args.cli.resolve(), 'host', '--server', url, '--account-token-file', str(token),
-                                         '--computer', 'Gamer PC:windows', '--pattern',
+                                         '--computer', 'Gamer PC:windows', '--card', RUN,
                                          '--seconds', '120', '--kind', 'remote', '--device-key', str(Path(state) / 'host.key'),
                                          '--device-name', 'Gamer PC', '--trust-file', str(trust), '--allow-pairing', '60',
                                          '--approve-pairing', '--pads', '1'], stdout=out, stderr=subprocess.STDOUT)
@@ -145,6 +150,21 @@ def main():
                 # 3. control: asked for at once (it was opened to control it), given (unattended for the paired device)
                 expect(page.locator('#btnControl')).to_have_attribute('aria-pressed', 'true', timeout=10000)
                 ok('control granted to the paired browser')
+                # the picture itself: this run's, each one new, in order, its colours and its moving square right; and
+                # the target clicked – every click comes back on a picture
+                page.evaluate(CARD)
+                page.evaluate('(run) => { window.__card = zeyluCard.watch(run); }', RUN)
+                page.wait_for_timeout(3000)
+                box = page.locator('#directCanvas').bounding_box()
+                for i in range(30):
+                    page.mouse.click(box['x'] + box['width'] * 69 / 80, box['y'] + box['height'] * 16 / 45)
+                    assert page.evaluate('() => window.__card.settled(3000)'), f'click {i}: no picture shows it'
+                card = page.evaluate('() => { window.__card.stop(); return window.__card.result(); }')
+                print('card:', json.dumps(card), flush=True)
+                assert card['fresh'] >= 100 and card['foreign'] + card['unreadable'] + card['back'] + card['torn'] == 0, card
+                assert card['chartWorst'] <= 2, card
+                assert card['clicks']['answered'] == 30, card
+                ok('the picture is this run\'s, in order, with the right colours; 30 clicks came back on it')
                 box = page.locator('#directCanvas').bounding_box()
                 cx, cy = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
                 for i in range(20):
@@ -203,8 +223,8 @@ def main():
             print('applied at the computer:', applied, '| sent by the page:', sent, flush=True)
             assert applied['abs'] >= 20, applied
             ok(f"{applied['abs']} pointer moves applied")
-            assert applied['buttonDown'] == 2 and applied['buttonUp'] == 2, applied
-            ok('both clicks (left, right) pressed and released')
+            assert applied['buttonDown'] == 32 and applied['buttonUp'] == 32, applied
+            ok('the thirty clicks on the target and the two after them (left, right) pressed and released')
             assert applied['wheel'] == 120, applied
             ok('the wheel: one notch up')
             assert applied['keyDown'] == applied['keyUp'] == 4, applied

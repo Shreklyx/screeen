@@ -111,6 +111,7 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
   uint32_t poolWidth = 0, poolHeight = 0;
   CAMetalLayer* metal = nil;
   CVMetalTextureCacheRef cache = nullptr;
+  std::function<void(CVPixelBufferRef, double capture)> seen; // (tests: each picture as it goes to the screen)
 
   mutable std::mutex mu;
   Stats stats;
@@ -395,6 +396,7 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
       if (shown) CVPixelBufferRelease(shown);
       shown = image;
     }
+    if (seen) seen(image, capture);
     double now = nowMs();
     std::lock_guard<std::mutex> l(mu);
     ++frames;

@@ -34,6 +34,7 @@ class MacPlayer {
   Stats stats() const;
 
  private:
+  friend struct MacPlayerTest;
   struct Impl;
   std::shared_ptr<Impl> impl_;
 };

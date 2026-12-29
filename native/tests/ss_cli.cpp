@@ -18,6 +18,8 @@
 //         [--tone (a 440/660 Hz stereo tone as the sound: lossless FLAC, and/or Opus to the viewers whose session has it)]
 //         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
+//         [--card RUN (every picture painted anew: the test card, testcard.h; its target counts the clicks)] [--size WxH]
+//         [--encode (the card in H.265, by this computer's own encoder, as the app does; else lossless)]
 //         [--lock-at S --unlock-at S (the screen locked: nobody controls it meanwhile)]
 //         [--pause-at S --live-at S (the picture paused, then going on)] [--dismiss-at S (everyone watching sent out)]
 //         [--pair-answer-delay-ms N (simulate the owner reading the pairing dialog)]
@@ -29,6 +31,9 @@
 //         [--no-relay (straight to the other end only)] [--relay] [--turn] [--tcp] (that way only)
 //   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
 //         [--verify-pattern [--bars] (every picture exactly the host's fixture)]
+//         [--verify-card RUN (every picture exactly the card it says it is; missing, repeated ones counted)]
+//         [--decode (with it: H.265 too, by this computer's own decoder – how close each picture came)]
+//         [--clicks N (with --verify-card, in a room this device controls: from a click to the picture showing it)]
 //         [--opus (plays Opus: lists "hevc-opus-v1")] [--verify-tone (FLAC: bit for bit; Opus: SNR ≥ 15 dB)]
 //         [--drop-opus N (every Nth Opus packet lost on its way: the copy / concealment)]
 //   ss-cli ws-bench --url ws://127.0.0.1:8095 [--count 240]   (round trips through an echo server; SS_NAGLE=1:
@@ -58,6 +63,7 @@
 #include "engine.h"
 #include "flac_sender.h"
 #include "opus_audio.h"
+#include "card_codec.h"
 #include "pixel_lossless.h"
 #include "crypto.h"
 
@@ -332,8 +338,10 @@ static void onStopSignal(int) { gStop = 1; }
 
 static int host(int argc, char** argv) {
   const std::string hevcFile = arg(argc, argv, "--hevc");
-  const bool losslessSource = flag(argc, argv, "--pattern") || flag(argc, argv, "--8k-pq");
-  if (hevcFile.empty() && !losslessSource) {
+  const std::string cardRun = arg(argc, argv, "--card");
+  const bool encode = !cardRun.empty() && flag(argc, argv, "--encode");
+  const bool losslessSource = flag(argc, argv, "--pattern") || flag(argc, argv, "--8k-pq") || (!cardRun.empty() && !encode);
+  if (hevcFile.empty() && !losslessSource && !encode) {
     line("host requires --hevc FILE (H.265) or --pattern (lossless SLP1)");
     return 2;
   }
@@ -356,22 +364,33 @@ static int host(int argc, char** argv) {
   if (fps < 1 || fps > 240 || !std::isfinite(kbpsMax) || kbpsMax < 0 || kbpsMax > 5000000) return 2; // (up to 5 Gbit/s)
   const bool tiled = flag(argc, argv, "--8k-pq");
   const bool colourBars = !tiled && flag(argc, argv, "--bars");
-  const unsigned width = tiled ? pq8k().width : colourBars ? 1280 : 64;
-  const unsigned height = tiled ? pq8k().height : colourBars ? 720 : kbpsMax ? std::max(1u, unsigned(kbpsMax * 1000 / (8 * fps * width * 4))) : 16;
+  unsigned cardW = 1280, cardH = 720;
+  if (const std::string size = arg(argc, argv, "--size"); !size.empty() && (std::sscanf(size.c_str(), "%ux%u", &cardW, &cardH) != 2 || cardW < 640 || cardH < 360 || cardW > 4096 || cardH > 4096 || cardW % 2 || cardH % 2)) {
+    line("--size WxH: even, from 640x360 to 4096x4096");
+    return 2;
+  }
+  const bool large = colourBars || !cardRun.empty();
+  const unsigned width = tiled ? pq8k().width : !cardRun.empty() ? cardW : large ? 1280 : 64;
+  const unsigned height = tiled ? pq8k().height : !cardRun.empty() ? cardH : large ? 720 : kbpsMax ? std::max(1u, unsigned(kbpsMax * 1000 / (8 * fps * width * 4))) : 16;
   Bytes raster, frame;
   if (tiled) {
     raster.resize(size_t(width) * height * 4);
     checkRamp(raster, true);
-  } else {
+  } else if (cardRun.empty()) {
     raster = colourBars ? bars(width, height) : pattern(width, height);
     frame = pixel::encode(raster.data(), width, height, size_t(width) * 4);
   }
+  std::unique_ptr<card::Painter> painter;
+  if (!cardRun.empty()) painter = std::make_unique<card::Painter>(int(width), int(height), cardRun);
+  std::atomic<unsigned> clicks{0};
   std::atomic<bool> streaming{false}, key{true};
   std::atomic<int> keyframes{0};
   std::atomic<double> asked{kbpsMax}; // (H.265: the bitrate the engine asks for, kbit/s)
   double natural = 0;                 // (H.265: the file's own bytes a frame)
   for (const Bytes& u : units) natural += double(u.size()) / double(units.size());
-  bool lossless = hevcFile.empty();
+  bool lossless = hevcFile.empty() && !encode;
+  std::unique_ptr<card::Sharer> sharer; // (after the engine: gone before it)
+  card::Sharer* pipeline = nullptr;
   EngineConfig cfg;
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
   if (tiled) cfg.tileFormat = pq8k();
@@ -445,20 +464,37 @@ static int host(int argc, char** argv) {
     if (!chat.on(e) && (e["type"].str() != "viewers" || logViewers)) line("EVENT " + logged(e));
   };
   // --no-input: a sharer that cannot apply input: control is refused ("unsupported")
-  if (!flag(argc, argv, "--no-input")) cb.input = [&applied](const input::Event& e) { applied.on(e); };
+  double pointerX = 0, pointerY = 0; // (the engine's thread)
+  if (!flag(argc, argv, "--no-input")) cb.input = [&](const input::Event& e) {
+    applied.on(e);
+    if (e.type == input::kMoveAbs) { pointerX = e.a / 65535.0; pointerY = e.b / 65535.0; }
+    if (painter && e.type == input::kButton && e.a == input::kLeft && e.b && card::onTarget(pointerX, pointerY, int(width), int(height))) ++clicks;
+  };
   if (const std::string why = arg(argc, argv, "--input-blocked"); !why.empty()) cb.inputBlocked = [why] { return why; };
   // --pads N: this computer presents N virtual game controllers (the test counts what would be pressed on them)
   if (const int pads = std::atoi(arg(argc, argv, "--pads", "0").c_str()); pads > 0) cb.inputPads = [pads] { return pads; };
   cb.streaming = [&](bool on) {
     streaming = on;
+    if (pipeline) pipeline->setStreaming(on);
     line(std::string("STREAMING ") + (on ? "on" : "off"));
   };
-  cb.keyframe = [&] { key = true; keyframes++; };
-  cb.bitrate = [&asked](double bps) {
+  cb.keyframe = [&] { key = true; keyframes++; if (pipeline) pipeline->keyframe(); };
+  cb.bitrate = [&](double bps) {
     line("BITRATE " + std::to_string(int(bps)));
     asked = bps / 1000;
+    if (pipeline) pipeline->setBitrate(bps);
   };
   Engine engine(cfg, cb);
+  if (encode) {
+    std::string why;
+    sharer = card::openSharer(engine, int(width), int(height), fps, why);
+    if (!sharer) {
+      line("--encode: " + why);
+      return 3;
+    }
+    pipeline = sharer.get();
+  }
+  struct Gone { std::unique_ptr<card::Sharer>& s; ~Gone() { s.reset(); } } gone{sharer};
   hostEngine = &engine;
   chat.engine = &engine;
   engine.setName(arg(argc, argv, "--name"));
@@ -573,6 +609,11 @@ static int host(int argc, char** argv) {
     double wait = next - nowMs();
     if (wait > 0) sleepExactly(wait);
     if (!streaming) continue;
+    if (encode) {
+      const double shown = nowMs();
+      sharer->picture(painter->frame(uint32_t(hevcSent++), uint8_t(clicks)), shown);
+      continue;
+    }
     if (!lossless) {
       if (key.exchange(false)) u = 0; // (the stream again from its first access unit: VPS/SPS/PPS + IDR)
       const Bytes& au = units[u % units.size()];
@@ -598,6 +639,10 @@ static int host(int argc, char** argv) {
       Bytes packet;
       if (tiles::encode(*cfg.tileFormat, 1, index, raster.data(), raster.size(), width * 4, packet))
         engine.sendLosslessVideo(std::move(packet), start, 0);
+    } else if (painter) {
+      const double painted = nowMs();
+      const card::View v = painter->frame(uint32_t(n), uint8_t(clicks));
+      engine.sendLosslessVideo(pixel::encode(v.data, width, height, v.stride), painted, double(n) * 1e6 / fps);
     } else engine.sendLosslessVideo(frame, nowMs(), double(n) * 1e6 / fps);
     n++;
     if (nowMs() - lastViewers > 2000) {
@@ -609,6 +654,7 @@ static int host(int argc, char** argv) {
   if (tone.joinable()) tone.join();
   line("SENT " + std::to_string(n) + " hevc " + std::to_string(hevcSent) + " keyframe-requests " + std::to_string(keyframes.load()));
   line("INPUT " + applied.json().dump());
+  if (sharer) line("ENCODER " + sharer->about().dump());
   hostEngine = nullptr;
   if (flag(argc, argv, "--keep")) engine.keepRoom();
   chat.engine = nullptr;
@@ -636,6 +682,14 @@ static int view(int argc, char** argv) {
     return 2;
   }
   uint64_t hevcFrames = 0, hevcKeys = 0, hevcBad = 0;
+  const std::string cardRun = arg(argc, argv, "--verify-card");
+  std::unique_ptr<card::Painter> painter;
+  card::Series cards(card::runOf(cardRun));
+  std::unique_ptr<card::Clicker> clicker;
+  std::unique_ptr<card::Player> player;     // (--decode: H.265 as the app plays it)
+  std::vector<double> textDb, wholeDb, shownMs; // how close to the card a picture came; from painted to drawn
+  double chartWorst = 0;
+  uint64_t checkedAfter = 0;
   bool hevcFirstKey = false;
   Bytes surface;
   std::unique_ptr<tiles::Receiver> tiledReceiver;
@@ -663,7 +717,8 @@ static int view(int argc, char** argv) {
   Engine* enginePtr = nullptr;
   EngineConfig cfg;
   if (tiled) cfg.tileFormat = pq8k();
-  cfg.hevcDecode = flag(argc, argv, "--hevc") || !hevcUnits.empty();
+  const bool decode = flag(argc, argv, "--decode");
+  cfg.hevcDecode = flag(argc, argv, "--hevc") || !hevcUnits.empty() || decode;
   cfg.opusDecode = flag(argc, argv, "--opus");
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
@@ -749,6 +804,7 @@ static int view(int argc, char** argv) {
       return;
     }
     if (m.hevc) {
+      if (player) player->push(d, n, m.key, m.capture);
       // H.265: one of the file's access units, byte for byte (after it: only the zeros it was padded with)
       if (!hevcUnits.empty()) {
         bool found = false;
@@ -824,6 +880,16 @@ static int view(int argc, char** argv) {
       }
       if (expected != decoded.pixels) { ++pixelErrors; return; }
     }
+    if (!cardRun.empty()) {
+      const int w = int(decoded.width), h = int(decoded.height), unit = card::unitFor(w, h);
+      const card::View got{decoded.pixels.data(), w, h, size_t(w) * 4};
+      card::Id id;
+      const bool readable = card::read(got, 0, 0, unit, id);
+      cards.add(readable, id, nowMs());
+      if (!painter) painter = std::make_unique<card::Painter>(w, h, cardRun);
+      if (!readable || card::compare(got, 0, 0, painter->frame(id.frame, id.clicks), {0, 0, w, h}).pixels) { ++pixelErrors; return; }
+      if (clicker && granted) clicker->picture(id, nowMs(), unit, w, h);
+    }
     if (!sawFrame) {
       uint8_t digest[32];
       sha256(decoded.pixels.data(), decoded.pixels.size(), digest);
@@ -847,11 +913,44 @@ static int view(int argc, char** argv) {
   };
   Engine engine(cfg, cb);
   enginePtr = &engine;
+  if (decode && !cardRun.empty()) {
+    player = card::openPlayer([&](const card::View& got, double capture) {
+      const double now = nowMs(), off = engine.clockOffset();
+      std::lock_guard<std::mutex> l(mu);
+      const int unit = card::unitFor(got.width, got.height);
+      card::Id id;
+      const bool readable = card::read(got, 0, 0, unit, id);
+      if (cards.add(readable, id, now, readable && !card::whole(got, 0, 0, unit, id.frame)) != card::Series::kNew) return;
+      if (std::isfinite(off)) shownMs.push_back(now + off - capture);
+      if (clicker && granted) clicker->picture(id, now, unit, got.width, got.height);
+      if (cards.fresh < checkedAfter) return;
+      checkedAfter = cards.fresh + 15; // (the closer look: four times a second)
+      if (!painter) painter = std::make_unique<card::Painter>(got.width, got.height, cardRun);
+      const card::View want = painter->frame(id.frame, id.clicks);
+      textDb.push_back(card::compare(got, 0, 0, want, {unit, 23 * unit, 78 * unit, 8 * unit}).psnr);
+      wholeDb.push_back(card::compare(got, 0, 0, want, painter->whole()).psnr);
+      if (cards.fresh > 30) chartWorst = std::max(chartWorst, card::chartError(got, 0, 0, unit));
+    }, [&engine] { return engine.clockOffset(); }, [&engine] { engine.requestKeyframe(); });
+    if (!player) {
+      line("--decode: no H.265 decoder in this build");
+      return 3;
+    }
+  }
   chat.engine = &engine;
   engine.setName(arg(argc, argv, "--name"));
   if (!arg(argc, argv, "--access").empty()) engine.setAccess(arg(argc, argv, "--access"));
+  if (const int wanted = std::atoi(arg(argc, argv, "--clicks", "0").c_str()); wanted > 0 && !cardRun.empty())
+    clicker = std::make_unique<card::Clicker>(wanted, [&engine](double x, double y) {
+      input::Event e[3];
+      e[0].type = input::kMoveAbs;
+      e[0].a = int(x * 65535);
+      e[0].b = int(y * 65535);
+      for (int i : {1, 2}) { e[i].type = input::kButton; e[i].a = input::kLeft; e[i].b = i == 1; }
+      engine.sendInput(e, 3);
+    });
   engine.join(arg(argc, argv, "--code"));
   double start = nowMs();
+  if (clicker) engine.requestControl(true);
   if (pair) {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     engine.requestPairing();
@@ -895,6 +994,7 @@ static int view(int argc, char** argv) {
     }
   }
   while (nowMs() - start < seconds * 1000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  if (player) player->detach();
   std::lock_guard<std::mutex> l(mu);
   std::sort(lat.begin(), lat.end());
   Json r = Json::object();
@@ -902,6 +1002,19 @@ static int view(int argc, char** argv) {
   if (tiledReceiver) r.set("tilesReceived", double(tilesReceived)).set("incompleteFrames", double(tiledReceiver->incompleteFrames()));
   r.set("pixelErrors", double(pixelErrors)).set("notOpaque", double(notOpaque)).set("firstPixelSha256", firstHash);
   if (notOpaque) r.set("firstNotOpaque", firstNotOpaque);
+  if (!cardRun.empty())
+    r.set("card", Json::object().set("fresh", double(cards.fresh)).set("again", double(cards.again)).set("back", double(cards.back)).set("missed", double(cards.missed))
+                      .set("foreign", double(cards.foreign)).set("unreadable", double(cards.unreadable)).set("fps", cards.fps()).set("longestMs", cards.longestMs).set("torn", double(cards.torn)));
+  if (player) {
+    const auto q = [](const std::vector<double>& v, double p) { return v.empty() ? Json() : Json(std::round(card::quantile(v, p) * 100) / 100); };
+    r.set("decoder", player->about());
+    r.set("shown", Json::object().set("p50", q(shownMs, 0.5)).set("p95", q(shownMs, 0.95)).set("p99", q(shownMs, 0.99)).set("max", q(shownMs, 1)).set("n", double(shownMs.size())));
+    r.set("quality", Json::object().set("textDbMedian", q(textDb, 0.5)).set("textDbWorst", q(textDb, 0)).set("wholeDbMedian", q(wholeDb, 0.5)).set("chartWorst", std::round(chartWorst * 10) / 10).set("n", double(textDb.size())));
+  }
+  if (clicker) {
+    const auto q = [&](double p) { return clicker->ms.empty() ? Json() : Json(std::round(card::quantile(clicker->ms, p) * 100) / 100); };
+    r.set("clicks", Json::object().set("answered", double(clicker->ms.size())).set("lost", double(clicker->lost)).set("p50", q(0.5)).set("p95", q(0.95)).set("p99", q(0.99)).set("max", q(1)));
+  }
   r.set("lossless", double(lossless)).set("losslessBad", double(losslessBad));
   const double opusSnr = opusError > 0 ? 10 * std::log10(opusSignal / opusError) : (opusSignal > 0 ? 99 : 0);
   r.set("opusPackets", double(opusPackets)).set("opusBad", double(opusBad)).set("opusDecoded", double(opusRx.decoded()));
@@ -933,7 +1046,7 @@ static int view(int argc, char** argv) {
   enginePtr = nullptr;
   chat.engine = nullptr;
   const bool toneBad = verifyTone && (opusPackets ? opusBad || opusSnr < 15 || lossless : !lossless || losslessBad);
-  return pixelErrors || hevcBad || toneBad || ((tiled || verifyPattern) && !frames) ||
+  return pixelErrors || hevcBad || toneBad || ((tiled || verifyPattern) && !frames) || (!cardRun.empty() && (!cards.fresh || cards.unreadable || cards.foreign || cards.torn)) ||
                  (!hevcUnits.empty() && !hevcFrames)
              ? 1
              : 0;
