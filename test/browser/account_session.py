@@ -15,6 +15,7 @@ import time
 from urllib.request import urlopen
 
 from playwright.sync_api import expect, sync_playwright
+from own_computer import PLAY
 from pixel_session import ACCOUNT_PASSWORD, create_account
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,26 +32,6 @@ def totp(secret, step):
     h = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
     o = h[19] & 15
     return "%06d" % ((struct.unpack(">I", h[o:o + 4])[0] & 0x7FFFFFFF) % 1000000)
-
-
-# A computer of the account, as the desktop app is: it signs in with the token, says which computer it is,
-# and shares its screen (a watching room). Kept open in the page.
-COMPUTER = """async (token) => {
-  const ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws');
-  window.pc = ws;
-  const next = (t) => new Promise((resolve) => ws.addEventListener('message', function on(e) {
-    const m = JSON.parse(e.data);
-    if (m.t === t || m.t === 'error') { ws.removeEventListener('message', on); resolve(m); }
-  }));
-  await new Promise((r) => ws.addEventListener('open', r, { once: true }));
-  ws.send(JSON.stringify({ t: 'account-resume', token }));
-  await next('account');
-  const key = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
-  ws.send(JSON.stringify({ t: 'computer', id: key, name: 'Irodai gép', os: 'windows' }));
-  await next('account');
-  ws.send(JSON.stringify({ t: 'host', kind: 'screen' }));
-  return (await next('hosted')).code;
-}"""
 
 
 def sign_in(page, user, password=ACCOUNT_PASSWORD):
@@ -122,9 +103,9 @@ def main():
                 expect(page.locator("#accountUser")).to_have_text("anna")
                 expect(page.locator("#computerEmpty")).to_be_visible()
 
-                # a computer of the account comes online and shares: listed, with a way to watch
-                token = page.evaluate("() => JSON.parse(localStorage.getItem('ss-account-token'))")
-                code = page.evaluate(COMPUTER, token)
+                # a computer of the account comes online and shares (a watching room; kept open in the page): listed, with
+                # a way to watch
+                code, = page.evaluate(PLAY, {"user": "anna", "password": ACCOUNT_PASSWORD, "name": "Irodai gép", "os": "windows", "share": ["screen"]})["codes"]
                 item = page.locator("#computerList li")
                 expect(item).to_contain_text("Irodai gép", timeout=10000)
                 expect(item).to_contain_text("Képernyőt oszt meg")

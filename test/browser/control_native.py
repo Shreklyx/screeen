@@ -1,11 +1,12 @@
 """Remote control from a browser, against the real native sharer (ss-cli: the apps' C++ engine).
 
-The computer is signed in to an account (REQUIRE_ACCOUNT, no password anywhere). A Chromium page signs in to the same
-account, finds the computer under "Gépek" and opens it to control it: not paired yet, it asks for the computer's full
-link, then to pair (the computer's owner says yes), connects as the paired device (its device key proved, mixed into
-the connection's keys), gets control and sends mouse, wheel, keys and a game controller. The sharer counts what it
-applied: every press has its release, nothing stays held. Then the page comes back as the paired device with no pairing
-at all; a second browser of the account that is not paired gets no picture and no control, another account nothing.
+The computer is signed in to an account (REQUIRE_ACCOUNT, no password anywhere), and lets in paired devices only. A
+Chromium page of the same account finds it under "Gépek" and opens it to control it: the page asks for its full link, then
+to pair (the computer's owner says yes), connects as the paired device (its device key proved, mixed into the connection's
+keys), gets control and sends mouse, wheel, keys and a game controller. The sharer counts what it applied: every press has
+its release, nothing stays held. Then the page comes back as the paired device with no pairing at all; a second browser of
+the account that is not paired gets no picture and no control, another account nothing.
+(Without pairing, between the account's approved devices: own_native.py.)
 
 Usage: python test/browser/control_native.py /absolute/path/to/ss-cli
 """
@@ -89,22 +90,6 @@ def main():
                     time.sleep(0.1)
             trust = Path(state) / 'trusted.txt'
             trust.write_text('')
-            # the computer: signed in to the account, a remote-desktop room, its own device key, one virtual game
-            # controller; its owner says yes to the pairing (--approve-pairing) – control then needs no further yes
-            # (as the app's "allow when paired")
-            token = Path(state) / 'pc.token'
-            made = subprocess.run([args.cli.resolve(), 'account', '--server', url, '--register', f'anna:{ACCOUNT_PASSWORD}',
-                                   '--token-file', str(token), '--seconds', '2'], capture_output=True, text=True, timeout=20)
-            assert token.exists() and token.read_text().strip(), made.stdout + made.stderr
-            with open(log, 'w') as out:
-                host = subprocess.Popen([args.cli.resolve(), 'host', '--server', url, '--account-token-file', str(token),
-                                         '--computer', 'Gamer PC:windows', '--card', RUN,
-                                         '--seconds', '120', '--kind', 'remote', '--device-key', str(Path(state) / 'host.key'),
-                                         '--device-name', 'Gamer PC', '--trust-file', str(trust), '--allow-pairing', '60',
-                                         '--approve-pairing', '--pads', '1'], stdout=out, stderr=subprocess.STDOUT)
-            room = wait_line(log, 'ROOM')
-            code = wait_line(log, 'CODE')
-            host_dev = wait_line(log, 'DEVICE')
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=os.environ.get('CHROMIUM') or shutil.which('chromium'))
                 ctx = browser.new_context(viewport={'width': 1280, 'height': 720})
@@ -112,12 +97,31 @@ def main():
                 page.add_init_script(PAD)
                 page.on('console', lambda m: print('page:', m.text) if m.type in ('error', 'warning') else None)
                 page.goto(url)
-                sign_in(page, 'anna')
+                create_account(page, 'anna')
+                expect(page.locator('#pane-computers')).to_be_visible(timeout=10000)
+                # the computer: signed in to the account by itself, a remote-desktop room, its own device key, one virtual
+                # game controller; its owner says yes to the pairing (--approve-pairing) – control then needs no further
+                # yes (as the app's "allow when paired")
+                token = Path(state) / 'pc.token'
+                made = subprocess.run([args.cli.resolve(), 'account', '--server', url, '--login', f'anna:{ACCOUNT_PASSWORD}',
+                                       '--token-file', str(token), '--seconds', '2'], capture_output=True, text=True, timeout=20)
+                assert token.exists() and token.read_text().strip(), made.stdout + made.stderr
+                with open(log, 'w') as out:
+                    host = subprocess.Popen([args.cli.resolve(), 'host', '--server', url, '--account-token-file', str(token),
+                                             '--computer', 'Gamer PC:windows', '--card', RUN,
+                                             '--seconds', '120', '--kind', 'remote', '--device-key', str(Path(state) / 'host.key'),
+                                             '--device-name', 'Gamer PC', '--trust-file', str(trust), '--allow-pairing', '60',
+                                             '--approve-pairing', '--pads', '1'], stdout=out, stderr=subprocess.STDOUT)
+                room = wait_line(log, 'ROOM')
+                code = wait_line(log, 'CODE')
+                host_dev = wait_line(log, 'DEVICE')
 
-                # 1. the account's computer, opened to control it. Not paired: it takes the computer's full link (the
-                #    key in it proves the computer) – the code alone is not enough
+                # 1. the account's computer, not paired – and it lets in paired devices only (a yes to it in the account
+                #    would change nothing): it takes its full link (the key in it proves the computer), the code alone is
+                #    not enough
                 item = page.locator('#computerList li', has_text='Gamer PC')
                 expect(item).to_contain_text('Elérhető', timeout=10000)
+                expect(item).to_contain_text('Csak párosított eszközt enged be.')
                 item.get_by_role('button', name='Irányítás').click()
                 expect(page.locator('#overlayText')).to_contain_text('Erre csak egyszer van szükség', timeout=20000)
                 expect(page.locator('#btnControl')).to_be_hidden()
@@ -199,6 +203,7 @@ def main():
                 other.goto(f'{url}/#{room}')
                 sign_in(other, 'anna')
                 expect(other.get_by_role('button', name='Párosítás kérése')).to_be_visible(timeout=20000)
+                expect(other.locator('#overlayText')).to_contain_text('csak párosított eszköz irányíthatja')
                 expect(other.locator('#btnControl')).to_be_hidden()
                 assert other.evaluate('() => viewer.direct === null'), 'an unpaired device gets no connection'
                 # … and with the code only (no key): it cannot even ask to pair

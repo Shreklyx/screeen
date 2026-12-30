@@ -765,7 +765,7 @@ struct Engine::Impl {
   }
   void refuseDevice(Viewer& v) {
     send(Json::object().set("t", "signal").set("to", v.id).set("data", Json::object().set("type", "unsupported").set("why", "device")));
-    v.ownDevice = false;
+    v.deviceAuth = v.ownDevice = false; // (in the list it is nobody's device now)
     directFailed(v, "device");
   }
 

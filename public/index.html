@@ -87,11 +87,11 @@
       <form id="guestForm" class="card gate-card" novalidate autocomplete="off">
         <h2>Ideiglenes nézés</h2>
         <div class="link-row">
-          <input id="guestLink" type="text" autocapitalize="off" spellcheck="false" placeholder="ideiglenes meghívó linkje" aria-label="Ideiglenes meghívó linkje">
+          <input id="guestLink" type="text" autocapitalize="off" spellcheck="false" placeholder="ideiglenes meghívó linkje vagy kódja" aria-label="Ideiglenes meghívó linkje vagy kódja">
           <button class="btn" type="submit">Megnézem</button>
         </div>
         <p id="guestError" class="hint error" role="alert" hidden></p>
-        <p class="hint">Fiók nélkül csak az nézhet, akinek a megosztó ideiglenes linket küldött. Irányítani ezzel nem lehet.</p>
+        <p class="hint">Fiók nélkül csak az nézhet, akinek a megosztó ideiglenes linket vagy kódot küldött. Irányítani ezzel nem lehet.</p>
       </form>
 
       <ul class="features">
@@ -115,6 +115,12 @@
         </button>
       </div>
 
+      <!-- a device that waits for its owner's yes: this one, or another -->
+      <div id="deviceNotice" class="notice" role="status" hidden>
+        <p id="deviceNoticeText"></p>
+        <div id="deviceNoticeButtons" class="computer-buttons"></div>
+      </div>
+
       <section id="pane-computers" class="account box" role="tabpanel" aria-labelledby="tab-computers">
         <ul id="computerList" class="computer-list"></ul>
         <div id="computerEmpty" class="computer-empty">
@@ -131,11 +137,11 @@
             <button class="btn btn-primary btn-lg" type="submit">Belépés</button>
           </div>
           <p id="joinError" class="hint error" role="alert" hidden></p>
-          <p class="hint">A kódot vagy a linket a megosztótól kapod. Ideiglenes meghívót teljes linkként illessz be.</p>
+          <p class="hint">A kódot vagy a linket a megosztótól kapod. Az ideiglenes meghívó kódja is ide írható.</p>
         </form>
         <h2 id="rooms-title">Szobáim</h2>
         <ul id="roomList" class="computer-list" aria-labelledby="rooms-title"></ul>
-        <p id="roomEmpty" class="computer-empty">Most egyik géped sem oszt meg képernyőt.</p>
+        <p id="roomEmpty" class="computer-empty">Most egyik géped sem oszt meg képernyőt, és nincs állandó szobád.</p>
       </section>
 
       <section id="pane-share" role="tabpanel" aria-labelledby="tab-share" hidden>
@@ -209,6 +215,12 @@
             <div class="computer-text"><strong id="accountUser"></strong><span id="accountState">belépve</span></div>
             <button id="accountLogout" class="btn" type="button">Kijelentkezés</button>
           </div>
+          <div id="deviceBox" hidden>
+            <h2>Eszközök</h2>
+            <ul id="deviceList" class="computer-list"></ul>
+            <p class="hint">A jóváhagyott eszközeid párosítás nélkül érhetik el azokat a gépeidet, amelyeken ezt bekapcsoltad. Az új eszközt a szerver mutatja be a gépednek. Ha ebben nem akarsz megbízni, hagyd kikapcsolva a gépen, és párosíts linkkel.</p>
+            <p id="deviceSpare" class="hint">Ha minden jóváhagyott eszközöd elveszne, passkey-jel vagy hitelesítő kóddal belépve az új eszközöd rögtön jóváhagyott lesz. Egyik sincs még beállítva: a Biztonság alatt megteheted.</p>
+          </div>
           <details class="account-security">
             <summary>Biztonság és passkey</summary>
             <p class="hint">A módosításokhoz add meg a jelszavadat.</p>
@@ -275,6 +287,7 @@
           <button id="btnPreview" class="btn btn-ghost" type="button">Előnézet elrejtése</button>
           <span class="spacer"></span>
           <button id="btnDismiss" class="btn" type="button" title="Mindenki kilép, és magától nem tér vissza" disabled>Minden néző kiléptetése</button>
+          <button id="btnDeleteRoom" class="btn" type="button" title="A kódja és a meghívói is megszűnnek" hidden>Állandó szoba törlése…</button>
           <button id="btnClose" class="btn btn-danger" type="button">Szoba bezárása</button>
         </div>
       </div>
@@ -330,15 +343,18 @@
               </select>
             </div>
             <input id="inviteLabel" type="text" maxlength="40" placeholder="Kinek szól (nem kötelező)" aria-label="Kinek szól a meghívó">
-            <label class="check"><input id="inviteNumeric" type="checkbox"> 6 jegyű belépőkóddal (a vendég a link mellé ezt is beírja)</label>
+            <label class="check"><input id="inviteShort" type="checkbox"> Beírható kóddal is (link nélkül, például telefonon bediktálva)</label>
+            <label class="check"><input id="inviteNumeric" type="checkbox"> 6 jegyű belépőkóddal (a vendég a link vagy a kód mellé ezt is beírja)</label>
             <button id="btnInvite" class="btn btn-primary" type="submit" disabled>Meghívó készítése</button>
           </form>
           <div id="inviteNew" class="link-row" hidden>
             <input id="inviteLink" type="text" readonly aria-label="Az új meghívó linkje">
             <button id="btnInviteCopy" class="btn" type="button">Másolás</button>
           </div>
+          <p id="invitePass" class="invite-code" hidden>Ideiglenes kód: <strong id="invitePassValue"></strong></p>
           <p id="inviteCode" class="invite-code" hidden>Belépőkód: <strong id="inviteCodeValue"></strong></p>
-          <p id="inviteNewHint" class="hint" hidden>Ezt a linket (és a kódot) csak most látod: a szerver nem őrzi meg, csak az ujjlenyomatát. Öt hibás kód után a meghívó megszűnik.</p>
+          <p id="inviteNewHint" class="hint" hidden>Ezt a linket (és a kódokat) csak most látod: a szerver nem őrzi meg, csak az ujjlenyomatát. Öt hibás belépőkód után a meghívó megszűnik.</p>
+          <p id="invitePassHint" class="hint" hidden>Az ideiglenes kódot a vendég a kezdőlapon írja be. A link biztosabb: azzal a vendég gépe azt is ellenőrzi, hogy tényleg hozzád kapcsolódik.</p>
           <ul id="inviteList" class="invite-list"></ul>
           <label class="check"><input id="inviteOnly" type="checkbox" disabled> Csak meghívóval lehet belépni</label>
         </section>

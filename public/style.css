@@ -1201,6 +1201,7 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
 .computer-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: rgba(255, 255, 255, 0.2); }
 .computer-list .online .computer-dot { background: rgba(255, 255, 255, 0.6); }
 .computer-list .sharing .computer-dot { background: var(--ok); box-shadow: 0 0 0 3px rgba(61, 220, 132, 0.18); }
+.computer-list .waiting .computer-dot { background: var(--warn); box-shadow: 0 0 0 3px rgba(255, 181, 71, 0.18); }
 .computer-text { flex: 1 1 200px; min-width: 0; display: grid; gap: 1px; }
 .computer-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
 .computer-text span { color: var(--text-muted); font-size: 13px; }
@@ -1210,6 +1211,18 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
 .computer-details { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 0 0 6px 21px; }
 .computer-details .hint { margin: 0; }
 .account-who { display: flex; align-items: center; gap: 12px; margin-top: 18px; padding: 10px 16px; }
+#deviceBox { margin-top: 26px; }
+
+/* a device that waits for a yes: above the lists, on every tab – what only explains (calm), where the devices matter */
+.notice {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px;
+  max-width: 920px; margin: 0 auto 16px; padding: 14px 20px;
+  border: 1px solid rgba(255, 181, 71, 0.4); border-radius: 18px; background: rgba(255, 181, 71, 0.1);
+}
+.notice[hidden] { display: none; }
+.notice p { flex: 1 1 320px; margin: 0; font-size: 14px; }
+.notice.calm { border-color: var(--glass-border); background: rgba(255, 255, 255, 0.06); }
+.notice.calm.elsewhere { display: none; }
 .account-security { margin-top: 14px; }
 .account-security summary { width: fit-content; padding: 4px 0; color: var(--text-muted); font-size: 14px; cursor: pointer; }
 .account-security summary:hover { color: var(--text); }
@@ -1251,7 +1264,9 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
   .account-form .field { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .computer-text { flex-basis: 60%; }
   .computer-list .computer-buttons { flex: 1 0 100%; padding-left: 21px; } /* (under the name, not under the dot) */
-  .computer-list .computer-buttons .btn:not(.computer-more) { flex: 1; min-height: 44px; }
+  .computer-list .computer-buttons .btn:not(.computer-more), .notice .btn { flex: 1; min-height: 44px; }
+  .notice { padding: 14px 16px; }
+  .notice .computer-buttons { flex: 1 0 100%; }
   .join-row { flex-direction: column; }
   .tabs.home-tabs button { padding: 11px 4px; }
   .ask-buttons .btn { flex: 1 1 auto; }

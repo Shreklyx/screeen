@@ -44,6 +44,10 @@ jobs:
           cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release > /dev/null
           cmake --build build-native --target ss-cli -j4 > /dev/null
           python test/browser/control_native.py "$PWD/build-native/ss-cli"
+      # … and between the account's approved devices without pairing: one click, a waiting browser gets nothing, one taken
+      # off the account is out at once
+      - name: The account's own computer from a browser, without pairing
+        run: python test/browser/own_native.py "$PWD/build-native/ss-cli"
 
   # The native server (server-cpp – not deployed yet, the Node server stays until this matches it):
   # built, and the very same server tests run against it.

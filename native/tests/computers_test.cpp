@@ -1,7 +1,13 @@
-// The home screen's lists (common/computers.h): one row a computer, whatever it shares; Nézés and Irányítás open the
-// right room or nothing, and then the row says why and what helps; a computer's own background line is no room.
+// The home screen's lists (common/computers.h) against the examples that the page's are held to as well
+// (test/fixtures/home-words.json, test/home-words.test.js): one row a computer, whatever it shares; Nézés and Irányítás
+// open the right room or nothing, and then the row says why and what helps; a computer's own background line is no room;
+// the devices, and what their owner has to know about them.
+// Run from the project's folder (CTest does).
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 #include "computers.h"
 
@@ -9,59 +15,96 @@ using namespace ss;
 using namespace ss::home;
 
 static int failures = 0;
+static std::string current;
 static void check(bool ok, const char* what, int line) {
   if (ok) return;
-  std::printf("FAILED (line %d): %s\n", line, what);
+  std::printf("FAILED (line %d, %s): %s\n", line, current.c_str(), what);
   failures++;
 }
 #define CHECK(x) check((x), #x, __LINE__)
-static bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+
+static std::string yes(bool b) { return b ? "true" : "false"; }
+
+/** The rows of a list as the examples write them. */
+static std::vector<std::vector<std::string>> rowsOf(const Json& list) {
+  std::vector<std::vector<std::string>> out;
+  for (const Json& row : list.items()) {
+    std::vector<std::string> r;
+    for (const Json& x : row.items()) r.push_back(x.isString() ? x.str() : yes(x.b(false)));
+    out.push_back(r);
+  }
+  return out;
+}
+
+static void same(const char* what, const std::vector<std::vector<std::string>>& got, const std::vector<std::vector<std::string>>& want) {
+  if (got.size() != want.size()) {
+    std::printf("FAILED (%s, %s): %zu rows, not %zu\n", current.c_str(), what, got.size(), want.size());
+    failures++;
+    return;
+  }
+  for (size_t i = 0; i < got.size(); i++) {
+    if (got[i] == want[i]) continue;
+    failures++;
+    std::printf("FAILED (%s, %s, row %zu):\n", current.c_str(), what, i);
+    for (const auto* r : {&got[i], &want[i]}) {
+      std::printf(r == &got[i] ? "  got " : "  not ");
+      for (const std::string& x : *r) std::printf(" [%s]", x.c_str());
+      std::printf("\n");
+    }
+  }
+}
 
 int main() {
+  std::ifstream in("test/fixtures/home-words.json", std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const Json examples = Json::parse(text);
+  int cases = 0;
+  for (const Json& c : examples["cases"].items()) {
+    cases++;
+    current = c["name"].str("");
+    const Json& account = c["account"];
+    const Paired paired = [&](const std::string& id) {
+      if (c["paired"].isArray())
+        for (const Json& p : c["paired"].items())
+          if (p.str("") == id) return true;
+      return false;
+    };
+    std::vector<std::vector<std::string>> rows;
+    for (const Computer& x : computers(account, paired)) rows.push_back({x.state, x.help, x.watch, x.control});
+    same("computers", rows, rowsOf(c["computers"]));
+    rows.clear();
+    for (const OpenRoom& r : openRooms(account)) rows.push_back({r.code, r.title, r.state, yes(r.own), yes(r.sharing), yes(r.permanent)});
+    same("rooms", rows, rowsOf(c["rooms"]));
+    rows.clear();
+    for (const Device& d : devices(account)) rows.push_back({d.name, d.state, yes(d.here), yes(d.approved)});
+    same("devices", rows, rowsOf(c["devices"]));
+    if (deviceNotice(account) != c["notice"].str("")) {
+      failures++;
+      std::printf("FAILED (%s, notice):\n  got  [%s]\n  not  [%s]\n", current.c_str(), deviceNotice(account).c_str(), c["notice"].str("").c_str());
+    }
+  }
+  CHECK(cases >= 7); // (the file was there, and read)
+
+  // what the rows keep beside their words
+  current = "rows";
   const Json account = Json::parse(R"({"user":"anna","computer":"mac","computers":[
     {"id":"mac","name":"Anna MacBookja","os":"mac","online":true,"room":"own111","kind":"screen","rooms":[{"code":"own111","kind":"screen"}]},
     {"id":"pc","name":"ANNA-PC","os":"windows","online":true,"room":"abc123","kind":"remote",
      "rooms":[{"code":"abc123","kind":"remote"},{"code":"def456","kind":"screen"}]},
-    {"id":"tv","name":"Nappali","os":"windows","online":true,"room":"ghi789","kind":"cinema","rooms":[{"code":"ghi789","kind":"cinema"}]},
-    {"id":"idle","name":"Iroda","os":"windows","online":true,"room":null,"kind":null,"rooms":[]},
     {"id":"off","name":"Iroda","os":"mac","online":false,"room":"zzz999","kind":"remote","rooms":[{"code":"zzz999","kind":"remote"}]}]})");
   const auto list = computers(account);
-  CHECK(list.size() == 5); // (two of them have the same name: they are two computers all the same)
-
-  // this computer: marked, nothing to open – and whether the others reach it
-  CHECK(list[0].own && list[0].state == "Mac · Ez a gép" && list[0].watch.empty() && list[0].control.empty());
-  CHECK(has(list[0].help, "nem éri el") && has(list[0].help, "állandó elérést"));
-
-  // its always-available room beside a shared screen: one row, both buttons open the room that can be controlled
-  CHECK(list[1].state == "Windows · Elérhető" && list[1].watch == "abc123" && list[1].control == "abc123" && list[1].help.empty());
-  CHECK(!list[1].own && list[1].online);
-
-  // only watching, only online, off: what cannot be done says why
-  CHECK(list[2].state == "Windows · Mozit vetít" && list[2].watch == "ghi789" && list[2].control.empty() && has(list[2].help, "állandó elérést"));
-  CHECK(list[3].state == "Windows · Online" && list[3].watch.empty() && list[3].control.empty() && has(list[3].help, "indíts rajta megosztást"));
-  CHECK(list[4].state == "Mac · Offline" && list[4].watch.empty() && list[4].control.empty() && has(list[4].help, "Kapcsold be a gépet"));
-
-  // the rooms: what is shared to be watched; no background line, nothing of a computer that is off
-  const auto rooms = openRooms(account);
-  CHECK(rooms.size() == 3);
-  CHECK(rooms[0].own && rooms[0].code == "own111");
-  CHECK(rooms[1].title == "ANNA-PC" && rooms[1].code == "def456" && rooms[1].state == "Képernyőmegosztás · csak nézés · kód: def456" && !rooms[1].own);
-  CHECK(rooms[2].code == "ghi789" && has(rooms[2].state, "Mozi"));
+  CHECK(list.size() == 3 && list[0].own && !list[1].own && list[1].id == "pc" && list[1].name == "ANNA-PC" && list[1].online && !list[2].online);
 
   // the name in the control panel: by any of the computer's rooms
   CHECK(computerSharing(account, "def456") && (*computerSharing(account, "def456"))["name"].str("") == "ANNA-PC");
   CHECK(computerSharing(account, "abc123") && !computerSharing(account, "zzz999") && !computerSharing(account, "") && !computerSharing(Json(), "abc123"));
 
-  // a server from before `rooms`: the one room it tells
-  const Json old = Json::parse(R"({"computers":[{"id":"pc","name":"PC","os":"windows","online":true,"room":"abc123","kind":"gaming"},
-                                               {"id":"b","name":"B","os":"","online":true,"room":"def456","kind":"screen"}]})");
-  const auto before = computers(old);
-  CHECK(before.size() == 2 && before[0].control == "abc123" && before[0].watch == "abc123" && before[0].state == "Windows · Elérhető játékra");
-  CHECK(before[1].watch == "def456" && before[1].control.empty() && before[1].state == "Képernyőt oszt meg" && !before[1].own);
-  CHECK(openRooms(old).size() == 1);
+  // who may approve: an approved device, and only the one this app runs on
+  const Json two = Json::parse(R"({"device":"b","devices":[{"id":"a","approved":true},{"id":"b","approved":false}]})");
+  CHECK(approved(two, "a") && !approved(two, "b") && !approved(two, "") && !canApprove(two) && !canApprove(Json()));
 
   // nothing to read: nothing shown
-  CHECK(computers(Json()).empty() && openRooms(Json::object()).empty());
+  CHECK(computers(Json()).empty() && openRooms(Json::object()).empty() && devices(Json()).empty() && deviceNotice(Json()).empty());
 
   std::printf("%s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;

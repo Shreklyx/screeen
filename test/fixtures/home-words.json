@@ -1,0 +1,201 @@
+{
+  "about": "What the home screen says about an account: the same sentences in the apps (native/common/computers.h, read by native/tests/computers_test.cpp) and on the page (public/account.js, read by test/home-words.test.js). A row of `computers` is [state, help, the room Nézés opens, the room Irányítás opens]; of `rooms` [code, title, state, own, sharing, permanent]; of `devices` [name, state, here, approved].",
+  "cases": [
+    {
+      "name": "a server from before the devices: every room as it was",
+      "account": { "user": "anna", "computer": "mac", "computers": [
+        { "id": "mac", "name": "Anna MacBookja", "os": "mac", "online": true, "room": "own111", "kind": "screen", "rooms": [{ "code": "own111", "kind": "screen" }] },
+        { "id": "pc", "name": "ANNA-PC", "os": "windows", "online": true, "room": "abc123", "kind": "remote", "rooms": [{ "code": "abc123", "kind": "remote" }, { "code": "def456", "kind": "screen" }] },
+        { "id": "tv", "name": "Nappali", "os": "windows", "online": true, "room": "ghi789", "kind": "cinema", "rooms": [{ "code": "ghi789", "kind": "cinema" }] },
+        { "id": "idle", "name": "Iroda", "os": "windows", "online": true, "room": null, "kind": null, "rooms": [] },
+        { "id": "off", "name": "Iroda", "os": "mac", "online": false, "room": "zzz999", "kind": "remote", "rooms": [{ "code": "zzz999", "kind": "remote" }] },
+        { "id": "game", "name": "Játékgép", "os": "windows", "online": true, "room": "jat222", "kind": "gaming" }
+      ] },
+      "computers": [
+        ["Mac · Ez a gép", "A többi eszközöd most nem éri el. Ehhez kapcsold be az állandó elérést.", "", ""],
+        ["Windows · Elérhető", "", "abc123", "abc123"],
+        ["Windows · Mozit vetít", "Most csak nézhető. Az irányításhoz kapcsold be rajta az állandó elérést.", "ghi789", ""],
+        ["Windows · Online", "Most nem érhető el innen. Kapcsold be rajta az állandó elérést, vagy indíts rajta megosztást.", "", ""],
+        ["Mac · Offline", "Kapcsold be a gépet, és indítsd el rajta a Zeylut.", "", ""],
+        ["Windows · Elérhető játékra", "", "jat222", "jat222"]
+      ],
+      "rooms": [
+        ["own111", "Anna MacBookja", "Képernyőmegosztás · csak nézés · kód: own111", true, true, false],
+        ["def456", "ANNA-PC", "Képernyőmegosztás · csak nézés · kód: def456", false, true, false],
+        ["ghi789", "Nappali", "Mozi · csak nézés · kód: ghi789", false, true, false]
+      ],
+      "devices": [],
+      "notice": ""
+    },
+    {
+      "name": "this device and the computers are approved: one click, and what each of them does now",
+      "account": { "user": "anna", "device": "mac", "computer": "mac",
+        "devices": [
+          { "id": "pc", "name": "ANNA-PC", "os": "windows", "added": 1000, "seen": 5000, "approved": true },
+          { "id": "mac", "name": "Anna MacBookja", "os": "mac", "added": 1000, "seen": 4000, "approved": true },
+          { "id": "phone", "name": "Chrome telefonon", "os": "web", "added": 1000, "seen": 9000, "approved": true }
+        ],
+        "computers": [
+          { "id": "mac", "name": "Anna MacBookja", "os": "mac", "online": true, "approved": true, "always": true, "own": true, "rooms": [{ "code": "own111", "kind": "remote" }] },
+          { "id": "pc", "name": "ANNA-PC", "os": "windows", "online": true, "approved": true, "always": true, "own": true, "locked": false, "busy": "", "needs": "", "rooms": [{ "code": "def456", "kind": "screen" }, { "code": "abc123", "kind": "remote" }] },
+          { "id": "locked", "name": "Iroda", "os": "windows", "online": true, "approved": true, "always": true, "own": true, "locked": true, "busy": "", "needs": "", "rooms": [{ "code": "zar333", "kind": "remote" }] },
+          { "id": "busy", "name": "Műhely", "os": "windows", "online": true, "approved": true, "always": true, "own": true, "locked": false, "busy": "Chrome telefonon", "needs": "", "rooms": [{ "code": "fog444", "kind": "remote" }] },
+          { "id": "game", "name": "Játékgép", "os": "windows", "online": true, "approved": true, "always": false, "own": true, "rooms": [{ "code": "jat222", "kind": "gaming" }] },
+          { "id": "capture", "name": "Mac mini", "os": "mac", "online": true, "approved": true, "always": true, "own": true, "needs": "capture", "rooms": [{ "code": "mini55", "kind": "remote" }] },
+          { "id": "input", "name": "Régi Mac", "os": "mac", "online": true, "approved": true, "always": true, "own": true, "needs": "input", "rooms": [{ "code": "regi66", "kind": "remote" }] },
+          { "id": "capture2", "name": "Garázs", "os": "windows", "online": true, "approved": true, "always": true, "own": true, "needs": "capture", "rooms": [] },
+          { "id": "input2", "name": "Pince", "os": "windows", "online": true, "approved": true, "always": true, "own": true, "needs": "input", "rooms": [{ "code": "pin777", "kind": "remote" }] },
+          { "id": "soon", "name": "Nappali", "os": "windows", "online": true, "approved": true, "always": true, "own": true, "rooms": [{ "code": "nap888", "kind": "screen" }] },
+          { "id": "paironly", "name": "Szerver", "os": "windows", "online": true, "approved": true, "always": true, "own": false, "rooms": [{ "code": "sze999", "kind": "remote" }] },
+          { "id": "nosystem", "name": "Ismeretlen", "os": "", "online": true, "approved": true, "always": false, "own": false, "rooms": [] }
+        ],
+        "rooms": [] },
+      "computers": [
+        ["Mac · Ez a gép", "A többi eszközöd eléri.", "", ""],
+        ["Windows · Elérhető", "", "abc123", "abc123"],
+        ["Windows · Zárolva", "A képernyője zárolva van. Irányítani a feloldása után lehet.", "zar333", ""],
+        ["Windows · Foglalt – Chrome telefonon irányítja", "Ha innen irányítod, átveszed tőle.", "fog444", "fog444"],
+        ["Windows · Elérhető játékra", "", "jat222", "jat222"],
+        ["Mac · Engedélyre vár", "Engedélyezd rajta a képernyőfelvételt: Rendszerbeállítások, Adatvédelem és biztonság.", "", ""],
+        ["Mac · Csak nézhető", "Az irányításhoz engedélyezd rajta a Kisegítő lehetőségeket: Rendszerbeállítások, Adatvédelem és biztonság.", "regi66", ""],
+        ["Windows · Engedélyre vár", "Engedélyezd rajta a képernyő felvételét.", "", ""],
+        ["Windows · Csak nézhető", "Ez a gép most nem tud bemenetet fogadni.", "pin777", ""],
+        ["Windows · Kapcsolódik…", "A gép most kapcsolódik. Néhány másodperc múlva elérhető.", "nap888", ""],
+        ["Windows · Elérhető", "Csak párosított eszközt enged be. Párosítsd egyszer a teljes linkjével.", "sze999", "sze999"],
+        ["Online", "Most nem érhető el innen. Kapcsold be rajta az állandó elérést, vagy indíts rajta megosztást.", "", ""]
+      ],
+      "rooms": [],
+      "devices": [
+        ["Anna MacBookja", "Mac · Ez az eszköz · Jóváhagyva", true, true],
+        ["Chrome telefonon", "Böngésző · Jóváhagyva", false, true],
+        ["ANNA-PC", "Windows · Jóváhagyva", false, true]
+      ],
+      "notice": ""
+    },
+    {
+      "name": "computers that wait for a yes, one with an older app, and one that is paired",
+      "account": { "user": "anna", "device": "mac", "computer": "",
+        "devices": [
+          { "id": "mac", "name": "Anna MacBookja", "os": "mac", "added": 1000, "seen": 4000, "approved": true },
+          { "id": "new", "name": "Új PC", "os": "windows", "added": 8000, "seen": 8000, "approved": false },
+          { "id": "strict", "name": "Szigorú PC", "os": "windows", "added": 8000, "seen": 8500, "approved": false },
+          { "id": "new2", "name": "Firefox · Linux", "os": "web", "added": 9000, "seen": 9000, "approved": false }
+        ],
+        "computers": [
+          { "id": "new", "name": "Új PC", "os": "windows", "online": true, "approved": false, "always": true, "own": true, "rooms": [{ "code": "uju111", "kind": "remote" }, { "code": "uju222", "kind": "screen" }] },
+          { "id": "strict", "name": "Szigorú PC", "os": "windows", "online": true, "approved": false, "always": true, "own": false, "rooms": [{ "code": "szi123", "kind": "remote" }] },
+          { "id": "older", "name": "Régi PC", "os": "windows", "online": true, "approved": false, "always": false, "own": false, "rooms": [{ "code": "reg333", "kind": "remote" }] },
+          { "id": "friend", "name": "Párosított PC", "os": "linux", "online": true, "approved": false, "always": true, "own": false, "rooms": [{ "code": "par444", "kind": "remote" }] },
+          { "id": "friend2", "name": "Zárolt párosított", "os": "windows", "online": true, "approved": false, "always": true, "own": false, "locked": true, "rooms": [{ "code": "par555", "kind": "remote" }] }
+        ],
+        "rooms": [
+          { "code": "uju222", "kind": "screen", "permanent": false, "sharing": true, "live": true, "computer": "new" },
+          { "code": "web666", "kind": "cinema", "permanent": false, "sharing": true, "live": false, "computer": null },
+          { "code": "all777", "kind": "screen", "permanent": true, "sharing": true, "live": true, "computer": "older" },
+          { "code": "all888", "kind": "screen", "permanent": true, "sharing": false, "live": false, "computer": null }
+        ] },
+      "paired": ["friend", "friend2"],
+      "computers": [
+        ["Windows · Engedélyre vár", "Hagyd jóvá ezt a gépet: Profil, Eszközök. Utána innen egy kattintással eléred.", "uju222", ""],
+        ["Windows · Elérhető", "Csak párosított eszközt enged be. Párosítsd egyszer a teljes linkjével.", "szi123", "szi123"],
+        ["Windows · Elérhető", "Frissítsd rajta a Zeylut, és lépj be rajta újra – vagy párosítsd egyszer a teljes linkjével.", "reg333", "reg333"],
+        ["Linux · Elérhető", "", "par444", "par444"],
+        ["Windows · Zárolva", "A képernyője zárolva van. Irányítani a feloldása után lehet.", "par555", ""]
+      ],
+      "rooms": [
+        ["uju222", "Új PC", "Képernyőmegosztás · csak nézés · kód: uju222", false, true, false],
+        ["web666", "Böngészőből megosztva", "Mozi · szünetel · kód: web666", false, true, false],
+        ["all777", "Régi PC", "Állandó szoba · csak nézés · kód: all777", false, true, true],
+        ["all888", "Állandó szoba", "Most nincs adás · kód: all888", false, false, true]
+      ],
+      "devices": [
+        ["Anna MacBookja", "Mac · Ez az eszköz · Jóváhagyva", true, true],
+        ["Firefox · Linux", "Böngésző · Jóváhagyásra vár", false, false],
+        ["Szigorú PC", "Windows · Jóváhagyásra vár", false, false],
+        ["Új PC", "Windows · Jóváhagyásra vár", false, false]
+      ],
+      "notice": "3 új eszköz lépett be a fiókodba, és jóváhagyásra vár: Firefox · Linux, Szigorú PC, Új PC. Ha nem te vagy az, távolítsd el, és változtass jelszót."
+    },
+    {
+      "name": "one device waits",
+      "account": { "user": "anna", "device": "mac",
+        "devices": [
+          { "id": "mac", "name": "Anna MacBookja", "os": "mac", "added": 1, "seen": 1, "approved": true },
+          { "id": "new", "name": "Új PC", "os": "windows", "added": 2, "seen": 2, "approved": false }
+        ],
+        "computers": [], "rooms": [] },
+      "computers": [],
+      "rooms": [],
+      "devices": [
+        ["Anna MacBookja", "Mac · Ez az eszköz · Jóváhagyva", true, true],
+        ["Új PC", "Windows · Jóváhagyásra vár", false, false]
+      ],
+      "notice": "Új eszköz lépett be a fiókodba, és jóváhagyásra vár: Új PC. Ha nem te vagy az, távolítsd el, és változtass jelszót."
+    },
+    {
+      "name": "this device waits: it watches what is shared, and what it is paired with",
+      "account": { "user": "anna", "device": "new", "computer": "new",
+        "devices": [
+          { "id": "pc", "name": "ANNA-PC", "os": "windows", "added": 1000, "seen": 5000, "approved": true },
+          { "id": "new", "name": "Új PC", "os": "windows", "added": 8000, "seen": 8000, "approved": false },
+          { "id": "both", "name": "Másik új PC", "os": "windows", "added": 7000, "seen": 7000, "approved": false }
+        ],
+        "computers": [
+          { "id": "both", "name": "Másik új PC", "os": "windows", "online": true, "approved": false, "always": true, "own": true, "rooms": [{ "code": "mas234", "kind": "remote" }] },
+          { "id": "pc", "name": "ANNA-PC", "os": "windows", "online": true, "approved": true, "always": true, "own": true, "rooms": [{ "code": "abc123", "kind": "remote" }, { "code": "def456", "kind": "screen" }] },
+          { "id": "tv", "name": "Nappali", "os": "windows", "online": true, "approved": true, "always": true, "own": true, "rooms": [{ "code": "nap888", "kind": "remote" }] },
+          { "id": "new", "name": "Új PC", "os": "windows", "online": true, "approved": false, "always": true, "own": true, "rooms": [{ "code": "uju111", "kind": "remote" }] },
+          { "id": "friend", "name": "Párosított PC", "os": "windows", "online": true, "approved": true, "always": true, "own": false, "rooms": [{ "code": "par444", "kind": "remote" }] }
+        ],
+        "rooms": [{ "code": "def456", "kind": "screen", "permanent": false, "sharing": true, "live": true, "computer": "pc" }] },
+      "paired": ["friend"],
+      "computers": [
+        ["Windows · Engedélyre vár", "Ez az eszköz és az a gép is jóváhagyásra vár. Engedélyezd őket egy már jóváhagyott eszközödön: Profil, Eszközök.", "", ""],
+        ["Windows · Elérhető", "Ez az eszköz még jóváhagyásra vár. Engedélyezd egy már jóváhagyott eszközödön: Profil, Eszközök.", "def456", ""],
+        ["Windows · Elérhető", "Ez az eszköz még jóváhagyásra vár. Engedélyezd egy már jóváhagyott eszközödön: Profil, Eszközök.", "", ""],
+        ["Windows · Ez a gép", "Csak a párosított eszközeid érik el, amíg ezt a gépet jóvá nem hagyod: Profil, Eszközök.", "", ""],
+        ["Windows · Elérhető", "", "par444", "par444"]
+      ],
+      "rooms": [["def456", "ANNA-PC", "Képernyőmegosztás · csak nézés · kód: def456", false, true, false]],
+      "devices": [
+        ["Új PC", "Windows · Ez az eszköz · Jóváhagyásra vár", true, false],
+        ["Másik új PC", "Windows · Jóváhagyásra vár", false, false],
+        ["ANNA-PC", "Windows · Jóváhagyva", false, true]
+      ],
+      "notice": "Ez az eszköz még jóváhagyásra vár, addig innen nem irányíthatod a gépeidet. Engedélyezd egy már jóváhagyott eszközödön: Profil, Eszközök."
+    },
+    {
+      "name": "an account from before the devices: none is approved yet",
+      "account": { "user": "anna", "device": "mac", "computer": "mac",
+        "devices": [
+          { "id": "mac", "name": "Anna MacBookja", "os": "mac", "added": 1, "seen": 1, "approved": false },
+          { "id": "on", "name": "Nappali", "os": "windows", "added": 1, "seen": 1, "approved": false }
+        ],
+        "computers": [
+          { "id": "mac", "name": "Anna MacBookja", "os": "mac", "online": true, "approved": false, "always": true, "own": false, "rooms": [{ "code": "own111", "kind": "remote" }, { "code": "own222", "kind": "screen" }] },
+          { "id": "on", "name": "Nappali", "os": "windows", "online": true, "approved": false, "always": true, "own": true, "rooms": [{ "code": "nap888", "kind": "remote" }] },
+          { "id": "off", "name": "ANNA-PC", "os": "windows", "online": false, "approved": false, "always": true, "own": true, "locked": true, "needs": "capture", "rooms": [] }
+        ],
+        "rooms": [{ "code": "own222", "kind": "screen", "permanent": true, "sharing": true, "live": true, "computer": "mac" }] },
+      "computers": [
+        ["Mac · Ez a gép", "Csak a párosított eszközeid érik el.", "", ""],
+        ["Windows · Elérhető", "A fiókodban még nincs jóváhagyott eszköz, ezért párosítsd egyszer a teljes linkjével.", "nap888", "nap888"],
+        ["Windows · Offline", "Kapcsold be a gépet, és indítsd el rajta a Zeylut.", "", ""]
+      ],
+      "rooms": [["own222", "Anna MacBookja", "Állandó szoba · csak nézés · kód: own222", true, true, true]],
+      "devices": [["Anna MacBookja", "Mac · Ez az eszköz · Jóváhagyásra vár", true, false], ["Nappali", "Windows · Jóváhagyásra vár", false, false]],
+      "notice": "A fiókodban még nincs jóváhagyott eszköz, ezért a gépeidet csak párosítás után irányíthatod. Kapcsold be itt a hitelesítő kódot (Profil, Biztonság): ezzel ez lesz az első jóváhagyott eszközöd."
+    },
+    {
+      "name": "signed in on no device (a private window)",
+      "account": { "user": "anna", "device": null, "computer": null,
+        "devices": [{ "id": "pc", "name": "ANNA-PC", "os": "windows", "added": 1, "seen": 1, "approved": true }],
+        "computers": [{ "id": "pc", "name": "ANNA-PC", "os": "windows", "online": true, "approved": true, "always": true, "own": true, "rooms": [{ "code": "abc123", "kind": "remote" }] }],
+        "rooms": [] },
+      "computers": [["Windows · Elérhető", "Ez az eszköz még jóváhagyásra vár. Engedélyezd egy már jóváhagyott eszközödön: Profil, Eszközök.", "", ""]],
+      "rooms": [],
+      "devices": [["ANNA-PC", "Windows · Jóváhagyva", false, true]],
+      "notice": "Ez az eszköz még jóváhagyásra vár, addig innen nem irányíthatod a gépeidet. Engedélyezd egy már jóváhagyott eszközödön: Profil, Eszközök."
+    }
+  ]
+}

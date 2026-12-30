@@ -1851,6 +1851,12 @@ enum : NSInteger { kComputersPane, kRoomsPane, kSharePane, kProfilePane };
 /** Megosztás: the choices, a game's two – and what was chosen. */
 enum class Share : NSInteger { Choices, Games, Screen, LocalGame, RemoteDesktop, RemoteGame };
 
+/** Gépek, as this Mac sees them: the computers it is paired with let it in whatever the account says of its devices. */
+static std::vector<home::Computer> accountComputers() {
+  NSDictionary* paired = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"computers"];
+  return home::computers(gAccount, [paired](const std::string& id) { return [paired[S(id)] isKindOfClass:NSString.class]; });
+}
+
 /** This computer opens over the whole screen (chosen at the computer, kept on this Mac). */
 static bool opensFull(const std::string& id) { return [[NSUserDefaults.standardUserDefaults arrayForKey:@"fullScreenComputers"] containsObject:S(id)]; }
 static void setOpensFull(const std::string& id, bool on) {
@@ -2773,7 +2779,7 @@ static void setOpensFull(const std::string& id, bool on) {
 - (void)accountRows {
   NSMutableArray<NSView*>* rows = [NSMutableArray array];
   bool others = false;
-  for (const home::Computer& c : home::computers(gAccount)) {
+  for (const home::Computer& c : accountComputers()) {
     [rows addObject:[self computerRow:c]];
     others |= !c.own;
   }
@@ -2899,7 +2905,7 @@ static void setOpensFull(const std::string& id, bool on) {
 
 /** The computer a row's button belongs to, as the list has it now (gone meanwhile: nothing). */
 static std::optional<home::Computer> computerOf(NSView* sender) {
-  for (home::Computer& c : home::computers(gAccount))
+  for (const home::Computer& c : accountComputers())
     if ([S(c.id) isEqualToString:sender.identifier]) return c;
   return std::nullopt;
 }
@@ -2950,7 +2956,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 - (void)removeComputer:(NSMenuItem*)item {
   const std::string id = U(item.representedObject);
   std::string name;
-  for (const home::Computer& c : home::computers(gAccount))
+  for (const home::Computer& c : accountComputers())
     if (c.id == id) name = c.name;
   if (name.empty()) return;
   [self ask:S("Eltávolítod a fiókból: " + name + "?") text:@"A gép újra megjelenik, ha azon ismét belépnek ebbe a fiókba." ok:@"Eltávolítás" cancel:@"Mégse" danger:YES

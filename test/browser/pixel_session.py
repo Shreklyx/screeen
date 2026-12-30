@@ -137,6 +137,35 @@ def main():
                 expect(host.locator("#viewerList li")).to_have_count(2)
                 print("A temporary link: the same picture with no account")
 
+                # an invitation that can be typed: its short code alone – no account, no link –, as it is read out
+                host.locator("#inviteShort").check()
+                host.locator("#btnInvite").click()
+                expect(host.locator("#invitePassValue")).to_have_text(re.compile(r"^[a-z0-9]{5}-[a-z0-9]{5}$"), timeout=10000)
+                typed = host.locator("#invitePassValue").inner_text()
+                expect(host.locator("#inviteList li", has_text="beírható kóddal is")).to_have_count(1)
+                caller = browser.new_context().new_page()
+                caller.goto(url)
+                for wrong, why in (("k7x2pq", "nem ideiglenes meghívó"), ("", "Írd be a kódot")):
+                    caller.locator("#guestLink").fill(wrong)
+                    caller.locator("#guestForm button").click()
+                    expect(caller.locator("#guestError")).to_contain_text(why)
+                caller.locator("#guestLink").fill("aaaaa-aaaaa")  # (the shape is right, no such invitation)
+                caller.locator("#guestForm button").click()
+                expect(caller.locator("#overlayText")).to_contain_text("Ez az ideiglenes kód nem jó, lejárt, elfogyott vagy visszavonták.", timeout=10000)
+                caller.goto(url)
+                caller.locator("#guestLink").fill(f" {typed.upper()} ")
+                caller.locator("#guestForm button").click()
+                check_picture(caller, "Guest with the code")
+                assert caller.evaluate("() => localStorage.getItem('ss-account-token')") is None and typed.replace("-", "") in caller.url
+                caller.reload()  # (its own place is kept: the code was for one guest)
+                check_picture(caller, "Guest with the code, after a reload")
+                late = browser.new_context().new_page()
+                late.goto(f"{url}/#{typed}")
+                expect(late.locator("#overlayText")).to_contain_text("elfogyott", timeout=10000)
+                late.context.close()
+                caller.context.close()
+                print("An invitation's typed code: the same picture with no account and no link, once")
+
                 # signed out in another tab: the sharing ends there too, for everybody
                 tab = host.context.new_page()
                 tab.goto(url)
