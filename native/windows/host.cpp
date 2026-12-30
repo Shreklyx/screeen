@@ -259,10 +259,8 @@ void HostPipeline::setBitrate(double bps) { impl_->bitrate = bps; }
 HostPipeline::Info HostPipeline::info() const {
   std::lock_guard<std::mutex> l(impl_->mu);
   Info result = impl_->info;
-  if (impl_->audio) {
-    result.audioLayout = impl_->audio->layout();
-    result.audioError = impl_->audio->error();
-  }
+  if (impl_->audio) result.sound = impl_->audio->info();
+  else result.sound.source.state = sound::Source::State::Off;
   return result;
 }
 

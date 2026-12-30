@@ -52,6 +52,10 @@ jobs:
       # it means, what is typed; the tools and the keyboard never cover the picture
       - name: A phone as the computer's mouse and keyboard
         run: python test/browser/phone_session.py "$PWD/build-native/ss-cli"
+      # … and the computer's sound, with the time a Windows computer tells: measured where it leaves the page for the
+      # speakers, left and right (that packets come says nothing: for four weeks every one of them was thrown away)
+      - name: The computer's sound is heard in the browser
+        run: python test/browser/sound_native.py "$PWD/build-native/ss-cli"
 
   # The native server (server-cpp – not deployed yet, the Node server stays until this matches it):
   # built, and the very same server tests run against it.

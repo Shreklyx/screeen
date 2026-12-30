@@ -2,7 +2,8 @@
 # Opus for gaming, end to end (the server, a native sharer, native viewers – ss-cli): an Opus session's viewer
 # gets only Opus, a FLAC viewer of the same sharer at the same time only FLAC (bit for bit); the sharer's list
 # says which each gets; "auto" gives Opus only in gaming sessions (a paired device); lost packets come back
-# from the copies. Usage: [SCREEEN_SERVER_BINARY=…] native/tests/audio_session.sh BUILD_DIR [HTTP_PORT] [UDP_PORT]
+# from the copies; and what is played – through the apps' own buffer, to a pretended output – has the left tone on the
+# left and the right one on the right, whatever the sharer's clock says. Usage: [SCREEEN_SERVER_BINARY=…] native/tests/audio_session.sh BUILD_DIR [HTTP_PORT] [UDP_PORT]
 set -u
 B=${1:-build}
 PORT=${2:-8130}
@@ -69,6 +70,23 @@ h=$!; c=$(code_of "$dir/g-host.log"); room=$(room_of "$dir/g-host.log"); hostDev
 "$cli" view --server $srv --code "$room" --seconds 4 --kind gaming --device-key "$padKey" --device-name "Laptop" --trust-file "$dir/pad-trusted.txt" --hevc --opus --pair > "$dir/g-pair.log"
 "$cli" view --server $srv --code "$c" --seconds 5 --kind gaming --device-key "$padKey" --expect-host "$hostDev" --hevc --opus --verify-tone > "$dir/g-view.log"
 check "$dir/g-view.log" "r.opusDecoded>1000 && r.opusSnr>=15 && r.lossless===0 && r.hevcFrames>50" && ok "auto, gaming: the paired device gets Opus" || bad "gaming: $(result "$dir/g-view.log")"
+wait $h
+
+# 5. heard, not only received: a sharer that tells the time since 1970 (every Windows app up to 2.2.155 – its viewers threw
+# all of its sound away for four weeks, while packets, format and checksums were all right), FLAC and Opus, at two rates
+"$cli" host --server $srv --password ci --hevc $h265 --tone --clock-1970 --audio opus --seconds 9 > "$dir/w-host.log" &
+h=$!; c=$(code_of "$dir/w-host.log")
+"$cli" view --server $srv --code "$c" --seconds 5 --hevc --verify-tone --play 48000 > "$dir/w-flac.log" &
+v1=$!
+"$cli" view --server $srv --code "$c" --seconds 5 --hevc --verify-tone --play 96000 > "$dir/w-flac96.log" &
+v2=$!
+"$cli" view --server $srv --code "$c" --seconds 5 --hevc --opus --verify-tone --play 48000 > "$dir/w-opus.log"
+o3=$?; wait $v1; o1=$?; wait $v2; o2=$?
+heard="r.played.refused===0 && Math.abs(r.played.left-0.5)<0.02 && Math.abs(r.played.right-0.3)<0.02 && r.played.across<0.01"
+for k in "flac $o1 FLAC" "flac96 $o2 FLAC, a 96 kHz output" "opus $o3 Opus"; do
+  set -- $k; f=$1 e=$2; shift 2
+  check "$dir/w-$f.log" "$heard" && [ "$e" = 0 ] && ok "a sharer's clock that began in 1970: heard, left and right ($*)" || bad "a clock from 1970 ($*): $(grep -o '"played":{[^}]*}' "$dir/w-$f.log")"
+done
 wait $h
 
 [ $fail = 0 ] && echo "audio sessions: all passed" || echo "audio sessions: FAILED"

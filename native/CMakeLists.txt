@@ -129,6 +129,18 @@ if(SS_TESTS)
   # Opus: what is sent, what a lost packet becomes (the copy, or concealment), late and repeated packets
   add_executable(opus_test tests/opus_test.cpp)
   target_link_libraries(opus_test PRIVATE ssaudio)
+  if(NOT WIN32)
+    # the Windows app's sound – its own file – on a pretended Windows: what is heard, and what is said when it is not (a local
+    # simulation, in real time: beside other tests it would measure how busy the computer is)
+    add_executable(windows_sound_test windows/test/sound_test.cpp windows/test/wasapi/play.cpp windows/audio.cpp)
+    target_include_directories(windows_sound_test PRIVATE windows/test/wasapi windows)
+    target_compile_options(windows_sound_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    target_link_libraries(windows_sound_test PRIVATE sscore ssaudio)
+    foreach(side sharer viewer)
+      add_test(NAME windows_sound_${side}_test COMMAND windows_sound_test ${side})
+      set_tests_properties(windows_sound_${side}_test PROPERTIES RESOURCE_LOCK realtime)
+    endforeach()
+  endif()
   # the sound paths side by side, measured on this machine: raw PCM, FLAC, Opus 2.5 / 5 ms
   add_executable(audio_bench tests/audio_bench.cpp)
   target_link_libraries(audio_bench PRIVATE ssaudio)

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "resample.h"
+#include "sound_state.h"
 #include "spatial.h"
 
 namespace ss {
@@ -39,6 +40,8 @@ class AudioRing {
   /** Fills out (outs channels, n frames, interleaved float at the device's rate) – the device's thread. */
   void pull(float* out, int outs, int n, int deviceRate = 48000);
   std::string status();
+  /** What came, what became of it and what was handed on, as counted here (no sound is kept). */
+  sound::Flow flow();
   void setVolume(float v);
   /** How many channels the sound has (as sent; 0 before the first packet). */
   int sourceChannels() {
@@ -63,9 +66,11 @@ class AudioRing {
   };
   struct Wait { long long needed, spread; };
   void configure(int channels, int rate = 48000, bool opus = false);
+  bool take(int sub, const uint8_t* data, size_t n, double tsUs);
   void render(float* out, int outs, int frames);
   void mix(float* out, int outs, int frames, bool ending);
   void place(int pair, int pc, const float* pcm, int frames, double tsUs);
+  long long onGrid(double tsUs, int frames);
   void restart(long long at, int frames);
   void forget();
   void jump(long long by);
@@ -91,6 +96,8 @@ class AudioRing {
   long long kept_ = 0;                   // what was played is kept a little: from here on
   uint64_t missing_ = 0, skipped_ = 0;   // samples that never came, frames played past
   int behind_ = 0;                       // packets far too late in a row
+  long long grid_ = LLONG_MIN;           // where the last packet begins, and how long it is (see onGrid)
+  int gridFrames_ = 0;
   // The wait: clock_ counts what the device has taken; a packet's lateness is how far that is past its end –
   // since the device last asked (now_), and in every half second of the last fifteen
   static const int kWindows = 30;
@@ -104,6 +111,8 @@ class AudioRing {
   std::vector<float> tail_;
   int fade_ = 0, faded_ = 0;
   bool dry_ = false; // the last period was cut short
+  sound::Flow flow_;
+  sound::Peak in_, out_; // (levels: as the sound came, and as the output got it)
   std::atomic<float> volume_{1.0f};
   std::atomic<bool> spatialOn_{false};
   std::atomic<float> yaw_{0.0f};

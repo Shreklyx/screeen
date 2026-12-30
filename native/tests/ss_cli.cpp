@@ -16,6 +16,7 @@
 //   host: [--resume CODE:TOKEN (take that room back)] [--keep (leave the room open at the end, as an app quitting)]
 //         [--kbps N (sets the raw fixture size for transport benchmarks)] [--relay] [--tcp] [--permanent] [--access PASSWORD (to enter)]
 //         [--tone (a 440/660 Hz stereo tone as the sound: lossless FLAC, and/or Opus to the viewers whose session has it)]
+//         [--clock-1970 (the tone's time is the one since 1970, as every Windows app up to 2.2.155 told it)]
 //         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
 //         [--card RUN (every picture painted anew: the test card, testcard.h; its target counts the clicks)] [--size WxH]
@@ -35,6 +36,7 @@
 //         [--decode (with it: H.265 too, by this computer's own decoder – how close each picture came)]
 //         [--clicks N (with --verify-card, in a room this device controls: from a click to the picture showing it)]
 //         [--opus (plays Opus: lists "hevc-opus-v1")] [--verify-tone (FLAC: bit for bit; Opus: SNR ≥ 15 dB)]
+//         [--play RATE (through the apps' own buffer to a pretended output of that rate: how loud the two tones are there)]
 //         [--drop-opus N (every Nth Opus packet lost on its way: the copy / concealment)]
 //   ss-cli ws-bench --url ws://127.0.0.1:8095 [--count 240]   (round trips through an echo server; SS_NAGLE=1:
 //                                                             with Nagle's algorithm on, as a control)
@@ -60,11 +62,13 @@
 #include <thread>
 #include <vector>
 
+#include "audio_ring.h"
 #include "clock.h"
 #include "engine.h"
 #include "flac_sender.h"
 #include "opus_audio.h"
 #include "card_codec.h"
+#include "tone.h"
 #include "pixel_lossless.h"
 #include "crypto.h"
 
@@ -579,13 +583,15 @@ static int host(int argc, char** argv) {
       FlacSender flac(2);
       OpusSender opus(2, 120, std::atoi(arg(argc, argv, "--opus-kbps", "256").c_str()));
       bool flacOn = false, opusOn = false;
-      double at = nowMs(), ts = 0;
+      double at = nowMs();
+      const double from = flag(argc, argv, "--clock-1970") ? std::floor(at / 1000) * 1e6 : 0; // (whole seconds: whole tones)
       long long sample = 0;
       std::vector<float> pcm(240);
       while (toneOn) {
         at += 2.5;
         double wait = at - nowMs();
         if (wait > 0) sleepExactly(wait);
+        const double ts = from + double(sample) * 1e6 / 48000;
         for (int i = 0; i < 120; i++, sample++) {
           pcm[size_t(i) * 2] = toneSample(sample, 0);
           pcm[size_t(i) * 2 + 1] = toneSample(sample, 1);
@@ -598,7 +604,6 @@ static int host(int argc, char** argv) {
         opusOn = want & kAudioOpus;
         if (flacOn) flac.send(pcm.data(), 120, [&](int pair, const uint8_t* d, size_t n) { engine.sendAudio(pair, 2, d, n, ts); });
         if (opusOn) opus.send(pcm.data(), 120, ts, [&](const uint8_t* d, size_t n, double t) { engine.sendOpus(d, n, t); });
-        ts += 2500;
       }
     });
   }
@@ -766,6 +771,10 @@ static int view(int argc, char** argv) {
   const bool verifyPattern = flag(argc, argv, "--verify-pattern");
   const bool verifyBars = flag(argc, argv, "--bars");
   const bool verifyTone = flag(argc, argv, "--verify-tone");
+  // --play RATE: an output that asks for 10 ms at a time, as a computer's would (what it got: the first two channels)
+  const int playRate = std::atoi(arg(argc, argv, "--play", "0").c_str());
+  AudioRing ring;
+  std::vector<float> played;
   const bool tiled = flag(argc, argv, "--8k-pq");
   const std::string verifyHevcFile = arg(argc, argv, "--verify-hevc");
   const std::vector<Bytes> hevcUnits = verifyHevcFile.empty() ? std::vector<Bytes>() : readAccessUnits(verifyHevcFile);
@@ -864,6 +873,7 @@ static int view(int argc, char** argv) {
     std::lock_guard<std::mutex> l(mu);
     if (m.stream == 1) {
       audio++;
+      if (playRate) ring.push(m.sub, d, n, m.ts);
       double off = enginePtr ? enginePtr->clockOffset() : NAN;
       if (std::isfinite(off)) {
         latestAudioAt = nowMs(); latestAudioAge = latestAudioAt + off - m.capture;
@@ -1008,6 +1018,16 @@ static int view(int argc, char** argv) {
       latAt.emplace_back(at, lat.back());
     }
   };
+  std::atomic<bool> speaking{playRate > 0};
+  std::thread speaker;
+  if (speaking) speaker = std::thread([&] {
+    std::vector<float> period(size_t(playRate) / 100 * 2);
+    for (double due = nowMs(); speaking; due += 10) {
+      if (const double wait = due - nowMs(); wait > 0) sleepExactly(wait);
+      ring.pull(period.data(), 2, playRate / 100, playRate);
+      played.insert(played.end(), period.begin(), period.end());
+    }
+  });
   Engine engine(cfg, cb);
   enginePtr = &engine;
   if (decode && !cardRun.empty()) {
@@ -1124,6 +1144,8 @@ static int view(int argc, char** argv) {
   }
   while (nowMs() - start < seconds * 1000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   if (player) player->detach();
+  speaking = false;
+  if (speaker.joinable()) speaker.join();
   std::lock_guard<std::mutex> l(mu);
   std::sort(lat.begin(), lat.end());
   Json r = Json::object();
@@ -1143,6 +1165,16 @@ static int view(int argc, char** argv) {
   if (clicker) {
     const auto q = [&](double p) { return clicker->ms.empty() ? Json() : Json(std::round(card::quantile(clicker->ms, p) * 100) / 100); };
     r.set("clicks", Json::object().set("answered", double(clicker->ms.size())).set("lost", double(clicker->lost)).set("p50", q(0.5)).set("p95", q(0.95)).set("p99", q(0.99)).set("max", q(1)));
+  }
+  if (playRate) {
+    // from half a second after the first sound on: the left tone on the left, the right one on the right, neither across
+    size_t from = 0;
+    while (from < played.size() && played[from] == 0) ++from;
+    from = from / 2 + size_t(playRate) / 2;
+    const auto level = [&](size_t channel, double hz) { return std::round(tone::level(played, channel, hz, playRate, from) * 10000) / 10000; };
+    const sound::Flow f = ring.flow();
+    r.set("played", Json::object().set("left", level(0, 440)).set("right", level(1, 660)).set("across", std::max(level(0, 660), level(1, 440)))
+                        .set("refused", double(f.refused)).set("dry", double(f.dry)).set("status", ring.status()));
   }
   r.set("lossless", double(lossless)).set("losslessBad", double(losslessBad));
   const double opusSnr = opusError > 0 ? 10 * std::log10(opusSignal / opusError) : (opusSignal > 0 ? 99 : 0);

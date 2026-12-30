@@ -192,6 +192,23 @@ void startsAgain() {
   CHECK(second.size() == 40 && (second[0].bytes[0] & 3) == 1, "5 ms frames: %zu packets", second.size());
 }
 
+void playsAnyClock() {
+  // the viewers' buffer plays it whatever the sharer's clock says: since it was started (a Mac), since 1970 (Windows)
+  for (double from : {0.0, 900e9, 1798663200696794.0}) {
+    AudioRing ring;
+    OpusSender tx(2);
+    const std::vector<float> pcm = signal(120);
+    std::vector<float> out(120 * 2);
+    for (int k = 0; k < 80; ++k) {
+      tx.send(pcm.data(), 120, from + k * 2500.0, [&](const uint8_t* d, size_t n, double ts) { ring.push(ss::opus_audio::kSub, d, n, ts); });
+      if (k > 3) ring.pull(out.data(), 2, 120);
+    }
+    const ss::sound::Flow f = ring.flow();
+    CHECK(f.received == 80 && !f.refused && f.played > 6000 && f.heardAt > 0, "Opus with a clock at %.0f: %llu of %llu packets refused, %llu samples played", from,
+          (unsigned long long)f.refused, (unsigned long long)f.received, (unsigned long long)f.played);
+  }
+}
+
 void refusesBadPackets() {
   auto packets = encode(signal(960), 2, 120);
   OpusReceiver rx;
@@ -310,6 +327,7 @@ int main() {
   oneLostIsExact();
   lateAndTwice();
   startsAgain();
+  playsAnyClock();
   refusesBadPackets();
   downmix();
   resamples();

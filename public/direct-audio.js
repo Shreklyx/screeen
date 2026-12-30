@@ -21,6 +21,10 @@ const FADE = 2; // ms: going on from another place is crossfaded
 const WINDOW = 500; // ms: the packets' lateness is noted window by window …
 const WINDOWS = 30; // … for so many of them
 const HAIR = 16; // samples: never quite to the last one
+// A packet's time is on the sharer's own clock, in µs: since that computer was started (a Mac), or since 1970 – every
+// Windows sharer up to 2.2.155, 1.8e15 by now. It only has to be one that can be counted with: this is the year 2286.
+// (The limit was 1e15 for a while, and nobody heard anything of a Windows computer.)
+const LAST_TS = 1e16;
 const K = Math.SQRT1_2;
 
 const soft = (x) => (x > 0.9 ? 0.9 + 0.1 * Math.tanh((x - 0.9) / 0.1) : x < -0.9 ? -0.9 + 0.1 * Math.tanh((x + 0.9) / 0.1) : x);
@@ -50,6 +54,8 @@ class DirectAudio extends AudioWorkletProcessor {
     this.kept = 0; // what was played is kept a little: from here on
     this.missing = this.skipped = this.reportFrames = 0; // samples that never came, frames played past
     this.behind = 0; // packets far too late in a row
+    this.grid = null; // where the last packet begins, and how long it is (see onGrid)
+    this.gridFrames = 0;
     // The wait: `clock` counts what the speakers have taken; a packet's lateness is how far that is past its end
     // – since they last asked (`now`), and in every half second of the last fifteen
     this.clock = 0;
@@ -95,11 +101,11 @@ class DirectAudio extends AudioWorkletProcessor {
   }
 
   write({ pair, ts, frames, planes }) {
-    if (!Number.isFinite(ts) || Math.abs(ts) > 1e15 || !Number.isInteger(frames) || frames < 1 || frames > 512 ||
+    if (!Number.isFinite(ts) || Math.abs(ts) >= LAST_TS || !Number.isInteger(frames) || frames < 1 || frames > 512 ||
         !Number.isInteger(pair) || pair < 0 || pair * 2 >= this.channels ||
         planes.length !== Math.min(2, this.channels - pair * 2) || planes.some((p) => p.length !== frames)) return;
     this.packet = frames;
-    const at = Math.round((ts * this.rate) / 1e6);
+    const at = this.onGrid(ts, frames);
     const end = at + frames;
     if (this.read == null) {
       this.restart(at, frames);
@@ -121,6 +127,21 @@ class DirectAudio extends AudioWorkletProcessor {
     });
     for (let i = Math.max(0, this.read - at); i < frames; i++) this.present[this.wrap(at + i)] |= bits;
     if (end > this.end) this.end = end;
+  }
+
+  /** Where a packet begins, from its time. The packets of a sound follow each other without a step, but their times are
+   *  rounded (since 1970 to a quarter of a µs, 0.05 samples at 192 kHz): near a half that would put one of them a sample
+   *  off, over the one before it or after a hole. So a packet that is as good as in line with the last one is in line. */
+  onGrid(ts, frames) {
+    let at = Math.round((ts * this.rate) / 1e6);
+    if (this.grid !== null && this.gridFrames === frames) {
+      const near = Math.trunc(frames / 8);
+      const off = ((((at - this.grid + near) % frames) + frames) % frames) - near;
+      if (off <= near) at -= off;
+    }
+    this.grid = at;
+    this.gridFrames = frames;
+    return at;
   }
 
   /** What was measured says nothing any more. */
@@ -147,11 +168,17 @@ class DirectAudio extends AudioWorkletProcessor {
     // (after a silence the packets are as late as before it – not when it is another clock that tells their time)
     const late = this.clock - at - frames;
     const known = this.seen().add(this.now.latest, this.now.earliest);
-    const same = !known.none && late > known.earliest - this.ms(MOST) && late < known.latest + this.ms(MOST);
-    if (!same) this.forget();
+    let same = !known.none && late > known.earliest - this.ms(MOST) && late < known.latest + this.ms(MOST);
+    let from = same ? this.clock - this.wait().needed - this.ms(0.5) : 0;
+    // (speakers that stand still – a page that waits for a click – move no clock: what was measured with it leads nowhere near)
+    if (same && (from > at + frames || from < at - 2 * this.ms(MOST) - this.period)) same = false;
+    if (!same) {
+      this.forget();
+      from = at - Math.max(this.ms(START), this.period);
+    }
     if (this.read != null) this.playedTo(this.end);
     this.present.fill(0);
-    this.read = same ? this.clock - this.wait().needed - this.ms(0.5) : at - Math.max(this.ms(START), this.period);
+    this.read = from;
     this.end = this.start = this.kept = at;
     this.behind = this.fade = this.faded = 0;
     this.dry = false;
@@ -196,8 +223,10 @@ class DirectAudio extends AudioWorkletProcessor {
   /** Up to here nothing is played any more: no sample twice, but for the little it can go back. What was not
    *  played yet is counted. */
   playedTo(at) {
-    for (let a = this.read; a < at; a++) this.skipped += this.present[this.wrap(a)] ? 1 : 0;
-    for (; this.kept < at - this.ms(KEPT); this.kept++) this.present[this.wrap(this.kept)] = 0;
+    // (there is one second of it, however far apart the two are)
+    for (let a = Math.max(this.read, at - this.rate); a < at; a++) this.skipped += this.present[this.wrap(a)] ? 1 : 0;
+    const gone = at - this.ms(KEPT);
+    for (this.kept = Math.max(this.kept, gone - this.rate); this.kept < gone; this.kept++) this.present[this.wrap(this.kept)] = 0;
   }
 
   /** The next n samples of every channel (into `got`; silence where there is none). */

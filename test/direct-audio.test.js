@@ -266,3 +266,70 @@ test('every sample as it was sent, at four rates; what never came is counted', (
   }
   assert.equal(p.missing, 2 * 240);
 });
+
+// Where the sharers' clocks start: a Mac tells the time since it was started, a Windows computer with an app up to 2.2.155
+// the one since 1970 – its sound was thrown away for four weeks, all of it (one limit was too small).
+const CLOCKS = [0, 900e9, 1798663200696794, 4102444800e6];
+
+test('every sample as it was sent, whatever the sharer\'s clock says', () => {
+  for (const from of CLOCKS) {
+    for (const rate of [44100, 48000, 96000, 192000]) {
+      const p = new Processor({ processorOptions: { channels: 2, rate } });
+      const got = [];
+      let sent = 0;
+      let played = 0;
+      for (let k = 0; k < rate / 40; k++) { // 1.5 s in packets of 60 frames
+        const planes = [new Float32Array(60), new Float32Array(60)];
+        for (let i = 0; i < 60; i++) {
+          planes[0][i] = ((sent + i) % 4096) / 8192 + 0.1;
+          planes[1][i] = -planes[0][i];
+        }
+        p.write({ pair: 0, ts: from + (sent * 1e6) / rate, frames: 60, planes });
+        sent += 60;
+        for (; played + 128 <= sent - 240; played += 128) {
+          const out = quantum(2);
+          p.process([], out);
+          got.push(...out[0][0]);
+          assert.ok(out[0][0].every((x, i) => out[0][1][i] === -x || x === 0), 'the right channel is the left one\'s mirror');
+        }
+      }
+      const first = got.findIndex((x) => x !== 0);
+      assert.ok(first >= 0 && got.length - first > sent / 2, `a clock at ${from}, ${rate} Hz: ${first < 0 ? 'nothing' : got.length - first} of ${sent} samples heard`);
+      let wrong = 0;
+      for (let i = got.length - rate / 2; i < got.length; i++) { // (once it has found its place)
+        const step = Math.round((got[i] - got[i - 1]) * 8192);
+        if (step !== 1 && step !== -4095) wrong++;
+      }
+      assert.ok(wrong <= 2, `a clock at ${from}, ${rate} Hz: ${wrong} samples out of line`);
+    }
+  }
+});
+
+test('speakers that asked for nothing for a while: what came is let go at once, and then it plays', () => {
+  // (a page whose sound waits for a click; it once counted every sample since the sharer's clock began, for hours)
+  for (const from of CLOCKS) {
+    const p = new Processor({ processorOptions: { channels: 2 } });
+    let k = 0;
+    const part = () => {
+      const send = () => {
+        p.write({ pair: 0, ts: from + k++ * 1250, frames: 60, planes: [new Float32Array(60).fill(0.25), new Float32Array(60).fill(0.25)] });
+      };
+      for (let i = 0; i < 3200; i++) send(); // 4 s, and nobody asks
+      let heard = 0;
+      for (let q = 0; q < 375; q++) { // … then a second is played
+        while (k * 60 < 3200 * 60 * (part.n + 1) + 48000 * part.n + (q + 1) * 128) send();
+        const out = quantum(2);
+        p.process([], out);
+        if (q >= 40 && out[0][0].every((x) => x === 0.25)) heard++;
+      }
+      part.n++;
+      return heard;
+    };
+    part.n = 0;
+    const context = vm.createContext({ part });
+    for (let n = 0; n < 2; n++) {
+      const heard = vm.runInContext('part()', context, { timeout: 3000 });
+      assert.ok(heard >= 325, `a clock at ${from}: ${heard} of 335 periods heard after speakers that stood still`);
+    }
+  }
+});

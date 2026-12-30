@@ -6,6 +6,7 @@
 #include "resample.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -264,10 +265,14 @@ void liveSpatialSwitch() {
   CHECK(out == pcm, "switching off must restore exact stereo immediately");
 }
 
+/** Where the sharers' clocks start: a Mac tells the time since it was started, a Windows computer with an app up to
+ *  2.2.155 the one since 1970 – its sound was thrown away for four weeks, all of it (one limit was too small). */
+const double kClocks[] = {0, 900e9, 1798663200696794.0, 4102444800e6};
+
 void exactAtItsOwnRate() {
   // an output at the sound's own rate plays every sample as it was sent, bit for bit – a lost packet's too
   const uint32_t values[] = {0x3e800000u, 0x7fc04321u, 1, 0x3f123456u, 0xbf800000u, 0x80000001u};
-  for (int rate : {44100, 48000, 96000, 192000}) {
+  for (double from : kClocks) for (int rate : {44100, 48000, 96000, 192000}) {
     for (int ch : {1, 2, 6, 8}) {
       AudioRing ring;
       ss::FlacSender sender(ch, rate);
@@ -278,7 +283,7 @@ void exactAtItsOwnRate() {
       for (int k = 0; k < blocks; ++k) {
         sender.send(original.data() + k * frames * ch, frames, [&](int pair, const uint8_t* d, size_t n) {
           CHECK(n <= ss::FlacSender::kMaxPayload, "bounded packet");
-          if (k != 14) ring.push(pair | (ch << 4), d, n, k * frames * 1e6 / rate);
+          if (k != 14) ring.push(pair | (ch << 4), d, n, from + k * frames * 1e6 / rate);
         });
         for (; played + period <= (k - 4) * frames; played += period) {
           ring.pull(out.data(), ch, period, rate);
@@ -289,7 +294,7 @@ void exactAtItsOwnRate() {
       const float silence[8] = {};
       while (lead < got.size() && !std::memcmp(&got[lead], silence, size_t(ch) * 4)) lead += size_t(ch);
       CHECK(got.size() - lead > original.size() / 2 && !std::memcmp(&got[lead], original.data(), (got.size() - lead) * 4),
-            "%d Hz, %d channels: %zu of %zu samples, not each as it was sent", rate, ch, got.size() - lead, original.size());
+            "%d Hz, %d channels, a clock at %.0f: %zu of %zu samples, not each as it was sent", rate, ch, from, got.size() - lead, original.size());
     }
   }
 }
@@ -478,9 +483,122 @@ void convertsInAnyPieces() {
   }
 }
 
+void counted() {
+  // every step is counted where it happens: what came, what no sound could be made of, what was handed to the output –
+  // and how loud it was there, with the volume on it
+  AudioRing ring;
+  ss::FlacSender sender(2);
+  std::vector<float> pcm(60 * 2), out(480 * 2);
+  int k = 0;
+  auto send = [&](float value, int packets) {
+    for (const int until = k + packets; k < until; ++k) {
+      std::fill(pcm.begin(), pcm.end(), value);
+      sender.send(pcm.data(), 60, [&](int pair, const uint8_t* d, size_t n) { ring.push(pair | 2 << 4, d, n, k * 1250.0); });
+    }
+  };
+  ss::sound::Flow f = ring.flow();
+  CHECK(!f.received && f.receivedAt == 0 && f.askedAt == 0, "nothing has come yet");
+  ring.pull(out.data(), 2, 480);
+  f = ring.flow();
+  CHECK(f.askedAt > 0 && !f.played && f.playedAt == 0 && f.heardAt == 0, "the output asked, and there was nothing");
+  send(0, 16);
+  ring.pull(out.data(), 2, 480);
+  f = ring.flow();
+  CHECK(f.received == 16 && !f.refused && f.decoded >= 960 && f.played > 0 && f.audibleAt == 0 && f.heardAt == 0 && f.level == 0,
+        "silence was sent: %llu packets, %llu samples, %llu played, level %.4f", (unsigned long long)f.received, (unsigned long long)f.decoded, (unsigned long long)f.played, f.level);
+  send(0.25f, 16);
+  ring.setVolume(0.5f);
+  for (int i = 0; i < 3; ++i) ring.pull(out.data(), 2, 480);
+  CHECK(!ring.flow().dry, "a gap was counted while there was sound");
+  ring.pull(out.data(), 2, 480);
+  f = ring.flow();
+  CHECK(f.audibleAt > 0 && f.heardAt > 0 && std::abs(f.level - 0.25f) < 1e-6f && std::abs(f.out - 0.125f) < 1e-3f, "level %.4f, at the output %.4f", f.level, f.out);
+  CHECK(f.dry >= 1, "the output ran out of sound, and it was not counted");
+  const uint64_t dry = f.dry;
+  ring.pull(out.data(), 2, 480);
+  CHECK(ring.flow().dry == dry, "one gap was counted twice");
+  // muted here: it is decoded, and nothing audible goes out
+  AudioRing quiet;
+  quiet.setVolume(0);
+  for (int n = 0; n < 16; ++n) {
+    std::fill(pcm.begin(), pcm.end(), 0.5f);
+    sender.send(pcm.data(), 60, [&](int pair, const uint8_t* d, size_t bytes) { quiet.push(pair | 2 << 4, d, bytes, n * 1250.0); });
+  }
+  quiet.pull(out.data(), 2, 480);
+  f = quiet.flow();
+  CHECK(f.audibleAt > 0 && f.heardAt == 0 && f.out == 0, "muted, and still %.4f at the output", f.out);
+  // what is no sound: damaged, for another app, at a time that is none
+  const uint8_t junk[8] = {255, 63, 1, 2, 3, 4, 5, 6};
+  ring.push(2 << 4 | AudioRing::kLossless, junk, sizeof junk, 0);
+  ring.push(2 << 4, junk, sizeof junk, 0);
+  std::fill(pcm.begin(), pcm.end(), 0.5f);
+  for (double ts : {double(NAN), double(INFINITY), 1e17})
+    sender.send(pcm.data(), 60, [&](int pair, const uint8_t* d, size_t bytes) { ring.push(pair | 2 << 4, d, bytes, ts); });
+  CHECK(ring.flow().refused == 5, "%llu refused of 5", (unsigned long long)ring.flow().refused);
+}
+
+void inLine() {
+  // the times of packets are rounded on their way, and may drift a little from the samples (Windows sharers up to 2.2.155
+  // added a rounded 1360.54 µs for every packet at 44.1 kHz): no sample is lost or doubled for it but once in seconds
+  for (double part : {0.0, 0.3, 0.448, 0.4999, 0.5, 0.52, 0.9}) for (int rate : {44100, 48000, 192000}) {
+    AudioRing ring;
+    ss::FlacSender sender(1, rate);
+    const int frames = 60, blocks = rate / 60 * 2;
+    double ts = std::floor(1798663200696794.0 * rate / 1e6) * 1e6 / rate + part * 1e6 / rate;
+    std::vector<float> pcm(frames), out(64);
+    long long wrong = 0, heard = 0, n = 0;
+    float last = 0;
+    for (int k = 0; k < blocks; ++k) {
+      for (float& x : pcm) x = float(++n % 4096 + 1) / 8192; // (every sample one step above the one before)
+      sender.send(pcm.data(), frames, [&](int pair, const uint8_t* d, size_t bytes) { ring.push(pair | 1 << 4, d, bytes, ts); });
+      ts += frames * 1e6 / rate; // (as they did: rounded again every time)
+      if (k < 8) continue;
+      ring.pull(out.data(), 1, frames, rate);
+      for (int i = 0; i < frames; ++i) {
+        const float step = out[size_t(i)] - last;
+        if (k > blocks * 2 / 3 && step != 1.0f / 8192 && step != 1.0f / 8192 - 0.5f) ++wrong; // (the wait has settled)
+        last = out[size_t(i)];
+        heard += last != 0;
+      }
+    }
+    CHECK(heard > blocks * frames * 9 / 10 && wrong <= 2, "%d Hz, %.4f past a sample: %lld wrong steps in %lld samples", rate, part, wrong, heard);
+  }
+}
+
+void nobodyListens() {
+  // the output is missing, or stands still: what comes is let go, and costs next to nothing (it once counted every sample
+  // since the sharer's clock began – for hours, and the connection's own thread with it). When an output is there, it plays
+  for (double from : kClocks) {
+    AudioRing ring;
+    ss::FlacSender sender(2);
+    std::vector<float> pcm(60 * 2, 0.25f), out(480 * 2);
+    long long k = 0;
+    const auto send = [&](int packets) {
+      for (int i = 0; i < packets; ++i, ++k)
+        sender.send(pcm.data(), 60, [&](int pair, const uint8_t* d, size_t n) { ring.push(pair | 2 << 4, d, n, from + double(k) * 1250.0); });
+    };
+    const auto start = std::chrono::steady_clock::now();
+    const auto spent = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
+    int played = 0;
+    for (int part = 0; part < 3 && spent() < 2; ++part) {
+      for (int i = 0; i < 40 && spent() < 2; ++i) send(80); // 4 s of sound, and nobody asks for any
+      for (int i = 0; i < 100 && spent() < 2; ++i) {        // … then an output does, for a second
+        send(8);
+        ring.pull(out.data(), 2, 480);
+        played += i >= 10 && out[0] == 0.25f && out[958] == 0.25f;
+      }
+    }
+    CHECK(spent() < 2, "a clock at %.0f: %.1f s went by with nothing played", from, spent());
+    CHECK(played >= 260, "a clock at %.0f: after no output for a while only %d of 270 periods played", from, played);
+  }
+}
+
 }  // namespace
 
 int main() {
+  counted();
+  nobodyListens();
+  inLine();
   exactAtItsOwnRate();
   everyOutputPlays();
   fewerSpeakers();

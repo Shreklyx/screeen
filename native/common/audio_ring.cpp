@@ -20,6 +20,11 @@ const int kKept = 3;     // ms: what was played stays for so long
 const int kFade = 2;     // ms: going on from another place is crossfaded
 const int kWindow = 500; // ms: the packets' lateness is noted window by window
 const int kHair = 16;    // samples: never quite to the last one
+// A packet's time is on the sharer's own clock, in µs: since that computer was started (a Mac), or since 1970 – every
+// Windows sharer up to 2.2.155, 1.8e15 by now. It only has to be one that can be counted with: this is the year 2286.
+// (The limit was 1e15 for a while, and nobody heard anything of a Windows computer.)
+const double kLastTs = 1e16;
+bool validTs(double tsUs) { return std::isfinite(tsUs) && std::abs(tsUs) < kLastTs; }
 const float K = 0.70710678f;
 float soft(float x) { return x > 0.9f ? 0.9f + 0.1f * std::tanh((x - 0.9f) / 0.1f) : x < -0.9f ? -0.9f + 0.1f * std::tanh((x + 0.9f) / 0.1f) : x; }
 }  // namespace
@@ -35,10 +40,25 @@ void AudioRing::configure(int ch, int rate, bool opus) {
   channels_ = ch;
   present_.assign(size_t(rate), 0);
   ring_.assign(size_t(ch), std::vector<float>(size_t(rate), 0.0f));
-  read_ = end_ = LLONG_MIN;
+  read_ = end_ = grid_ = LLONG_MIN;
   behind_ = 0;
   fade_ = 0;
   forget();
+}
+
+/** Where a packet begins, from its time. The packets of a sound follow each other without a step, but their times are
+ *  rounded (since 1970 to a quarter of a µs, 0.05 samples at 192 kHz): near a half that would put one of them a sample
+ *  off, over the one before it or after a hole. So a packet that is as good as in line with the last one is in line. */
+long long AudioRing::onGrid(double tsUs, int frames) {
+  long long at = llround(tsUs * rate_ / 1e6);
+  if (grid_ != LLONG_MIN && gridFrames_ == frames) {
+    const long long near = frames / 8;
+    const long long off = (((at - grid_ + near) % frames) + frames) % frames - near;
+    if (off <= near) at -= off;
+  }
+  grid_ = at;
+  gridFrames_ = frames;
+  return at;
 }
 
 /** What was measured says nothing any more. */
@@ -75,11 +95,17 @@ void AudioRing::restart(long long at, int frames) {
   const long long late = clock_ - at - frames;
   Late known = seen();
   known.add(now_);
-  const bool same = !known.none() && late > known.earliest - ms(kMost) && late < known.latest + ms(kMost);
-  if (!same) forget();
+  bool same = !known.none() && late > known.earliest - ms(kMost) && late < known.latest + ms(kMost);
+  long long from = same ? clock_ - wait().needed - ms(0.5) : 0;
+  // (an output that stands still, or is not there, moves no clock: what was measured with it leads nowhere near)
+  if (same && (from > at + frames || from < at - 2 * ms(kMost) - period_)) same = false;
+  if (!same) {
+    forget();
+    from = at - std::max<long long>(ms(kStart), period_);
+  }
   if (read_ != LLONG_MIN) playedTo(end_);
   std::fill(present_.begin(), present_.end(), 0);
-  read_ = same ? clock_ - wait().needed - ms(0.5) : at - std::max<long long>(ms(kStart), period_);
+  read_ = from;
   end_ = start_ = kept_ = at;
   behind_ = fade_ = 0;
   dry_ = false;
@@ -124,38 +150,45 @@ void AudioRing::jump(long long by) {
 /** Up to here nothing is played any more: no sample twice, but for the little it can go back. What was not played
  *  yet is counted. */
 void AudioRing::playedTo(long long at) {
-  for (long long a = read_; a < at; ++a) skipped_ += present_[wrap(a)] != 0;
-  for (; kept_ < at - ms(kKept); ++kept_) present_[wrap(kept_)] = 0;
+  // (there is one second of it, however far apart the two are)
+  for (long long a = std::max(read_, at - rate_); a < at; ++a) skipped_ += present_[wrap(a)] != 0;
+  const long long gone = at - ms(kKept);
+  for (kept_ = std::max(kept_, gone - rate_); kept_ < gone; ++kept_) present_[wrap(kept_)] = 0;
 }
 
 void AudioRing::push(int sub, const uint8_t* data, size_t n, double tsUs) {
+  std::lock_guard<std::mutex> l(mu_);
+  flow_.received++;
+  flow_.receivedAt = sound::nowMs();
+  if (!take(sub, data, n, tsUs)) flow_.refused++;
+}
+
+/** One packet's sound into the ring. False: there is none in it that could be played. */
+bool AudioRing::take(int sub, const uint8_t* data, size_t n, double tsUs) {
+  if (!data || !validTs(tsUs)) return false;
   if (opus_audio::isOpus(sub)) {
-    if (!data || !std::isfinite(tsUs) || std::abs(tsUs) > 1e15) return;
-    std::lock_guard<std::mutex> l(mu_);
     if (!opus_ || channels_ != 2) configure(2, 48000, true);
     if (!opusRx_) opusRx_.reset(new OpusReceiver());
-    opusRx_->push(data, n, tsUs, [&](const OpusReceiver::Frame& f) { place(0, 2, f.pcm, f.frames, f.tsUs); });
-    return;
+    return opusRx_->push(data, n, tsUs, [&](const OpusReceiver::Frame& f) { place(0, 2, f.pcm, f.frames, f.tsUs); });
   }
   const int channels = sub >> 4;
   const int pair = sub & 3;
-  if (!data || !std::isfinite(tsUs) || std::abs(tsUs) > 1e15 || n > FlacSender::kMaxPayload ||
-      !(sub & kLossless) || channels < 1 || channels > 8 || pair * 2 >= channels) return;
+  if (n > FlacSender::kMaxPayload || !(sub & kLossless) || channels < 1 || channels > 8 || pair * 2 >= channels) return false;
   int rate = 48000;
   if (sub & kExplicitRate) {
-    if (n < 6) return;
+    if (n < 6) return false;
     uint32_t advertised = readAudioWord(data);
-    if (advertised > 192000 || !supportedAudioRate(int(advertised))) return;
+    if (advertised > 192000 || !supportedAudioRate(int(advertised))) return false;
     rate = int(advertised);
     n -= 4;
     data += 4;
   }
-  if (n < 2) return;
+  if (n < 2) return false;
   const uint16_t header = uint16_t(data[0] | data[1] << 8);
   const size_t current = header & 0x3fff;
-  if (!current || current > n - 2) return;
+  if (!current || current > n - 2) return false;
   const int pc = std::min(2, channels - pair * 2);
-  std::lock_guard<std::mutex> l(mu_);
+  bool any = false;
   auto play = [&](const uint8_t* d, size_t bytes, bool raw, bool previous) {
     float pcm[lossless::kMaxFrames * 2];
     int frames = 0;
@@ -174,9 +207,11 @@ void AudioRing::push(int sub, const uint8_t* data, size_t n, double tsUs) {
     }
     if (channels != channels_ || rate != rate_ || opus_) configure(channels, rate);
     place(pair, pc, pcm, frames, tsUs - (previous ? frames * 1e6 / rate : 0));
+    any = true;
   };
   if (n > 2 + current) play(data + 2 + current, n - 2 - current, header & 0x4000, true);
   play(data + 2, current, header & 0x8000, false);
+  return any;
 }
 
 void AudioRing::write(int sub, const float* pcm, int frames, double tsUs) {
@@ -189,9 +224,16 @@ void AudioRing::write(int sub, const float* pcm, int frames, double tsUs) {
 }
 
 void AudioRing::place(int pair, int pc, const float* pcm, int frames, double tsUs) {
-  if (!std::isfinite(tsUs) || std::abs(tsUs) > 1e15 || !pcm || frames <= 0 || frames > lossless::kMaxFrames) return;
+  if (!validTs(tsUs) || !pcm || frames <= 0 || frames > lossless::kMaxFrames) return;
+  const double now = sound::nowMs();
+  float top = 0;
+  for (int i = 0; i < frames * pc; ++i) top = std::max(top, std::abs(pcm[i]));
+  in_.add(top, now);
+  if (pair == 0) flow_.decoded += uint64_t(frames);
+  flow_.decodedAt = now;
+  if (top >= sound::kAudible) flow_.audibleAt = now;
   packet_ = frames;
-  const long long at = llround(tsUs * rate_ / 1e6), end = at + frames;
+  const long long at = onGrid(tsUs, frames), end = at + frames;
   if (read_ == LLONG_MIN) {
     restart(at, frames);
   } else if (end <= read_) {
@@ -213,6 +255,14 @@ void AudioRing::place(int pair, int pc, const float* pcm, int frames, double tsU
     present_[idx] |= bits;
   }
   if (end > end_) end_ = end;
+}
+
+sound::Flow AudioRing::flow() {
+  std::lock_guard<std::mutex> l(mu_);
+  const double now = sound::nowMs();
+  flow_.level = in_.value(now);
+  flow_.out = out_.value(now);
+  return flow_;
 }
 
 std::string AudioRing::status() {
@@ -240,9 +290,21 @@ std::string AudioRing::status() {
 void AudioRing::pull(float* out, int outs, int n, int deviceRate) {
   std::fill(out, out + size_t(n) * size_t(outs), 0.0f);
   std::lock_guard<std::mutex> l(mu_);
+  const double now = sound::nowMs();
+  flow_.askedAt = now;
   if (read_ == LLONG_MIN || !channels_ || deviceRate <= 0) return;
+  // (what the output gets, at its own rate and with the volume on it)
+  const auto handed = [&] {
+    float top = 0;
+    for (size_t i = 0; i < size_t(n) * size_t(outs); ++i) top = std::max(top, std::abs(out[i]));
+    out_.add(top, now);
+    if (top >= sound::kAudible) flow_.heardAt = now;
+  };
   deviceRate_ = deviceRate;
-  if (deviceRate == rate_) return render(out, outs, n);
+  if (deviceRate == rate_) {
+    render(out, outs, n);
+    return handed();
+  }
   // the output runs at another rate: as many of the sound's samples as its next period takes, converted
   if (!resampler_.is(outs, rate_, deviceRate)) resampler_.configure(outs, rate_, deviceRate);
   const int take = resampler_.missing(n);
@@ -250,6 +312,7 @@ void AudioRing::pull(float* out, int outs, int n, int deviceRate) {
   if (take) render(rendered_.data(), outs, take);
   resampler_.write(rendered_.data(), take);
   resampler_.read(out, n);
+  handed();
 }
 
 /** The next n samples of the sound, at its own rate (out: silence as it comes in). */
@@ -284,6 +347,11 @@ void AudioRing::render(float* out, int outs, int n) {
   // what there is – when that is less than asked for, it fades out, and what comes next fades in
   const int have = int(std::max(0LL, std::min<long long>(n, end_ - read_)));
   if (have) mix(out, outs, have, have < n);
+  if (have) {
+    flow_.played += uint64_t(have);
+    flow_.playedAt = sound::nowMs();
+  }
+  if (have < n && !dry_) flow_.dry++;
   if ((dry_ = have < n)) {
     fade_ = int(ms(kFade));
     faded_ = 0;

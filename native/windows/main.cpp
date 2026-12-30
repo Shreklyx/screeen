@@ -2340,8 +2340,7 @@ void tick() {
     } else {
       s = "A kép indul…";
     }
-    if (!i.audioError.empty()) s += " · " + i.audioError;
-    s += i.audioLayout.empty() ? " · hang nélkül" : " · hang: " + i.audioLayout;
+    s += " · " + sound::ownText(i.sound.source, i.sound.layout, i.sound.output, i.sound.other);
     g.info = toW(s);
     // what Windows did not take of the other device's input: said while it is so, and it goes once it is taken again
     const long refused = g.injector ? g.injector->refused() : 0;
@@ -4424,7 +4423,7 @@ int smoke(int argc, wchar_t** argv) {
     Sleep(DWORD(seconds) * 1000);
     HostPipeline::Info i = host.info();
     result.set("encoder", i.encoder).set("hardware", i.hardware).set("width", i.width).set("height", i.height).set("fps", i.fps).set("encodeMs", i.encodeMs);
-    result.set("error", i.error).set("audio", i.audioLayout).set("audioError", i.audioError).set("monitors", int(mons.size()));
+    result.set("error", i.error).set("audio", i.sound.layout).set("sound", sound::nameOf(i.sound.source.state)).set("audioError", i.sound.source.why ? sound::sourceText(i.sound.source.why, true) : "").set("monitors", int(mons.size()));
     host.stop();
     hostPtr = nullptr;
   } else {
