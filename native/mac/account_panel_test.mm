@@ -7,7 +7,7 @@
 //   mac_account_panel_test [FOLDER]   no server is asked and no setting is saved; with a folder, what the windows look
 //                                     like is saved there (PNG)
 //   mac_account_panel_test --live SERVER ROOM [FOLDER]   on a real server (see tests/mac_account_session.sh): a new
-//                                     account, signing out and in, the account's computer from Gépeim, paired, controlled
+//                                     account, signing out and in, the account's computer from Gépek, paired, controlled
 #import <AppKit/AppKit.h>
 #import <Security/Security.h>
 #import <objc/runtime.h>
@@ -30,6 +30,9 @@ static NSString* securityTool = @"/usr/bin/false"; // (--live: a stand-in that k
 - (void)gateTabChanged;
 - (void)watchAsGuest;
 - (void)tabChanged;
+- (void)openPane:(NSInteger)pane;
+- (NSMenu*)menuOf:(const home::Computer&)c;
+- (void)toggleOpensFull:(NSMenuItem*)item;
 - (void)share;
 - (void)join;
 - (void)stopResuming;
@@ -40,6 +43,9 @@ static NSString* securityTool = @"/usr/bin/false"; // (--live: a stand-in that k
 - (void)toggleChat;
 - (void)setWindowFrame:(NSRect)f animate:(BOOL)animate;
 - (void)watch:(std::string)code;
+- (void)show:(NSView*)v;
+- (void)askDismiss;
+- (void)askStop;
 @end
 
 static int failures = 0;
@@ -117,6 +123,14 @@ static NSButton* named(NSView* v, NSString* title) {
   return nil;
 }
 
+static NSButton* described(NSView* v, NSString* label) { // (a button, by how what it says to whoever cannot see it begins)
+  if (v.hiddenOrHasHiddenAncestor) return nil;
+  if ([v isKindOfClass:NSButton.class] && [v.accessibilityLabel hasPrefix:label]) return (NSButton*)v;
+  for (NSView* s in v.subviews)
+    if (NSButton* b = described(s, label)) return b;
+  return nil;
+}
+
 static bool wait(double seconds, bool (^done)(void)) {
   for (double t = 0; t < seconds && !done(); t += 0.05) runFor(0.05);
   return done();
@@ -161,8 +175,11 @@ static void live(const std::string& server, const std::string& room) {
   };
   NSString* bela = [@"bela-" stringByAppendingString:[NSUUID.UUID.UUIDString substringToIndex:6].lowercaseString];
   form(0, bela, @"jelszo-67890");
-  check(wait(10, ^{ return !view(@"tabs").hidden; }) && says(bela), "a new account, with no sharing password: in");
-  check(wait(5, ^{ return says(@"(ez a gép)"); }), "this Mac is its first computer");
+  check(wait(10, ^{ return !view(@"tabs").hidden; }) && !view(@"computersPane").hidden, "a new account, with no sharing password: in, at its computers");
+  [win openPane:kProfilePane];
+  check(says(bela) && says(@"Kijelentkezés"), "the profile says who is signed in");
+  [win openPane:kComputersPane];
+  check(wait(5, ^{ return says(@"Ez a gép"); }), "this Mac is its first computer");
   check(loadPassword(@"account-token").length > 20, "its sign-in is kept");
   gAccountEngine->account(Json::object().set("t", "account-logout"));
   check(wait(10, ^{ return (bool)view(@"tabs").hidden; }) && !loadPassword(@"account-token").length, "signed out: the gate, nothing kept");
@@ -171,11 +188,11 @@ static void live(const std::string& server, const std::string& room) {
   form(1, @"anna", @"rossz-jelszo-1");
   check(wait(10, ^{ return says(@"Hibás felhasználónév vagy jelszó."); }) && view(@"tabs").hidden, "a wrong password: still outside");
   form(1, @"anna", @"jelszo-12345");
-  check(wait(10, ^{ return named(view(@"accountPane"), @"Irányítás") != nil; }) && says(@"Irodai gép"), "signed in: the account's other computer is there to control");
-  shot(win, @"elo-1-gepeim");
+  check(wait(10, ^{ return named(view(@"computersPane"), @"Irányítás").enabled; }) && says(@"Irodai gép"), "signed in: the account's other computer is there to control");
+  shot(win, @"elo-1-gepek");
 
   // from the list: in with the code alone – paired first, with the room's whole link
-  [named(view(@"accountPane"), @"Irányítás") performClick:nil];
+  [named(view(@"computersPane"), @"Irányítás") performClick:nil];
   check(wait(10, ^{ return named(view(@"panelView"), @"Párosítás a géppel") && says(@"Az első alkalommal"); }), "its room: the control panel opens, and offers pairing first");
   shot(win, @"elo-2-parositas");
   [win watch:room];
@@ -189,11 +206,20 @@ static void live(const std::string& server, const std::string& room) {
 
   // once paired, the list is enough: in with the code alone, control asked for at once
   [named(view(@"panelView"), @"Kilépés a szobából") performClick:nil];
-  ((NSSegmentedControl*)view(@"tabs")).selectedSegment = 2;
-  [win tabChanged];
-  check(wait(5, ^{ return named(view(@"accountPane"), @"Irányítás") != nil; }), "back in the list");
-  [named(view(@"accountPane"), @"Irányítás") performClick:nil];
+  [win openPane:kComputersPane];
+  check(wait(5, ^{ return named(view(@"computersPane"), @"Irányítás").enabled; }), "back in the list");
+  [named(view(@"computersPane"), @"Irányítás") performClick:nil];
   check(wait(15, ^{ return [[win valueForKey:@"picture"] boolValue] && named(view(@"panelView"), @"Távoli gép irányítása") != nil; }), "the second time: one button, and it can be controlled");
+
+  // the same computer only watched: the picture comes, control is not even asked for – and can be, from inside
+  [named(view(@"panelView"), @"Kilépés a szobából") performClick:nil];
+  [win openPane:kComputersPane];
+  check(wait(5, ^{ return named(view(@"computersPane"), @"Nézés").enabled; }), "back in the list once more");
+  [named(view(@"computersPane"), @"Nézés") performClick:nil];
+  check(wait(15, ^{ return [[win valueForKey:@"picture"] boolValue]; }), "Nézés: the picture is here");
+  runFor(1.5);
+  check(named(view(@"panelView"), @"Irányítás kérése") != nil && !named(view(@"panelView"), @"Távoli gép irányítása") && ![[win valueForKey:@"capturing"] boolValue],
+        "… and no control was asked for: nothing of ours goes there until it is");
 
   gAccountEngine->account(Json::object().set("t", "account-logout"));
   check(wait(10, ^{ return view(@"home").superview && view(@"tabs").hidden; }), "signed out: the control ends, the gate is back");
@@ -244,7 +270,7 @@ int main(int argc, char** argv) {
     check(status == 1, "the keychain's tool ends before it has read what it is given: the app goes on");
     check(!win.window.visible, "the window is not shown");
     check(says(@"Fiók létrehozása") && says(@"Jelszó újra") && says(@"Ideiglenes nézés"), "without an account: make one, sign in, or watch as a guest");
-    check(view(@"tabs").hidden && view(@"sharePane").hidden && view(@"watchPane").hidden && view(@"accountPane").hidden, "… and nothing else");
+    check(view(@"tabs").hidden && view(@"profileButton").hidden && view(@"computersPane").hidden && view(@"roomsPane").hidden && view(@"sharePane").hidden && view(@"profilePane").hidden, "… and nothing else");
     shot(win, @"mac-01-fiok-letrehozasa");
     [win share];
     check(view(@"home").superview && !view(@"host").superview && ![win busy], "sharing does not start without one");
@@ -289,24 +315,65 @@ int main(int argc, char** argv) {
     /* ---- signed in */
 
     const char* anna = "{\"type\":\"account\",\"user\":\"anna\",\"computer\":\"mac\",\"totp\":false,\"computers\":["
-                       "{\"id\":\"mac\",\"name\":\"Anna MacBookja\",\"os\":\"mac\",\"online\":true},"
-                       "{\"id\":\"pc\",\"name\":\"ANNA-PC\",\"os\":\"windows\",\"online\":true,\"room\":\"abc123\",\"kind\":\"gaming\"},"
+                       "{\"id\":\"mac\",\"name\":\"Anna MacBookja\",\"os\":\"mac\",\"online\":true,\"rooms\":[]},"
+                       "{\"id\":\"pc\",\"name\":\"ANNA-PC\",\"os\":\"windows\",\"online\":true,\"room\":\"abc123\",\"kind\":\"gaming\","
+                       "\"rooms\":[{\"code\":\"abc123\",\"kind\":\"gaming\"},{\"code\":\"pcs777\",\"kind\":\"screen\"}]},"
                        "{\"id\":\"tv\",\"name\":\"Nappali\",\"os\":\"windows\",\"online\":true,\"room\":\"def456\",\"kind\":\"screen\"},"
                        "{\"id\":\"old\",\"name\":\"Régi gép\",\"os\":\"windows\",\"online\":false}]}";
     gAccountBusy = true; // (the form's button was pressed)
     account(anna);
-    check(!says(@"Felhasználónév") && !view(@"tabs").hidden && ((NSSegmentedControl*)view(@"tabs")).selectedSegment == 2 && says(@"ANNA-PC"), "signed in: the account's computers");
-    check(named(view(@"accountPane"), @"Irányítás") && named(view(@"accountPane"), @"Megnézem"), "one to control, one to watch");
+    NSSegmentedControl* tabs = (NSSegmentedControl*)view(@"tabs");
+    check(!says(@"Felhasználónév") && !tabs.hidden && tabs.selectedSegment == 0 && says(@"ANNA-PC"), "signed in: the account's computers");
+    check(tabs.segmentCount == 3 && [[tabs labelForSegment:0] isEqualToString:@"Gépek"] && [[tabs labelForSegment:1] isEqualToString:@"Szobák"] && [[tabs labelForSegment:2] isEqualToString:@"Megosztás"],
+          "three tabs: Gépek, Szobák, Megosztás");
     check(((NSTextField*)view(@"accPass")).stringValue.length == 0, "the password does not stay in its field");
-    shot(win, @"mac-06-gepeim");
-    ((NSSegmentedControl*)view(@"tabs")).selectedSegment = 0;
+    // a computer's button, by what it says for whoever cannot see it
+    auto of = [&](NSString* what, NSString* computer) { return described(view(@"computersPane"), [NSString stringWithFormat:@"%@: %@", what, computer]); };
+    check(of(@"Nézés", @"ANNA-PC").enabled && of(@"Irányítás", @"ANNA-PC").enabled, "one that can be controlled: Nézés and Irányítás apart");
+    check(of(@"Nézés", @"Nappali").enabled && of(@"Irányítás", @"Nappali") && !of(@"Irányítás", @"Nappali").enabled && says(@"Most csak nézhető"), "one that only shares its screen: why it cannot be controlled is said");
+    check(!of(@"Nézés", @"Régi gép").enabled && !of(@"Irányítás", @"Régi gép").enabled && says(@"Kapcsold be a gépet"), "one that is off: neither, and what helps");
+    check(says(@"Mac · Ez a gép") && !of(@"Nézés", @"Anna MacBookja") && named(view(@"computersPane"), @"Beállítás…"), "this Mac: marked, nothing to open, its settings instead");
+    check(times(view(@"computersPane"), @"ANNA-PC") == 1, "a computer that shares twice is there once");
+    check(!says(@"Kijelentkezés") && !says(@"Szobakód") && !says(@"Indítás"), "… and nothing of the account, the rooms or the sharing beside them");
+    shot(win, @"mac-06-gepek");
+
+    // its other things: over the whole screen from the next time on (kept on this Mac), and out of the account
+    const home::Computer pc = home::computers(gAccount)[1];
+    NSMenu* more = [win menuOf:pc];
+    check(more.itemArray.count == 3 && [more.itemArray[0].title isEqualToString:@"Megnyitás teljes képernyőn"] && more.itemArray[0].state == NSControlStateValueOff &&
+              [more.itemArray[2].title isEqualToString:@"Eltávolítás a fiókból…"], "the dots: over the whole screen, and out of the account");
+
+    tabs.selectedSegment = 1;
     [win tabChanged];
-    check(says(@"Megosztás indítása") && !says(@"elszó"), "sharing asks for no password");
-    shot(win, @"mac-07-megosztas");
-    ((NSSegmentedControl*)view(@"tabs")).selectedSegment = 1;
+    check(says(@"Szobakód vagy meghívólink") && named(view(@"roomsPane"), @"Belépés") && !says(@"elszó"), "the rooms: a code or a link, and no password");
+    check(described(view(@"roomsPane"), @"Belépés: ANNA-PC") && described(view(@"roomsPane"), @"Belépés: Nappali") && says(@"kód: pcs777") && !says(@"kód: abc123"),
+          "… and what the account's computers share – not a computer's own background line");
+    [named(view(@"roomsPane"), @"Belépés") performClick:nil];
+    check(says(@"Írd be a szobakódot"), "nothing typed: said under the field");
+    shot(win, @"mac-07-szobak");
+
+    tabs.selectedSegment = 2;
     [win tabChanged];
-    check(says(@"Szobakód vagy link") && !says(@"elszó"), "… neither does watching");
-    shot(win, @"mac-08-nezes");
+    check(described(view(@"shareChoices"), @"Képernyőmegosztás. Te használod a gépet, a többiek nézik.") && described(view(@"shareChoices"), @"Távoli asztal. Az engedélyezett eszközről használhatod ezt a gépet.") &&
+              described(view(@"shareChoices"), @"Játék. Válaszd ki, ki játszik.") && !says(@"Indítás") && !says(@"Minőség"), "sharing: first only what for, each with who is in control");
+    shot(win, @"mac-08-megosztas");
+    [described(view(@"shareChoices"), @"Játék.") performClick:nil];
+    check(described(view(@"shareGames"), @"Távoli játék.") && described(view(@"shareGames"), @"Helyi játék – csak nézés.") && view(@"shareChoices").hidden, "a game: who plays");
+    [described(view(@"shareGames"), @"Távoli játék.") performClick:nil];
+    check(says(@"Windowsos gép tud megosztani") && !says(@"Indítás"), "a remote game: said that a Mac cannot share it, and what can");
+    [named(view(@"sharePane"), @"Vissza") performClick:nil];
+    [described(view(@"shareGames"), @"Helyi játék – csak nézés.") performClick:nil];
+    check(says(@"Te játszol ezen a gépen") && says(@"Indítás") && says(@"Minőség") && !says(@"elszó"), "a game played here: then the picture, and the start; no password");
+    shot(win, @"mac-08b-helyi-jatek");
+    [named(view(@"sharePane"), @"Vissza") performClick:nil];
+    [named(view(@"sharePane"), @"Vissza") performClick:nil];
+    [described(view(@"shareChoices"), @"Távoli asztal.") performClick:nil];
+    check(says(@"állandó elérés") && named(view(@"sharePane"), @"Állandó elérés beállítása"), "a remote desktop: this Mac's being always available, with the way there");
+    [named(view(@"sharePane"), @"Állandó elérés beállítása") performClick:nil];
+    check(!view(@"profilePane").hidden && tabs.selectedSegment == -1 && says(@"Kijelentkezés") && says(@"Bejelentkezéskor indul") && says(@"Biztonság"), "the profile: the account, its security, this Mac's settings; no tab is lit");
+    shot(win, @"mac-08c-profil");
+    [(NSButton*)view(@"profileButton") performClick:nil];
+    check(view(@"profilePane").hidden && !view(@"computersPane").hidden && tabs.selectedSegment == 0, "… and back to the computers");
 
     /* ---- the control panel */
 
@@ -399,7 +466,49 @@ int main(int argc, char** argv) {
     check(quit, "the panel quits the app");
     [named(view(@"panelView"), @"Kilépés a szobából") performClick:nil];
     runFor(0.3);
-    check(view(@"home").superview && says(@"Csatlakozás") && !says(@"Felhasználónév"), "… and leaves the room");
+    check(view(@"home").superview && !view(@"computersPane").hidden && !says(@"Felhasználónév"), "… and leaves the room");
+
+    // a computer that opens over the whole screen: once, when its picture is here – not while it is only on its way
+    fullScreens = 0;
+    [win setValue:@YES forKey:@"fullAtPicture"];
+    watch("abc123");
+    check(![[win valueForKey:@"fullAtPicture"] boolValue], "a room opened by its code opens in the window");
+    [win setValue:@YES forKey:@"fullAtPicture"]; // (as the computer's own button does, when it is set so)
+    tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"gaming\"}");
+    check(fullScreens == 0, "no picture yet: still in the window");
+    tell("{\"type\":\"view-state\",\"picture\":true}");
+    check(fullScreens == 1, "its picture is here: over the whole screen");
+    tell("{\"type\":\"view-state\",\"picture\":false,\"text\":\"Újracsatlakozás…\"}");
+    tell("{\"type\":\"view-state\",\"picture\":true}");
+    check(fullScreens == 1, "… once: a picture that comes back does not take the screen again");
+
+    /* ---- sharing: who watches, sending everyone out, ending it */
+
+    __block NSString* asked = @"";
+    method_setImplementation(class_getInstanceMethod(NSAlert.class, @selector(beginSheetModalForWindow:completionHandler:)),
+                             imp_implementationWithBlock(^(NSAlert* a, NSWindow*, void (^done)(NSModalResponse)) {
+                               asked = [NSString stringWithFormat:@"%@ %@", a.messageText, a.informativeText];
+                               if (done) done(NSAlertSecondButtonReturn); // (Mégse)
+                             }));
+    [win endSession];
+    [win show:view(@"host")];
+    tell("{\"type\":\"hosted\",\"code\":\"abc123\",\"link\":\"https://pelda.hu/#abc123.kulcs\",\"token\":\"t\",\"permanent\":true,\"changed\":false}");
+    tell("{\"type\":\"viewers\",\"list\":[]}");
+    check(view(@"dismissButton").hidden && says(@"Még nincs néző"), "sharing: nobody to send out while nobody watches");
+    tell("{\"type\":\"viewers\",\"list\":[{\"id\":\"v1\",\"n\":1,\"name\":\"Béla\",\"state\":\"ok\",\"path\":\"direct\",\"fps\":60}]}");
+    runFor(0.4);
+    check(!view(@"dismissButton").hidden && says(@"Béla"), "someone watches: they can all be sent out");
+    shot(win, @"mac-16-megosztas-kozben");
+    [win askDismiss];
+    check([asked containsString:@"Kilépteted az összes nézőt?"] && [asked containsString:@"Szünetnél a nézők bent maradnak"], "… asked first, and told apart from a pause");
+    [win askStop];
+    check([asked containsString:@"Minden néző kilép"] && [asked containsString:@"Az állandó szoba kódja megmarad"], "the end of a sharing in the permanent room: its code stays, and it is said so");
+    tell("{\"type\":\"dismissed\",\"ok\":false}");
+    check([asked containsString:@"nem sikerült kiléptetni"], "they could not be sent out: that is said, too");
+    tell("{\"type\":\"hosted\",\"code\":\"def456\",\"link\":\"https://pelda.hu/#def456.kulcs\",\"token\":\"t\",\"permanent\":false,\"changed\":false}");
+    [win askStop];
+    check([asked containsString:@"a szoba bezárul"], "… of any other room: it closes");
+    [win show:view(@"home")];
 
     /* ---- signed out: what the account opened ends, a guest's stays */
 

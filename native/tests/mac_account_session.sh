@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The Mac app's window on a real server that wants accounts (REQUIRE_ACCOUNT): a new account with no sharing password,
-# signing out and in, the account's other computer in Gépeim, pairing with its link, control – and the sign-out that
+# signing out and in, the account's other computer under Gépek, pairing with its link, control – and the sign-out that
 # ends it. The window is not shown, the keychain is not touched.
-# Run from the project root: bash native/tests/mac_account_session.sh BUILD_DIR [HTTP_PORT] [UDP_PORT] [PICTURES]
+# Run from the project root: [SCREEEN_SERVER_BINARY=…] bash native/tests/mac_account_session.sh BUILD_DIR [HTTP_PORT] [UDP_PORT] [PICTURES]
 set -eu
 B=${1:-build}
 port=${2:-8160}
@@ -16,7 +16,9 @@ cleanup() {
 trap cleanup EXIT
 test=$(find "$B" -name mac_account_panel_test -type f | head -1)
 mkdir "$dir/data"
-HOST=127.0.0.1 PORT=$port REQUIRE_ACCOUNT=1 REGISTRATION=open DIRECT_PORT=$udp DATA_DIR="$dir/data" node server/server.js >"$dir/server.log" 2>&1 &
+server=(node server/server.js)
+[ -z "${SCREEEN_SERVER_BINARY:-}" ] || server=("$SCREEEN_SERVER_BINARY")
+HOST=127.0.0.1 PORT=$port REQUIRE_ACCOUNT=1 REGISTRATION=open DIRECT_PORT=$udp DATA_DIR="$dir/data" "${server[@]}" >"$dir/server.log" 2>&1 &
 sleep 1.5
 "$B/ss-cli" account --server "$srv" --register "anna:jelszo-12345" --token-file "$dir/pc.token" --seconds 2 >"$dir/register.log"
 [ -s "$dir/pc.token" ] || { echo "no account:"; cat "$dir/register.log" "$dir/server.log"; exit 1; }

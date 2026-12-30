@@ -182,7 +182,11 @@ if(SS_TESTS)
   # … and the viewer's control panel: its words, and the log of what was switched, when and why
   add_executable(control_panel_test tests/control_panel_test.cpp)
   target_include_directories(control_panel_test PRIVATE common)
-  foreach(t pixel_lossless_test lossless_test audio_ring_test opus_test spatial_test crypto_test crypto_portable_test sscore_test input_test keys_test vinput_test control_panel_test frame_pacer_test route_test)
+  # … and the home screen's lists: the account's computers, what can be opened there, and the rooms they share
+  add_executable(computers_test tests/computers_test.cpp)
+  target_include_directories(computers_test PRIVATE common)
+  target_link_libraries(computers_test PRIVATE sscore)
+  foreach(t pixel_lossless_test lossless_test audio_ring_test opus_test spatial_test crypto_test crypto_portable_test sscore_test input_test keys_test vinput_test control_panel_test computers_test frame_pacer_test route_test)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
   # (real UDP against the clock: beside other tests it would measure how busy the computer is)

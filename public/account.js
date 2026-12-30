@@ -307,7 +307,7 @@ window.ScreenShareAccount = (() => {
     if (!c.online) return { look: '', state: 'Offline', help: 'Kapcsold be a gépet, és indítsd el rajta a Zeylut.' };
     if (!watch) return { look: 'online', state: 'Online', help: 'Most nem érhető el innen. Kapcsold be rajta az állandó elérést, vagy indíts rajta megosztást.' };
     if (!control) return { look: 'online sharing', state: watch.kind === 'cinema' ? 'Mozit vetít' : 'Képernyőt oszt meg', watch, help: 'Most csak nézhető. Az irányításhoz kapcsold be rajta az állandó elérést.' };
-    return { look: 'online sharing', state: control.kind === 'gaming' ? 'Elérhető, távoli játékra' : 'Elérhető', watch, control, help: '' };
+    return { look: 'online sharing', state: control.kind === 'gaming' ? 'Elérhető játékra' : 'Elérhető', watch, control, help: '' };
   }
 
   function element(tag, cls, ...inside) {
