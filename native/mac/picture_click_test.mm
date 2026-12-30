@@ -3,15 +3,7 @@
 //
 // This target compiles the app's window here to drive it as it runs. The window is never shown, nothing is
 // captured, no server is asked, the keychain is not touched and no setting is saved.
-#import <AppKit/AppKit.h>
-#import <Security/Security.h>
-#import <objc/runtime.h>
-
-#define SecItemCopyMatching(query, result) errSecItemNotFound
-#define SecItemAdd(attributes, result) errSecNotAvailable
-#define SecItemUpdate(query, attributes) errSecItemNotFound
-#define SecItemDelete(query) errSecItemNotFound
-#define SS_SECURITY_TOOL @"/usr/bin/false"
+#include "stand_ins.h"
 #define main screenShareMain
 #include "main_mac.mm"
 #undef main

@@ -824,10 +824,10 @@ jobs:
           build-arm64/audio_bench 5
           build-arm64/pixel_lossless_bench 3840 2160 15
       # the app's own code, with made-up input: no window shown, no permission asked, no server, no keychain
-      - name: "Mac app: input devices and controllers, the end of a capture, clicks on the picture, the pairing question, the account and the control panel"
+      - name: "Mac app: input devices and controllers, the end of a capture, clicks on the picture, the always-available Mac's questions, the account and the control panel"
         timeout-minutes: 4
         run: |
-          for t in capture_devices capture_stop picture_click pairing_alert; do build-arm64/mac/mac_${t}_test || exit 1; done
+          for t in capture_devices capture_stop picture_click agent; do build-arm64/mac/mac_${t}_test || exit 1; done
           mkdir -p mac-shots
           build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
       - name: "The test card through this Mac's own H.265 encoder and decoder (where the runner has them)"
@@ -835,6 +835,9 @@ jobs:
       - name: "Mac app: a new account, the account's computers, pairing and control on a server that wants accounts"
         timeout-minutes: 4
         run: bash native/tests/mac_account_session.sh build-arm64 8160 3560 "$PWD/mac-shots"
+      - name: "The always-available Mac on a server that wants accounts: who comes in, what they may do, its sign-in and its room"
+        timeout-minutes: 4
+        run: bash native/tests/mac_agent_session.sh build-arm64 8164 3564
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         run: native/tests/input_bench.sh build-arm64 8124 3524
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different

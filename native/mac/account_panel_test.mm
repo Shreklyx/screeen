@@ -7,21 +7,17 @@
 //   mac_account_panel_test [FOLDER]   no server is asked and no setting is saved; with a folder, what the windows look
 //                                     like is saved there (PNG)
 //   mac_account_panel_test --live SERVER ROOM [FOLDER]   on a real server (see tests/mac_account_session.sh): a new
-//                                     account, signing out and in, the account's computer from Gépek, paired, controlled
-#import <AppKit/AppKit.h>
-#import <Security/Security.h>
-#import <objc/runtime.h>
+//                                     account, signing out and in, the account's computer from Gépek, paired, controlled;
+//                                     its devices, its security, a sharing with an invitation's code to type
+#import <CommonCrypto/CommonCrypto.h>
 
-#define SecItemCopyMatching(query, result) errSecItemNotFound
-#define SecItemAdd(attributes, result) errSecNotAvailable
-#define SecItemUpdate(query, attributes) errSecItemNotFound
-#define SecItemDelete(query) errSecItemNotFound
-#define SS_SECURITY_TOOL securityTool
-@class NSString;
-static NSString* securityTool = @"/usr/bin/false"; // (--live: a stand-in that keeps what it is given in a folder of its own)
+#include <functional>
+
+#include "stand_ins.h"
 #define main screenShareMain
 #include "main_mac.mm"
 #undef main
+#include "test_kit.h"
 
 @interface SSWin (AccountPanelTest)
 - (panel::Input)panelInput;
@@ -46,48 +42,54 @@ static NSString* securityTool = @"/usr/bin/false"; // (--live: a stand-in that k
 - (void)show:(NSView*)v;
 - (void)askDismiss;
 - (void)askStop;
+- (void)profile;
+- (NSMenu*)securityMenu;
+- (NSMenu*)menuOfRoom:(NSString*)code;
+- (NSMenu*)inviteChoices;
+- (void)refreshAgent;
 @end
 
-static int failures = 0;
 static NSString* folder = nil;
 
-static NSView* seen = nil; // (--live: a failed check tells what can be read there)
+static void draw(NSView* v, NSString* name);
 
-static void readAll(NSView* v, NSMutableArray<NSString*>* into) {
-  if (v.hiddenOrHasHiddenAncestor) return;
-  NSString* t = [v isKindOfClass:NSButton.class] ? ((NSButton*)v).title : [v isKindOfClass:NSTextField.class] ? ((NSTextField*)v).stringValue : @"";
-  if (t.length) [into addObject:t];
-  for (NSView* s in v.subviews) readAll(s, into);
-}
-
-static void check(bool ok, const char* what) {
-  printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
-  if (ok) return;
-  ++failures;
-  if (!seen) return;
-  NSMutableArray* texts = [NSMutableArray array];
-  readAll(seen, texts);
-  printf("      (there: %s)\n", [texts componentsJoinedByString:@" | "].UTF8String);
-}
-
-static void runFor(double s) {
-  NSDate* until = [NSDate dateWithTimeIntervalSinceNow:s];
-  while ([until timeIntervalSinceNow] > 0)
-    [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+/** What has lost the space around it (nil: nothing): a row lower than its content and its margins together. */
+static NSString* squeezed(NSView* v) {
+  if (v.hiddenOrHasHiddenAncestor) return nil;
+  if ([v isKindOfClass:NSStackView.class]) {
+    NSStackView* s = (NSStackView*)v;
+    const NSEdgeInsets in = s.edgeInsets;
+    for (NSView* a in s.arrangedSubviews) {
+      if (a.hidden || a.superview != s || !NSHeight(a.frame) || (!in.top && !in.bottom)) continue;
+      const NSRect r = [a alignmentRectForFrame:a.frame];
+      if (NSMinY(r) > in.bottom - 1.5 && NSHeight(s.bounds) - NSMaxY(r) > in.top - 1.5) continue;
+      NSMutableArray* texts = [NSMutableArray array];
+      readAll(s, texts);
+      return [NSString stringWithFormat:@"%@ (%.1f under, %.1f over it)", [texts componentsJoinedByString:@" | "], NSMinY(r), NSHeight(s.bounds) - NSMaxY(r)];
+    }
+  }
+  for (NSView* s in v.subviews)
+    if (NSString* what = squeezed(s)) return what;
+  return nil;
 }
 
 /** What the window looks like now (the glass without its blur: it is not on a screen). */
 static void shot(SSWin* win, NSString* name) {
-  if (!folder) return;
-  runFor(0.45); // (the fades, the springs)
-  NSView* v = win.window.contentView.superview ?: win.window.contentView;
+  runFor(folder ? 0.45 : 0.1); // (the fades, the springs)
   [win.window layoutIfNeeded];
-  [win.window displayIfNeeded];
+  if (NSString* what = squeezed(win.window.contentView)) check(false, [NSString stringWithFormat:@"%@: a row is squeezed: %@", name, what].UTF8String);
+  if (folder) draw(win.window.contentView.superview ?: win.window.contentView, name);
+}
+
+static void draw(NSView* v, NSString* name) {
+  if (!folder) return;
+  [v.window layoutIfNeeded];
+  [v.window displayIfNeeded];
   const CGFloat k = 2;
   NSBitmapImageRep* b = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:NSInteger(v.bounds.size.width * k) pixelsHigh:NSInteger(v.bounds.size.height * k)
                                                              bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
   b.size = v.bounds.size;
-  [win.window.effectiveAppearance performAsCurrentDrawingAppearance:^{
+  [v.effectiveAppearance performAsCurrentDrawingAppearance:^{
     NSGraphicsContext* g = [NSGraphicsContext graphicsContextWithBitmapImageRep:b];
     [NSGraphicsContext saveGraphicsState];
     NSGraphicsContext.currentContext = g;
@@ -115,14 +117,6 @@ static int times(NSView* v, NSString* text) { // (in how many labels it can be r
   return n;
 }
 
-static NSButton* named(NSView* v, NSString* title) {
-  if (v.hiddenOrHasHiddenAncestor) return nil;
-  if ([v isKindOfClass:NSButton.class] && [((NSButton*)v).title isEqualToString:title]) return (NSButton*)v;
-  for (NSView* s in v.subviews)
-    if (NSButton* b = named(s, title)) return b;
-  return nil;
-}
-
 static NSButton* described(NSView* v, NSString* label) { // (a button, by how what it says to whoever cannot see it begins)
   if (v.hiddenOrHasHiddenAncestor) return nil;
   if ([v isKindOfClass:NSButton.class] && [v.accessibilityLabel hasPrefix:label]) return (NSButton*)v;
@@ -131,26 +125,220 @@ static NSButton* described(NSView* v, NSString* label) { // (a button, by how wh
   return nil;
 }
 
-static bool wait(double seconds, bool (^done)(void)) {
-  for (double t = 0; t < seconds && !done(); t += 0.05) runFor(0.05);
-  return done();
+/* ---- the questions a window asks: not shown – answered here, as the test has it, or with Mégse */
+
+static NSString* asked = @""; // what the last one said
+static NSString* sheet = nil; // the next one's picture gets this name
+static std::deque<std::function<NSArray<NSString*>*(NSAlert*)>> answers; // what is typed into the next ones, before their first button (nil: Mégse)
+
+static void answer(NSArray<NSString*>* typed) {
+  answers.push_back([typed](NSAlert*) { return typed; });
+}
+
+static void fieldsOf(NSView* v, NSMutableArray<NSTextField*>* into) {
+  if ([v isKindOfClass:NSTextField.class] && ((NSTextField*)v).editable) [into addObject:(NSTextField*)v];
+  for (NSView* s in v.subviews) fieldsOf(s, into);
+}
+
+static void answerQuestions() {
+  method_setImplementation(class_getInstanceMethod(NSAlert.class, @selector(beginSheetModalForWindow:completionHandler:)),
+                           imp_implementationWithBlock(^(NSAlert* a, NSWindow*, void (^done)(NSModalResponse)) {
+                             asked = [NSString stringWithFormat:@"%@ %@", a.messageText, a.informativeText];
+                             if (sheet) {
+                               [a layout];
+                               draw(a.window.contentView, sheet);
+                               sheet = nil;
+                             }
+                             NSArray<NSString*>* typed = nil;
+                             if (!answers.empty()) {
+                               typed = answers.front()(a);
+                               answers.pop_front();
+                             }
+                             NSMutableArray<NSTextField*>* fields = [NSMutableArray array];
+                             if (a.accessoryView) fieldsOf(a.accessoryView, fields);
+                             for (NSUInteger i = 0; i < typed.count && i < fields.count; i++) fields[i].stringValue = typed[i];
+                             if (done) done(typed ? NSAlertFirstButtonReturn : NSAlertSecondButtonReturn);
+                           }));
+}
+
+/* ---- the settings: nothing is saved – from `settingsHere` on, what is set is kept in memory, and read back */
+
+static bool settingsHere = false;
+
+static void setHere(NSString* key, id value) {
+  if (!settingsHere) return;
+  NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+  NSMutableDictionary* all = [[ud volatileDomainForName:NSArgumentDomain] mutableCopy] ?: [NSMutableDictionary dictionary];
+  all[key] = value;
+  [ud removeVolatileDomainForName:NSArgumentDomain];
+  [ud setVolatileDomain:all forName:NSArgumentDomain];
+}
+
+static void keepSettingsHere() {
+  auto as = [](SEL save, id block) { method_setImplementation(class_getInstanceMethod(NSUserDefaults.class, save), imp_implementationWithBlock(block)); };
+  as(@selector(setObject:forKey:), ^(id, id value, NSString* key) { setHere(key, value); });
+  as(@selector(setBool:forKey:), ^(id, BOOL value, NSString* key) { setHere(key, @(value)); });
+  as(@selector(setInteger:forKey:), ^(id, NSInteger value, NSString* key) { setHere(key, @(value)); });
+  as(@selector(setDouble:forKey:), ^(id, double value, NSString* key) { setHere(key, @(value)); });
+  as(@selector(removeObjectForKey:), ^(id, NSString* key) { setHere(key, nil); });
+}
+
+/* ---- an authenticator app: the picture read, its codes */
+
+static NSString* scanned(NSView* v) { // (the QR code in there)
+  if ([v isKindOfClass:NSImageView.class] && ((NSImageView*)v).image) {
+    CIImage* picture = [CIImage imageWithData:((NSImageView*)v).image.TIFFRepresentation];
+    CIDetector* d = [CIDetector detectorOfType:CIDetectorTypeQRCode context:nil options:@{CIDetectorAccuracy : CIDetectorAccuracyHigh}];
+    for (CIFeature* f in [d featuresInImage:picture])
+      if ([f isKindOfClass:CIQRCodeFeature.class]) return ((CIQRCodeFeature*)f).messageString;
+  }
+  for (NSView* s in v.subviews)
+    if (NSString* text = scanned(s)) return text;
+  return nil;
+}
+
+/** The six digits of an otpauth:// key now, or `steps` half minutes from now (RFC 6238, as those apps do). */
+static NSString* codeOf(NSString* uri, int steps = 0) {
+  NSString* secret = nil;
+  for (NSURLQueryItem* q in [NSURLComponents componentsWithString:uri ?: @""].queryItems)
+    if ([q.name isEqualToString:@"secret"]) secret = q.value;
+  NSMutableData* key = [NSMutableData data];
+  uint32_t bits = 0;
+  int have = 0;
+  for (NSUInteger i = 0; i < secret.length; i++) {
+    const unichar c = [secret characterAtIndex:i];
+    const int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= '2' && c <= '7' ? c - '2' + 26 : -1;
+    if (v < 0) continue;
+    bits = bits << 5 | uint32_t(v);
+    if ((have += 5) < 8) continue;
+    const uint8_t b = uint8_t(bits >> (have -= 8));
+    [key appendBytes:&b length:1];
+  }
+  const uint64_t step = CFSwapInt64HostToBig(uint64_t(time(nullptr) / 30 + steps));
+  uint8_t mac[CC_SHA1_DIGEST_LENGTH];
+  CCHmac(kCCHmacAlgSHA1, key.bytes, key.length, &step, sizeof step, mac);
+  const int at = mac[19] & 15;
+  const uint32_t n = (uint32_t(mac[at] & 0x7f) << 24 | uint32_t(mac[at + 1]) << 16 | uint32_t(mac[at + 2]) << 8 | mac[at + 3]) % 1000000;
+  return [NSString stringWithFormat:@"%06u", n];
+}
+
+static void fillForm(SSWin* win, int tab, NSString* user, NSString* pw) { // (the gate: 0 – a new account, 1 – signing in)
+  ((NSSegmentedControl*)[win valueForKey:@"gateTabs"]).selectedSegment = tab;
+  [win gateTabChanged];
+  ((NSTextField*)[win valueForKey:@"accUser"]).stringValue = user;
+  ((NSTextField*)[win valueForKey:@"accPass"]).stringValue = pw;
+  ((NSTextField*)[win valueForKey:@"accAgain"]).stringValue = pw;
+  [win accountSubmit];
+}
+
+/** Signed in as anna, whose approved computer is "Irodai gép": what the profile and Gépek do with the account's devices and
+ *  its security, what this Mac's own sharing does with an invitation's code, and a permanent room given up. */
+static void security(SSWin* win, const std::string& server) {
+  NSString* srv = S(server);
+  auto view = [win](NSString* name) { return (NSView*)[win valueForKey:name]; };
+  auto says = [win](NSString* text) { return within(win.window.contentView, text); };
+  NSArray* asPc = @[ @"account", @"--server", srv, @"--token-file", @"pc.token", @"--device-key", @"pc.key", @"--device-name", @"Irodai gép", @"--seconds", @"1" ];
+  [win openPane:kComputersPane];
+
+  // the yes comes from the computer that has one; another device of the account gets it from here
+  ended(cli(@"approve.log", [asPc arrayByAddingObjectsFromArray:@[ @"--approve", [NSString stringWithFormat:@"%@:jelszo-12345", S(macComputerId())] ]]));
+  check(wait(5, ^{ return !says(@"jóváhagyásra vár"); }), "approved there: the notice is gone here at once");
+  ended(cli(@"phone.log", @[ @"account", @"--server", srv, @"--login", @"anna:jelszo-12345", @"--device-key", @"phone.key", @"--device-name", @"Béla telefonja", @"--token-file", @"phone.token", @"--seconds", @"1" ]));
+  check(wait(5, ^{ return says(@"Új eszköz lépett be a fiókodba, és jóváhagyásra vár: Béla telefonja") && named(view(@"computersPane"), @"Engedélyezés"); }), "a new sign-in elsewhere: said above the computers, with what settles it");
+  shot(win, @"elo-4-uj-eszkoz");
+  answer(@[ @"rossz-jelszo-1" ]);
+  answer(@[ @"jelszo-12345" ]);
+  sheet = @"elo-5-engedelyezed";
+  [named(view(@"computersPane"), @"Engedélyezés") performClick:nil];
+  check(wait(5, ^{ return !says(@"jóváhagyásra vár"); }) && [asked containsString:@"Hibás jelszó"], "allowed here: a wrong password is asked for again, the right one does it");
+  [win profile];
+  check(times(view(@"devices"), @"Jóváhagyva") == 3 && says(@"Béla telefonja") && says(@"Irodai gép"), "the profile lists the account's three devices, all approved now");
+  shot(win, @"elo-6-eszkozok");
+  answer(@[ @"jelszo-12345" ]);
+  [described(view(@"devices"), @"Eltávolítás…: Béla telefonja") performClick:nil];
+  check(wait(5, ^{ return !within(view(@"devices"), @"Béla telefonja"); }) && [asked containsString:@"Azonnal kijelentkezik"], "taken off: gone from the list");
+
+  // the authenticator app: its key read from the picture, a wrong code first
+  NSString* uri = nil;
+  answers.push_back([&uri](NSAlert* a) { uri = scanned(a.accessoryView); return @[ @"000000" ]; });
+  answers.push_back([&uri](NSAlert* a) { return [scanned(a.accessoryView) isEqualToString:uri] ? @[ codeOf(uri, -1) ] : nil; });
+  sheet = @"elo-7-hitelesito-kod";
+  check(pick([win securityMenu], @"Hitelesítő kód bekapcsolása…"), "(the menu has it)");
+  check(wait(10, ^{ return says(@"hitelesítő kód: be"); }) && [uri hasPrefix:@"otpauth://totp/"] && [asked containsString:@"Hibás kód"],
+        "the authenticator: the picture can be scanned, a wrong code is asked for again with the same key, the right one turns it on");
+  answers.push_back([&uri](NSAlert*) { return @[ @"jelszo-12345", codeOf(uri) ]; });
+  check(pick([win securityMenu], @"Hitelesítő kód kikapcsolása…") && wait(10, ^{ return says(@"hitelesítő kód: ki"); }), "… and off again, with the password and a code");
+
+  // a sharing of this Mac's (no picture is taken): in the permanent room, with an invitation that can be typed
+  [win openPane:kSharePane];
+  [described(view(@"shareChoices"), @"Képernyőmegosztás.") performClick:nil];
+  ((NSSwitch*)view(@"permanent")).state = NSControlStateValueOn;
+  [win share];
+  check(wait(10, ^{ return ((NSButton*)view(@"inviteButton")).enabled; }) && !view(@"deleteRoomButton").hidden, "sharing in the permanent room: it can be given up right there");
+  NSString* code = ((NSTextField*)view(@"roomCode")).stringValue;
+  pick([win inviteChoices], @"Beírható kóddal is (link nélkül, például telefonon bediktálva)");
+  answer(@[]);
+  sheet = @"elo-8-meghivo-kodja";
+  check(pick([win inviteChoices].itemArray[1].submenu, @"1 óráig"), "(the invitation's menu has it)");
+  __block NSString* pass = nil;
+  check(wait(10, ^{
+          NSRange at = [asked rangeOfString:@"[a-z2-9]{5}-[a-z2-9]{5}" options:NSRegularExpressionSearch];
+          if (at.length) pass = [asked substringWithRange:at];
+          return (bool)pass;
+        }) && [asked containsString:@"Most látod utoljára"], "an invitation with a code to type: shown once, as it is told on");
+  check([[win inviteChoices].itemArray.lastObject.title containsString:@"beírható kóddal is"], "… and listed as such");
+  NSTask* guest = cli(@"guest.log", @[ @"view", @"--server", srv, @"--code", [pass ?: @"" stringByReplacingOccurrencesOfString:@"-" withString:@""], @"--name", @"Vendég Vera", @"--seconds", @"20" ]);
+  check(wait(15, ^{ return within(view(@"viewersGroup"), @"Vendég Vera"); }), "with that code alone, and no account: the guest is in");
+  shot(win, @"elo-9-megosztas");
+  answer(@[]);
+  [named(view(@"host"), @"Állandó szoba törlése…") performClick:nil];
+  check(wait(10, ^{ return says(@"A szobát törölték, ezért a megosztás véget ért."); }) && [asked containsString:code], "the permanent room given up from there: the sharing is over, and says why");
+  check(wait(5, ^{ return [logOf(@"guest.log") containsString:@"\"reason\":\"deleted\""]; }), "… the guest hears it too");
+  [guest terminate];
+  check(![NSUserDefaults.standardUserDefaults dictionaryForKey:@"permanentRoomCode"], "… and this Mac does not want it back");
+
+  // somebody else's room, by a typed code: from Szobák, and – without an account – at the gate
+  cli(@"host.log", @[ @"host", @"--server", srv, @"--account-token-file", @"pc.token", @"--device-key", @"pc.key", @"--kind", @"screen", @"--pattern", @"--invite", @"600:5:5::short", @"--seconds", @"60" ]);
+  check(wait(10, ^{ return (bool)after(@"host.log", @"PASS").length; }), "(a room with such an invitation)");
+  NSString* typed = S(home::passText(U(after(@"host.log", @"PASS"))));
+  [win openPane:kRoomsPane];
+  ((NSTextField*)view(@"code")).stringValue = [typed uppercaseString];
+  [named(view(@"roomsPane"), @"Belépés") performClick:nil];
+  check(wait(15, ^{ return [[win valueForKey:@"picture"] boolValue]; }) && [win.window.title isEqualToString:@"Ideiglenes nézés"], "a code told on the phone, typed under Szobák: the picture is here");
+  shot(win, @"elo-10-ideiglenes");
+  check(![[NSUserDefaults.standardUserDefaults persistentDomainForName:NSProcessInfo.processInfo.processName].description containsString:after(@"host.log", @"PASS")], "… and the code is written down nowhere");
+  [win endSession];
+  [win show:view(@"home")];
+  gAccountEngine->account(Json::object().set("t", "account-logout"));
+  check(wait(10, ^{ return (bool)view(@"tabs").hidden; }), "(signed out)");
+  ((NSTextField*)view(@"guestLink")).stringValue = typed;
+  [win watchAsGuest];
+  check(wait(15, ^{ return [[win valueForKey:@"picture"] boolValue]; }) && [[win valueForKey:@"guest"] boolValue], "… and at the gate, without an account: the same, as a guest");
+  [win endSession];
+  [win show:view(@"home")];
+  fillForm(win, 1, @"anna", @"jelszo-12345");
+  check(wait(10, ^{ return !view(@"tabs").hidden; }), "(signed in again)");
+
+  // the password: the others are out, this Mac stays in – with a sign-in of its own
+  NSString* before = loadPassword(@"account-token");
+  answer(@[ @"jelszo-12345", @"uj-jelszo-67890", @"mas-jelszo-67890" ]);
+  answer(@[ @"jelszo-12345", @"uj-jelszo-67890", @"uj-jelszo-67890" ]);
+  answer(@[]);
+  sheet = @"elo-11-jelszo";
+  check(pick([win securityMenu], @"Jelszó módosítása…") && wait(10, ^{ return [asked containsString:@"Új jelszavad van"]; }), "another password, typed twice the same: it is that now");
+  check(loadPassword(@"account-token").length > 20 && ![loadPassword(@"account-token") isEqualToString:before] && !view(@"tabs").hidden, "… this Mac stays signed in, with a new sign-in kept");
+  ended(cli(@"pc-out.log", asPc));
+  check([logOf(@"pc-out.log") containsString:@"ACCOUNT - expired"], "… the other computer has to sign in again");
+  answer(@[ @"uj-jelszo-67890" ]);
+  check(pick([win securityMenu], @"Kijelentkezés minden eszközön…") && wait(10, ^{ return (bool)view(@"tabs").hidden; }) && says(@"mindenhol kijelentkeztél") && !loadPassword(@"account-token").length,
+        "signed out everywhere: here too, and nothing is kept");
 }
 
 /** On a real server: the account "anna" (jelszo-12345) is there, and its computer shares ROOM (code.key), remote control. */
 static void live(const std::string& server, const std::string& room) {
-  NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-  [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-  securityTool = [dir stringByAppendingPathComponent:@"security"];
-  [@"#!/bin/bash\n"
-    "# add-generic-password -U -s S -a A -w HEX | delete-generic-password -s S -a A (on the standard input: -i), find-generic-password -s S -a A -w\n"
-    "cd \"$(dirname \"$0\")\"\n"
-    "if [ \"$1\" = -i ]; then read -r cmd a b c d e f g; else cmd=$1; shift; a=$1; b=$2; c=$3; d=$4; fi\n"
-    "case $cmd in\n"
-    "  add-generic-password) printf '%s\\n' \"$g\" > \"$c.$e\";;\n"
-    "  delete-generic-password) rm -f \"$b.$d\";;\n"
-    "  find-generic-password) [ -f \"$b.$d\" ] && cat \"$b.$d\";;\n"
-    "esac\n" writeToFile:securityTool atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions : @0700} ofItemAtPath:securityTool error:nil];
+  NSString* own = NSProcessInfo.processInfo.processName; // (its settings are kept, as the app's are – and taken away again)
+  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:own];
+  NSString* dir = standInKeychain();
   savePassword(@"próba", nil, @"x");
   __block bool cameIn = false;
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -160,19 +348,23 @@ static void live(const std::string& server, const std::string& room) {
   check(!cameIn, "no event comes in while the keychain is read");
   savePassword(@"", nil, @"x");
 
+  // this Mac's own key: a keychain that cannot be read for the moment does not cost it (what is paired with it would be lost)
+  savePassword(S(base64Encode(X25519::generate().secret.data(), 32)), nil, @"device-key");
+  NSString *locked = [dir stringByAppendingPathComponent:@"locked"], *key = loadPassword(@"device-key");
+  [NSData.data writeToFile:locked atomically:YES];
+  const std::string stranger = macComputerId();
+  const bool said = gDeviceNotKept;
+  [NSFileManager.defaultManager removeItemAtPath:locked error:nil];
+  const std::string me = macComputerId();
+  check(said && !gDeviceNotKept && me != stranger && macComputerId() == me && [loadPassword(@"device-key") isEqualToString:key],
+        "a locked keychain: this Mac's key is not written over, and is this Mac's again once it can be read");
+
   setenv("SS_SERVER", server.c_str(), 1);
   SSWin* win = [[SSWin alloc] initFrom:nil watch:NO];
   seen = win.window.contentView;
   auto view = [win](NSString* name) { return (NSView*)[win valueForKey:name]; };
   auto says = [win](NSString* text) { return within(win.window.contentView, text); };
-  auto form = [win, view](int tab, NSString* user, NSString* pw) {
-    ((NSSegmentedControl*)view(@"gateTabs")).selectedSegment = tab;
-    [win gateTabChanged];
-    ((NSTextField*)view(@"accUser")).stringValue = user;
-    ((NSTextField*)view(@"accPass")).stringValue = pw;
-    ((NSTextField*)view(@"accAgain")).stringValue = pw;
-    [win accountSubmit];
-  };
+  auto form = [win](int tab, NSString* user, NSString* pw) { fillForm(win, tab, user, pw); };
   NSString* bela = [@"bela-" stringByAppendingString:[NSUUID.UUID.UUIDString substringToIndex:6].lowercaseString];
   form(0, bela, @"jelszo-67890");
   check(wait(10, ^{ return !view(@"tabs").hidden; }) && !view(@"computersPane").hidden, "a new account, with no sharing password: in, at its computers");
@@ -189,6 +381,7 @@ static void live(const std::string& server, const std::string& room) {
   check(wait(10, ^{ return says(@"Hibás felhasználónév vagy jelszó."); }) && view(@"tabs").hidden, "a wrong password: still outside");
   form(1, @"anna", @"jelszo-12345");
   check(wait(10, ^{ return named(view(@"computersPane"), @"Irányítás").enabled; }) && says(@"Irodai gép"), "signed in: the account's other computer is there to control");
+  check(says(@"még jóváhagyásra vár") && !named(view(@"computersPane"), @"Engedélyezés"), "… with the password alone: this Mac waits for a yes, which is not given here");
   shot(win, @"elo-1-gepek");
 
   // from the list: in with the code alone – paired first, with the room's whole link
@@ -226,14 +419,21 @@ static void live(const std::string& server, const std::string& room) {
   [win watch:room];
   check(wait(10, ^{ return view(@"home").superview && !says(@"Kezelőpult"); }), "without an account its room does not open");
   [win endSession];
+
+  form(1, @"anna", @"jelszo-12345");
+  check(wait(10, ^{ return !view(@"tabs").hidden; }), "signed in again");
+  security(win, server);
+  [win endSession];
+  for (NSTask* t in others) [t terminate];
   gAccountEngine.reset();
   [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
-  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:NSProcessInfo.processInfo.processName];
+  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:own];
 }
 
 int main(int argc, char** argv) {
   @autoreleasepool {
     netInit(); // (as main does: a closed pipe is an error, not a signal. The keychain tool's stand-in ends unread)
+    failInWords();
     const bool onServer = argc > 3 && std::string(argv[1]) == "--live";
     if (argc > (onServer ? 4 : 1)) folder = @(argv[onServer ? 4 : 1]);
     NSApplication.sharedApplication.activationPolicy = NSApplicationActivationPolicyProhibited;
@@ -241,13 +441,14 @@ int main(int argc, char** argv) {
     NSApp.applicationIconImage = [[NSImage alloc] initWithContentsOfFile:@SS_ICON]; // (this test is no bundle: the app's icon, for the pictures)
     const IMP nothing = imp_implementationWithBlock(^(id, void*, void*) {});
     method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:)), nothing);
+    answerQuestions();
     if (onServer) {
       live(argv[2], argv[3]);
       printf("%s\n", failures ? "FAILED" : "all passed");
       return failures ? 1 : 0;
     }
-    for (SEL save : {@selector(setObject:forKey:), @selector(setBool:forKey:), @selector(setInteger:forKey:), @selector(removeObjectForKey:)})
-      method_setImplementation(class_getInstanceMethod(NSUserDefaults.class, save), nothing);
+    setenv("SS_SERVER", "http://127.0.0.1:1", 1); // (nobody is there)
+    keepSettingsHere();
     [NSUserDefaults.standardUserDefaults registerDefaults:@{@"chatOpen" : @NO}];
     __block bool quit = false;
     method_setImplementation(class_getInstanceMethod(NSApplication.class, @selector(terminate:)), imp_implementationWithBlock(^(id, id) { quit = true; }));
@@ -255,6 +456,7 @@ int main(int argc, char** argv) {
     /* ---- the gate */
 
     SSWin* win = [[SSWin alloc] initFrom:nil watch:NO];
+    seen = win.window.contentView;
     auto view = [&win](NSString* name) { return (NSView*)[win valueForKey:name]; };
     auto type = [&win](NSString* field, NSString* text) { ((NSTextField*)[win valueForKey:field]).stringValue = text; };
     auto says = [&win](NSString* text) { return within(win.window.contentView, text); };
@@ -374,6 +576,123 @@ int main(int argc, char** argv) {
     shot(win, @"mac-08c-profil");
     [(NSButton*)view(@"profileButton") performClick:nil];
     check(view(@"profilePane").hidden && !view(@"computersPane").hidden && tabs.selectedSegment == 0, "… and back to the computers");
+    check(view(@"notice").hidden && view(@"devicesTitle").hidden, "a server from before the devices: nothing is said of them");
+
+    /* ---- the account's devices, its security, what this Mac lets in */
+
+    settingsHere = true;
+    auto household = [&](const char* mac, const char* more, bool code) { // (this Mac approved or not; other devices; an authenticator)
+      account((std::string("{\"type\":\"account\",\"user\":\"anna\",\"computer\":\"mac\",\"device\":\"mac\",\"passkeys\":[],\"totp\":") + (code ? "true" : "false") + ",\"devices\":["
+               "{\"id\":\"mac\",\"name\":\"Anna MacBookja\",\"os\":\"mac\",\"added\":1798000000000,\"seen\":1798600000000,\"approved\":" + mac + "}" + more + "],"
+               "\"computers\":[{\"id\":\"mac\",\"name\":\"Anna MacBookja\",\"os\":\"mac\",\"online\":true,\"rooms\":[]},"
+               "{\"id\":\"pc\",\"name\":\"ANNA-PC\",\"os\":\"windows\",\"online\":true,\"room\":\"abc123\",\"kind\":\"gaming\",\"always\":true,\"own\":true,\"approved\":true,\"rooms\":[{\"code\":\"abc123\",\"kind\":\"gaming\"}]}],"
+               "\"rooms\":[{\"code\":\"mmm777\",\"kind\":\"screen\",\"permanent\":true,\"sharing\":false,\"live\":false,\"computer\":null}]}").c_str());
+    };
+    const char* pcYes = ",{\"id\":\"pc\",\"name\":\"ANNA-PC\",\"os\":\"windows\",\"added\":1797000000000,\"seen\":1798600000000,\"approved\":true}";
+    const char* phoneAsks = ",{\"id\":\"pc\",\"name\":\"ANNA-PC\",\"os\":\"windows\",\"added\":1797000000000,\"seen\":1798600000000,\"approved\":true}"
+                            ",{\"id\":\"tel\",\"name\":\"Anna telefonja\",\"os\":\"web\",\"added\":1798590000000,\"seen\":1798600000000,\"approved\":false}";
+    household("false", "", false);
+    check(says(@"még nincs jóváhagyott eszköz") && named(view(@"notice"), @"Hitelesítő kód bekapcsolása…"), "no approved device at all: what makes this one the first is right there");
+    shot(win, @"mac-20-nincs-jovahagyott");
+    household("false", pcYes, false);
+    check(says(@"még jóváhagyásra vár") && !named(view(@"notice"), @"Engedélyezés"), "this Mac waits: said, with where the yes is given");
+    shot(win, @"mac-21-jovahagyasra-var");
+    household("true", phoneAsks, true);
+    check(within(view(@"notice"), @"Anna telefonja") && named(view(@"notice"), @"Engedélyezés") && named(view(@"notice"), @"Eltávolítás…"), "another device waits: allowed or taken off right there");
+    shot(win, @"mac-22-uj-eszkoz");
+
+    standInLogin = SMAppServiceStatusEnabled;
+    setHere(kAgentPaired, @{@"kulcs-1" : @"Béla telefonja", @"kulcs-2" : @"Nappali PC"});
+    [win profile];
+    check(((NSSwitch*)view(@"ownSwitch")).state == NSControlStateValueOff && ((NSSwitch*)view(@"controlSwitch")).state == NSControlStateValueOn &&
+              within(view(@"alwaysNote"), @"Csak azok az eszközök érik el, amelyeket ezzel a Mackel párosítottál."),
+          "always available from before: the account's devices do not come in until that is turned on");
+    check(says(@"Anna telefonja") && says(@"Böngésző · Jóváhagyásra vár") && within(view(@"paired"), @"Béla telefonja") && within(view(@"paired"), @"Nappali PC") && !says(@"Egyik sincs még beállítva"), "the profile: the devices, and what is paired with this Mac");
+    shot(win, @"mac-23-profil-eszkozok");
+    NSScrollView* scroller = win.window.contentView.subviews.firstObject.enclosingScrollView;
+    for (NSView* v = view(@"accWho"); v && !scroller; v = v.superview) scroller = v.enclosingScrollView;
+    const CGFloat room = win.window.screen ? NSHeight(win.window.screen.visibleFrame) : NSHeight(NSScreen.mainScreen.visibleFrame);
+    check(scroller && NSHeight(win.window.frame) <= room, "however long the lists: the window fits on the screen");
+    [scroller.contentView scrollToPoint:NSMakePoint(0, NSHeight(scroller.documentView.frame) - NSHeight(scroller.contentView.bounds))];
+    [scroller reflectScrolledClipView:scroller.contentView];
+    shot(win, @"mac-24-profil-lent");
+
+    auto flip = [&](NSString* name) {
+      NSSwitch* s = (NSSwitch*)view(name);
+      s.state = s.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
+      [NSApp sendAction:s.action to:s.target from:s];
+    };
+    flip(@"ownSwitch"); // (asked, and Mégse)
+    check([asked containsString:@"párosítás nélkül"] && [asked containsString:@"a szerver mondja meg"] && ((NSSwitch*)view(@"ownSwitch")).state == NSControlStateValueOff && !ownDevicesComeIn(),
+          "letting the account's own devices in: what changes in trust is said first; without a yes it stays off");
+    answer(@[]);
+    sheet = @"mac-25-parositas-nelkul";
+    flip(@"ownSwitch");
+    check(ownDevicesComeIn() && within(view(@"alwaysNote"), @"A fiókodban jóváhagyott eszközeid párosítás nélkül érik el"), "… with it: on");
+    flip(@"ownSwitch");
+    check(!ownDevicesComeIn(), "… and off again at once, without a question");
+    flip(@"controlSwitch");
+    check(!agentControlOn() && ((NSSwitch*)view(@"controlSwitch")).state == NSControlStateValueOff, "this Mac only to be watched");
+    flip(@"controlSwitch");
+    answer(@[]);
+    [described(view(@"paired"), @"Párosítás megszüntetése: Béla telefonja") performClick:nil];
+    NSDictionary* left = [NSUserDefaults.standardUserDefaults dictionaryForKey:kAgentPaired];
+    check(left.count == 1 && left[@"kulcs-2"] && !within(view(@"paired"), @"Béla telefonja"), "one pairing taken back: the other stays");
+
+    // always-on access turned on for the first time: the account's own devices come in with it, as the words under it say
+    setHere(kAgentPaired, nil);
+    setHere(kOwnDevices, nil);
+    standInLogin = SMAppServiceStatusNotRegistered;
+    [win refreshAgent];
+    check(within(view(@"alwaysNote"), @"Bekapcsolva") && within(view(@"alwaysNote"), @"párosítás nélkül érik el") && !within(view(@"agentGroup"), @"Saját eszközeim"), "off: what it will be like, before it is turned on");
+    [named(view(@"agentGroup"), @"Bekapcsolás") performClick:nil];
+    check(standInLogin == SMAppServiceStatusEnabled && ownDevicesComeIn() && within(view(@"agentGroup"), @"Saját eszközeim párosítás nélkül"), "on: and so it is");
+
+    // the account's security: what the menu has, and an answer that comes from the server
+    check([[win securityMenu].itemArray.firstObject.title isEqualToString:@"Hitelesítő kód kikapcsolása…"] && says(@"hitelesítő kód: be"), "the security menu follows what is on");
+    startAccount("http://127.0.0.1:1");
+    gAccountRun++; // (its engine is not heard: what it hears is told here)
+    answer(@[ @"mostani-jelszo", @"rovid", @"rovid" ]);
+    pick([win securityMenu], @"Jelszó módosítása…");
+    check([asked containsString:@"legalább 10 karakter legyen"] && gAccountAsks.empty(), "a new password that is too short: not even sent");
+    answer(@[ @"rossz-jelszo-1" ]);
+    [described(view(@"devices"), @"Engedélyezés: Anna telefonja") performClick:nil];
+    account("{\"type\":\"account-error\",\"code\":\"account-auth\",\"wrong\":false,\"to\":\"device-approve\"}");
+    check([asked containsString:@"Hibás jelszó. Próbáld újra."] && gAccountAsks.empty() && !view(@"tabs").hidden, "a wrong password: asked once more, where it was asked");
+    answer(@[ @"jo-jelszo-123" ]);
+    [described(view(@"devices"), @"Engedélyezés: Anna telefonja") performClick:nil];
+    account("{\"type\":\"account-error\",\"code\":\"device\",\"wrong\":false,\"to\":\"device-approve\"}");
+    check([asked containsString:@"Nem sikerült engedélyezni"] && [asked containsString:@"csak egy már jóváhagyott eszközödön"], "… and why it is refused, if that is not it");
+
+    // the permanent room that nobody shares in now: still listed, and given up from there
+    [win openPane:kRoomsPane];
+    setHere(@"permanentRoomCode", @{@"code" : @"mmm777", @"token" : @"t"});
+    check(within(view(@"roomsPane"), @"mmm777") && described(view(@"roomsPane"), @"További műveletek: mmm777"), "Szobák: the permanent room without a sharing is there, too");
+    shot(win, @"mac-26-szobak-allando");
+    answer(@[]);
+    pick([win menuOfRoom:@"mmm777"], @"Állandó szoba törlése…");
+    check([asked containsString:@"mmm777"] && [asked containsString:@"minden meghívója megszűnik"] && gAccountAsks.size() == 1, "given up: what goes with it is said first");
+    account("{\"type\":\"room-deleted\",\"code\":\"mmm777\",\"to\":\"room-delete\"}");
+    check(gAccountAsks.empty() && ![NSUserDefaults.standardUserDefaults dictionaryForKey:@"permanentRoomCode"], "… and the next sharing here does not want it back");
+    [win openPane:kComputersPane];
+    settingsHere = false;
+    [NSUserDefaults.standardUserDefaults removeVolatileDomainForName:NSArgumentDomain];
+    standInLogin = SMAppServiceStatusNotRegistered;
+
+    // a computer that would let this Mac in, if somebody said yes to it: the panel says that, not the pairing alone
+    household("false", pcYes, false);
+    watch("abc123");
+    tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"gaming\"}");
+    tell("{\"type\":\"view-state\",\"picture\":false,\"unpaired\":true,\"text\":\"\"}");
+    runFor(0.4);
+    check(within(view(@"panelView"), @"Ez az eszköz még jóváhagyásra vár"), "its panel: this device waits for a yes");
+    shot(win, @"mac-27-jovahagyas-a-pulton");
+    tell("{\"type\":\"view-state\",\"picture\":true}");
+    tell("{\"type\":\"control\",\"state\":\"denied\",\"why\":\"disabled\"}");
+    check(says(@"a tulajdonosa kikapcsolta rajta az irányítást"), "a computer only to be watched: said so, when control is asked for");
+    [win endSession];
+    [win show:view(@"home")];
+    account(anna);
 
     /* ---- the control panel */
 
@@ -484,12 +803,6 @@ int main(int argc, char** argv) {
 
     /* ---- sharing: who watches, sending everyone out, ending it */
 
-    __block NSString* asked = @"";
-    method_setImplementation(class_getInstanceMethod(NSAlert.class, @selector(beginSheetModalForWindow:completionHandler:)),
-                             imp_implementationWithBlock(^(NSAlert* a, NSWindow*, void (^done)(NSModalResponse)) {
-                               asked = [NSString stringWithFormat:@"%@ %@", a.messageText, a.informativeText];
-                               if (done) done(NSAlertSecondButtonReturn); // (Mégse)
-                             }));
     [win endSession];
     [win show:view(@"host")];
     tell("{\"type\":\"hosted\",\"code\":\"abc123\",\"link\":\"https://pelda.hu/#abc123.kulcs\",\"token\":\"t\",\"permanent\":true,\"changed\":false}");
@@ -505,9 +818,15 @@ int main(int argc, char** argv) {
     check([asked containsString:@"Minden néző kilép"] && [asked containsString:@"Az állandó szoba kódja megmarad"], "the end of a sharing in the permanent room: its code stays, and it is said so");
     tell("{\"type\":\"dismissed\",\"ok\":false}");
     check([asked containsString:@"nem sikerült kiléptetni"], "they could not be sent out: that is said, too");
+    check(!view(@"deleteRoomButton").hidden, "… it can be given up there, too");
+    answer(@[]);
+    sheet = @"mac-28-meghivo-kod";
+    tell("{\"type\":\"invite\",\"id\":\"i1\",\"link\":\"https://pelda.hu/#abc123.kulcs~tok\",\"code\":\"482913\",\"pass\":\"k7x2pq9m4t\",\"expires\":0,\"uses\":1}");
+    check([asked containsString:@"k7x2p-q9m4t"] && [asked containsString:@"482913"] && [asked containsString:@"Most látod utoljára"] && [asked containsString:@"A link biztosabb"],
+          "an invitation: its code to type and its entry code are shown once, together");
     tell("{\"type\":\"hosted\",\"code\":\"def456\",\"link\":\"https://pelda.hu/#def456.kulcs\",\"token\":\"t\",\"permanent\":false,\"changed\":false}");
     [win askStop];
-    check([asked containsString:@"a szoba bezárul"], "… of any other room: it closes");
+    check([asked containsString:@"a szoba bezárul"] && view(@"deleteRoomButton").hidden, "… of any other room: it closes");
     [win show:view(@"home")];
 
     /* ---- signed out: what the account opened ends, a guest's stays */
@@ -516,6 +835,10 @@ int main(int argc, char** argv) {
     tell("{\"type\":\"joined\",\"code\":\"def456\",\"kind\":\"screen\"}");
     runFor(0.4);
     check(view(@"panelView").hidden, "a room only to watch: the panel stays closed (K opens it)");
+    account("{\"type\":\"account\",\"user\":null,\"reason\":\"device-removed\"}");
+    check(view(@"viewer").superview == nil && says(@"Ezt a Macet eltávolították a fiókodból"), "this Mac taken off the account: said so, at the gate");
+    account(anna);
+    watch("def456");
     account("{\"type\":\"account\",\"user\":null,\"reason\":\"signed-out\"}");
     runFor(0.3);
     check(view(@"viewer").superview == nil && says(@"mindenhol kijelentkeztél") && view(@"tabs").hidden, "signed out: the watching ends, the gate is back");
@@ -531,6 +854,11 @@ int main(int argc, char** argv) {
     tell("{\"type\":\"join-error\",\"code\":\"invite\",\"invite\":true}");
     runFor(0.3);
     check(view(@"home").superview && says(@"meghívó lejárt"), "the invitation is over: said at the gate");
+    watch("k7x2pq9m4t");
+    check([win.window.title isEqualToString:@"Ideiglenes nézés"] && !says(@"k7x2pq9m4t"), "with a typed code: the window does not show it about");
+    tell("{\"type\":\"join-error\",\"code\":\"invite\",\"invite\":true}");
+    runFor(0.3);
+    check(says(@"Ez az ideiglenes kód nem jó, lejárt, elfogyott vagy visszavonták."), "… and one that is no good is told as what it is");
 
     [win endSession];
   }

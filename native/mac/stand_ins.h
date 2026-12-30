@@ -1,0 +1,195 @@
+// What the app's own tests give it instead of this Mac's own: the keychain, the clipboard, the screen and its sound, the
+// input that goes to it, the permissions, the login item, the place in the menu bar. Nothing of this Mac's is read, changed
+// or asked for.
+//
+// Included before main_mac.mm, which is compiled into those tests (its own includes come first here, so that the names
+// below are the app's only).
+#pragma once
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreImage/CoreImage.h>
+#import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
+#import <ServiceManagement/ServiceManagement.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <objc/runtime.h>
+
+#include <atomic>
+#include <string>
+
+#include "host_mac.h"
+#include "inject_mac.h"
+
+/* ---- the keychain: /usr/bin/false until standInKeychain() */
+
+static NSString* securityTool = @"/usr/bin/false";
+
+/** A keychain of the test's own, a folder: `security`, as far as the app uses it, on files there. A file "locked" in it:
+ *  nothing can be read, as while the real one is locked. */
+static NSString* standInKeychain() {
+  NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+  [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  securityTool = [dir stringByAppendingPathComponent:@"security"];
+  [@"#!/bin/bash\n"
+    "# add-generic-password -U -s S -a A -w HEX | delete-generic-password -s S -a A (on the standard input: -i), find-generic-password -s S -a A -w\n"
+    "cd \"$(dirname \"$0\")\"\n"
+    "if [ \"$1\" = -i ]; then read -r cmd a b c d e f g; else cmd=$1; shift; a=$1; b=$2; c=$3; d=$4; fi\n"
+    "[ -f locked ] && exit 36\n" // (errSecInteractionNotAllowed, as the tool ends)
+    "case $cmd in\n"
+    "  add-generic-password) printf '%s\\n' \"$g\" > \"$c.$e\";;\n"
+    "  delete-generic-password) rm -f \"$b.$d\";;\n"
+    "  find-generic-password) [ -f \"$b.$d\" ] || exit 44; cat \"$b.$d\";;\n"
+    "esac\n" writeToFile:securityTool atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions : @0700} ofItemAtPath:securityTool error:nil];
+  return dir;
+}
+
+#define SS_SECURITY_TOOL securityTool
+#define SecItemCopyMatching(query, result) errSecItemNotFound
+#define SecItemAdd(attributes, result) errSecNotAvailable
+#define SecItemUpdate(query, attributes) errSecItemNotFound
+#define SecItemDelete(query) errSecItemNotFound
+
+/* ---- the clipboard: one of the test's own */
+
+@interface StandInPasteboard : NSObject
+@property(class, readonly) NSPasteboard* generalPasteboard;
+@end
+@implementation StandInPasteboard
++ (NSPasteboard*)generalPasteboard {
+  static NSPasteboard* own = [NSPasteboard pasteboardWithUniqueName];
+  return own;
+}
+@end
+
+/** What the app has copied last ("": nothing). */
+static NSString* copied() { return [StandInPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] ?: @""; }
+
+#define NSPasteboard StandInPasteboard
+
+/* ---- the menu bar: an item that is on no screen */
+
+@interface StandInStatusButton : NSButton
+@property BOOL appearsDisabled;
+@end
+@implementation StandInStatusButton
+@end
+
+@interface StandInStatusItem : NSObject
+@property(readonly) StandInStatusButton* button;
+@property(strong) NSMenu* menu;
+@end
+@implementation StandInStatusItem
+- (instancetype)init {
+  if ((self = [super init])) _button = [[StandInStatusButton alloc] initWithFrame:NSMakeRect(0, 0, 24, 24)];
+  return self;
+}
+@end
+
+@interface StandInStatusBar : NSObject
+@property(class, readonly) StandInStatusBar* systemStatusBar;
+@end
+@implementation StandInStatusBar
++ (StandInStatusBar*)systemStatusBar { return [self new]; }
+- (NSStatusItem*)statusItemWithLength:(CGFloat)length { return (NSStatusItem*)[StandInStatusItem new]; }
+- (void)removeStatusItem:(NSStatusItem*)item {}
+@end
+
+#define NSStatusBar StandInStatusBar
+
+/* ---- the permissions, the screen and its sound, the input */
+
+static bool standInScreen = true, standInAccess = true; // (Képernyőfelvétel, Kisegítő hozzáférés)
+static bool standInCaptureEnded = false;
+
+namespace ss {
+/** The sharer's picture: none is taken. */
+class StandInHost {
+ public:
+  using Options = MacHost::Options;
+  using Info = MacHost::Info;
+  explicit StandInHost(Engine&) {}
+  void start(const Options&) {}
+  void stop() {}
+  void setStreaming(bool) {}
+  void keyframe() {}
+  void setBitrate(double) {}
+  Info info() const {
+    Info i;
+    i.ended = standInCaptureEnded;
+    return i;
+  }
+};
+/** What would have been pressed here: only counted. */
+class StandInInjector {
+ public:
+  void setDisplay(uint32_t) {}
+  void apply(const input::Event&) { ++posted_; }
+  static std::string blocked() { return standInAccess ? "" : "permission"; }
+  long posted() const { return posted_.load(); }
+
+ private:
+  std::atomic<long> posted_{0};
+};
+}  // namespace ss
+
+static bool standInScreenAccess() { return standInScreen; }
+static bool standInTrusted(CFDictionaryRef = nullptr) { return standInAccess; }
+
+#define MacHost StandInHost
+#define MacInjector StandInInjector
+#define CGPreflightScreenCaptureAccess standInScreenAccess
+#define CGRequestScreenCaptureAccess standInScreenAccess
+#define AXIsProcessTrusted standInTrusted
+#define AXIsProcessTrustedWithOptions standInTrusted
+
+/* ---- how long a question about control waits for its answer: the app's own time, or the test's */
+
+static double standInAnswerMs = ss::kControlAnswerMs;
+#define kControlAnswerMs standInAnswerMs
+
+/* ---- the login item: on or off here only (launchd is not asked either) */
+
+static SMAppServiceStatus standInLogin API_AVAILABLE(macos(13.0)) = SMAppServiceStatusNotRegistered;
+
+API_AVAILABLE(macos(13.0))
+@interface StandInAppService : NSObject
+@property(readonly) SMAppServiceStatus status;
+@end
+
+@implementation StandInAppService {
+  bool _earlier; // (the item of the versions before: never on here)
+}
++ (instancetype)agentServiceWithPlistName:(NSString*)plist {
+  StandInAppService* s = [self new];
+  s->_earlier = [plist hasSuffix:@".agent.plist"];
+  return s;
+}
++ (void)openSystemSettingsLoginItems {}
+- (SMAppServiceStatus)status { return _earlier ? SMAppServiceStatusNotRegistered : standInLogin; }
+- (BOOL)registerAndReturnError:(NSError**)error {
+  standInLogin = SMAppServiceStatusEnabled;
+  return YES;
+}
+- (BOOL)unregisterAndReturnError:(NSError**)error {
+  if (!_earlier) standInLogin = SMAppServiceStatusNotRegistered;
+  return YES;
+}
+- (void)unregisterWithCompletionHandler:(void (^)(NSError*))handler {
+  [self unregisterAndReturnError:nil];
+  handler(nil);
+}
+@end
+
+#define SMAppService StandInAppService
+#define SMJobCopyDictionary(domain, name) (CFDictionaryRef(nullptr))
+
+/** A test that breaks says why and ends (no crash report is left on this Mac for it). */
+static void failInWords() {
+  NSSetUncaughtExceptionHandler([](NSException* e) {
+    printf("FAIL  %s\n", e.description.UTF8String);
+    for (NSString* line in e.callStackSymbols) printf("      %s\n", line.UTF8String);
+    fflush(stdout);
+    _exit(1);
+  });
+}

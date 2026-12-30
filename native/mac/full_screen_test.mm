@@ -4,19 +4,11 @@
 // The window is never shown and nothing goes over the screen: macOS' part (the animation, which window has the keyboard,
 // the pointer, the cursor) is played here, and so is the reading of this Mac's keyboards and mice. What a display really
 // shows is not proved by this. No server is asked, the keychain is not touched and no setting is saved.
-#import <AppKit/AppKit.h>
-#import <Security/Security.h>
-#import <objc/runtime.h>
-
 #include <vector>
 
 #include "capture_mac.h"
 
-#define SecItemCopyMatching(query, result) errSecItemNotFound
-#define SecItemAdd(attributes, result) errSecNotAvailable
-#define SecItemUpdate(query, attributes) errSecItemNotFound
-#define SecItemDelete(query) errSecItemNotFound
-#define SS_SECURITY_TOOL @"/usr/bin/false"
+#include "stand_ins.h"
 
 namespace ss {
 /** The raw reading's stand-in: what macOS lets it read is set here, and what it notices is told here. */

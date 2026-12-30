@@ -74,7 +74,7 @@ target_compile_options(ScreenShareMac PRIVATE -Wall -Wno-missing-field-initializ
 set(SS_MAC_FRAMEWORKS
   "-framework CoreGraphics" "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
   "-framework VideoToolbox" "-framework ScreenCaptureKit" "-framework AudioToolbox" "-framework CoreAudio"
-  "-framework QuartzCore" "-framework IOSurface" "-framework Metal" "-framework Security" "-framework CoreMotion"
+  "-framework QuartzCore" "-framework CoreImage" "-framework IOSurface" "-framework Metal" "-framework Security" "-framework CoreMotion"
   "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit" "-framework GameController")
 target_link_libraries(ScreenShareMac PRIVATE sscore ssaudio ${SS_MAC_FRAMEWORKS})
 
@@ -94,7 +94,7 @@ if(SS_TESTS)
   # the app itself, compiled into its tests: where a click on the picture lands, the always-available Mac's
   # question about a device that wants to be paired, the account gate and the control panel, the picture over the whole
   # screen and back (none shows a window)
-  foreach(t picture_click pairing_alert account_panel full_screen)
+  foreach(t picture_click agent account_panel full_screen)
     add_executable(mac_${t}_test ${t}_test.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm
       ../common/pixel_lossless.cpp)
     set_source_files_properties(${t}_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
