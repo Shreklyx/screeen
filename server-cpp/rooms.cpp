@@ -18,6 +18,15 @@ static std::string codecFor(const std::string& value) {
   return {};
 }
 static bool validProfile(const std::string& value) { return !codecFor(value).empty(); }
+// a room's code; the longer one of a temporary invitation (it opens the room by itself); the key a link carries after
+// the code (server/server.js: the same)
+static constexpr size_t kRoomCode=6, kPassCode=10, kLinkKey=26;
+static const std::string codeAlphabet="abcdefghjkmnpqrstuvwxyz23456789";
+static std::string randomCode(size_t n) {
+  auto code=randomBytes(n);
+  for (auto& ch:code) ch=codeAlphabet[static_cast<unsigned char>(ch)%codeAlphabet.size()];
+  return code;
+}
 static void error(Client& c,std::string_view code) { c.wire.message({{"t","error"},{"code",code}}); }
 bool Bucket::take(int burst,int perSecond) {
   auto now = Clock::now();
@@ -104,7 +113,8 @@ static Invite loadInvite(const json::value& value) {
       !o.contains("access") || !(field(o,"access").is_null() || (field(o,"access").is_object() && validAccess(object(o,"access")))) ||
       !field(o,"label").is_string() || codePoints(str(o,"label"))>size_t(kInviteLabel) ||
       !field(o,"guests").is_array() ||
-      (o.contains("numeric") && !(field(o,"numeric").is_bool() && field(o,"numeric").as_bool() && field(o,"access").is_object())))
+      (o.contains("numeric") && !(field(o,"numeric").is_bool() && field(o,"numeric").as_bool() && field(o,"access").is_object())) ||
+      (o.contains("pass") && !canonical64(field(o,"pass"),32)))
     throw std::runtime_error("invalid persisted invitation");
   inv.hash=str(o,"hash");
   inv.expires=*expires;
@@ -121,6 +131,7 @@ static Invite loadInvite(const json::value& value) {
   inv.access=field(o,"access");
   inv.label=str(o,"label");
   inv.numeric=o.contains("numeric");
+  inv.pass=str(o,"pass");
   return inv;
 }
 static Object inviteRecord(const Invite& inv) {
@@ -129,6 +140,7 @@ static Object inviteRecord(const Invite& inv) {
   Object o{{"id",inv.id},{"hash",inv.hash},{"expires",inv.expires},{"uses",inv.uses<0 ? json::value(nullptr) : json::value(inv.uses)},
     {"viewers",inv.viewers},{"access",inv.access},{"label",inv.label},{"guests",guests}};
   if (inv.numeric) o["numeric"]=true;
+  if (!inv.pass.empty()) o["pass"]=inv.pass;
   return o;
 }
 static Object viewerInfo(const Client& v) {
@@ -141,7 +153,7 @@ Object Rooms::inviteInfo(const Invite& inv,const Room& room) const {
   for (const auto& [id,v]:room.viewers) if (v->invite==inv.id) watching++;
   return {{"id",inv.id},{"expires",inv.expires ? json::value(inv.expires) : json::value(nullptr)},{"session",inv.expires==0},
     {"uses",inv.uses<0 ? json::value(nullptr) : json::value(inv.uses)},{"viewers",inv.viewers},{"access",!inv.access.is_null()},
-    {"numeric",inv.numeric},{"label",inv.label},{"watching",watching},
+    {"numeric",inv.numeric},{"short",!inv.pass.empty()},{"label",inv.label},{"watching",watching},
     {"admitted",inv.uses<0 ? json::value(nullptr) : json::value(inv.guests.size())}};
 }
 void Rooms::sendInvites(Room& room) {
@@ -171,6 +183,15 @@ void Rooms::expireInvites() {
   }
   if (pendingExpirySave && save()) pendingExpirySave=false;
 }
+// An invitation's own code, as it is kept (short enough to type, so not a bare hash: that could be searched through).
+std::string Rooms::passHash(const std::string& code) const { return b64(mac(signing,"invite-code|"+code)); }
+// The invitation with this code of its own, and its room (none: null).
+std::pair<Room*,Invite*> Rooms::invitedBy(const std::string& code) {
+  auto h=passHash(code);
+  std::pair<Room*,Invite*> found{};
+  for (auto& [c,r]:rooms) for (auto& [id,inv]:r.invites) if (!inv.pass.empty() && equal(inv.pass,h)) found={&r,&inv};
+  return found;
+}
 void Rooms::invite(Client& c,Room& r,const Object& m) {
   if (controlKind(r.kind)) return error(c,"kind");
   if (r.invites.size()>=size_t(kInvitesPerRoom)) return error(c,"invite-limit");
@@ -181,7 +202,8 @@ void Rooms::invite(Client& c,Room& r,const Object& m) {
   auto uses=whole(m,"uses",0,kInviteUses,1), viewers=whole(m,"viewers",1,kViewersPerRoom,1);
   const bool numeric=m.contains("numeric") && field(m,"numeric").is_bool() && field(m,"numeric").as_bool();
   if (!ttl || !uses || !viewers || (m.contains("access") && !field(m,"access").is_string()) ||
-      (m.contains("numeric") && !field(m,"numeric").is_bool()) || (numeric && m.contains("access")))
+      (m.contains("numeric") && !field(m,"numeric").is_bool()) || (numeric && m.contains("access")) ||
+      (m.contains("short") && !field(m,"short").is_bool()))
     return error(c,"invite-bad");
   // a numeric access code: the server draws it, the sharer sees it once (beside the link), and the guest types it
   std::string code;
@@ -208,6 +230,13 @@ void Rooms::invite(Client& c,Room& r,const Object& m) {
   inv.viewers=int(*viewers);
   if (!pw.empty()) inv.access=hashPassword(pw);
   inv.label=clean(str(m,"label"),kInviteLabel);
+  // a code of its own: typed alone, it opens the room (without the link's key: the guest cannot check that it is the
+  // sharer it reached)
+  std::string pass;
+  if (yes(m,"short")) {
+    do pass=randomCode(kPassCode); while (rooms.contains(pass) || invitedBy(pass).second);
+    inv.pass=passHash(pass);
+  }
   auto id=inv.id;
   r.invites.emplace(id,std::move(inv));
   if (!save()) {
@@ -219,6 +248,7 @@ void Rooms::invite(Client& c,Room& r,const Object& m) {
   info["t"]="invite";
   info["token"]=token;
   if (numeric) info["code"]=code;
+  if (!pass.empty()) info["pass"]=pass;
   c.wire.message(info);
   sendInvites(r);
 }
@@ -327,7 +357,7 @@ void Rooms::disconnect(Wire& w) {
   clients.erase(it);
 }
 void Rooms::close(Room& r,const char* why) {
-  auto code=r.code;
+  auto code=r.code, owner=r.owner;
   relay.remove(code);
   if (r.host) { r.host->host=false; r.host->room.clear(); }
   for (auto& [id,v]:r.viewers) {
@@ -335,6 +365,18 @@ void Rooms::close(Room& r,const char* why) {
     v->wire.message({{"t","closed"},{"reason",why}});
   }
   rooms.erase(code);
+  sendComputers(owner);
+}
+// A room given up, whoever shares in it: they are told.
+bool Rooms::deleteRoom(Room& r,bool force) {
+  auto* host=r.host;
+  if (!save(&r)) {
+    if (!force) return false;
+    pendingExpirySave=true;
+  }
+  close(r,"deleted");
+  if (host) host->wire.message({{"t","closed"},{"reason","deleted"}});
+  return true;
 }
 // Everyone watching is sent out, and nobody's app brings them back by itself: each was told the room's epoch when
 // it came in and says it when it returns after a broken line (join) – an older one is turned away. In force at
@@ -374,7 +416,7 @@ void Rooms::leave(Client& c) {
   c.host=false;
   c.mediaId=0;
   c.offered=false;
-  if (wasHost && !c.computer.empty()) sendComputers(c.account);
+  if (wasHost) sendComputers(c.account);
 }
 void Rooms::host(Client& c,const Object& m) {
   auto& resume=object(m,"resume");
@@ -396,11 +438,7 @@ void Rooms::host(Client& c,const Object& m) {
         return error(c,"auth");
       }
     }
-    const std::string alphabet="abcdefghjkmnpqrstuvwxyz23456789";
-    do {
-      code=randomBytes(6);
-      for (auto& ch:code) ch=alphabet[static_cast<unsigned char>(ch)%alphabet.size()];
-    } while (rooms.contains(code));
+    do code=randomCode(kRoomCode); while (rooms.contains(code));
   }
   bool created=!resumed;
   if (created && rooms.size()>=100) return error(c,"full");
@@ -425,8 +463,8 @@ void Rooms::host(Client& c,const Object& m) {
       else if (room.access.is_null() || !checkPassword(room.access.as_object(),pw)) room.access=hashPassword(pw);
     }
     if (validKind(str(m,"kind"))) room.kind=str(m,"kind");
-    // a computer of an account shares for that account (a room keeps the owner it has: its token was given back)
-    if (room.owner.empty() && !c.account.empty() && !c.computer.empty()) room.owner=c.account;
+    // an account shares for itself (a room keeps the owner it has: its token was given back)
+    if (room.owner.empty() && signedIn(c)) room.owner=c.account;
     // a room that becomes a control room gives up its invitations (guests only ever watch)
     if (controlKind(room.kind)) { room.invites.clear(); room.inviteOnly=false; }
     if ((created || oldPermanent!=room.permanent || oldAccess!=room.access || oldKind!=room.kind || oldOwner!=room.owner) && !save())
@@ -484,21 +522,36 @@ void Rooms::host(Client& c,const Object& m) {
 }
 void Rooms::join(Client& c,const Object& m) {
   if (joins.limited(c.wire.ip,true)) return error(c,"rate");
+  auto code=lower(str(m,"code"));
+  // (an older app sends a new link's code and key run together: the code is its first letters – the key itself is not
+  // looked at, nor kept. Any other code is taken as it is: a longer one is never cut to a room's)
+  if (code.size()==kRoomCode+kLinkKey) code.resize(kRoomCode);
+  // a temporary invitation's own code opens the room by itself
+  const bool typed=!m.contains("invite") && code.size()==kPassCode && code.find_first_not_of(codeAlphabet)==code.npos && !rooms.contains(code);
   // (said before the room is looked up: a stranger does not learn which codes exist)
-  if (cfg.requireAccount && !m.contains("invite") && !signedIn(c)) return error(c,"account");
-  auto code=lower(str(m,"code")).substr(0,6);
+  if (cfg.requireAccount && !m.contains("invite") && !typed && !signedIn(c)) return error(c,"account");
+  Invite* inv=nullptr;
+  if (typed) {
+    if (auth.limited(c.wire.ip,false)) return error(c,"rate");
+    auto found=invitedBy(code);
+    if (!found.second) {
+      auth.limited(c.wire.ip,true); // (not a way to find one)
+      return error(c,"invite");
+    }
+    code=found.first->code;
+    inv=found.second;
+  }
   auto it=rooms.find(code);
   if (it==rooms.end() || it->second.awaitingHost || Clock::now()>=it->second.expires) return error(c,"notfound");
   auto& r=it->second;
   if (auto epoch=whole(m,"epoch",INT64_MIN,INT64_MAX,INT64_MAX); epoch && *epoch<r.epoch) return error(c,"dismissed");
-  Invite* inv=nullptr;
   std::string guest;
-  if (m.contains("invite")) {
+  if (m.contains("invite") || typed) {
     // an invitation stands in for the room's password; it is checked first, and alone
     if (controlKind(r.kind)) return error(c,"invite");
     if (auth.limited(c.wire.ip,false)) return error(c,"rate");
     auto token=str(m,"invite");
-    if (validToken(token)) {
+    if (!typed && validToken(token)) {
       auto h=inviteHash(token);
       for (auto& [id,i]:r.invites) if (equal(i.hash,h)) inv=&i;
     }
@@ -542,6 +595,8 @@ void Rooms::join(Client& c,const Object& m) {
   if (!validDeviceKey(device)) device.clear();
   // a control room: devices only (a guest's code or link opens nothing here)
   if (controlKind(r.kind) && device.empty()) return error(c,"device");
+  // (a sign-in stays on the device it was made on)
+  if (controlKind(r.kind) && !c.deviceId.empty() && c.deviceId!=device) return error(c,"device");
   // an account's computer: only the account's own signed-in devices control it
   if (controlKind(r.kind) && !r.owner.empty() && c.account!=r.owner) return error(c,"owner");
   // Keep the wire format for unlimited invitations, without tracking guests or rewriting the store.

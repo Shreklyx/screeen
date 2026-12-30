@@ -22,6 +22,13 @@ export const scrypt = (password, salt, length = 32) => Buffer.from(own.scrypt(pa
 export const p256Verify = (x, y, hash, r, s) => own.p256Verify(x, y, hash, r, s);
 /** Whether (x, y) is a point on P-256. */
 export const p256Valid = (x, y) => own.p256Valid(x, y);
+/** X25519 (RFC 7748): scalar · point, 32 bytes each – without a point: the base point (the scalar's public key). null for
+ * a point of low order. */
+const BASE_POINT = Uint8Array.from({ length: 32 }, (_, i) => (i ? 0 : 9));
+export function x25519(scalar, point = BASE_POINT) {
+  const out = own.x25519(scalar, point);
+  return out && Buffer.from(out);
+}
 
 /** Two byte strings compared in a time that does not tell where they differ (false when the lengths do). */
 export function equal(a, b) {

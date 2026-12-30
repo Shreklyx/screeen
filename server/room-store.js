@@ -71,7 +71,7 @@ function decodeInvites(list, viewersLimit) {
   if (!Array.isArray(list) || list.length > INVITE_LIMITS.perRoom) throw new Error('Invalid persisted invitation');
   const ids = new Set();
   return list.map((inv) => {
-    const { id, hash, expires, uses, viewers, access, label, guests, numeric } = inv || {};
+    const { id, hash, expires, uses, viewers, access, label, guests, numeric, pass } = inv || {};
     if (typeof id !== 'string' || !/^[0-9a-f]{16}$/.test(id) || ids.has(id) || !validBase64(hash, 32) ||
         !Number.isSafeInteger(expires) || expires <= 0 ||
         !(uses === null || (Number.isSafeInteger(uses) && uses >= 0 && uses <= INVITE_LIMITS.uses)) ||
@@ -79,12 +79,12 @@ function decodeInvites(list, viewersLimit) {
         typeof label !== 'string' || [...label].length > INVITE_LIMITS.label ||
         !Array.isArray(guests) || guests.length > INVITE_LIMITS.uses - (uses ?? 0) ||
         !guests.every((g) => validBase64(g, 32)) || new Set(guests).size !== guests.length ||
-        !(numeric === undefined || (numeric === true && access !== null)))
+        !(numeric === undefined || (numeric === true && access !== null)) || !(pass === undefined || validBase64(pass, 32)))
       throw new Error('Invalid persisted invitation');
     ids.add(id);
     return { id, hash, expires, uses, viewers, access: access && { salt: access.salt, hash: access.hash }, label,
       // Old stores kept hashes for unlimited invitations. They no longer need a history.
-      guests: uses === null ? [] : guests, numeric: numeric === true };
+      guests: uses === null ? [] : guests, numeric: numeric === true, pass: pass || null };
   });
 }
 
@@ -92,8 +92,8 @@ function decodeInvites(list, viewersLimit) {
 // outlive the server either)
 function encodeInvites(invites) {
   const list = invites instanceof Map ? [...invites.values()] : invites || [];
-  return list.filter((inv) => inv.expires !== null).map(({ id, hash, expires, uses, viewers, access, label, guests, numeric }) =>
-    ({ id, hash, expires, uses, viewers, access, label, guests: [...guests], ...(numeric ? { numeric: true } : {}) }));
+  return list.filter((inv) => inv.expires !== null).map(({ id, hash, expires, uses, viewers, access, label, guests, numeric, pass }) =>
+    ({ id, hash, expires, uses, viewers, access, label, guests: [...guests], ...(numeric ? { numeric: true } : {}), ...(pass ? { pass } : {}) }));
 }
 
 function decode(raw, limit, viewersLimit = 20) {
@@ -138,6 +138,8 @@ export function openRoomStore(config, limit, viewersLimit = 20) {
       const input = nonce === null ? `room|${code}` : `room|${code}|${nonce}`;
       return own.hmacSha256(key, input).toString('base64url');
     },
+    // an invitation's own code, as it is kept (short enough to type, so not a bare hash: that could be searched through)
+    pass: (code) => own.hmacSha256(key, `invite-code|${code}`).toString('base64'),
     save(rooms) {
       const db = { version: 2, rooms: [], temporary: [] };
       for (const { code, nonce, access, permanent, kind, invites, inviteOnly, owner, epoch } of rooms) {

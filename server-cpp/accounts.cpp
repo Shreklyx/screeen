@@ -10,8 +10,8 @@
 
 namespace sc {
 namespace {
-constexpr size_t kAccounts = 500, kSessions = 20, kComputers = 20, kPasskeys = 10;
-constexpr int64_t kSessionMs = 30LL * 24 * 3600 * 1000, kChallengeMs = 120000;
+constexpr size_t kAccounts = 500, kSessions = 20, kComputers = 20, kDevices = 20, kPasskeys = 10;
+constexpr int64_t kDay = 24LL * 3600 * 1000, kSessionMs = 30 * kDay, kChallengeMs = 120000;
 constexpr unsigned kName = 40;
 
 int64_t nowMs() {
@@ -50,6 +50,78 @@ std::string trimLower(std::string s) {
 }
 std::string sessionHash(const std::string& token) { return b64(hash("account|" + token)); }
 bool validSessionToken(const std::string& t) { return t.size() == 43 && only(t, kB64Url); }
+
+/* ---- the account's devices (server/server.js: which are approved, and what only an approved one may do) */
+const Device* deviceIn(const Account& a, const std::string& id) {
+  for (const auto& d : a.devices) if (d.id == id) return &d;
+  return nullptr;
+}
+bool approved(const Account& a, const std::string& id) {
+  auto* d = deviceIn(a, id);
+  return d && d->approved;
+}
+bool anyApproved(const Account& a) {
+  return std::any_of(a.devices.begin(), a.devices.end(), [](auto& d) { return d.approved; });
+}
+// what adds to who is trusted comes from an approved device – or from any, where the account has none yet
+bool trusted(const Account& a, const Client& c) { return approved(a, c.deviceId) || !anyApproved(a); }
+// the first strong proof on an account without an approved device: the one it was set up on is approved
+void firstDevice(Account& a, const Client& c) {
+  if (!anyApproved(a)) for (auto& d : a.devices) if (d.id == c.deviceId) d.approved = true;
+}
+// the devices left when every sign-in ends: an approved one sends all the others away; one that is not leaves those
+// that are (signed out like the rest – but their approval is not its to take)
+void keepDevices(Account& a, const Client& c) {
+  const bool strong = approved(a, c.deviceId);
+  std::erase_if(a.devices, [&](auto& d) { return d.id != c.deviceId && (strong || !d.approved); });
+}
+// the account with this device in its list; `yes`: approved from now on (never taken back here)
+void addDevice(Account& a, const Device& device, bool yes) {
+  auto now = nowMs();
+  for (auto& d : a.devices) {
+    if (d.id != device.id) continue;
+    d.name = device.name;
+    d.os = device.os;
+    d.seen = now;
+    d.approved = d.approved || yes;
+    return;
+  }
+  if (a.devices.size() >= kDevices) {
+    // (one that waits for a yes gives its place; an approved one only when its owner takes it off)
+    auto oldest = a.devices.end();
+    for (auto it = a.devices.begin(); it != a.devices.end(); ++it)
+      if (!it->approved && (oldest == a.devices.end() || it->seen < oldest->seen)) oldest = it;
+    if (oldest == a.devices.end()) return;
+    a.devices.erase(oldest);
+  }
+  a.devices.push_back({device.id, device.name, device.os, now, now, yes});
+}
+Array deviceList(const Account& a) {
+  Array out;
+  for (const auto& d : a.devices)
+    out.emplace_back(Object{{"id", d.id}, {"name", d.name}, {"os", d.os}, {"added", d.added}, {"seen", d.seen}, {"approved", d.approved}});
+  return out;
+}
+json::value orNull(const std::string& s) { return s.empty() ? json::value(nullptr) : json::value(s); }
+// The device a sign-in is on – its own key, its name and system –, if it proved that it holds the key: with the
+// secret its key and this connection's fresh one share. (An older app does not say.)
+std::optional<Device> deviceOf(const Client& c, const Object& m) {
+  if (c.helloPub.empty() || !field(m, "device").is_object()) return std::nullopt;
+  const auto& d = object(m, "device");
+  Device out;
+  out.id = str(d, "id");
+  if (!validDeviceKey(out.id) || !field(d, "proof").is_string()) return std::nullopt;
+  auto theirs = ss::base64Decode(out.id);
+  std::string secret(32, 0);
+  if (theirs.size() != 32 || !ss::crypto::x25519(reinterpret_cast<uint8_t*>(secret.data()), reinterpret_cast<const uint8_t*>(c.helloScalar.data()), theirs.data()))
+    return std::nullopt;
+  auto proof = b64(mac(secret, "ss-device-v1|account|" + c.helloPub + "|" + out.id).substr(0, 16));
+  if (!equal(proof, str(d, "proof"))) return std::nullopt;
+  out.name = clean(str(d, "name"), kName);
+  if (out.name.empty()) out.name = "Eszköz";
+  out.os = validOs(str(d, "os")) ? str(d, "os") : "web";
+  return out;
+}
 // base64url (no padding) → bytes; nullopt when it is not that
 std::optional<std::string> unb64url(const json::value& v, size_t max = 8192) {
   if (!v.is_string()) return std::nullopt;
@@ -322,8 +394,8 @@ Account decodeAccount(const json::value& value, const std::set<std::string>& use
   for (const auto& v : list(o, "sessions", kSessions)) {
     if (!v.is_object()) bad();
     const auto& s = v.as_object();
-    AccountSession x{text(s, "hash"), whole(s, "expires", 1), text(s, "label")};
-    if (!canonical(x.hash, 32) || codePoints(x.label) > kName) bad();
+    AccountSession x{text(s, "hash"), whole(s, "expires", 1), text(s, "label"), s.contains("device") ? text(s, "device") : std::string()};
+    if (!canonical(x.hash, 32) || codePoints(x.label) > kName || (s.contains("device") && !validDeviceKey(x.device))) bad();
     a.sessions.push_back(x);
   }
   std::set<std::string> seen;
@@ -344,16 +416,32 @@ Account decodeAccount(const json::value& value, const std::set<std::string>& use
     seen.insert(x.id);
     a.passkeys.push_back(x);
   }
+  seen.clear();
+  if (o.contains("devices")) for (const auto& v : list(o, "devices", kDevices)) { // (from before them: none is approved)
+    if (!v.is_object()) bad();
+    const auto& d = v.as_object();
+    if (!field(d, "approved").is_bool()) bad();
+    Device x{text(d, "id"), text(d, "name"), text(d, "os"), whole(d, "added", 1), whole(d, "seen", 1), yes(d, "approved")};
+    if (!validDeviceKey(x.id) || seen.contains(x.id) || codePoints(x.name) > kName || !validOs(x.os)) bad();
+    seen.insert(x.id);
+    a.devices.push_back(x);
+  }
   return a;
 }
 Object encodeAccount(const Account& a) {
   Array sessions, computers, passkeys;
-  for (const auto& s : a.sessions) sessions.emplace_back(Object{{"hash", s.hash}, {"expires", s.expires}, {"label", s.label}});
+  for (const auto& s : a.sessions) {
+    Object x{{"hash", s.hash}, {"expires", s.expires}, {"label", s.label}};
+    if (!s.device.empty()) x["device"] = s.device;
+    sessions.emplace_back(std::move(x));
+  }
   for (const auto& c : a.computers) computers.emplace_back(Object{{"id", c.id}, {"name", c.name}, {"os", c.os}, {"added", c.added}});
   for (const auto& k : a.passkeys)
     passkeys.emplace_back(Object{{"id", k.id}, {"x", k.x}, {"y", k.y}, {"count", k.count}, {"name", k.name}, {"added", k.added}});
-  return {{"user", a.user}, {"password", a.password}, {"totp", a.totp.empty() ? json::value(nullptr) : json::value(a.totp)},
+  Object out{{"user", a.user}, {"password", a.password}, {"totp", orNull(a.totp)},
     {"totpLast", a.totpLast}, {"sessions", sessions}, {"computers", computers}, {"passkeys", passkeys}};
+  if (!a.devices.empty()) out["devices"] = deviceList(a);
+  return out;
 }
 }  // namespace
 
@@ -400,11 +488,19 @@ Array Rooms::computerList(const Account& a) const {
     // (an app can be the computer on more than one connection – its sign-in and the session it shares)
     // … and share in more than one room: its always-available one (first), and what its user shares beside it
     bool online = false;
+    ComputerState told; // (what it says of itself, on whichever connection)
     std::vector<const Room*> shares;
     if (conns != accountConns.end())
       for (auto* x : conns->second) {
         if (x->computer != c.id) continue;
         online = true;
+        if (const auto& s = x->computerState) {
+          told.always |= s->always;
+          told.own |= s->own;
+          told.locked |= s->locked;
+          if (told.busy.empty()) told.busy = s->busy;
+          if (told.needs.empty()) told.needs = s->needs;
+        }
         if (!x->host || x->room.empty()) continue;
         auto it = rooms.find(x->room);
         if (it != rooms.end() && it->second.host == x) shares.push_back(&it->second);
@@ -417,44 +513,68 @@ Array Rooms::computerList(const Account& a) const {
     for (auto* r : shares) shared.emplace_back(Object{{"code", r->code}, {"kind", r->kind}});
     const Room* first = shares.empty() ? nullptr : shares.front(); // (room, kind: what the apps before `rooms` know)
     out.emplace_back(Object{{"id", c.id}, {"name", c.name}, {"os", c.os}, {"added", c.added}, {"online", online},
-      {"room", first ? json::value(first->code) : json::value(nullptr)}, {"kind", first ? json::value(first->kind) : json::value(nullptr)}, {"rooms", shared}});
+      {"room", first ? json::value(first->code) : json::value(nullptr)}, {"kind", first ? json::value(first->kind) : json::value(nullptr)}, {"rooms", shared},
+      {"approved", approved(a, c.id)}, {"always", told.always}, {"own", told.own}, {"locked", told.locked}, {"busy", told.busy}, {"needs", told.needs}});
   }
+  return out;
+}
+
+// The rooms the account opened: those shared now, and the permanent ones waiting. (A computer's own background
+// connection is no room to show: that is the computer itself.)
+Array Rooms::roomList(const std::string& user) const {
+  std::vector<const Room*> mine;
+  for (const auto& [code, r] : rooms) if (r.owner == user && !controlKind(r.kind) && (r.host || r.permanent)) mine.push_back(&r);
+  std::stable_sort(mine.begin(), mine.end(), [](auto* x, auto* y) { return bool(x->host) > bool(y->host); }); // (by code already)
+  Array out;
+  for (auto* r : mine)
+    out.emplace_back(Object{{"code", r->code}, {"kind", r->kind}, {"permanent", r->permanent}, {"sharing", bool(r->host)}, {"live", r->host && r->live},
+      {"computer", r->host ? orNull(r->host->computer) : json::value(nullptr)}});
   return out;
 }
 
 void Rooms::sendComputers(const std::string& user) {
   auto a = accounts.find(user);
   if (user.empty() || a == accounts.end()) return;
-  Object msg{{"t", "computers"}, {"list", computerList(a->second)}};
+  Object msg{{"t", "computers"}, {"list", computerList(a->second)}, {"rooms", roomList(user)}};
   if (auto conns = accountConns.find(user); conns != accountConns.end())
     for (auto* c : conns->second) c->wire.message(msg);
+}
+
+void Rooms::sendDevices(const std::string& user) {
+  auto a = accounts.find(user);
+  auto conns = accountConns.find(user);
+  if (a == accounts.end() || conns == accountConns.end()) return;
+  for (auto* c : conns->second) c->wire.message({{"t", "devices"}, {"list", deviceList(a->second)}, {"device", orNull(c->deviceId)}});
 }
 
 Object Rooms::accountInfo(const Account& a, const Client& c, const std::string& token) const {
   Array passkeys;
   for (const auto& k : a.passkeys) passkeys.emplace_back(Object{{"id", k.id}, {"name", k.name}, {"added", k.added}});
-  Object o{{"t", "account"}, {"user", a.user}, {"totp", !a.totp.empty()}, {"computers", computerList(a)},
-    {"computer", c.computer.empty() ? json::value(nullptr) : json::value(c.computer)}, {"passkeys", passkeys}};
+  Object o{{"t", "account"}, {"user", a.user}, {"totp", !a.totp.empty()}, {"computers", computerList(a)}, {"rooms", roomList(a.user)},
+    {"computer", orNull(c.computer)}, {"devices", deviceList(a)}, {"device", orNull(c.deviceId)}, {"passkeys", passkeys}};
   if (!token.empty()) o["token"] = token;
   return o;
 }
 
-// a new sign-in: its token (once, to this device), its hash kept; old and expired ones go
-std::string Rooms::newSession(Account& a, const std::string& label, std::string& hashOut) {
+// a new sign-in: its token (once, to this device), its hash kept; old and expired ones go. `strong`: it proved more
+// than a password, so its device is approved
+std::string Rooms::newSession(Account& a, const Object& m, bool strong, const std::optional<Device>& device, std::string& hashOut) {
   auto token = b64(randomBytes(32), true);
   auto now = nowMs();
   std::erase_if(a.sessions, [&](const AccountSession& s) { return s.expires <= now; });
   std::stable_sort(a.sessions.begin(), a.sessions.end(), [](auto& x, auto& y) { return x.expires < y.expires; });
   while (a.sessions.size() >= kSessions) a.sessions.erase(a.sessions.begin());
   hashOut = sessionHash(token);
-  a.sessions.push_back({hashOut, now + kSessionMs, clean(label, kName)});
+  if (device) addDevice(a, *device, strong);
+  a.sessions.push_back({hashOut, now + kSessionMs, clean(str(m, "label"), kName), device && deviceIn(a, device->id) ? device->id : std::string()});
   return token;
 }
 
-void Rooms::signIn(Client& c, const std::string& user, const std::string& h) {
+void Rooms::signIn(Client& c, const std::string& user, const std::string& h, const std::optional<Device>& device) {
   if (!c.account.empty() && c.account != user) signOut(c);
   c.account = user;
   c.sessionHash = h;
+  c.deviceId = device && deviceIn(accounts.at(user), device->id) ? device->id : std::string();
   accountConns[user].insert(&c);
 }
 
@@ -477,22 +597,24 @@ void Rooms::signOut(Client& c) {
   }
   c.account.clear();
   c.sessionHash.clear();
+  c.deviceId.clear();
   bool wasComputer = !c.computer.empty();
   c.computer.clear();
+  c.computerState.reset();
   c.totpPending.clear();
   c.passkey = {};
   if (wasComputer) sendComputers(user);
 }
 
 // (the account's sign-ins on other connections end when it is deleted or its password changes)
-void Rooms::signOutAll(const std::string& user, Client* except) {
+void Rooms::signOutAll(const std::string& user, Client* except, const std::function<bool(const Client&)>& which, const char* reason) {
   auto it = accountConns.find(user);
   if (it == accountConns.end()) return;
   auto conns = it->second;
   for (auto* c : conns) {
-    if (c == except) continue;
+    if (c == except || (which && !which(*c))) continue;
     signOut(*c);
-    c->wire.message({{"t", "account"}, {"user", nullptr}, {"reason", "signed-out"}});
+    c->wire.message({{"t", "account"}, {"user", nullptr}, {"reason", reason}});
   }
 }
 
@@ -505,7 +627,25 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     error(c, code);
   };
   const auto password = [&](const Account& a) { return field(m, "password").is_string() && checkPassword(a.password, str(m, "password")); };
+  // the account's password, asked for again before anything that matters: true, or the answer is sent
+  const auto confirmed = [&] {
+    if (auth.limited(ip, false)) return error(c, "rate"), false;
+    if (!password(*mine)) return authFail(), false;
+    return true;
+  };
 
+  if (t == "device-hello") {
+    // before a sign-in: this connection's fresh key, for the proof of the device's own (see deviceOf)
+    if (c.helloPub.empty()) {
+      static const uint8_t base[32] = {9};
+      c.helloScalar = randomBytes(32);
+      std::string pub(32, 0);
+      ss::crypto::x25519(reinterpret_cast<uint8_t*>(pub.data()), reinterpret_cast<const uint8_t*>(c.helloScalar.data()), base);
+      c.helloPub = b64(pub);
+    }
+    c.wire.message({{"t", "device-hello"}, {"key", c.helloPub}});
+    return true;
+  }
   if (t == "account-register") {
     // a new account: where an account opens the rooms, anyone makes one (a few an hour from one address), unless
     // the owner closed it; elsewhere it takes the server's sharing password
@@ -524,10 +664,11 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     a.user = user;
     a.password = hashPassword(str(m, "password"));
     std::string h;
-    auto token = newSession(a, str(m, "label"), h);
+    auto device = deviceOf(c, m);
+    auto token = newSession(a, m, true, device, h);
     if (!commitAccount(user, &a)) return error(c, "storage"), true;
     registrations.limited(ip, true);
-    signIn(c, user, h);
+    signIn(c, user, h, device);
     c.wire.message(accountInfo(accounts.at(user), c, token));
     return true;
   }
@@ -550,11 +691,13 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
       a.totpLast = step;
     }
     std::string h;
-    auto token = newSession(a, str(m, "label"), h);
+    auto device = deviceOf(c, m);
+    auto token = newSession(a, m, !a.totp.empty(), device, h);
     if (!commitAccount(user, &a)) return error(c, "storage"), true;
-    signIn(c, user, h);
+    signIn(c, user, h, device);
     c.wire.message(accountInfo(accounts.at(user), c, token));
     sendComputers(user);
+    sendDevices(user);
     return true;
   }
   if (t == "account-resume") {
@@ -567,8 +710,26 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     for (const auto& [u, a] : accounts)
       for (const auto& s : a.sessions) if (s.expires > now && equal(s.hash, h)) found = &a;
     if (!found) return authFail(), true;
-    signIn(c, found->user, h);
-    c.wire.message(accountInfo(*found, c));
+    // The device it is on, if it says so (a kept token on another device: that one is new, and waits for a yes); a
+    // device in use stays signed in. Written when something changed, and once a day.
+    const auto user = found->user;
+    Account a = *found;
+    auto session = std::find_if(a.sessions.begin(), a.sessions.end(), [&](auto& s) { return equal(s.hash, h); });
+    auto device = deviceOf(c, m);
+    auto* known = device ? deviceIn(a, device->id) : nullptr;
+    const bool told = device && (!known || known->name != device->name || known->os != device->os || now - known->seen > kDay || session->device != device->id);
+    const bool renew = session->expires - now < kSessionMs - kDay;
+    if (told || renew) {
+      if (told) {
+        addDevice(a, *device, false);
+        session->device = deviceIn(a, device->id) ? device->id : std::string();
+      }
+      if (renew) session->expires = now + kSessionMs;
+      commitAccount(user, &a); // (not written: it goes on as it was)
+    }
+    signIn(c, user, h, device);
+    c.wire.message(accountInfo(accounts.at(user), c));
+    if (told) sendDevices(user);
     return true;
   }
   if (t == "account-logout") {
@@ -589,28 +750,34 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
   }
   if (t == "account-revoke-sessions" || t == "account-delete" || t == "account-password") {
     if (!mine) return error(c, "account"), true;
-    if (auth.limited(ip, false)) return error(c, "rate"), true;
-    if (!password(*mine)) return authFail(), true;
+    if (!confirmed()) return true;
     auto user = mine->user;
     if (t == "account-revoke-sessions") {
       Account a = *mine;
       a.sessions.clear();
+      keepDevices(a, c);
       if (!commitAccount(user, &a)) return error(c, "storage"), true;
       signOutAll(user);
     } else if (t == "account-delete") {
       if (!commitAccount(user, nullptr)) return error(c, "storage"), true;
+      std::vector<std::string> own;
+      for (const auto& [code, r] : rooms) if (r.owner == user) own.push_back(code);
+      for (const auto& code : own) deleteRoom(rooms.at(code), true); // (their codes with it)
       signOutAll(user);
     } else {
       if (!validPassword(field(m, "newPassword"))) return error(c, "account-bad"), true;
-      // every other sign-in ends; this device gets a new one
+      // every other sign-in ends (see keepDevices); this device gets a new one
       Account a = *mine;
       a.password = hashPassword(str(m, "newPassword"));
       a.sessions.clear();
+      keepDevices(a, c);
+      std::optional<Device> here;
+      if (auto* d = deviceIn(a, c.deviceId)) here = *d;
       std::string h;
-      auto token = newSession(a, str(m, "label"), h);
+      auto token = newSession(a, m, false, here, h);
       if (!commitAccount(user, &a)) return error(c, "storage"), true;
       signOutAll(user, &c);
-      c.sessionHash = h;
+      signIn(c, user, h, here);
       c.wire.message(accountInfo(accounts.at(user), c, token));
     }
     return true;
@@ -618,6 +785,7 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
   if (t == "account-totp") {
     if (!mine) return error(c, "account"), true;
     if (!mine->totp.empty()) return error(c, "account-bad"), true;
+    if (!trusted(*mine, c)) return error(c, "device"), true;
     c.totpPending = base32(randomBytes(20));
     std::string label = "Zeylu%3A" + mine->user; // (user names need no escaping: [a-z0-9._-])
     c.wire.message({{"t", "account-totp"}, {"secret", c.totpPending},
@@ -626,14 +794,19 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
   }
   if (t == "account-totp-on") {
     if (!mine || c.totpPending.empty()) return error(c, "account"), true;
+    if (!trusted(*mine, c)) return error(c, "device"), true;
     auto step = totpCheck(c.totpPending, field(m, "code"), 0);
     if (!step) return wrongCode(c, "account-code"), true;
+    // (with the password: also the first proof of who this device's user is)
+    if (m.contains("password") && !confirmed()) return true;
     Account a = *mine;
     a.totp = c.totpPending;
     a.totpLast = step;
+    if (m.contains("password")) firstDevice(a, c);
     if (!commitAccount(a.user, &a)) return error(c, "storage"), true;
     c.totpPending.clear();
     c.wire.message(accountInfo(accounts.at(a.user), c));
+    sendDevices(a.user);
     return true;
   }
   if (t == "account-totp-off") {
@@ -657,7 +830,11 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     auto id = str(m, "id"), os = str(m, "os");
     auto name = clean(str(m, "name"), kName);
     if (name.empty()) name = "Számítógép";
-    if (!field(m, "id").is_string() || !validDeviceKey(id) || !field(m, "os").is_string() || !validOs(os)) return error(c, "account-bad"), true;
+    // (it is the device it signed in on; and a listed device is no one else's to be)
+    auto on = c.deviceId;
+    if (on.empty()) for (const auto& s : mine->sessions) if (s.hash == c.sessionHash) on = s.device;
+    if (!field(m, "id").is_string() || !validDeviceKey(id) || !field(m, "os").is_string() || !validOs(os) ||
+        (on.empty() ? deviceIn(*mine, id) != nullptr : on != id)) return error(c, "account-bad"), true;
     auto known = std::find_if(mine->computers.begin(), mine->computers.end(), [&](auto& x) { return x.id == id; });
     if (known == mine->computers.end() || known->name != name || known->os != os) {
       if (known == mine->computers.end() && mine->computers.size() >= kComputers) return error(c, "account-full"), true;
@@ -671,6 +848,65 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     c.computer = id;
     c.wire.message(accountInfo(accounts.at(user), c));
     sendComputers(user);
+    return true;
+  }
+  if (t == "computer-state") {
+    // what the computer says of itself: always available, its owner's approved devices come in without pairing,
+    // locked, who controls it now, and what it still waits for at its owner
+    if (!mine || c.computer.empty()) return true;
+    auto needs = str(m, "needs");
+    ComputerState state{yes(m, "always"), yes(m, "own"), yes(m, "locked"), clean(str(m, "busy"), kName),
+      needs == "capture" || needs == "input" ? needs : std::string()};
+    if (c.computerState == state) return true;
+    c.computerState = state;
+    sendComputers(c.account);
+    return true;
+  }
+  if (t == "device-approve") {
+    // a device that signed in with the password alone: an approved one says yes to it (with the account's password)
+    if (!mine) return error(c, "account"), true;
+    if (!approved(*mine, c.deviceId)) return error(c, "device"), true;
+    if (!confirmed()) return true;
+    auto id = str(m, "id"), user = mine->user;
+    if (!deviceIn(*mine, id)) return error(c, "notfound"), true;
+    Account a = *mine;
+    for (auto& d : a.devices) if (d.id == id) d.approved = true;
+    if (!commitAccount(user, &a)) return error(c, "storage"), true;
+    c.wire.message(accountInfo(accounts.at(user), c));
+    sendDevices(user);
+    sendComputers(user);
+    return true;
+  }
+  if (t == "device-remove") {
+    // a device off the account (lost, sold, not the owner's): its sign-ins end at once, everywhere it is, and so does
+    // what it had open; it comes back only by signing in again, and waits for a yes as any new one. (Asked for on a
+    // device that is not approved, an approved one is signed out, but keeps its approval: see trusted)
+    if (!mine) return error(c, "account"), true;
+    if (!confirmed()) return true;
+    auto id = str(m, "id"), user = mine->user;
+    if (!deviceIn(*mine, id)) return error(c, "notfound"), true;
+    Account a = *mine;
+    std::set<std::string> gone;
+    for (const auto& s : a.sessions) if (s.device == id) gone.insert(s.hash);
+    std::erase_if(a.sessions, [&](auto& s) { return gone.contains(s.hash); });
+    if (!approved(a, id) || approved(a, c.deviceId)) std::erase_if(a.devices, [&](auto& d) { return d.id == id; });
+    std::erase_if(a.computers, [&](auto& x) { return x.id == id; });
+    if (!commitAccount(user, &a)) return error(c, "storage"), true;
+    // (the computers hear of it first: they end what the device has open with them, whatever way it goes)
+    sendDevices(user);
+    signOutAll(user, nullptr, [&](const Client& x) { return gone.contains(x.sessionHash) || x.deviceId == id || x.computer == id; }, "device-removed");
+    if (signedIn(c)) c.wire.message(accountInfo(accounts.at(user), c));
+    sendComputers(user);
+    return true;
+  }
+  if (t == "room-delete") {
+    // a room the account opened is given up: its code, its invitations, and whatever is shared in it now
+    auto it = rooms.find(lower(str(m, "code")));
+    if (it == rooms.end() || !((mine && it->second.owner == mine->user) || (field(m, "token").is_string() && equal(hash(str(m, "token")), hash(tokenFor(it->second))))))
+      return error(c, "notfound"), true;
+    auto code = it->first;
+    if (!deleteRoom(it->second)) return error(c, "storage"), true;
+    c.wire.message({{"t", "room-deleted"}, {"code", code}});
     return true;
   }
   if (t == "computer-remove") {
@@ -698,6 +934,7 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     if (str(m, "mode") == "register") {
       if (!mine) return error(c, "account"), true;
       if (!password(*mine)) return authFail(), true;
+      if (!trusted(*mine, c)) return error(c, "device"), true;
       if (mine->passkeys.size() >= kPasskeys) return error(c, "account-full"), true;
       c.passkey = {challenge, "register", mine->user, nowMs() + kChallengeMs};
       Array exclude;
@@ -717,6 +954,7 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     if (!mine) return error(c, "account"), true;
     if (pending.mode != "register" || pending.user != mine->user || pending.expires < nowMs() || c.wire.origin.empty())
       return error(c, "passkey"), true;
+    if (!trusted(*mine, c)) return error(c, "device"), true;
     auto key = verifyRegistration(m, {pending.challenge, c.wire.origin, hostOf(c.wire.origin)});
     if (!key) return error(c, "passkey"), true;
     for (const auto& [u, a] : accounts)
@@ -727,8 +965,10 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     key->added = nowMs();
     Account a = *mine;
     a.passkeys.push_back(*key);
+    firstDevice(a, c);
     if (!commitAccount(a.user, &a)) return error(c, "storage"), true;
     c.wire.message(accountInfo(accounts.at(a.user), c));
+    sendDevices(a.user);
     return true;
   }
   if (t == "passkey-login") {
@@ -747,12 +987,14 @@ bool Rooms::accountMessage(Client& c, const std::string& t, const Object& m) {
     Account a = *owner;
     for (auto& k : a.passkeys) if (k.id == id) k.count = *count;
     std::string h;
-    auto token = newSession(a, str(m, "label"), h);
+    auto device = deviceOf(c, m);
+    auto token = newSession(a, m, true, device, h);
     auto user = a.user;
     if (!commitAccount(user, &a)) return error(c, "storage"), true;
-    signIn(c, user, h);
+    signIn(c, user, h, device);
     c.wire.message(accountInfo(accounts.at(user), c, token));
     sendComputers(user);
+    sendDevices(user);
     return true;
   }
   if (t == "passkey-remove") {

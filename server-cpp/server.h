@@ -3,6 +3,7 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -106,6 +107,12 @@ struct Bucket {
   Time refill = Clock::now();
   bool take(int burst, int perSecond);
 };
+// What a computer of an account says of itself (server/server.js: computer-state)
+struct ComputerState {
+  bool always = false, own = false, locked = false;
+  std::string busy, needs;
+  bool operator==(const ComputerState&) const = default;
+};
 struct Client {
   Wire& wire;
   std::string id, room, name;
@@ -119,6 +126,9 @@ struct Client {
   std::string invite{}; // a guest: the invitation it came in with (see Rooms::join)
   // accounts (accounts.cpp): the account signed in here, its sign-in's hash, the computer this connection is
   std::string account{}, sessionHash{}, computer{}, totpPending{};
+  std::string helloScalar{}, helloPub{}; // this connection's fresh key pair, for a device's proof (device-hello)
+  std::string deviceId{}; // the device signed in here (its key: proven on this connection)
+  std::optional<ComputerState> computerState{};
   struct { std::string challenge, mode, user; int64_t expires = 0; } passkey{}; // a passkey ceremony under way
 };
 // A temporary invitation to watch (server/server.js: invitations). Only the token's hash is kept.
@@ -130,6 +140,7 @@ struct Invite {
   json::value access = nullptr;
   bool numeric = false; // its access code is the server's 6 digits
   int fails = 0; // wrong access codes (in memory): a few, and it is gone
+  std::string pass; // its own code, as it is kept (Rooms::passHash); empty: none
   std::set<std::string> guests; // hashes of the guests' own tokens (they come back without using it up)
 };
 struct Room {
@@ -146,11 +157,12 @@ struct Room {
   Time expires = Time::max();
   std::map<std::string, Invite> invites;
   bool inviteOnly = false;
-  std::string owner; // the account whose computer shares it: in a control room only its signed-in devices come in
+  std::string owner; // the account that opened it (it is in its list): in a control room only its signed-in devices come in
   int64_t epoch = 0; // how many times everyone was sent out (see Rooms::dismiss)
 };
 // Accounts and their computers (server/account-store.js: the same accounts.json)
-struct AccountSession { std::string hash; int64_t expires; std::string label; };
+struct AccountSession { std::string hash; int64_t expires; std::string label, device; }; // (device: its key; empty: an older app)
+struct Device { std::string id, name, os; int64_t added = 0, seen = 0; bool approved = false; };
 struct Computer { std::string id, name, os; int64_t added; };
 struct Passkey { std::string id, x, y; int64_t count; std::string name; int64_t added; };
 struct Account {
@@ -161,6 +173,7 @@ struct Account {
   std::vector<AccountSession> sessions;
   std::vector<Computer> computers;
   std::vector<Passkey> passkeys;
+  std::vector<Device> devices; // the devices it is signed in on (which are approved: server/server.js)
 };
 struct Window {
   unsigned max;
@@ -184,12 +197,15 @@ class Rooms {
   void leave(Client&);
   std::string tokenFor(const Room&) const;
   void close(Room&, const char* reason);
+  bool deleteRoom(Room&, bool force = false);
   void dismiss(Room&, const char* reason);
   bool save(const Room* omit = nullptr) const;
   void invite(Client&, Room&, const Object&);
   void dropInvite(Room&, std::string id, const char* reason); // (a copy: the invitation it names is erased)
   void sendInvites(Room&);
   Object inviteInfo(const Invite&, const Room&) const;
+  std::string passHash(const std::string& code) const;
+  std::pair<Room*, Invite*> invitedBy(const std::string& code);
   // accounts.cpp
   std::map<std::string, Account> accounts;
   std::map<std::string, std::set<Client*>> accountConns;
@@ -197,13 +213,15 @@ class Rooms {
   void loadAccounts();
   bool commitAccount(const std::string& user, const Account* account);
   Array computerList(const Account&) const;
+  Array roomList(const std::string& user) const;
   void sendComputers(const std::string& user);
+  void sendDevices(const std::string& user);
   Object accountInfo(const Account&, const Client&, const std::string& token = {}) const;
-  std::string newSession(Account&, const std::string& label, std::string& hash);
-  void signIn(Client&, const std::string& user, const std::string& hash);
+  std::string newSession(Account&, const Object& m, bool strong, const std::optional<Device>&, std::string& hash);
+  void signIn(Client&, const std::string& user, const std::string& hash, const std::optional<Device>&);
   void signOut(Client&);
   bool signedIn(const Client& c) const { return !c.account.empty() && accounts.contains(c.account); }
-  void signOutAll(const std::string& user, Client* except = nullptr);
+  void signOutAll(const std::string& user, Client* except = nullptr, const std::function<bool(const Client&)>& which = {}, const char* reason = "signed-out");
   bool accountMessage(Client&, const std::string& t, const Object& m);
 public:
   Rooms(const Config&, Relay&);

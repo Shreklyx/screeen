@@ -46,6 +46,9 @@ const STATIC_FILES = {
 };
 
 const CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+const ROOM_CODE = 6; // letters in a room's code …
+const PASS_CODE = 10; // … in a temporary invitation's own code: longer (it opens the room by itself), never mistaken for one
+const LINK_KEY = 26; // … and in the room's key, which a link carries after the code (it is not for the server)
 // what the two ends may tell each other (no WebRTC offers / answers / ICE candidates any more): the media
 // profiles – the picture's codec and the sound's format. A viewer lists the ones it can play (an older one
 // gives only one), the sharer picks one for each viewer's session, and the offer and the answer must say it.
@@ -170,7 +173,7 @@ function accessMatches(password, access) {
   }
 }
 
-function randomCode(n = 6) {
+function randomCode(n = ROOM_CODE) {
   const bytes = crypto.randomBytes(n);
   return Array.from(bytes, (b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
 }
@@ -349,12 +352,13 @@ function handleStatic(req, res) {
 const inviteHash = (token) => own.sha256(`invite|${token}`).toString('base64');
 const INVITE_TOKEN = /^[A-Za-z0-9_-]{22}$/; // 16 random bytes, base64url
 const GUEST_TOKEN = /^[A-Za-z0-9_-]{22}$/;
+const INVITE_CODE = new RegExp(`^[${CODE_ALPHABET}]{${PASS_CODE}}$`);
 
 function inviteInfo(inv, room) {
   let guests = 0;
   for (const v of room.viewers.values()) if (v.invite === inv.id) guests++;
   return { id: inv.id, expires: inv.expires, session: inv.expires === null, uses: inv.uses, viewers: inv.viewers,
-    access: Boolean(inv.access), numeric: Boolean(inv.numeric), label: inv.label, watching: guests,
+    access: Boolean(inv.access), numeric: Boolean(inv.numeric), short: Boolean(inv.pass), label: inv.label, watching: guests,
     admitted: inv.uses === null ? null : inv.guests.size };
 }
 
@@ -362,6 +366,8 @@ function inviteInfo(inv, room) {
 
 // An account's sign-in token: 32 random bytes; the server keeps only its SHA-256.
 const sessionHash = (token) => own.sha256(`account|${token}`).toString('base64');
+// a device's proof of its own key at a sign-in (the apps' proof between two devices, native/core/engine.cpp: device)
+export const deviceProof = (secret, hello, id) => own.hmacSha256(secret, `ss-device-v1|account|${hello}|${id}`).subarray(0, 16).toString('base64');
 const SESSION_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
@@ -438,7 +444,7 @@ export function createApp(config = loadConfig()) {
     kind: 'screen', // see KINDS
     invites: new Map(), // id → temporary invitation (see invitations)
     inviteOnly: false, // only invited guests come in (the code alone, or the code and password, do not)
-    owner: null, // the account whose computer shares it: in a control room only its signed-in devices come in
+    owner: null, // the account that opened it (it is in its list): in a control room only its signed-in devices come in
     epoch: 0, // how many times everyone was sent out (see dismissViewers)
   });
 
@@ -525,8 +531,8 @@ export function createApp(config = loadConfig()) {
       else if (!access || !accessMatches(pw, access)) access = hashAccess(pw);
     }
     const kind = KINDS.has(msg.kind) ? msg.kind : room.kind || 'screen';
-    // a computer of an account shares for that account (a room keeps the owner it has: its token was given back)
-    const owner = room.owner || (conn.account && conn.computer ? conn.account : null);
+    // an account shares for itself (a room keeps the owner it has: its token was given back)
+    const owner = room.owner || (signedIn(conn) ? conn.account : null);
     if (!rooms.has(room.code) || permanent !== room.permanent || access !== room.access || kind !== room.kind || owner !== room.owner) {
       // a room that becomes a control room gives up its invitations (guests only ever watch)
       const control = CONTROL_KINDS.has(kind);
@@ -572,12 +578,21 @@ export function createApp(config = loadConfig()) {
   // An account signs in on any connection (account-register, account-login, account-resume) before it hosts or
   // joins. A computer of the account (its own X25519 key: the same key it pairs with) says so with `computer`;
   // a room it then hosts belongs to the account (`owner`): a control room of an account lets in only that
-  // account's signed-in devices (that are paired with the computer too – the sharer checks that). The account's
-  // devices see its computers in `computers`: online or not, and the room each is in.
+  // account's signed-in devices. The account's devices see its computers in `computers`: online or not, the room
+  // each is in, and what it says of itself (`computer-state`); and in `rooms` the rooms the account opened.
+  //
+  // Every sign-in says which device it is on, and proves that device's own key (`devices`; `device-hello`). The sharer
+  // lets in a device it is paired with – or, where its owner chose so, one the account has approved: the device made
+  // the account, it signed in with more than a password (a passkey, or an authenticator code), or an approved one said
+  // yes to it. Whoever knows the password alone gets no further than an unapproved device: on an account that has an
+  // approved one, only such a one adds a passkey or an authenticator, says yes to others, or takes an approval away.
+  // To the sharer this list is the server's word; that the device holds its key is proven to it once more, in the
+  // connection itself.
   const accountStore = openAccountStore(config);
   const accounts = new Map(accountStore.accounts.map((a) => [a.user, a]));
   const accountConns = new Map(); // user → Set of connections signed in to it
   const signedIn = (conn) => Boolean(conn.account && accounts.has(conn.account));
+  const DAY = 24 * 3600 * 1000;
   if (!accountStore.persistent) console.warn('[screenshare] DATA_DIR nincs beállítva – a fiókok csak a szerver futásáig élnek.');
 
   // Change one account: the whole set is written first; memory changes only when that worked.
@@ -604,38 +619,86 @@ export function createApp(config = loadConfig()) {
       // … and share in more than one room: its always-available one (first), and what its user shares beside it
       const rooms = agents.map((x) => (x.role === 'host' && x.room?.host === x ? { code: x.room.code, kind: x.room.kind } : null)).filter(Boolean)
         .sort((x, y) => CONTROL_KINDS.has(y.kind) - CONTROL_KINDS.has(x.kind) || (x.code < y.code ? -1 : 1));
-      // (room, kind: the first of them – what the apps before `rooms` know)
-      return { id: c.id, name: c.name, os: c.os, added: c.added, online: agents.length > 0, room: rooms[0]?.code || null, kind: rooms[0]?.kind || null, rooms };
+      const told = agents.map((x) => x.computerState).filter(Boolean);
+      // (room, kind: the first of them – what the apps before `rooms` know. An approved computer: its own sign-in is)
+      return { id: c.id, name: c.name, os: c.os, added: c.added, online: agents.length > 0, room: rooms[0]?.code || null, kind: rooms[0]?.kind || null, rooms,
+        approved: approved(a, c.id), always: told.some((x) => x.always), own: told.some((x) => x.own), locked: told.some((x) => x.locked),
+        busy: told.map((x) => x.busy).find(Boolean) || '', needs: told.map((x) => x.needs).find(Boolean) || '' };
     });
+  }
+
+  // The rooms the account opened: those shared now, and the permanent ones waiting. (A computer's own background
+  // connection is no room to show: that is the computer itself.)
+  function roomList(user) {
+    return [...rooms.values()].filter((r) => r.owner === user && !CONTROL_KINDS.has(r.kind) && (r.host || r.permanent))
+      .map((r) => ({ code: r.code, kind: r.kind, permanent: r.permanent, sharing: Boolean(r.host), live: Boolean(r.host && r.live), computer: r.host?.computer || null }))
+      .sort((x, y) => y.sharing - x.sharing || (x.code < y.code ? -1 : 1));
   }
 
   function sendComputers(user) {
     const a = user && accounts.get(user);
     if (!a) return;
-    const list = computerList(a);
-    for (const c of accountConns.get(user) || []) send(c, { t: 'computers', list });
+    const msg = { t: 'computers', list: computerList(a), rooms: roomList(user) };
+    for (const c of accountConns.get(user) || []) send(c, msg);
+  }
+
+  const approved = (a, id) => Boolean(id && a.devices.find((d) => d.id === id)?.approved);
+
+  function sendDevices(user) {
+    const a = accounts.get(user);
+    if (a) for (const c of accountConns.get(user) || []) send(c, { t: 'devices', list: a.devices, device: c.deviceId });
   }
 
   function accountInfo(a, conn, token) {
-    return { t: 'account', user: a.user, totp: Boolean(a.totp), computers: computerList(a), computer: conn.computer,
+    return { t: 'account', user: a.user, totp: Boolean(a.totp), computers: computerList(a), rooms: roomList(a.user), computer: conn.computer,
+      devices: a.devices, device: conn.deviceId,
       passkeys: (a.passkeys || []).map(({ id, name, added }) => ({ id, name, added })), ...(token ? { token } : {}) };
   }
 
-  // A new sign-in: its token (once, to this device), its hash kept; old and expired ones go.
-  function newSession(a, label) {
+  /** The device a sign-in is on – its own key, its name and system –, if it proved that it holds the key: with the
+   * secret its key and this connection's fresh one share. (An older app does not say.) */
+  function deviceOf(conn, msg) {
+    const d = msg.device;
+    if (!conn.hello || !d || typeof d !== 'object' || typeof d.id !== 'string' || !DEVICE_KEY.test(d.id) || typeof d.proof !== 'string') return null;
+    const secret = own.x25519(conn.hello.scalar, Buffer.from(d.id, 'base64'));
+    if (!secret || !own.equal(Buffer.from(deviceProof(secret, conn.hello.pub, d.id)), Buffer.from(d.proof))) return null;
+    return { id: d.id, name: cleanText(d.name, ACCOUNT_LIMITS.computerName) || 'Eszköz', os: typeof d.os === 'string' && ACCOUNT_LIMITS.os.test(d.os) ? d.os : 'web' };
+  }
+
+  // The account with this device in its list. `yes`: approved from now on (never taken back here).
+  function withDevice(a, { id, name, os }, yes) {
+    const now = Date.now();
+    if (a.devices.some((d) => d.id === id))
+      return { ...a, devices: a.devices.map((d) => (d.id === id ? { ...d, name, os, seen: now, approved: d.approved || yes } : d)) };
+    let { devices } = a;
+    if (devices.length >= ACCOUNT_LIMITS.devices) {
+      // (one that waits for a yes gives its place; an approved one only when its owner takes it off)
+      const [oldest] = devices.filter((d) => !d.approved).sort((x, y) => x.seen - y.seen);
+      if (!oldest) return a;
+      devices = devices.filter((d) => d !== oldest);
+    }
+    return { ...a, devices: [...devices, { id, name, os, added: now, seen: now, approved: yes }] };
+  }
+
+  // A new sign-in: its token (once, to this device), its hash kept; old and expired ones go. `strong`: it proved more
+  // than a password, so its device is approved.
+  function newSession(a, msg, strong, device) {
     const token = crypto.randomBytes(32).toString('base64url');
     const now = Date.now();
     const sessions = a.sessions.filter((x) => x.expires > now).sort((x, y) => x.expires - y.expires);
     while (sessions.length >= ACCOUNT_LIMITS.sessions) sessions.shift();
     const hash = sessionHash(token);
-    sessions.push({ hash, expires: now + ACCOUNT_LIMITS.sessionMs, label: cleanText(label, ACCOUNT_LIMITS.computerName) });
-    return { account: { ...a, sessions }, token, hash };
+    const next = device ? withDevice(a, device, strong) : a;
+    const listed = device && next.devices.some((d) => d.id === device.id);
+    sessions.push({ hash, expires: now + ACCOUNT_LIMITS.sessionMs, label: cleanText(msg.label, ACCOUNT_LIMITS.computerName), device: listed ? device.id : null });
+    return { account: { ...next, sessions }, token, hash };
   }
 
-  function signIn(conn, user, hash) {
+  function signIn(conn, user, hash, device) {
     if (conn.account && conn.account !== user) signOut(conn);
     conn.account = user;
     conn.sessionHash = hash;
+    conn.deviceId = device && accounts.get(user).devices.some((d) => d.id === device.id) ? device.id : null;
     if (!accountConns.has(user)) accountConns.set(user, new Set());
     accountConns.get(user).add(conn);
   }
@@ -656,21 +719,42 @@ export function createApp(config = loadConfig()) {
     if (!accountConns.get(user)?.size) accountConns.delete(user);
     conn.account = null;
     conn.sessionHash = null;
+    conn.deviceId = null;
     const wasComputer = conn.computer;
     conn.computer = null;
+    conn.computerState = null;
     conn.totpPending = null;
     conn.passkeyChallenge = null;
     if (wasComputer) sendComputers(user);
   }
 
   // (the account's sessions on this connection and others go when it is deleted or its password changes)
-  function signOutAll(user, except = null) {
+  function signOutAll(user, except = null, which = () => true, reason = 'signed-out') {
     for (const c of [...(accountConns.get(user) || [])]) {
-      if (c === except) continue;
+      if (c === except || !which(c)) continue;
       signOut(c);
-      send(c, { t: 'account', user: null, reason: 'signed-out' });
+      send(c, { t: 'account', user: null, reason });
     }
   }
+
+  // The account's password, asked for again before anything that matters: true, or the answer is sent.
+  function confirmed(conn, a, password) {
+    if (authLimiter.limited(conn.ip)) return void send(conn, { t: 'error', code: 'rate' });
+    if (accessMatches(password, a.password)) return true;
+    authLimiter.hit(conn.ip);
+    send(conn, { t: 'error', code: 'account-auth' });
+  }
+
+  // What adds to who is trusted comes from an approved device – or from any, where the account has none yet.
+  const trusted = (a, conn) => approved(a, conn.deviceId) || !a.devices.some((d) => d.approved);
+
+  // The first strong proof on an account without an approved device: the one it was set up on is approved.
+  const firstDevice = (a, conn) => (a.devices.some((d) => d.approved) ? a.devices
+    : a.devices.map((d) => (d.id === conn.deviceId ? { ...d, approved: true } : d)));
+
+  // The devices left when every sign-in ends: an approved one sends all the others away; one that is not leaves those
+  // that are (signed out like the rest – but their approval is not its to take).
+  const devicesLeft = (a, conn) => a.devices.filter((d) => d.id === conn.deviceId || (d.approved && !approved(a, conn.deviceId)));
 
   const validUser = (u) => typeof u === 'string' && ACCOUNT_LIMITS.user.test(u);
   const validPassword = (p) => typeof p === 'string' && p.length >= ACCOUNT_LIMITS.passwordMin && p.length <= ACCOUNT_LIMITS.passwordMax;
@@ -678,6 +762,15 @@ export function createApp(config = loadConfig()) {
   const DUMMY_PASSWORD = hashAccess(crypto.randomBytes(16).toString('hex'));
 
   const accountHandlers = {
+    // before a sign-in: this connection's fresh key, for the proof of the device's own (see deviceOf)
+    'device-hello'(conn) {
+      if (!conn.hello) {
+        const scalar = crypto.randomBytes(32);
+        conn.hello = { scalar, pub: own.x25519(scalar).toString('base64') };
+      }
+      send(conn, { t: 'device-hello', key: conn.hello.pub });
+    },
+
     // a new account: where an account opens the rooms, anyone makes one (a few an hour from one address), unless
     // the owner closed it; elsewhere it takes the server's sharing password
     'account-register'(conn, msg) {
@@ -695,10 +788,11 @@ export function createApp(config = loadConfig()) {
       }
       if (accounts.size >= ACCOUNT_LIMITS.accounts) return send(conn, { t: 'error', code: 'account-full' });
       if (config.requireAccount && registerLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
-      const { account, token, hash } = newSession({ user, password: hashAccess(msg.password), totp: null, totpLast: 0, sessions: [], computers: [], passkeys: [] }, msg.label);
+      const device = deviceOf(conn, msg);
+      const { account, token, hash } = newSession({ user, password: hashAccess(msg.password), totp: null, totpLast: 0, sessions: [], computers: [], passkeys: [], devices: [] }, msg, true, device);
       if (!commitAccount(user, account)) return send(conn, { t: 'error', code: 'storage' });
       registerLimiter.hit(conn.ip);
-      signIn(conn, user, hash);
+      signIn(conn, user, hash, device);
       send(conn, accountInfo(account, conn, token));
     },
 
@@ -721,11 +815,13 @@ export function createApp(config = loadConfig()) {
         }
         current = { ...a, totpLast: step };
       }
-      const { account, token, hash } = newSession(current, msg.label);
+      const device = deviceOf(conn, msg);
+      const { account, token, hash } = newSession(current, msg, Boolean(a.totp), device);
       if (!commitAccount(user, account)) return send(conn, { t: 'error', code: 'storage' });
-      signIn(conn, user, hash);
+      signIn(conn, user, hash, device);
       send(conn, accountInfo(account, conn, token));
       sendComputers(user);
+      sendDevices(user);
     },
 
     // a device signed in before (its token kept, encrypted where the platform can)
@@ -745,8 +841,22 @@ export function createApp(config = loadConfig()) {
         authLimiter.hit(conn.ip);
         return send(conn, { t: 'error', code: 'account-auth' });
       }
-      signIn(conn, found.user, foundHash);
+      // The device it is on, if it says so (a kept token on another device: that one is new, and waits for a yes); a
+      // device in use stays signed in. Written when something changed, and once a day.
+      const session = found.sessions.find((x) => x.hash === foundHash);
+      const device = deviceOf(conn, msg);
+      const known = device && found.devices.find((d) => d.id === device.id);
+      const told = Boolean(device && (!known || known.name !== device.name || known.os !== device.os || now - known.seen > DAY || session.device !== device.id));
+      const renew = session.expires - now < ACCOUNT_LIMITS.sessionMs - DAY;
+      if (told || renew) {
+        let account = told ? withDevice(found, device, false) : found;
+        const on = told ? (account.devices.some((d) => d.id === device.id) ? device.id : null) : session.device;
+        account = { ...account, sessions: account.sessions.map((x) => (x.hash === foundHash ? { ...x, device: on, expires: renew ? now + ACCOUNT_LIMITS.sessionMs : x.expires } : x)) };
+        if (commitAccount(found.user, account)) found = account; // (not written: it goes on as it was)
+      }
+      signIn(conn, found.user, foundHash, device);
       send(conn, accountInfo(found, conn));
+      if (told) sendDevices(found.user);
     },
 
     'account-logout'(conn) {
@@ -772,7 +882,7 @@ export function createApp(config = loadConfig()) {
         authLimiter.hit(conn.ip);
         return send(conn, { t: 'error', code: 'account-auth' });
       }
-      if (!commitAccount(a.user, { ...a, sessions: [] })) return send(conn, { t: 'error', code: 'storage' });
+      if (!commitAccount(a.user, { ...a, sessions: [], devices: devicesLeft(a, conn) })) return send(conn, { t: 'error', code: 'storage' });
       signOutAll(a.user);
     },
 
@@ -785,11 +895,12 @@ export function createApp(config = loadConfig()) {
         return send(conn, { t: 'error', code: 'account-auth' });
       }
       if (!validPassword(msg.newPassword)) return send(conn, { t: 'error', code: 'account-bad' });
-      // every other sign-in ends; this device gets a new one
-      const { account, token, hash } = newSession({ ...a, password: hashAccess(msg.newPassword), sessions: [] }, msg.label);
+      // every other sign-in ends (see devicesLeft); this device gets a new one
+      const here = a.devices.find((d) => d.id === conn.deviceId) || null;
+      const { account, token, hash } = newSession({ ...a, password: hashAccess(msg.newPassword), sessions: [], devices: devicesLeft(a, conn) }, msg, false, here);
       if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
       signOutAll(a.user, conn);
-      conn.sessionHash = hash;
+      signIn(conn, a.user, hash, here);
       send(conn, accountInfo(account, conn, token));
     },
 
@@ -802,6 +913,7 @@ export function createApp(config = loadConfig()) {
         return send(conn, { t: 'error', code: 'account-auth' });
       }
       if (!commitAccount(a.user, null)) return send(conn, { t: 'error', code: 'storage' });
+      for (const room of [...rooms.values()]) if (room.owner === a.user) deleteRoom(room, true); // (their codes with it)
       signOutAll(a.user);
     },
 
@@ -810,6 +922,7 @@ export function createApp(config = loadConfig()) {
       const a = conn.account && accounts.get(conn.account);
       if (!a) return send(conn, { t: 'error', code: 'account' });
       if (a.totp) return send(conn, { t: 'error', code: 'account-bad' });
+      if (!trusted(a, conn)) return send(conn, { t: 'error', code: 'device' });
       conn.totpPending = base32(crypto.randomBytes(20));
       const label = encodeURIComponent(`Zeylu:${a.user}`);
       send(conn, { t: 'account-totp', secret: conn.totpPending, uri: `otpauth://totp/${label}?secret=${conn.totpPending}&issuer=Zeylu&digits=6&period=30` });
@@ -818,12 +931,16 @@ export function createApp(config = loadConfig()) {
     'account-totp-on'(conn, msg) {
       const a = conn.account && accounts.get(conn.account);
       if (!a || !conn.totpPending) return send(conn, { t: 'error', code: 'account' });
+      if (!trusted(a, conn)) return send(conn, { t: 'error', code: 'device' });
       const step = totpCheck(conn.totpPending, msg.code, 0);
       if (!step) return send(conn, { t: 'error', code: 'account-code', wrong: true });
-      const account = { ...a, totp: conn.totpPending, totpLast: step };
+      // (with the password: also the first proof of who this device's user is)
+      if (msg.password !== undefined && !confirmed(conn, a, msg.password)) return;
+      const account = { ...a, totp: conn.totpPending, totpLast: step, devices: msg.password === undefined ? a.devices : firstDevice(a, conn) };
       if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
       conn.totpPending = null;
       send(conn, accountInfo(account, conn));
+      sendDevices(a.user);
     },
 
     'account-totp-off'(conn, msg) {
@@ -855,6 +972,7 @@ export function createApp(config = loadConfig()) {
           authLimiter.hit(conn.ip);
           return send(conn, { t: 'error', code: 'account-auth' });
         }
+        if (!trusted(a, conn)) return send(conn, { t: 'error', code: 'device' });
         if (a.passkeys.length >= ACCOUNT_LIMITS.passkeys) return send(conn, { t: 'error', code: 'account-full' });
         conn.passkeyChallenge = { challenge, mode: 'register', user: a.user, expires: Date.now() + PASSKEY.challengeMs };
         // (the user handle: not the name itself – a hash of it, the same for every passkey of the account)
@@ -874,14 +992,16 @@ export function createApp(config = loadConfig()) {
       if (!a) return send(conn, { t: 'error', code: 'account' });
       if (!pending || pending.mode !== 'register' || pending.user !== a.user || pending.expires < Date.now() || !conn.origin)
         return send(conn, { t: 'error', code: 'passkey' });
+      if (!trusted(a, conn)) return send(conn, { t: 'error', code: 'device' });
       const key = verifyRegistration(msg, { challenge: pending.challenge, origin: conn.origin, rpId: new URL(conn.origin).hostname });
       if (!key) return send(conn, { t: 'error', code: 'passkey' });
       for (const other of accounts.values()) if (other.passkeys.some((k) => k.id === key.id)) return send(conn, { t: 'error', code: 'passkey-exists' });
       if (a.passkeys.length >= ACCOUNT_LIMITS.passkeys) return send(conn, { t: 'error', code: 'account-full' });
       const name = cleanText(msg.name, ACCOUNT_LIMITS.computerName) || 'Passkey';
-      const account = { ...a, passkeys: [...a.passkeys, { ...key, name, added: Date.now() }] };
+      const account = { ...a, passkeys: [...a.passkeys, { ...key, name, added: Date.now() }], devices: firstDevice(a, conn) };
       if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
       send(conn, accountInfo(account, conn));
+      sendDevices(a.user);
     },
 
     'passkey-login'(conn, msg) {
@@ -902,10 +1022,46 @@ export function createApp(config = loadConfig()) {
       const count = verifyAssertion(msg, key, { challenge: pending.challenge, origin: conn.origin, rpId: new URL(conn.origin).hostname });
       if (count === null) return fail();
       const passkeys = a.passkeys.map((k) => (k.id === key.id ? { ...k, count } : k));
-      const { account, token, hash } = newSession({ ...a, passkeys }, msg.label);
+      const device = deviceOf(conn, msg);
+      const { account, token, hash } = newSession({ ...a, passkeys }, msg, true, device);
       if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
-      signIn(conn, a.user, hash);
+      signIn(conn, a.user, hash, device);
       send(conn, accountInfo(account, conn, token));
+      sendComputers(a.user);
+      sendDevices(a.user);
+    },
+
+    // a device that signed in with the password alone: an approved one says yes to it (with the account's password)
+    'device-approve'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (!approved(a, conn.deviceId)) return send(conn, { t: 'error', code: 'device' });
+      if (!confirmed(conn, a, msg.password)) return;
+      if (!a.devices.some((d) => d.id === msg.id)) return send(conn, { t: 'error', code: 'notfound' });
+      const account = { ...a, devices: a.devices.map((d) => (d.id === msg.id ? { ...d, approved: true } : d)) };
+      if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
+      send(conn, accountInfo(account, conn));
+      sendDevices(a.user);
+      sendComputers(a.user);
+    },
+
+    // a device off the account (lost, sold, not the owner's): its sign-ins end at once, everywhere it is, and so does
+    // what it had open; it comes back only by signing in again, and waits for a yes as any new one. (Asked for on a
+    // device that is not approved, an approved one is signed out, but keeps its approval: see trusted)
+    'device-remove'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      if (!confirmed(conn, a, msg.password)) return;
+      if (!a.devices.some((d) => d.id === msg.id)) return send(conn, { t: 'error', code: 'notfound' });
+      const gone = new Set(a.sessions.filter((x) => x.device === msg.id).map((x) => x.hash));
+      const stays = approved(a, msg.id) && !approved(a, conn.deviceId);
+      const account = { ...a, sessions: a.sessions.filter((x) => !gone.has(x.hash)), devices: stays ? a.devices : a.devices.filter((d) => d.id !== msg.id),
+        computers: a.computers.filter((c) => c.id !== msg.id) };
+      if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
+      // (the computers hear of it first: they end what the device has open with them, whatever way it goes)
+      sendDevices(a.user);
+      signOutAll(a.user, null, (c) => gone.has(c.sessionHash) || c.deviceId === msg.id || c.computer === msg.id, 'device-removed');
+      if (signedIn(conn)) send(conn, accountInfo(account, conn));
       sendComputers(a.user);
     },
 
@@ -929,7 +1085,9 @@ export function createApp(config = loadConfig()) {
       const id = typeof msg.id === 'string' && DEVICE_KEY.test(msg.id) ? msg.id : null;
       const os = typeof msg.os === 'string' && ACCOUNT_LIMITS.os.test(msg.os) ? msg.os : null;
       const name = cleanText(msg.name, ACCOUNT_LIMITS.computerName) || 'Számítógép';
-      if (!id || !os) return send(conn, { t: 'error', code: 'account-bad' });
+      // (it is the device it signed in on; and a listed device is no one else's to be)
+      const on = conn.deviceId || a.sessions.find((x) => x.hash === conn.sessionHash)?.device;
+      if (!id || !os || (on ? on !== id : a.devices.some((d) => d.id === id))) return send(conn, { t: 'error', code: 'account-bad' });
       const known = a.computers.find((c) => c.id === id);
       if (!known || known.name !== name || known.os !== os) {
         if (!known && a.computers.length >= ACCOUNT_LIMITS.computers) return send(conn, { t: 'error', code: 'account-full' });
@@ -940,6 +1098,26 @@ export function createApp(config = loadConfig()) {
       conn.computer = id;
       send(conn, accountInfo(accounts.get(a.user), conn));
       sendComputers(a.user);
+    },
+
+    // what the computer says of itself: always available, its owner's approved devices come in without pairing, locked,
+    // who controls it now, and what it still waits for at its owner
+    'computer-state'(conn, msg) {
+      if (!signedIn(conn) || !conn.computer) return;
+      const state = { always: msg.always === true, own: msg.own === true, locked: msg.locked === true,
+        busy: cleanText(msg.busy, ACCOUNT_LIMITS.computerName), needs: msg.needs === 'capture' || msg.needs === 'input' ? msg.needs : '' };
+      if (JSON.stringify(state) === JSON.stringify(conn.computerState)) return;
+      conn.computerState = state;
+      sendComputers(conn.account);
+    },
+
+    // a room the account opened is given up: its code, its invitations, and whatever is shared in it now
+    'room-delete'(conn, msg) {
+      const room = typeof msg.code === 'string' && rooms.get(msg.code.toLowerCase());
+      const mine = room && ((signedIn(conn) && room.owner === conn.account) || (typeof msg.token === 'string' && passwordMatches(msg.token, room.token)));
+      if (!mine) return send(conn, { t: 'error', code: 'notfound' });
+      if (!deleteRoom(room)) return send(conn, { t: 'error', code: 'storage' });
+      send(conn, { t: 'room-deleted', code: room.code });
     },
 
     'computer-remove'(conn, msg) {
@@ -1004,11 +1182,11 @@ export function createApp(config = loadConfig()) {
     room.awayTimer.unref();
   }
 
-  function closeRoom(room, reason = 'closed') {
+  function closeRoom(room, reason = 'closed', force = reason === 'timeout') {
     const next = new Map(rooms);
     next.delete(room.code);
     if (!persist(next.values())) {
-      if (reason !== 'timeout') return false;
+      if (!force) return false;
       // Expiry must still revoke access in memory. Retry on the next heartbeat.
       dirty = true;
     }
@@ -1026,6 +1204,15 @@ export function createApp(config = loadConfig()) {
       room.host.room = null;
       room.host.role = null;
     }
+    if (room.owner) sendComputers(room.owner);
+    return true;
+  }
+
+  // … given up, whoever shares in it: they are told
+  function deleteRoom(room, force = false) {
+    const { host } = room;
+    if (!closeRoom(room, 'deleted', force)) return false;
+    if (host) send(host, { t: 'closed', reason: 'deleted' });
     return true;
   }
 
@@ -1063,7 +1250,7 @@ export function createApp(config = loadConfig()) {
     conn.room = null;
     conn.role = null;
     conn.invite = null;
-    if (wasHost && conn.computer) sendComputers(conn.account);
+    if (wasHost && conn.account) sendComputers(conn.account);
   }
 
   function rejectProfile(host, viewer, session) {
@@ -1074,15 +1261,24 @@ export function createApp(config = loadConfig()) {
   const viewerInfo = (v) => (v.invite ? { id: v.id, caps: v.caps, name: v.name, guest: true, invite: v.invite }
     : { id: v.id, caps: v.caps, name: v.name });
 
-  // The invitation a join names, if it is good for one more guest (or for this guest again). Returns the
-  // invitation and the guest's token, or an error code.
-  function checkInvite(conn, room, msg) {
+  // The invitation with this code of its own, and its room (none: null).
+  function invitedBy(pass) {
+    const hash = Buffer.from(store.pass(pass), 'base64');
+    let found = null;
+    for (const room of rooms.values())
+      for (const inv of room.invites.values()) if (inv.pass && own.equal(Buffer.from(inv.pass, 'base64'), hash)) found = { room, inv };
+    return found;
+  }
+
+  // The invitation a join names – by the token in its link, or by its own code (`byCode`) –, if it is good for one more
+  // guest (or for this guest again). Returns the invitation and the guest's token, or an error code.
+  function checkInvite(conn, room, msg, byCode = null) {
     if (CONTROL_KINDS.has(room.kind)) return { error: 'invite' };
     if (authLimiter.limited(conn.ip)) return { error: 'rate' };
     const token = typeof msg.invite === 'string' && INVITE_TOKEN.test(msg.invite) ? msg.invite : null;
     const hash = token && inviteHash(token);
-    let inv = null;
-    for (const i of room.invites.values()) if (hash && own.equal(Buffer.from(i.hash, 'base64'), Buffer.from(hash, 'base64'))) inv = i;
+    let inv = byCode;
+    if (!byCode) for (const i of room.invites.values()) if (hash && own.equal(Buffer.from(i.hash, 'base64'), Buffer.from(hash, 'base64'))) inv = i;
     if (!inv || (inv.expires !== null && inv.expires <= Date.now())) {
       authLimiter.hit(conn.ip);
       return { error: 'invite' };
@@ -1174,18 +1370,27 @@ export function createApp(config = loadConfig()) {
     join(conn, msg) {
       if (joinLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
       joinLimiter.hit(conn.ip);
+      let code = typeof msg.code === 'string' ? msg.code.toLowerCase() : '';
+      // (an older app sends a new link's code and key run together: the code is its first letters – the key itself is
+      // not looked at, nor kept. Any other code is taken as it is: a longer one is never cut to a room's)
+      if (code.length === ROOM_CODE + LINK_KEY) code = code.slice(0, ROOM_CODE);
+      // a temporary invitation's own code opens the room by itself
+      const typed = msg.invite === undefined && INVITE_CODE.test(code) && !rooms.has(code);
       // (said before the room is looked up: a stranger does not learn which codes exist)
-      if (config.requireAccount && msg.invite === undefined && !signedIn(conn)) return send(conn, { t: 'error', code: 'account' });
-      // (an older app sends a new link's code and key run together: the code is its first 6 letters – the
-      // key itself is not looked at, nor kept)
-      const code = String(msg.code || '').toLowerCase().slice(0, 6);
-      const room = rooms.get(code);
+      if (config.requireAccount && msg.invite === undefined && !typed && !signedIn(conn)) return send(conn, { t: 'error', code: 'account' });
+      if (typed && authLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
+      const byCode = typed ? invitedBy(code) : null;
+      if (typed && !byCode) {
+        authLimiter.hit(conn.ip); // (not a way to find one)
+        return send(conn, { t: 'error', code: 'invite' });
+      }
+      const room = byCode ? byCode.room : rooms.get(code);
       if (!room || room.pending) return send(conn, { t: 'error', code: 'notfound' });
       if (Number.isSafeInteger(msg.epoch) && msg.epoch < room.epoch) return send(conn, { t: 'error', code: 'dismissed' });
       let invited = null;
-      if (msg.invite !== undefined) {
+      if (msg.invite !== undefined || byCode) {
         // an invitation stands in for the room's password; it is checked first, and alone
-        invited = checkInvite(conn, room, msg);
+        invited = checkInvite(conn, room, msg, byCode?.inv);
         if (invited.error) return send(conn, { t: 'error', code: invited.error });
       } else if (room.inviteOnly) {
         return send(conn, { t: 'error', code: 'invite' });
@@ -1200,6 +1405,8 @@ export function createApp(config = loadConfig()) {
       const deviceKey = typeof msg.device === 'string' && DEVICE_KEY.test(msg.device) ? msg.device : null;
       // a control room: devices only (a guest's code or link opens nothing here)
       if (CONTROL_KINDS.has(room.kind) && !deviceKey) return send(conn, { t: 'error', code: 'device' });
+      // (a sign-in stays on the device it was made on)
+      if (CONTROL_KINDS.has(room.kind) && conn.deviceId && conn.deviceId !== deviceKey) return send(conn, { t: 'error', code: 'device' });
       // an account's computer: only the account's own signed-in devices control it
       if (CONTROL_KINDS.has(room.kind) && room.owner && conn.account !== room.owner) return send(conn, { t: 'error', code: 'owner' });
       if (room.viewers.size >= LIMITS.viewersPerRoom && !(conn.room === room && conn.role === 'viewer'))
@@ -1246,7 +1453,9 @@ export function createApp(config = loadConfig()) {
       if (invited) sendInvites(room);
     },
 
-    // the sharer makes a temporary invitation: {ttl seconds, uses (0 = no limit), viewers, access?, label?}
+    // the sharer makes a temporary invitation: {ttl seconds, uses (0 = no limit), viewers, access?, label?}. With
+    // `short` it has a code of its own too: typed alone, it opens the room (without the link's key: the guest cannot
+    // check that it is the sharer it reached)
     invite(conn, msg) {
       const room = conn.room;
       if (!room || conn.role !== 'host' || room.host !== conn) return;
@@ -1257,26 +1466,29 @@ export function createApp(config = loadConfig()) {
       const uses = int(msg.uses, 0, INVITE_LIMITS.uses, 1);
       const viewers = int(msg.viewers, 1, LIMITS.viewersPerRoom, 1);
       if ([ttl, uses, viewers].some(Number.isNaN) || (msg.access !== undefined && typeof msg.access !== 'string') ||
-          (msg.numeric !== undefined && typeof msg.numeric !== 'boolean') || (msg.numeric && msg.access))
+          (msg.numeric !== undefined && typeof msg.numeric !== 'boolean') || (msg.numeric && msg.access) ||
+          (msg.short !== undefined && typeof msg.short !== 'boolean'))
         return send(conn, { t: 'error', code: 'invite-bad' });
       // a numeric access code: the server draws it, the sharer sees it once (beside the link), and the guest types it
       const numeric = msg.numeric === true
         ? String(crypto.randomInt(10 ** INVITE_LIMITS.codeDigits)).padStart(INVITE_LIMITS.codeDigits, '0') : null;
       const pw = numeric || (typeof msg.access === 'string' ? msg.access.slice(0, 128) : '');
       const token = crypto.randomBytes(16).toString('base64url');
+      let pass = null;
+      if (msg.short) do pass = randomCode(PASS_CODE); while (rooms.has(pass) || invitedBy(pass));
       let id;
       do id = crypto.randomBytes(8).toString('hex'); while (room.invites.has(id));
       const inv = {
         id, hash: inviteHash(token), expires: ttl === 0 ? null : Date.now() + ttl * 1000, uses: uses === 0 ? null : uses,
         viewers, access: pw ? hashAccess(pw) : null, numeric: Boolean(numeric), label: cleanText(msg.label, INVITE_LIMITS.label),
-        guests: new Set(), timer: null, fails: 0,
+        guests: new Set(), timer: null, fails: 0, pass: pass && store.pass(pass),
       };
       const invites = new Map(room.invites).set(id, inv);
       if (!persistWith(room, { invites })) return send(conn, { t: 'error', code: 'storage' });
       room.invites.set(id, inv);
       scheduleExpiry(room, inv);
       // the token goes to the sharer once, here; the server cannot show it again
-      send(conn, { t: 'invite', ...inviteInfo(inv, room), token, ...(numeric ? { code: numeric } : {}) });
+      send(conn, { t: 'invite', ...inviteInfo(inv, room), token, ...(numeric ? { code: numeric } : {}), ...(pass ? { pass } : {}) });
       sendInvites(room);
     },
 
@@ -1427,7 +1639,10 @@ export function createApp(config = loadConfig()) {
       invite: null,
       account: null, // the account signed in on this connection (its user name)
       sessionHash: null,
+      hello: null, // this connection's fresh key pair, for a device's proof (see device-hello)
+      deviceId: null, // … and the device it is signed in on (its key: proven here)
       computer: null, // this connection is that computer of the account (its key)
+      computerState: null, // … and what it says of itself (see computer-state)
       totpPending: null,
       passkeyChallenge: null,
       // a page's origin (checked: this host – see verifyClient); the apps send none
