@@ -18,12 +18,19 @@
 //                                       a game controller's whole state (XInput's layout: buttons as its bits,
 //                                       triggers 0…255, sticks −32768…32767 with up positive); sent only to a
 //                                       sharer that said it has virtual controllers (control's "pads")
+//     kText     n u32, len u8, len B    typed as text, not as keys (a phone's keyboard, its corrections, an emoji):
+//                                       UTF-8, whole characters; of the control characters only \b (Backspace), \t
+//                                       (Tab) and \n (Enter), pressed as those keys. Sent only to a sharer that said it
+//                                       can type (control's "text"). n counts the pieces from 0 in each control: the
+//                                       sharer takes each once and in order, and tells how many it has ("typed");
+//                                       what it has not is sent again – a text is neither lost nor doubled
 // The sharer applies each seq once, in order (a block older than the last applied one, or seen already, is
 // skipped – a duplicate or a replayed packet does nothing); a gap the redundancy could not fill is let go
 // (the next kState puts the held keys right). When the viewer stops, loses control, goes away or is quiet for
 // kQuietMs with something held, everything held is released.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <cstdint>
@@ -31,11 +38,12 @@
 #include <cmath>
 #include <deque>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace ss::input {
 
-enum Type : uint8_t { kMoveRel = 1, kMoveAbs = 2, kButton = 3, kWheel = 4, kKey = 5, kState = 6, kPad = 7 };
+enum Type : uint8_t { kMoveRel = 1, kMoveAbs = 2, kButton = 3, kWheel = 4, kKey = 5, kState = 6, kPad = 7, kText = 8 };
 enum Button : uint8_t { kLeft = 1, kRight = 2, kMiddle = 3, kBack = 4, kForward = 5 };
 
 constexpr int kMaxPads = 4;
@@ -61,6 +69,9 @@ struct Event {
   uint8_t buttons = 0;  // kState
   std::array<uint8_t, 32> keys{};
   Pad pad; // kPad
+  bool repeat = false; // kKey, only what the sharer's own Repeater makes: the key is held, pressed once more
+  uint32_t n = 0;      // kText: which piece
+  std::string text;    // kText
 };
 
 constexpr size_t kMaxPacket = 1100; // (fits one encrypted UDP packet with room to spare)
@@ -68,6 +79,9 @@ constexpr int kRedundant = 2;       // older blocks carried again in each packet
 constexpr int kMaxEvents = 64;      // per block
 constexpr double kQuietMs = 600;    // nothing from the controlling viewer for this long: let go of what it holds
 constexpr double kStateEveryMs = 100;
+constexpr size_t kMaxText = 240;    // bytes of one piece of text
+// the keys a text's control characters are
+constexpr int kEnterKey = 0x28, kBackspaceKey = 0x2A, kTabKey = 0x2B;
 
 inline size_t eventSize(Type t) {
   switch (t) {
@@ -76,9 +90,31 @@ inline size_t eventSize(Type t) {
     case kKey: return 4;
     case kState: return 34;
     case kPad: return 14;
+    case kText: return 0; // (6 and its text)
   }
   return 0;
 }
+
+/** A text that may be typed: whole UTF-8 characters, and of the control characters only the three that are keys. */
+inline bool typable(const uint8_t* p, size_t n) {
+  if (!n || n > kMaxText) return false;
+  for (size_t i = 0; i < n;) {
+    const uint8_t c = p[i];
+    const size_t len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+    if (!len || i + len > n) return false;
+    uint32_t v = len == 1 ? c : c & (0xffu >> (len + 1));
+    for (size_t k = 1; k < len; ++k) {
+      if ((p[i + k] & 0xc0) != 0x80) return false;
+      v = v << 6 | (p[i + k] & 0x3f);
+    }
+    constexpr uint32_t least[5] = {0, 0, 0x80, 0x800, 0x10000};
+    if (v < least[len] || v > 0x10ffff || (v >= 0xd800 && v < 0xe000)) return false;
+    if ((v < 0x20 && v != '\b' && v != '\t' && v != '\n') || (v >= 0x7f && v < 0xa0)) return false;
+    i += len;
+  }
+  return true;
+}
+inline bool typable(const std::string& s) { return typable(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
 
 inline void put16(std::vector<uint8_t>& o, int v) { o.push_back(uint8_t(uint16_t(v) >> 8)); o.push_back(uint8_t(v)); }
 inline int16_t s16(const uint8_t* p) { return int16_t(uint16_t(p[0] << 8 | p[1])); }
@@ -99,6 +135,11 @@ inline void encodeEvent(std::vector<uint8_t>& o, const Event& e) {
       o.push_back(e.pad.lt); o.push_back(e.pad.rt);
       put16(o, e.pad.lx); put16(o, e.pad.ly); put16(o, e.pad.rx); put16(o, e.pad.ry);
       break;
+    case kText:
+      put16(o, int(e.n >> 16)); put16(o, int(e.n & 0xffff));
+      o.push_back(uint8_t(e.text.size()));
+      o.insert(o.end(), e.text.begin(), e.text.end());
+      break;
   }
 }
 
@@ -106,7 +147,7 @@ inline void encodeEvent(std::vector<uint8_t>& o, const Event& e) {
 inline size_t decodeEvent(const uint8_t* p, size_t n, Event& e) {
   if (n < 1) return 0;
   const Type t = Type(p[0]);
-  const size_t len = eventSize(t);
+  const size_t len = t == kText ? (n < 6 ? 0 : 6 + size_t(p[5])) : eventSize(t);
   if (!len || n < len) return 0;
   e = Event();
   e.type = t;
@@ -122,6 +163,11 @@ inline size_t decodeEvent(const uint8_t* p, size_t n, Event& e) {
       e.pad.buttons = u16(p + 2);
       e.pad.lt = p[4]; e.pad.rt = p[5];
       e.pad.lx = s16(p + 6); e.pad.ly = s16(p + 8); e.pad.rx = s16(p + 10); e.pad.ry = s16(p + 12);
+      break;
+    case kText:
+      if (!typable(p + 6, len - 6)) return 0;
+      e.n = u32(p + 1);
+      e.text.assign(reinterpret_cast<const char*>(p + 6), len - 6);
       break;
   }
   return len;
@@ -144,7 +190,9 @@ class Sender {
     block.push_back(0);
     int count = 0;
     for (size_t i = 0; i < n && count < kMaxEvents; ++i) {
-      if (!eventSize(ev[i].type)) continue;
+      const size_t size = ev[i].type == kText ? (typable(ev[i].text) ? 6 + ev[i].text.size() : 0) : eventSize(ev[i].type);
+      if (!size) continue;
+      if (block.size() + size > kMaxPacket) break;
       encodeEvent(block, ev[i]);
       ++count;
     }
@@ -240,7 +288,16 @@ class Receiver {
     if (holding() && nowMs - lastHeard_ > kQuietMs) releaseAll(sink);
   }
   /** A new controlling viewer (or the same one again): its numbering starts over. */
-  void reset() { started_ = false; last_ = 0; }
+  void reset() { started_ = false; last_ = 0; textNext_ = 0; textHeard_ = false; }
+  /** How many pieces of text were taken in this control, once after each packet that brought any (a repeated one too:
+   *  the viewer had not heard of it); else -1. */
+  double typed() {
+    if (!textHeard_) return -1;
+    textHeard_ = false;
+    return textNext_;
+  }
+  /** When the last packet came (the caller's clock). */
+  double lastHeard() const { return lastHeard_; }
   bool holding() const {
     if (keys_.any() || buttons_) return true;
     for (const Pad& p : pads_) if (!p.neutral()) return true;
@@ -264,6 +321,7 @@ class Receiver {
     if (e.type == kKey && (keys_[size_t(e.a)] == (e.b != 0))) return;        // (already so: no repeat)
     if (e.type == kButton && (((buttons_ >> e.a) & 1) == (e.b ? 1u : 0u))) return;
     if (e.type == kPad && pads_[size_t(e.a)] == e.pad) return; // (a state again – the heartbeat, a copy: nothing new)
+    if (e.type == kText) return type(e, seq, sent, sink);
     if (e.type != kState) return emit(e, seq, sent, sink);
     // what the viewer holds now: release the rest, press what it holds and we do not know of (a lost press)
     for (int u = 0; u < 256; ++u) {
@@ -275,14 +333,82 @@ class Receiver {
       if (want != have) emit(buttonEvent(b, want), seq, sent, sink);
     }
   }
+  /** The next piece of text: what is written goes on as text, its control characters as the keys they are. */
+  void type(const Event& e, uint32_t seq, double sent, const Sink& sink) {
+    textHeard_ = true;
+    if (e.n != textNext_) { ++stats_.duplicates; return; } // (taken already – or one before it is missing: it comes again)
+    ++textNext_;
+    std::string run;
+    auto write = [&] {
+      if (run.empty()) return;
+      Event t;
+      t.type = kText;
+      t.n = e.n;
+      t.text.swap(run);
+      emit(t, seq, sent, sink);
+    };
+    for (char c : e.text) {
+      const int key = c == '\b' ? kBackspaceKey : c == '\t' ? kTabKey : c == '\n' ? kEnterKey : 0;
+      if (!key) { run += c; continue; }
+      write();
+      if (keys_[size_t(key)]) emit(keyEvent(key, false), seq, sent, sink); // (held as a key too: let go of it first)
+      emit(keyEvent(key, true), seq, sent, sink);
+      emit(keyEvent(key, false), seq, sent, sink);
+    }
+    write();
+  }
 
   bool started_ = false;
   uint32_t last_ = 0;
+  uint32_t textNext_ = 0;  // the piece of text to take next
+  bool textHeard_ = false; // a piece came since typed() was asked
   double lastHeard_ = 0;
   std::bitset<256> keys_;
   uint8_t buttons_ = 0;
   std::array<Pad, kMaxPads> pads_{};
   Stats stats_;
+};
+
+/** Sharer side: a key held down is pressed again and again, as this computer's own keyboard does it. (The system does
+ *  that for its devices; what a program presses – SendInput, CGEventPost – stays one press.) The last key pressed
+ *  repeats, until it is let go or another one is pressed. */
+class Repeater {
+ public:
+  /** The computer's own keyboard settings; delay 0: no repeating. */
+  void set(double delayMs, double everyMs) {
+    delay_ = delayMs > 0 && everyMs > 0 ? std::max(100.0, delayMs) : 0;
+    every_ = std::max(10.0, everyMs);
+    if (!delay_) key_ = 0;
+  }
+  /** An event that was applied. true: what repeats has changed – look at wait() again. */
+  bool on(const Event& e, double nowMs) {
+    if (e.type != kKey || e.repeat || !repeats(e.a)) return false;
+    if (e.b && delay_) { key_ = e.a; next_ = nowMs + delay_; return true; }
+    if (e.a != key_) return false;
+    key_ = 0;
+    return true;
+  }
+  /** How long until the next press (ms); < 0: nothing repeats. */
+  double wait(double nowMs) const { return key_ ? std::max(0.0, next_ - nowMs) : -1; }
+  /** The press that is due now. A viewer not heard for a while may have let go of it: nothing until it is heard again. */
+  bool take(double nowMs, double lastHeardMs, Event& e) {
+    if (!key_ || nowMs + 0.5 < next_) return false;
+    next_ = std::max(next_ + every_, nowMs + every_ / 2); // (late: not caught up in a burst)
+    if (nowMs - lastHeardMs > 2.5 * kStateEveryMs) return false;
+    e = Event();
+    e.type = kKey;
+    e.a = key_;
+    e.b = 1;
+    e.repeat = true;
+    return true;
+  }
+  void stop() { key_ = 0; }
+
+ private:
+  // (a modifier, a lock key, Print Screen, Pause, power and mute: pressed once, however long they are held)
+  static bool repeats(int usage) { return usage < 0xE0 && usage != 0x39 && (usage < 0x46 || usage > 0x48) && usage != 0x53 && usage != 0x66 && usage != 0x7F; }
+  double delay_ = 0, every_ = 33, next_ = 0;
+  int key_ = 0;
 };
 
 /** Viewer side: what is held right now, as a kState event (from the keys and buttons the app saw go down / up). */

@@ -1,10 +1,79 @@
 #include "inject.h"
 
 #include <algorithm>
+#include <cwctype>
+#include <vector>
 
 #include "../common/hid_keys.h"
 
 using ss::input::Event;
+
+namespace {
+
+INPUT keyInput(WORD vk, WORD scan, DWORD flags) {
+  INPUT in{};
+  in.type = INPUT_KEYBOARD;
+  in.ki.wVk = vk;
+  in.ki.wScan = scan;
+  in.ki.dwFlags = flags;
+  in.ki.dwExtraInfo = Injector::kMark;
+  return in;
+}
+
+}  // namespace
+
+std::pair<double, double> Injector::keyRepeat() {
+  int delay = 1;    // 0…3: 250 ms … 1 s
+  DWORD speed = 31; // 0…31: about 2.5 … 30 a second
+  SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &delay, 0);
+  SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &speed, 0);
+  return {(std::clamp(delay, 0, 3) + 1) * 250.0, 1000.0 / (2.5 + std::min<DWORD>(speed, 31) * 27.5 / 31)};
+}
+
+/** Text as it is, on any keyboard layout: each UTF-16 unit as Windows' own "Unicode key" (the program gets the character,
+ *  as from an input method). With Ctrl, Alt or the Windows key held it is a shortcut: then the key of that character. */
+void Injector::write(const std::string& text) {
+  std::wstring w(size_t(std::max(0, MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0))), 0);
+  if (w.empty()) return;
+  MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), w.data(), int(w.size()));
+  if (modifiers_ & ~0x22u) { // (Shift alone changes nothing: the phone's own Shift already has)
+    for (wchar_t c : w) press(c);
+    return;
+  }
+  std::vector<INPUT> in;
+  in.reserve(w.size() * 2);
+  for (size_t i = 0; i < w.size(); ++i) {
+    // (both halves of a pair go down before they are let go, as Windows' own emoji panel does it)
+    const size_t n = i + 1 < w.size() && IS_SURROGATE_PAIR(w[i], w[i + 1]) ? 2 : 1;
+    for (size_t k = 0; k < n; ++k) in.push_back(keyInput(0, w[i + k], KEYEVENTF_UNICODE));
+    for (size_t k = 0; k < n; ++k) in.push_back(keyInput(0, w[i + k], KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    i += n - 1;
+  }
+  send(in.data(), UINT(in.size()));
+}
+
+void Injector::press(wchar_t c) {
+  // on the layout of the window that gets it; a character it does not have (Ctrl+C on a Cyrillic one): its Latin key
+  const HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
+  if (c < 0x80) c = wchar_t(towlower(c)); // (Ctrl+C, not Ctrl+Shift+C: the Shift is asked for by itself)
+  SHORT found = VkKeyScanExW(c, layout);
+  WORD vk = LOBYTE(found);
+  bool shift = found != -1 && (HIBYTE(found) & 1);
+  if (found == -1 || (HIBYTE(found) & 6)) { // (not there, or only with AltGr)
+    if (c >= L'a' && c <= L'z') vk = WORD(c - L'a' + 'A');
+    else if (c >= L'0' && c <= L'9') vk = WORD(c - L'0' + '0');
+    else return;
+    shift = false;
+  }
+  const WORD scan = WORD(MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout));
+  shift = shift && !(modifiers_ & 0x22);
+  std::vector<INPUT> in;
+  if (shift) in.push_back(keyInput(VK_LSHIFT, 0x2A, 0));
+  in.push_back(keyInput(vk, scan, 0));
+  in.push_back(keyInput(vk, scan, KEYEVENTF_KEYUP));
+  if (shift) in.push_back(keyInput(VK_LSHIFT, 0x2A, KEYEVENTF_KEYUP));
+  send(in.data(), UINT(in.size()));
+}
 
 int Injector::prepare() {
   if (!vin_.opened()) vin_.open(); // (installed since the session started; another app may have let go of it)
@@ -50,9 +119,14 @@ void Injector::apply(const Event& e) {
       // 0…65535 on the shared screen → that pixel → 0…65535 over the whole virtual desktop
       const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
       const int vw = std::max(2, GetSystemMetrics(SM_CXVIRTUALSCREEN)), vh = std::max(2, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-      const int mw = std::max(1L, monitor_.right - monitor_.left), mh = std::max(1L, monitor_.bottom - monitor_.top);
-      const int px = monitor_.left + int((long long)std::clamp(e.a, 0, 65535) * (mw - 1) / 65535);
-      const int py = monitor_.top + int((long long)std::clamp(e.b, 0, 65535) * (mh - 1) / 65535);
+      RECT m;
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        m = monitor_;
+      }
+      const int mw = std::max(1L, m.right - m.left), mh = std::max(1L, m.bottom - m.top);
+      const int px = m.left + int((long long)std::clamp(e.a, 0, 65535) * (mw - 1) / 65535);
+      const int py = m.top + int((long long)std::clamp(e.b, 0, 65535) * (mh - 1) / 65535);
       in.type = INPUT_MOUSE;
       in.mi.dx = LONG((long long)(px - vx) * 65535 / (vw - 1));
       in.mi.dy = LONG((long long)(py - vy) * 65535 / (vh - 1));
@@ -99,8 +173,13 @@ void Injector::apply(const Event& e) {
       if (n) send(w, n);
       break;
     }
+    case ss::input::kText: write(e.text); break; // (characters, not keys: not for the virtual keyboard)
     case ss::input::kKey: {
-      if (virtualKeyboard() && vin_.key(unsigned(e.a), e.b != 0)) break;
+      if (e.a >= 0xE0 && e.a <= 0xE7) {
+        const unsigned bit = 1u << (e.a - 0xE0);
+        modifiers_ = e.b ? modifiers_ | bit : modifiers_ & ~bit;
+      }
+      if (virtualKeyboard() && (e.repeat || vin_.key(unsigned(e.a), e.b != 0))) break; // (a real device's keys Windows repeats)
       const ss::keys::Key* k = ss::keys::byUsage(unsigned(e.a));
       if (!k) return;
       in.type = INPUT_KEYBOARD;

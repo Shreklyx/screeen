@@ -5,12 +5,17 @@
 // the Accessibility permission (System Settings > Privacy & Security > Accessibility), which only the owner can
 // give, and the lock screen and password fields with secure input take nothing from a program. Without the
 // permission, control is refused with why "permission" (blocked()), not tried in vain.
-// Keys go by their place (the Mac's virtual key code): this Mac's own keyboard layout makes the letter.
+// Keys go by their place (the Mac's virtual key code): this Mac's own keyboard layout makes the letter. Text (typed on a
+// phone) goes as the characters it is.
 #pragma once
+
+#include <CoreGraphics/CoreGraphics.h>
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
 
 #include "../common/input.h"
 
@@ -35,6 +40,12 @@ class MacInjector {
   /** Why input cannot be applied now ("permission": no Accessibility permission), or "" – asked when control
    *  is asked for. */
   static std::string blocked();
+
+  /** How this Mac's own keyboard repeats a key held down: { until the first one, between two }, in ms (0: it does not). */
+  static std::pair<double, double> keyRepeat();
+
+  /** Tests: the events are given here, and not posted. */
+  std::function<void(CGEventRef)> instead;
 
   /** Events posted so far (diagnostics, CI). */
   long posted() const { return posted_.load(); }

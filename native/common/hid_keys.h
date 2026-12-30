@@ -123,8 +123,11 @@ inline uint8_t usageFromWindows(unsigned sc, bool e0, unsigned vk = 0) {
   return 0;
 }
 
-/** A Mac viewer's key (NSEvent keyCode) → the usage; 0: none. */
-inline uint8_t usageFromMac(unsigned code) {
+/** A Mac viewer's key (NSEvent keyCode) → the usage; 0: none. `iso`: it was pressed on a keyboard with a key beside the
+ *  left Shift (European ones) – there macOS gives the codes of that one and of the one left of the 1 the other way round. */
+inline uint8_t usageFromMac(unsigned code, bool iso = false) {
+  if (iso && code == 0x0A) return 0x35;
+  if (iso && code == 0x32) return 0x64;
   // (one Mac key for two usages: the Mac has F13–F15 where a PC has Print Screen, Scroll Lock, Pause, and one Kana key)
   if (code == 0x69) return 0x68; // F13
   if (code == 0x6B) return 0x69; // F14

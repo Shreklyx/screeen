@@ -56,6 +56,7 @@
 #include "update_feed.h"
 #include "view_mode.h"
 #include "inject_mac.h"
+#include "layout_mac.h"
 #include "player_mac.h"
 #include "ws_bench.h"
 
@@ -2016,6 +2017,7 @@ static void setOpensFull(const std::string& id, bool on) {
   NSTextField *_qualityHint, *_shareError, *_joinError;
   NSButton *_shareButton, *_joinButton, *_updateButton;
   std::vector<MacDisplay> _displays;
+  MacDisplay _shared; // the one that is shared now
   // sharing
   NSView *_livePill, *_liveDot, *_statusDot;
   NSTextField *_liveText, *_roomCode, *_link, *_status, *_info, *_viewerCount;
@@ -2089,13 +2091,14 @@ static void setOpensFull(const std::string& id, bool on) {
   bool _pairWhenIn;      // (its link was given for that)
   bool _accessAsked;     // (the room's password, or the invitation's code, was asked for once)
   NSString* _controlNote;
-  NSButton *_controlButton, *_mouseButton;
+  NSButton *_controlButton, *_mouseButton, *_screenButton;
   uint64_t _mouseToken, _captureGeneration;
   NSString* _mouseName;
   bool _mouseUnavailable;
   std::unique_ptr<MacInputCapture> _capture;
   std::unique_ptr<MacPadReader> _pads; // this Mac's game controllers while capturing
   int _viewPads;                       // the computer watched: its virtual game controllers (0: ours are not sent)
+  int _viewScreens, _viewScreen;       // … its screens, and the one we see (controlling it, we may change that)
   bool _capturing, _rawKeys, _rawMouse;
   uint32_t _heldButtons;  // the mouse buttons that are down over there
   view::FullScreen _screen;
@@ -2429,15 +2432,9 @@ static void setOpensFull(const std::string& id, bool on) {
   dropRoomPasswords();
 
   // sharing
-  _displays = listDisplays();
   _displayPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
   _displayPopup.autoenablesItems = NO;
-  for (const MacDisplay& d : _displays) [_displayPopup.menu addItemWithTitle:S(d.name) action:nil keyEquivalent:@""]; // same names allowed
-  if (_displays.empty()) {
-    [_displayPopup addItemWithTitle:@"Nem találok képernyőt"];
-    _displayPopup.enabled = NO;
-  }
-  [_displayPopup selectItemAtIndex:0];
+  [self displaysChanged];
   _qualityPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
   for (const Quality& q : kQualities) [_qualityPopup addItemWithTitle:@(q.name)];
   [_qualityPopup selectItemAtIndex:savedQuality()];
@@ -2552,8 +2549,31 @@ static void setOpensFull(const std::string& id, bool on) {
   _pane = std::clamp<NSInteger>([ud integerForKey:@"homeTab"], kComputersPane, kSharePane); // (nothing kept: Gépek)
   [self qualityChanged];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountChanged) name:kAccountChanged object:nil];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displaysChanged) name:NSApplicationDidChangeScreenParametersNotification object:nil];
   resumeAccount([self server]);
   [self accountChanged];
+}
+
+/** The displays as they are now, in the list; the chosen one stays chosen. One that is shared goes on in its new size. */
+- (void)displaysChanged {
+  const NSInteger at = _displayPopup.indexOfSelectedItem;
+  const uint32_t chosen = at >= 0 && at < NSInteger(_displays.size()) ? _displays[size_t(at)].id : 0;
+  _displays = listDisplays();
+  [_displayPopup removeAllItems];
+  NSInteger again = 0;
+  for (const MacDisplay& d : _displays) {
+    if (d.id == chosen) again = _displayPopup.numberOfItems;
+    [_displayPopup.menu addItemWithTitle:S(d.name) action:nil keyEquivalent:@""]; // same names allowed
+  }
+  if (_displays.empty()) [_displayPopup addItemWithTitle:@"Nem találok képernyőt"];
+  _displayPopup.enabled = !_displays.empty();
+  [_displayPopup selectItemAtIndex:again];
+  if (!_hostPipe) return;
+  for (const MacDisplay& d : _displays)
+    if (d.id == _shared.id && (d.width != _shared.width || d.height != _shared.height)) {
+      _shared = d;
+      _hostPipe->show(d.id);
+    }
 }
 
 - (std::string)server {
@@ -3770,7 +3790,10 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _mouseButton = button(@"Egér", nil, self, @selector(mouseMenu:));
   _mouseButton.hidden = YES;
   [_mouseButton setAccessibilityLabel:@"Egér kiválasztása ezen a Macen"];
-  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _mouseButton, _panelButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
+  _screenButton = button(@"1/2", @"display", self, @selector(nextScreen));
+  _screenButton.hidden = YES;
+  [_screenButton setAccessibilityLabel:@"A gép másik képernyője"];
+  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _screenButton, _mouseButton, _panelButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
   // a narrow picture (a panel beside it): the less needed ones step aside first
   [row setVisibilityPriority:600 forView:_viewInfo];
   [row setVisibilityPriority:700 forView:_volume];
@@ -3784,6 +3807,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   [row setVisibilityPriority:940 forView:chatBox];
   [row setVisibilityPriority:950 forView:_panelButton];
   [row setVisibilityPriority:960 forView:_controlButton];
+  [row setVisibilityPriority:955 forView:_screenButton];
   // (below the window's own size, 500: without it none steps aside, the window grows instead)
   [row setClippingResistancePriority:490 forOrientation:NSLayoutConstraintOrientationHorizontal];
   [row setCustomSpacing:14 afterView:_viewInfo];
@@ -3899,12 +3923,20 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _controlButton.bezelColor = a.id == "back" ? NSColor.systemOrangeColor : a.id == "start" || a.id == "ask" ? NSColor.controlAccentColor : nil;
   _controlButton.toolTip = a.id == "pair" ? @"Ezt a Macet párosítja a géppel (a gép tulajdonosa engedélyezi; a szoba linkjével)"
                                           : @"Vissza a saját gépedre bármikor: bal Control + bal Option";
+  _screenButton.hidden = !_inRoom || _viewControl != "granted" || _viewScreens < 2;
+  _screenButton.title = [NSString stringWithFormat:@"%d/%d", _viewScreen + 1, _viewScreens];
+  _screenButton.toolTip = [NSString stringWithFormat:@"A gép %d. képernyőjét látod. Kattints a következőhöz.", _viewScreen + 1];
   // (in full screen a game's picture may go straight to the display: nothing is laid over it there)
   _frame.hidden = !_capturing || (_viewKind == "gaming" && _screen.on());
   if (_panel.switches() != _noteAt) {
     _noteAt = _panel.switches();
     if (_noteAt) [self showNote:v];
   }
+}
+
+/** The computer watched has more screens: the next one. */
+- (void)nextScreen {
+  if (_engine && _viewScreens > 1) _engine->chooseScreen((_viewScreen + 1) % _viewScreens);
 }
 
 - (void)showNote:(const panel::View&)v {
@@ -4273,7 +4305,8 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   [self hideNote];
   _viewKind = "screen";
   _viewControl = "off";
-  _viewPads = 0;
+  _viewPads = _viewScreen = 0;
+  _viewScreens = 1;
   _controlNote = nil;
   _mouseToken = 0;
   _mouseName = nil;
@@ -4351,7 +4384,8 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _hostPipe.reset(new MacHost(*_engine));
   *host = _hostPipe.get();
   MacHost::Options o;
-  if (monitor < NSInteger(_displays.size())) o.display = _displays[size_t(monitor)].id;
+  _shared = _displays[std::min(size_t(monitor), _displays.size() - 1)];
+  o.display = _shared.id;
   o.maxWidth = q.w;
   o.maxHeight = q.h;
   o.fps = q.fps;
@@ -4890,7 +4924,11 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
                                                     : @"A gép tulajdonosa nem engedélyezte a párosítást.";
   } else if (type == "control" && _current == _viewer) {
     _viewControl = e["state"].str("off");
-    if (_viewControl == "granted") _viewPads = int(e["pads"].num(0));
+    if (_viewControl == "granted") {
+      _viewPads = int(e["pads"].num(0));
+      _viewScreens = int(e["screens"].num(1));
+      _viewScreen = int(e["screen"].num(0));
+    }
     const std::string why = e["why"].str("");
     _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Zeylu fut rajta)"
                  : why == "disabled"             ? @"Ez a gép most csak nézhető: a tulajdonosa kikapcsolta rajta az irányítást"
@@ -4904,6 +4942,10 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     if (_viewControl != "granted") [self stopCapture:panel::Stop::Taken]; // (the note before it: the log says why)
     [self updateControl];
     [self tick];
+  } else if (type == "screens" && _current == _viewer) {
+    _viewScreens = int(e["screens"].num(1));
+    _viewScreen = int(e["screen"].num(0));
+    [self updatePanel];
   } else if (type == "join-error" && e["code"].str() == "access") {
     // an older app's room with an entry password, or an invitation with a number code: asked here
     const bool invited = e["invite"].b(false), wrong = _accessAsked;
@@ -5301,7 +5343,9 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     case NSEventTypeKeyDown:
     case NSEventTypeKeyUp:
       if (!_rawKeys && !e.isARepeat) { // (the remote computer makes its own repeats)
-        const uint8_t usage = keys::usageFromMac(e.keyCode);
+        CGEventRef pressed = e.CGEvent;
+        const bool iso = pressed && isoKeyboard(uint32_t(CGEventGetIntegerValueField(pressed, kCGKeyboardEventKeyboardType)));
+        const uint8_t usage = keys::usageFromMac(e.keyCode, iso);
         if (usage) {
           ev.type = input::kKey;
           ev.a = usage;
@@ -6276,6 +6320,8 @@ static std::mutex gAgentPairedMu;
   Json _account;                          // the account's devices, as this sharing hears of them
   NSString* _controllerName;
   std::unique_ptr<MacHost> _host;
+  std::vector<MacDisplay> _screens;       // this Mac's displays: who controls it may choose from them …
+  size_t _screen;                         // … and the one that is shared
   int _session;
   bool _locked, _signedOut, _connected;
   bool _opening; // (the app itself, started by this agent, is about to run)
@@ -6358,6 +6404,7 @@ static std::mutex gAgentPairedMu;
   [wc addObserver:self selector:@selector(screenUnlocked) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
   [wc addObserver:self selector:@selector(goingToSleep) name:NSWorkspaceWillSleepNotification object:nil];
   [wc addObserver:self selector:@selector(wokeUp) name:NSWorkspaceDidWakeNotification object:nil];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged) name:NSApplicationDidChangeScreenParametersNotification object:nil];
   // the sign-in in the keychain: signed in again (or out) in the app – taken up within half a minute
   _tokenTimer = [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(checkToken) userInfo:nil repeats:YES];
   // who comes in and what they may do: set in the app's profile, or in the menu here – and in force at once
@@ -6456,7 +6503,8 @@ static NSString* nameOf(const Json& viewer) {
   if (_token.empty()) return [self setState:@"Szünetel: lépj be a fiókodba a Zeylu appban"];
   const DeviceIdentity me = macDevice();
   if (gDeviceNotKept && !_smoke) return [self setState:@"Szünetel: a kulcskarika nem őrzi meg ennek a Macnek a kulcsát, ezért nem tudja igazolni magát"];
-  std::vector<MacDisplay> displays = listDisplays();
+  _screens = listDisplays();
+  _screen = 0; // (the main one)
   int session = ++_session;
   EngineConfig cfg;
   cfg.server = _server;
@@ -6478,6 +6526,7 @@ static NSString* nameOf(const Json& viewer) {
   cfg.ownDevices = !_smoke && ownDevicesComeIn();
   cfg.controlAllowed = _smoke || agentControlOn();
   cfg.unattendedControl = _smoke || [self unattended];
+  cfg.textInput = true;
   // the devices the owner paired from the menu (the engine's thread asks)
   auto smokePaired = _smokePaired;
   cfg.pairedDevice = [smokePaired](const std::string& pub) -> std::optional<std::string> {
@@ -6510,15 +6559,25 @@ static NSString* nameOf(const Json& viewer) {
   auto injector = _injector;
   cb.input = [injector](const input::Event& e) { injector->apply(e); };
   cb.inputBlocked = [] { return MacInjector::blocked(); };
+  cb.keyRepeat = [] { return MacInjector::keyRepeat(); };
+  cb.doubleClick = [] { return int(NSEvent.doubleClickInterval * 1000); };
+  // this Mac is shared as a whole here: who controls it looks at another of its screens when it wants to
+  cb.screen = [weak, session](int n) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SSAgent* me = weak;
+      if (me && me->_session == session) [me showScreen:size_t(n)];
+    });
+  };
   _engine.reset(new Engine(cfg, cb));
   _host.reset(new MacHost(*_engine));
   *host = _host.get();
   MacHost::Options o;
-  if (!displays.empty()) o.display = displays[0].id;
+  if (!_screens.empty()) o.display = _screens[0].id;
   _injector->setDisplay(o.display);
   o.fps = 60;
   o.audio = true;
   _host->start(o);
+  _engine->setScreens(int(_screens.size()), 0);
   [self tellNeeds];
   NSArray<NSString*>* room = [[self keptRoom] componentsSeparatedByString:@";"];
   _engine->setName(macComputerName());
@@ -6527,6 +6586,31 @@ static NSString* nameOf(const Json& viewer) {
   if (_locked) _engine->setControlLocked(true);
   if (_smoke) _engine->allowPairing(60); // (CI: a device pairs with the link; the yes is given below)
   [self setState:@"Kapcsolódás a szerverhez…"];
+}
+
+/** This display from now on: its picture, and the places of the pointer. */
+- (void)showScreen:(size_t)n {
+  if (!_engine || !_host || n >= _screens.size()) return;
+  _screen = n;
+  [self log:"SCREEN " + std::to_string(n + 1) + "/" + std::to_string(_screens.size())];
+  _host->show(_screens[n].id);
+  if (_injector) _injector->setDisplay(_screens[n].id);
+  _engine->setScreens(int(_screens.size()), int(n));
+}
+
+/** A display came, went, or has another size. The shared one goes on; one that is gone gives its place to the main one. */
+- (void)screensChanged {
+  const std::vector<MacDisplay> now = listDisplays();
+  if (!_engine || !_host || now.empty()) return; // (none: all of them sleep, they come back)
+  const MacDisplay before = _screen < _screens.size() ? _screens[_screen] : MacDisplay{};
+  size_t at = 0;
+  for (size_t i = 0; i < now.size(); ++i)
+    if (now[i].id == before.id) at = i;
+  const bool same = now[at].id == before.id && now[at].width == before.width && now[at].height == before.height;
+  _screens = now;
+  _screen = at;
+  if (!same) return [self showScreen:at];
+  _engine->setScreens(int(_screens.size()), int(at));
 }
 
 - (void)event:(const std::string&)text session:(int)session {

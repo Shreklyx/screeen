@@ -20,6 +20,7 @@
 - (NSString*)says { return _state; }
 - (NSString*)code { return S(_code); }
 - (long)pressed { return _injector ? _injector->posted() : 0; }
+- (NSString*)typed { return _injector ? S(_injector->text()) : @""; }
 /** The menu as it opens: "title|title|…", what is hidden left out. */
 - (NSString*)menu {
   [self menuNeedsUpdate:_item.menu];
@@ -317,9 +318,28 @@ static void live(NSString* srv) {
   [v terminate];
   theAppSets(@[ @"write", own, @"ownDevices", @"-bool", @"true" ]);
   check(seenAs("own", true), "allowed in the app: in force here at once");
-  v = view(@"control.log", @[ @"--control", @"200", @"--keep-control", @"--hold-at-end" ], 30);
+  v = view(@"control.log", @[ @"--control", @"200", @"--keep-control", @"--hold-at-end", @"--screen", @"1", @"--type", @"Őszi eső: 1+1 😀" ], 30);
   check(log(@"CONTROL on") && says(@"Anna telefonja irányítja ezt a Macet") && seenAs("busy", "Anna telefonja"), "the phone comes in without pairing, and controls: named by the device, here and in the others' lists");
   check(wait(5, ^{ return [agent pressed] > 200; }) && [[agent menu] containsString:@"Irányítás visszavétele|Kapcsolat bontása"], "what it does arrives; the menu can end it");
+  // another of its screens, and what the phone's keyboard writes; then that screen is unplugged
+  // (a program's arguments may go there with their accents apart: the same text, as people read it)
+  check(wait(8, ^{ return [[agent typed] compare:@"Őszi eső: 1+1 😀"] == NSOrderedSame; }), "the text typed on the phone arrives as text");
+  if ([[agent typed] compare:@"Őszi eső: 1+1 😀"] != NSOrderedSame) printf("      it was: '%s'\n", [agent typed].UTF8String);
+  check(standInShown == 12 && standInPointed == 12 && standInShows == 1 && log(@"SCREEN 2/2") && told(@"control.log", @"\"screen\":1,\"screens\":2,\"type\":\"screens\""),
+        "the phone asks for the other screen: its picture is taken, and the pointer goes there");
+  const auto both = standInDisplays;
+  auto plugged = [](std::vector<MacDisplay> now) {
+    standInDisplays = now;
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidChangeScreenParametersNotification object:NSApp];
+  };
+  plugged({both[0]});
+  check(standInShown == 11 && standInPointed == 11 && told(@"control.log", @"\"screen\":0,\"screens\":1"), "that screen is unplugged: the main one takes its place, and the phone hears of it");
+  const int shows = standInShows;
+  plugged(both);
+  check(standInShows == shows && standInShown == 11 && told(@"control.log", @"\"screen\":0,\"screens\":2"), "plugged in again: only the choice is back");
+  plugged({{11, "1. képernyő (1920×1080) – fő", 1920, 1080}, both[1]});
+  check(standInShows == shows + 1 && standInShown == 11, "the shared one gets another size: its picture starts again in that");
+  plugged(both);
   theAppSets(@[ @"write", own, @"agentControl", @"-bool", @"false" ]);
   check(log(@"CONTROL off disabled") && says(@"Elérhető – most Anna telefonja nézi") && told(@"control.log", @"\"why\":\"disabled\""), "control turned off in the app: over at once, it only watches");
   theAppSets(@[ @"write", own, @"agentControl", @"-bool", @"true" ]);

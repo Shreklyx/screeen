@@ -45,6 +45,8 @@ class MacHost {
   explicit MacHost(Engine& engine);
   ~MacHost();
   void start(const Options& options);
+  /** Another display from now on (0: the main one): the same share goes on with its picture. */
+  void show(uint32_t display);
   void stop();
   void setStreaming(bool on);
   void keyframe();

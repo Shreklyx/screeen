@@ -284,6 +284,8 @@ std::optional<TurnInfo> turnInfo(const Json& iceServers) {
   return std::nullopt;
 }
 
+constexpr double kScreenChangeMs = 4000; // another of the sharer's screens was chosen: no longer are presses held back
+
 }  // namespace
 
 struct Engine::Impl {
@@ -441,10 +443,21 @@ struct Engine::Impl {
   // decrypted) until the event was pressed here (cb.input returned) – the last ones, in microseconds
   std::vector<double> inputProcUs;
   double inputArrival = NAN; // (the packet being applied now: when it arrived)
+  input::Repeater repeater; // a key held down there repeats here, as this computer's keyboard would (cb.keyRepeat)
+  int repeatTimer = 0;
+  int screens = 1, screenNow = 0;            // this computer's screens, and which one is shared (setScreens)
+  int screenAsked = -1;                      // the one the app was asked to change to, not done yet
+  double screenAskedAt = 0;
 
   /* ---- remote control (viewer) */
   bool wantControl = false;
   int hostPads = 0;            // the sharer's virtual game controllers (control's "pads")
+  bool hostText = false;               // it writes text as text (control's "text")
+  int hostScreens = 1, hostScreen = 0; // its screens, and the one we see (control's "screens", "screen")
+  int screenWanted = -1, screenTimer = 0; // the one we asked for
+  // … and until its first picture is here nothing is pressed: it would land on what we do not see yet
+  bool screenAwaited = false;
+  double noPressUntil = 0;
   uint64_t padsDropped = 0;    // controller events not sent (the sharer has none)
   std::string controlState = "off";
   input::Sender inputTx;
@@ -995,6 +1008,7 @@ struct Engine::Impl {
   input::Receiver::Sink inputSink() {
     return [this](const input::Receiver::Applied& a) {
       if (cb.input) cb.input(a.event);
+      if (repeater.on(a.event, nowMs())) armRepeat();
       if (std::isfinite(inputArrival)) {
         inputProcUs.push_back(std::max(0.0, (nowMs() - inputArrival) * 1000.0));
         if (inputProcUs.size() > 4000) inputProcUs.erase(inputProcUs.begin(), inputProcUs.begin() + 2000);
@@ -1007,6 +1021,29 @@ struct Engine::Impl {
         }
       }
     };
+  }
+
+  /** The next press of the key that is held down there. */
+  void armRepeat() {
+    loop.cancel(repeatTimer);
+    repeatTimer = 0;
+    const double wait = repeater.wait(nowMs());
+    if (wait < 0) return;
+    repeatTimer = loop.setTimer(wait, [this] {
+      repeatTimer = 0;
+      input::Event e;
+      if (repeater.take(nowMs(), inputRx.lastHeard(), e) && cb.input) cb.input(e);
+      armRepeat();
+    });
+  }
+
+  /** Control is given, or given anew: nothing is held from before, and the viewer's numbering starts over. */
+  void startInput() {
+    inputRx.releaseAll(inputSink());
+    inputRx.reset();
+    const std::pair<double, double> own = cb.keyRepeat ? cb.keyRepeat() : std::pair<double, double>{0, 0};
+    repeater.set(own.first, own.second);
+    armRepeat();
   }
 
   // pairing (sharer)
@@ -1187,6 +1224,8 @@ struct Engine::Impl {
     inputArrival = t;
     inputRx.onPacket(b, n, t, inputSink());
     inputArrival = NAN; // (releases from the timer: not a packet's)
+    // the text's pieces that are here: the viewer sends the others again
+    if (const double typed = inputRx.typed(); typed >= 0 && ep) ep->sendControl(id, Json::object().set("typed", typed));
   }
 
   /** Said when control is given: how many virtual game controllers this computer presents (0: none are sent). */
@@ -1202,9 +1241,35 @@ struct Engine::Impl {
 
   void controlReply(const Viewer& v, bool granted, const std::string& why = "") {
     Json reply = Json::object().set("granted", granted).set("request", v.controlRequest);
-    if (granted) reply.set("pads", virtualPads());
+    if (granted) {
+      reply.set("pads", virtualPads()).set("os", cfg.computerOs.empty() ? std::string(kDeviceOs) : cfg.computerOs);
+      if (cfg.textInput) reply.set("text", true);
+      if (const int ms = cb.doubleClick ? cb.doubleClick() : 0; ms > 0) reply.set("doubleClick", std::clamp(ms, 100, 5000));
+      if (cb.screen && screens > 1) reply.set("screens", screens).set("screen", screenNow);
+    }
     if (!why.empty()) reply.set("why", why);
     if (ep) ep->sendControl(v.id, reply);
+  }
+
+  /** Which of this computer's screens is shared, to the viewer that controls it. */
+  void tellScreens() {
+    if (ep && cb.screen && !controller.empty()) ep->sendControl(controller, Json::object().set("screens", screens).set("screen", screenNow));
+  }
+  void setScreens(int count, int current) {
+    screens = std::clamp(count, 1, 16);
+    screenNow = std::clamp(current, 0, screens - 1);
+    screenAsked = -1;
+    tellScreens();
+  }
+  /** The controlling viewer asks for another screen (again and again, until it hears that it is there). */
+  void onScreenAsked(const std::string& id, double wanted) {
+    if (id != controller || !cb.screen || !(wanted >= 0) || wanted >= screens) return;
+    const int n = int(wanted);
+    if (n == screenNow) return tellScreens();
+    if (n == screenAsked && nowMs() - screenAskedAt < 3000) return; // (being done)
+    screenAsked = n;
+    screenAskedAt = nowMs();
+    cb.screen(n);
   }
 
   /** What the sharer is told about a viewer's control says who that is: the name it goes by, and its device's own name. */
@@ -1221,7 +1286,9 @@ struct Engine::Impl {
 
   void onHostControl(const std::string& id, const Json& c) {
     auto it = viewers.find(id);
-    if (it == viewers.end() || !it->second.direct || !c["want"].isBool()) return;
+    if (it == viewers.end() || !it->second.direct) return;
+    if (c["screen"].isNumber()) return onScreenAsked(id, c["screen"].num());
+    if (!c["want"].isBool()) return;
     Viewer& v = it->second;
     const double request = c["request"].num();
     if (request < v.controlRequest) return; // delayed datagram from an older request
@@ -1240,7 +1307,10 @@ struct Engine::Impl {
     if (!cfg.controlAllowed) return controlReply(v, false, "disabled");
     if (const std::string why = inputBlockedWhy(); !why.empty()) return controlReply(v, false, why);
     if (controlLocked) return controlReply(v, false, "locked");
-    if (controller == id) return controlReply(v, true);
+    if (controller == id) {
+      if (request > 0 && !retry) startInput(); // (it had given control back – that was lost on the way – and asks anew)
+      return controlReply(v, true);
+    }
     if (retry && v.controlPrompt.empty()) return controlReply(v, false, "denied"); // already answered or withdrawn
     if (cfg.unattendedControl) return allowControl(id, true);
 
@@ -1284,7 +1354,7 @@ struct Engine::Impl {
     if (controlLocked) return controlReply(v, false, "locked");
     if (!controller.empty() && controller != id) endControl("other", true);
     controller = id;
-    inputRx.reset();
+    startInput();
     inputLat.clear();
     inputProcUs.clear();
     inputRefused = 0;
@@ -1350,6 +1420,8 @@ struct Engine::Impl {
     if (controller.empty()) return;
     const std::string id = controller;
     inputRx.releaseAll(inputSink()); // nothing stays pressed on this computer
+    repeater.stop();
+    armRepeat();
     controller.clear();
     loop.cancel(inputTimer);
     inputTimer = 0;
@@ -1368,7 +1440,7 @@ struct Engine::Impl {
     Json e = Json::object();
     e.set("type", "control").set("state", state);
     if (!why.empty()) e.set("why", why);
-    if (state == "granted") e.set("pads", hostPads); // (0: game controllers do not go there – the app says so)
+    if (state == "granted") e.set("pads", hostPads).set("text", hostText).set("screens", hostScreens).set("screen", hostScreen); // (pads 0: game controllers do not go there – the app says so)
     emit(e);
   }
 
@@ -1425,7 +1497,41 @@ struct Engine::Impl {
     askControl();
   }
 
+  /** Another of the sharer's screens, please: asked until it is there. */
+  void chooseScreen(int n) {
+    loop.cancel(screenTimer);
+    screenTimer = 0;
+    if (controlState != "granted" || n < 0 || n >= hostScreens || n == hostScreen) return;
+    screenWanted = n;
+    screenAwaited = false;
+    noPressUntil = nowMs() + kScreenChangeMs;
+    auto ask = [this] { if (ep && view) ep->sendControl("host", Json::object().set("screen", screenWanted)); };
+    ask();
+    screenTimer = loop.setTimer(400, [this, ask, tries = 0]() mutable {
+      if (hostScreen == screenWanted || controlState != "granted" || ++tries > 20) {
+        loop.cancel(screenTimer);
+        screenTimer = 0;
+        return;
+      }
+      ask();
+    }, true);
+  }
+
   void onViewControl(const Json& c) {
+    if (c["typed"].isNumber()) return emit(Json::object().set("type", "typed").set("pieces", c["typed"].num()));
+    if (c["screens"].isNumber()) {
+      const int before = hostScreen;
+      hostScreens = std::clamp(int(c["screens"].num(1)), 1, 16);
+      hostScreen = std::clamp(int(c["screen"].num(0)), 0, hostScreens - 1);
+      if (!c.has("granted")) {
+        if (hostScreen != before) {
+          screenAwaited = true;
+          noPressUntil = nowMs() + kScreenChangeMs;
+        }
+        if (controlState == "granted") emit(Json::object().set("type", "screens").set("screens", hostScreens).set("screen", hostScreen));
+        return;
+      }
+    } else if (c["granted"].b(false)) hostScreens = 1, hostScreen = 0;
     if (c.has("request") && c["request"].num() != requestNumber) return;
     if (c["pending"].b() && askTimer) {
       if (!answerTimer) answerTimer = loop.setTimer(kControlAnswerMs, [this] { controlTimedOut(); });
@@ -1441,6 +1547,7 @@ struct Engine::Impl {
       loop.cancel(heldTimer);
       // what we hold, every kStateEveryMs: the sharer lets go of what we no longer hold (and knows we are here)
       hostPads = std::clamp(int(c["pads"].num(0)), 0, input::kMaxPads); // (its virtual game controllers: none – none sent)
+      hostText = c["text"].b(false);
       padsDropped = 0;
       heldTimer = loop.setTimer(input::kStateEveryMs, [this] { sendHeld(); }, true);
       setControlState("granted");
@@ -1467,6 +1574,8 @@ struct Engine::Impl {
     kept.reserve(n);
     for (size_t i = 0; i < n; ++i) {
       if (e[i].type == input::kPad && e[i].a >= hostPads) { ++padsDropped; continue; }
+      if (e[i].type == input::kText && !hostText) continue;
+      if (((e[i].type == input::kButton && e[i].b) || e[i].type == input::kWheel) && nowMs() < noPressUntil) continue;
       held.note(e[i]);
       kept.push_back(e[i]);
     }
@@ -2471,6 +2580,10 @@ struct Engine::Impl {
     }
     if (m.stream == 0) {
       view->frames++;
+      if (screenAwaited && (m.key || !hevcFamily(view->profile))) { // (another screen's picture begins with a whole one)
+        screenAwaited = false;
+        noPressUntil = nowMs() + 60; // (by the time it is drawn)
+      }
       if (!view->picture) {
         view->picture = true;
         viewState("", true);
@@ -2718,6 +2831,16 @@ void Engine::pairedChanged() {
 void Engine::setNeeds(const std::string& needs) {
   Impl* impl = impl_.get();
   impl->loop.post([impl, needs] { impl->setNeeds(needs); });
+}
+
+void Engine::setScreens(int count, int current) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, count, current] { impl->setScreens(count, current); });
+}
+
+void Engine::chooseScreen(int index) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, index] { impl->chooseScreen(index); });
 }
 
 void Engine::requestControl(bool want) {

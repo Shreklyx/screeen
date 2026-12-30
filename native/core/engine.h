@@ -67,6 +67,9 @@ struct EngineConfig {
   double quietMs = 15 * 1000;
   // sharer, control sessions: the devices that come in may control this computer; false: only watch it
   bool controlAllowed = true;
+  // sharer: the app can write text as text (EngineCallbacks::input's kText), not only press keys: a phone's keyboard then
+  // types here what it says, on any layout
+  bool textInput = false;
   // sharer: this is the computer's always-available sharing (its owner's other devices see it: "computers")
   bool alwaysOn = false;
   // viewer, control sessions: the computer we connect to – its device public key (base64), from pairing.
@@ -166,10 +169,15 @@ struct EngineCallbacks {
    *   control-closed {id, prompt}                          sharer: … and that question is over without an answer: withdrawn,
    *                                                        asked anew, or its viewer is gone
    *   control {id, on, why, n, name, device}               sharer: who controls it now (on) or no longer
-   *   control {state: asked|granted|denied|off, why, pads} viewer: whether our input reaches the sharer (why
+   *   control {state: asked|granted|denied|off, why, pads, text, screens, screen}
+   *                                                        viewer: whether our input reaches the sharer (why
    *                                                        "unsupported": that computer cannot be controlled;
    *                                                        "disabled": its owner lets it only be watched;
-   *                                                        "permission": its owner has not allowed it there yet)
+   *                                                        "permission": its owner has not allowed it there yet);
+   *                                                        granted: whether it takes text as text (kText), how many
+   *                                                        screens it has, and which one we see
+   *   typed {pieces}                                       viewer: so many pieces of our text (kText) are there now
+   *   screens {screens, screen}                            viewer in control: that changed (chooseScreen)
    *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
    */
   std::function<void(const Json& event)> event;
@@ -191,6 +199,15 @@ struct EngineCallbacks {
   // sharer: how many virtual game controllers this computer can present now (kPad events, 0…4); unset or 0: none –
   // the viewer then does not send its controllers (control's "pads")
   std::function<int()> inputPads;
+  // sharer: how this computer's own keyboard repeats a key held down: { until the first repeat, between two } in ms.
+  // The engine then gives the repeated presses to `input` (event.repeat). Unset, or 0: a held key stays one press.
+  std::function<std::pair<double, double>()> keyRepeat;
+  // sharer: within how many ms two clicks are a double click on this computer. The controlling viewer is told: a phone's
+  // "touch, then take hold of it" must come later than that. Unset, or 0: not told.
+  std::function<int()> doubleClick;
+  // sharer: the controlling viewer asks for another of this computer's screens (0…): the app shares that one from now
+  // on, and says so with setScreens. Unset: only the one it shares.
+  std::function<void(int)> screen;
 };
 
 class Engine {
@@ -270,6 +287,12 @@ class Engine {
   /** Sharer: what this computer still waits for at its owner – "capture" (the picture is not allowed), "input" (nobody
    *  can control it) or "" –: its owner's other devices see it in "computers". */
   void setNeeds(const std::string& needs);
+  /** Sharer: how many screens this computer has, and which of them is shared (from 0): the viewer that controls it may
+   *  ask for another one (EngineCallbacks::screen). */
+  void setScreens(int count, int current);
+  /** Viewer in control: another of the sharer's screens (from 0; the "control" event says how many there are, "screens"
+   *  when that or the one that is seen changes). */
+  void chooseScreen(int index);
   /** Viewer: asks the sharer for control (true) – or gives it back (false: what we hold is released there). */
   void requestControl(bool want);
   /** Viewer: input events for the sharer's computer – any thread; nothing is sent without control. */

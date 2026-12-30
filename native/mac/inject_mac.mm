@@ -9,6 +9,7 @@
 #include <cmath>
 
 #include "../common/hid_keys.h"
+#include "layout_mac.h"
 
 namespace ss {
 
@@ -86,6 +87,13 @@ struct MacInjector::Impl {
 MacInjector::MacInjector() : impl_(new Impl) {
   impl_->source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
   impl_->clickInterval = NSEvent.doubleClickInterval;
+  MacLayout::current(); // (read now, if this is the main thread; else by the time it is needed)
+}
+
+std::pair<double, double> MacInjector::keyRepeat() {
+  const double delay = NSEvent.keyRepeatDelay * 1000, every = NSEvent.keyRepeatInterval * 1000;
+  if (!(delay > 0) || !(every > 0) || delay > 10000 || every > 10000) return {0, 0}; // ("Off" is a very long time)
+  return {delay, every};
 }
 
 MacInjector::~MacInjector() {
@@ -100,7 +108,8 @@ void MacInjector::apply(const input::Event& e) {
   auto post = [this](CGEventRef ev) {
     if (!ev) return;
     CGEventSetIntegerValueField(ev, kCGEventSourceUserData, kMark);
-    CGEventPost(kCGHIDEventTap, ev);
+    if (instead) instead(ev);
+    else CGEventPost(kCGHIDEventTap, ev);
     CFRelease(ev);
     ++posted_;
   };
@@ -193,6 +202,51 @@ void MacInjector::apply(const input::Event& e) {
       post(ev);
       break;
     }
+    case input::kText: {
+      // The key that writes the character, where the layout has it on one (what a program sees is then what the keyboard
+      // would have sent); any other character – an emoji, a letter of another layout – on no key of its own. With Control,
+      // Option or Command held it is a shortcut: that key with them.
+      const auto layout = MacLayout::current();
+      const CGEventFlags held = s.flags();
+      const bool shortcut = (held & (kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand)) != 0;
+      auto press = [&](CGKeyCode code, CGEventFlags flags, const UniChar* c, size_t n) {
+        for (bool down : {true, false}) {
+          CGEventRef ev = CGEventCreateKeyboardEvent(s.source, code, down);
+          if (!ev) return;
+          CGEventSetFlags(ev, flags);
+          if (c) CGEventKeyboardSetUnicodeString(ev, n, c);
+          post(ev);
+        }
+      };
+      @autoreleasepool {
+        NSString* text = [[NSString alloc] initWithBytes:e.text.data() length:e.text.size() encoding:NSUTF8StringEncoding];
+        [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
+                                 options:NSStringEnumerationByComposedCharacterSequences
+                              usingBlock:^(NSString* one, NSRange, NSRange, BOOL*) {
+                                UniChar c[20]; // (as much as one key event is known to carry)
+                                if (shortcut) {
+                                  if (one.length != 1) return;
+                                  const char32_t letter = [one.lowercaseString characterAtIndex:0];
+                                  auto key = layout ? layout->keyFor(letter) : std::nullopt;
+                                  if (!key || key->option) { // (not on this layout – Command+C on a Cyrillic one –: its Latin place)
+                                    const keys::Key* k = letter >= 'a' && letter <= 'z' ? keys::byUsage(4 + letter - 'a') : nullptr;
+                                    if (!k) return;
+                                    key = LayoutKey{k->mac};
+                                  }
+                                  press(key->code, held | (key->shift ? kCGEventFlagMaskShift : 0), nullptr, 0);
+                                  return;
+                                }
+                                for (NSUInteger at = 0; at < one.length; at += 20) {
+                                  const NSUInteger n = std::min<NSUInteger>(20, one.length - at);
+                                  [one getCharacters:c range:NSMakeRange(at, n)];
+                                  const auto key = layout && one.length == 1 ? layout->keyFor(c[0]) : std::nullopt;
+                                  const bool own = key && !key->option;
+                                  press(own ? key->code : 0, own && key->shift ? kCGEventFlagMaskShift : 0, c, n);
+                                }
+                              }];
+      }
+      break;
+    }
     case input::kKey: {
       const keys::Key* k = keys::byUsage(unsigned(e.a));
       if (!k || k->mac == keys::kNoMac) return;
@@ -214,9 +268,13 @@ void MacInjector::apply(const input::Event& e) {
         post(ev);
         return;
       }
-      CGEventRef ev = CGEventCreateKeyboardEvent(s.source, CGKeyCode(k->mac), down);
+      // (left of the 1, beside the left Shift: which code that is depends on the layout)
+      const auto layout = MacLayout::current();
+      const uint16_t code = layout ? layout->codeOf(unsigned(e.a), k->mac) : k->mac;
+      CGEventRef ev = CGEventCreateKeyboardEvent(s.source, CGKeyCode(code), down);
       if (!ev) return;
       CGEventSetFlags(ev, s.flags() | keyFlags(k->mac));
+      if (e.repeat) CGEventSetIntegerValueField(ev, kCGKeyboardEventAutorepeat, 1);
       post(ev);
       break;
     }

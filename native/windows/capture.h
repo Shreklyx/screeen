@@ -19,6 +19,7 @@ struct Monitor {
   std::wstring name; // "1. képernyő (2560×1440)"
   RECT rect;         // desktop coordinates, physical pixels
   bool primary;
+  std::wstring device; // Windows' own name of it (\\.\DISPLAY1): the same one after the desktop has changed
 };
 std::vector<Monitor> listMonitors();
 

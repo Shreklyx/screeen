@@ -312,12 +312,15 @@ struct Trusted {
 /** What the sharer applied (only the controlling, paired device's input). */
 struct Applied {
   std::mutex mu;
-  long events = 0, dx = 0, dy = 0, keyDown = 0, keyUp = 0, buttonDown = 0, buttonUp = 0, wheel = 0, abs = 0, pads = 0;
+  long events = 0, dx = 0, dy = 0, keyDown = 0, keyUp = 0, buttonDown = 0, buttonUp = 0, wheel = 0, abs = 0, pads = 0, repeats = 0;
+  std::string text; // (what was typed as text, in all)
   input::Pad pad; // (controller 0 as it is now)
   std::vector<int> held = std::vector<int>(256, 0);
   void on(const input::Event& e) {
     std::lock_guard<std::mutex> g(mu);
+    if (e.repeat) { ++repeats; return; } // (a held key's repeated press: this side makes it)
     ++events;
+    if (e.type == input::kText) text += e.text;
     if (e.type == input::kMoveRel) { dx += e.a; dy += e.b; }
     if (e.type == input::kMoveAbs) ++abs;
     if (e.type == input::kWheel) wheel += e.a;
@@ -333,6 +336,8 @@ struct Applied {
     j.set("events", double(events)).set("dx", double(dx)).set("dy", double(dy)).set("keyDown", double(keyDown)).set("keyUp", double(keyUp))
         .set("buttonDown", double(buttonDown)).set("buttonUp", double(buttonUp)).set("wheel", double(wheel)).set("abs", double(abs)).set("keysHeld", double(still))
         .set("pads", double(pads)).set("padLx", double(pad.lx)).set("padNeutral", pad.neutral());
+    if (repeats) j.set("repeats", double(repeats));
+    if (!text.empty()) j.set("text", text);
     return j;
   }
 };
@@ -387,6 +392,8 @@ static int host(int argc, char** argv) {
   }
   std::unique_ptr<card::Painter> painter;
   if (!cardRun.empty()) painter = std::make_unique<card::Painter>(int(width), int(height), cardRun);
+  std::atomic<int> shownWidth{int(width)}, shownHeight{int(height)}; // (the card's, of the screen that is shared now)
+  std::atomic<bool> turned{false};
   std::atomic<unsigned> clicks{0};
   std::atomic<bool> streaming{false}, key{true};
   std::atomic<int> keyframes{0};
@@ -491,14 +498,46 @@ static int host(int argc, char** argv) {
   };
   // --no-input: a sharer that cannot apply input: control is refused ("unsupported")
   double pointerX = 0, pointerY = 0; // (the engine's thread)
+  // --log-input: every event as it is applied, a line each
+  const bool logInput = flag(argc, argv, "--log-input");
   if (!flag(argc, argv, "--no-input")) cb.input = [&](const input::Event& e) {
     applied.on(e);
+    if (logInput) {
+      Json j = Json::object();
+      switch (e.type) {
+        case input::kMoveRel: j.set("by", Json::array().push(e.a).push(e.b)); break;
+        case input::kMoveAbs: j.set("to", Json::array().push(e.a / 65535.0).push(e.b / 65535.0)); break;
+        case input::kButton: j.set("button", e.a).set("down", e.b != 0); break;
+        case input::kWheel: j.set("wheel", Json::array().push(e.a).push(e.b)); break;
+        case input::kKey: j.set("key", e.a).set("down", e.b != 0); if (e.repeat) j.set("repeat", true); break;
+        case input::kText: j.set("text", e.text); break;
+        case input::kPad: j.set("pad", e.a); break;
+        case input::kState: break;
+      }
+      line("IN " + j.set("t", std::round(nowMs() * 10) / 10).dump());
+    }
     if (e.type == input::kMoveAbs) { pointerX = e.a / 65535.0; pointerY = e.b / 65535.0; }
-    if (painter && e.type == input::kButton && e.a == input::kLeft && e.b && card::onTarget(pointerX, pointerY, int(width), int(height))) ++clicks;
+    if (painter && e.type == input::kButton && e.a == input::kLeft && e.b && card::onTarget(pointerX, pointerY, shownWidth, shownHeight)) ++clicks;
   };
   if (const std::string why = arg(argc, argv, "--input-blocked"); !why.empty()) cb.inputBlocked = [why] { return why; };
   // --pads N: this computer presents N virtual game controllers (the test counts what would be pressed on them)
   if (const int pads = std::atoi(arg(argc, argv, "--pads", "0").c_str()); pads > 0) cb.inputPads = [pads] { return pads; };
+  // --no-text: an older app, which only presses keys; --key-repeat DELAY:EVERY (ms): a held key repeats here
+  cfg.textInput = !flag(argc, argv, "--no-text");
+  if (const std::string every = arg(argc, argv, "--key-repeat"); every.find(':') != std::string::npos) {
+    const std::pair<double, double> own{std::atof(every.c_str()), std::atof(every.c_str() + every.find(':') + 1)};
+    cb.keyRepeat = [own] { return own; };
+  }
+  // --double-click MS: within how much two clicks are a double click here (the viewer is told)
+  if (const int ms = std::atoi(arg(argc, argv, "--double-click", "0").c_str()); ms > 0) cb.doubleClick = [ms] { return ms; };
+  // --screens N: this computer has N, every second one standing on its side; the controlling viewer changes which one is
+  // shared (a lossless --card: its picture turns too)
+  const int screens = std::atoi(arg(argc, argv, "--screens", "1").c_str());
+  if (screens > 1) cb.screen = [&, screens](int n) {
+    line("SCREEN " + std::to_string(n));
+    if (!cardRun.empty() && !encode && n % 2 != (shownWidth != int(width))) turned = true;
+    if (hostEngine) hostEngine->setScreens(screens, n);
+  };
   cb.streaming = [&](bool on) {
     streaming = on;
     if (pipeline) pipeline->setStreaming(on);
@@ -522,6 +561,7 @@ static int host(int argc, char** argv) {
   }
   struct Gone { std::unique_ptr<card::Sharer>& s; ~Gone() { s.reset(); } } gone{sharer};
   hostEngine = &engine;
+  if (screens > 1) engine.setScreens(screens, 0);
   chat.engine = &engine;
   engine.setName(arg(argc, argv, "--name"));
   if (kbpsMax > 0) engine.setTargetKbps(kbpsMax);
@@ -686,9 +726,15 @@ static int host(int argc, char** argv) {
       if (tiles::encode(*cfg.tileFormat, 1, index, raster.data(), raster.size(), width * 4, packet))
         engine.sendLosslessVideo(std::move(packet), start, 0);
     } else if (painter) {
+      if (turned.exchange(false)) {
+        const int w = shownHeight, h = shownWidth;
+        shownWidth = w;
+        shownHeight = h;
+        painter = std::make_unique<card::Painter>(w, h, cardRun);
+      }
       const double painted = nowMs();
       const card::View v = painter->frame(uint32_t(n), uint8_t(clicks));
-      engine.sendLosslessVideo(pixel::encode(v.data, width, height, v.stride), painted, double(n) * 1e6 / fps);
+      engine.sendLosslessVideo(pixel::encode(v.data, unsigned(v.width), unsigned(v.height), v.stride), painted, double(n) * 1e6 / fps);
     } else engine.sendLosslessVideo(frame, nowMs(), double(n) * 1e6 / fps);
     n++;
     if (nowMs() - lastViewers > 2000) {
@@ -786,6 +832,8 @@ static int view(int argc, char** argv) {
   const int controlMoves = std::atoi(arg(argc, argv, "--control", "0").c_str());
   const bool pair = flag(argc, argv, "--pair");
   std::atomic<bool> granted{false};
+  std::atomic<long> typed{0}; // (pieces of our text the sharer has)
+  std::atomic<int> screenSeen{0};
   std::string controlState = "off", pairedPub;
   const int padMoves = std::atoi(arg(argc, argv, "--pad", "0").c_str()); // (controller 0: its left stick swept, A held)
   int padsAllowed = -1;
@@ -804,6 +852,8 @@ static int view(int argc, char** argv) {
       granted = controlState == "granted";
       if (granted) padsAllowed = int(e["pads"].num(0));
     }
+    if (e["type"].str() == "typed") { typed = long(e["pieces"].num()); return; }
+    if (e["type"].str() == "screens") screenSeen = int(e["screen"].num());
     if (e["type"].str() == "paired") {
       { std::lock_guard<std::mutex> l(mu); pairedPub = e["pub"].str(); line("PAIRED " + pairedPub); }
       trusted.add(e["pub"].str(), e["name"].str());
@@ -1036,6 +1086,38 @@ static int view(int argc, char** argv) {
       }
       ev(input::kKey, 26, 0); // W up
       if (flag(argc, argv, "--hold-at-end")) ev(input::kKey, 44, 1); // (Space held when control ends: the sharer must let go)
+      // --hold-key USAGE:MS: held down so long (what repeats is made there); --screen N: another of the sharer's screens –
+      // a right click at once (too early: we still see the old one, it must not go) and a middle one when it is here
+      if (const std::string hold = arg(argc, argv, "--hold-key"); hold.find(':') != std::string::npos) {
+        ev(input::kKey, std::atoi(hold.c_str()), 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(hold.c_str() + hold.find(':') + 1)));
+        ev(input::kKey, std::atoi(hold.c_str()), 0);
+      }
+      if (const int screen = std::atoi(arg(argc, argv, "--screen", "-1").c_str()); screen >= 0) {
+        engine.chooseScreen(screen);
+        ev(input::kButton, input::kRight, 1);
+        ev(input::kButton, input::kRight, 0);
+        for (int i = 0; i < 100 && screenSeen != screen; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        ev(input::kButton, input::kMiddle, 1);
+        ev(input::kButton, input::kMiddle, 0);
+      }
+      // --type TEXT: written there as text, a piece after the other, each until the sharer says that it has it
+      const std::string typing = arg(argc, argv, "--type");
+      for (size_t from = 0, n = 0; from < typing.size(); ++n) {
+        size_t to = std::min(typing.size(), from + 60);
+        while (to < typing.size() && (static_cast<unsigned char>(typing[to]) & 0xc0) == 0x80) --to; // (whole characters)
+        input::Event piece;
+        piece.type = input::kText;
+        piece.n = uint32_t(n);
+        piece.text = typing.substr(from, to - from);
+        for (int tries = 0; tries < 50 && typed <= long(n); ++tries) {
+          engine.sendInput(&piece, 1);
+          for (int i = 0; i < 20 && typed <= long(n); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (typed <= long(n)) { line("TYPING stopped at " + std::to_string(from)); break; }
+        from = to;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(300));
       if (!flag(argc, argv, "--keep-control")) engine.requestControl(false);
     }

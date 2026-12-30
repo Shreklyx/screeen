@@ -74,6 +74,7 @@ struct HostPipeline::Impl {
   Options opts;
   std::thread thread;
   std::atomic<bool> quit{false}, streaming{false}, wantKey{true};
+  std::atomic<bool> moved{false}; // (another monitor was chosen: the capture opens again, there)
   std::atomic<double> bitrate{20e6};
   AtWork work; // (while somebody watches)
   mutable std::mutex mu;
@@ -110,7 +111,7 @@ struct HostPipeline::Impl {
     Turns turns(cap, opts.fps, 0);
     double statsAt = nowMs(), total = 0;
     int count = 0;
-    while (!quit) {
+    while (!quit && !moved) {
       const int turn = turns.next(streaming, wantKey);
       if (turn < 0) break;
       if (!turn) continue;
@@ -142,11 +143,19 @@ struct HostPipeline::Impl {
     ScreenCapture cap;
     int failures = 0;
     while (!quit) {
-      std::string why = cap.open(opts.monitor, opts.maxWidth, opts.maxHeight);
+      moved = false;
+      RECT monitor;
+      {
+        std::lock_guard<std::mutex> l(mu);
+        monitor = opts.monitor;
+      }
+      std::string why = cap.open(monitor, opts.maxWidth, opts.maxHeight);
       if (!why.empty()) {
+        // (the lock screen, UAC's question, a monitor being switched on: it comes back – looked for as long as it takes)
         setInfo([&](Info& i) { i.error = why; });
-        if (++failures > 50) break;
-        cap.close(); Sleep(200); continue;
+        cap.close();
+        for (int naps = ++failures > 25 ? 5 : 1; naps > 0 && !quit && !moved; --naps) Sleep(200);
+        continue;
       }
       if (opts.lossless) {
         failures = 0;
@@ -177,7 +186,7 @@ struct HostPipeline::Impl {
       wantKey = true; // (a new encoder: nothing before it to go on from)
       double statsAt = nowMs(), total = 0;
       int count = 0;
-      while (!quit) {
+      while (!quit && !moved) {
         const int turn = turns.next(streaming, wantKey);
         if (turn < 0) break;
         if (!turn) continue;
@@ -220,6 +229,14 @@ void HostPipeline::start(const Options& options) {
                                         [engine] { return engine->audioWanted(); }));
     impl_->audio->start();
   }
+}
+
+void HostPipeline::show(const RECT& monitor) {
+  {
+    std::lock_guard<std::mutex> l(impl_->mu);
+    impl_->opts.monitor = monitor;
+  }
+  impl_->moved = true;
 }
 
 void HostPipeline::stop() {

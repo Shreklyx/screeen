@@ -38,6 +38,8 @@ class HostPipeline {
   explicit HostPipeline(Engine& engine);
   ~HostPipeline();
   void start(const Options& options);
+  /** Another screen from now on (a monitor's place on the desktop): the same share goes on with its picture. */
+  void show(const RECT& monitor);
   void stop();
   /** The engine says whether anybody watches (encode only then). */
   void setStreaming(bool on);

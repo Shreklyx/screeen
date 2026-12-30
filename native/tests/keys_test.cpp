@@ -43,6 +43,9 @@ int main() {
   CHECK(byUsage(0x48)->vk == 0x13 && byUsage(0x53)->vk == 0x90);  // Pause, Num Lock
   CHECK(!byUsage(0) && !byUsage(3) && !byUsage(0xE8) && !byUsage(0xFF));
   CHECK(usageFromWindows(0x7F, false) == 0 && usageFromMac(0xFE) == 0);
+  // left of the 1 (Hungarian 0), and beside the left Shift (Í): by the kind of the Mac's keyboard
+  CHECK(usageFromMac(0x32) == 0x35 && usageFromMac(0x0A) == 0x64);
+  CHECK(usageFromMac(0x0A, true) == 0x35 && usageFromMac(0x32, true) == 0x64 && usageFromMac(0x00, true) == 0x04);
   // the letters, digits, modifiers and arrows: all there
   for (unsigned u = 0x04; u <= 0x52; ++u) if (u != 0x32) CHECK(byUsage(u));
   for (unsigned u = 0xE0; u <= 0xE7; ++u) CHECK(byUsage(u) && byUsage(u)->mac != kNoMac);

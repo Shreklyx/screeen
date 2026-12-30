@@ -158,6 +158,7 @@ struct App : ss::ui::Shell {
   bool anchored = false;
 
   std::vector<Monitor> monitors;
+  Monitor shared{};        // the one that is shared now
   bool spatial = false; // spatial sound for headphones (common/spatial.h)
   double nextMousePaint = 0;
 
@@ -169,6 +170,7 @@ struct App : ss::ui::Shell {
   std::string controlNote; // why control was refused or ended (shown in the bar)
   bool capturing = false;  // this device's keyboard and mouse go to the computer watched
   int viewPads = 0;        // the computer watched: its virtual game controllers (0: ours are not sent)
+  int viewScreens = 1, viewScreen = 0; // … its screens, and the one we see (controlling it, we may change that)
   bool padHere = false;    // a controller is connected to this PC (asked now and then, never while capturing: it is slow)
   double padCheckedAt = -1e9;
   std::unique_ptr<PadReader> pads; // this PC's game controllers while capturing (XInput)
@@ -878,7 +880,7 @@ const float kBarH = 52;
 
 /** The viewer's bar: where its parts are (the drawing and the volume drag use the same numbers). */
 struct BarLayout {
-  Rect panel, leave, full, volume, mute, spatial, more, chat, control; // (0 wide: no room for it)
+  Rect panel, leave, full, volume, mute, spatial, more, chat, control, screen; // (0 wide: no room for it, or nothing to do)
   float textLeft, textRight;
 };
 
@@ -909,6 +911,7 @@ BarLayout barLayout(float W) {
     if (less < 2) b.more = take(34, 8);
     b.chat = take(34, 8);
     if (control > 0) b.control = take(control, 8);
+    if (g.inRoom && g.viewControl == "granted" && g.viewScreens > 1) b.screen = take(66, 8);
     b.textRight = right - 12;
     if (less == 3 || b.textRight - b.textLeft >= 170) return b;
   }
@@ -941,6 +944,10 @@ float drawViewing(float W, float H) {
       button(B_CONTROL, b.control, toW(a.label), actionStyle(a.id));
       tip(B_CONTROL, b.control, a.id == "pair" ? L"Ezt az eszközt párosítja a géppel (a gép tulajdonosa engedélyezi; a szoba linkjével)"
                                     : L"Vissza a saját gépedre bármikor: bal Ctrl + bal Alt");
+    }
+    if (b.screen.w > 0) {
+      button(B_SCREEN, b.screen, std::to_wstring(g.viewScreen + 1) + L"/" + std::to_wstring(g.viewScreens), Style::Secondary, true, Icon::Monitor);
+      tip(B_SCREEN, b.screen, L"A gép " + std::to_wstring(g.viewScreen + 1) + L". képernyőjét látod. Kattints a következőhöz.");
     }
     if (g.unread > 0 && !g.chatOpen) { // what came while it was closed
       std::wstring n = g.unread > 99 ? L"99+" : std::to_wstring(g.unread);
@@ -1756,7 +1763,8 @@ void App::endSession() {
   dropRequests(); // (nobody is left to answer)
   viewKind = "screen";
   viewControl = "off";
-  viewPads = 0;
+  viewPads = viewScreen = 0;
+  viewScreens = 1;
   controlNote.clear();
   host.reset();
   player.reset();
@@ -1846,7 +1854,8 @@ void App::startSharing(const std::string& code, const std::string& token) {
   showHid = false;
   refreshLocalHid();
   cfg.sessionType = sessionType();
-  const RECT screenAt = monitors[size_t(monitor)].rect;
+  shared = monitors[size_t(monitor)];
+  const RECT screenAt = shared.rect;
   if (controlSession(sessionType())) {
     // remote desktop, a remote game: this computer's device key; who comes in – the devices paired with it, and the
     // account's approved ones where its owner chose so –, and whether they control it without a question each time. Their
@@ -1859,6 +1868,9 @@ void App::startSharing(const std::string& code, const std::string& token) {
     Injector* to = injector.get();
     cb.input = [to](const input::Event& e) { to->apply(e); };
     cb.inputPads = [to] { return to->prepare(); }; // (the virtual devices, where installed)
+    cb.keyRepeat = [] { return Injector::keyRepeat(); };
+    cb.doubleClick = [] { return int(GetDoubleClickTime()); };
+    cfg.textInput = true;
   }
   // the pipeline exists before the engine can call it
   auto pipe = std::make_shared<HostPipeline*>(nullptr);
@@ -2222,7 +2234,11 @@ void viewingEvent(const Json& e) {
                                          : L"A gép tulajdonosa nem engedélyezte a párosítást.";
   } else if (type == "control") {
     g.viewControl = e["state"].str("off");
-    if (g.viewControl == "granted") g.viewPads = int(e["pads"].num(0));
+    if (g.viewControl == "granted") {
+      g.viewPads = int(e["pads"].num(0));
+      g.viewScreens = int(e["screens"].num(1));
+      g.viewScreen = int(e["screen"].num(0));
+    }
     // why control was refused or ended (before the capture stops: the panel's log tells it)
     const std::string why = e["why"].str("");
     g.controlNote = why == "unsupported"       ? "Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Zeylu fut rajta)"
@@ -2236,6 +2252,10 @@ void viewingEvent(const Json& e) {
                                                : g.controlNote;
     if (g.viewControl != "granted") stopCapture(panel::Stop::Taken);
     tick();
+    g.relayout();
+  } else if (type == "screens") {
+    g.viewScreens = int(e["screens"].num(1));
+    g.viewScreen = int(e["screen"].num(0));
     g.relayout();
   } else if (type == "joined") {
     const std::string kind = e["kind"].str("screen"), code = e["code"].str("");
@@ -2693,6 +2713,7 @@ void onClick(int id) {
     case B_CHAT: setChatOpen(!g.chatOpen); break;
     case B_CHAT_CLOSE: setChatOpen(false); break;
     case B_CONTROL: panelAction(firstAction().id); break;
+    case B_SCREEN: if (g.engine && g.viewScreens > 1) g.engine->chooseScreen((g.viewScreen + 1) % g.viewScreens); break;
     case B_PANEL_MAIN: panelAction(g.panelView.main.id); break;
     case B_PANEL_SECOND: panelAction(g.panelView.second.id); break;
     case B_PANEL: setPanelOpen(!g.panelOpen); break;
@@ -2778,7 +2799,7 @@ void makeEditFont() {
 /** The screens there are now; the chosen one stays chosen where it still is (one plugged in may change their order). */
 void listScreens() {
   const bool had = g.monitor >= 0 && g.monitor < int(g.monitors.size());
-  const RECT was = had ? g.monitors[size_t(g.monitor)].rect : RECT{};
+  const std::wstring was = had ? g.monitors[size_t(g.monitor)].device : std::wstring();
   g.monitors = listMonitors();
   g.screens.clear();
   for (const Monitor& m : g.monitors) g.screens.push_back(m.name);
@@ -2786,7 +2807,18 @@ void listScreens() {
   g.monitor = std::min(int(std::min<DWORD>(loadDword(L"Monitor", 0), 64)), last);
   if (!had) return;
   for (size_t i = 0; i < g.monitors.size(); i++)
-    if (EqualRect(&g.monitors[i].rect, &was)) g.monitor = int(i);
+    if (g.monitors[i].device == was) g.monitor = int(i);
+}
+
+/** The desktop changed: the screen that is shared may have another size or place now – its picture and the pointer's follow. */
+void followShared() {
+  if (g.screen != Screen::Hosting || !g.host) return;
+  for (const Monitor& m : g.monitors)
+    if (m.device == g.shared.device && !EqualRect(&m.rect, &g.shared.rect)) {
+      g.shared = m;
+      if (g.injector) g.injector->setMonitor(m.rect);
+      g.host->show(m.rect);
+    }
 }
 
 void createControls() {
@@ -3033,11 +3065,10 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       g.applyAccess();
       if (g.screen != Screen::Viewing) g.relayout();
       return 0;
-    case WM_DISPLAYCHANGE: // (a screen plugged in or out: what can be shared)
-      if (g.screen != Screen::Hosting) {
-        listScreens();
-        g.relayout();
-      }
+    case WM_DISPLAYCHANGE: // (a screen plugged in or out, turned, or in another size: what can be shared, and what is)
+      listScreens();
+      followShared();
+      if (g.screen != Screen::Hosting) g.relayout();
       return DefWindowProcW(h, msg, wp, lp);
     case WM_ACCOUNT: {
       std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
@@ -3526,9 +3557,12 @@ int uiShots(const std::wstring& dir) {
   snap(L"10-panel-ask", g.wnd);
   check("in a control room: the panel, its buttons, the bar's", shown(B_PANEL_MAIN) && shown(B_CONTROL) && shown(B_PANEL_LEAVE) && shown(B_QUIT) && g.panelView.main.id == "ask");
   g.viewControl = "granted";
+  g.viewScreens = 2;
   updatePanel();
   snap(L"10b-panel-here", g.wnd);
   check("control given: the switch to the other computer", g.panelView.main.id == "start" && g.panelView.second.id == "give-up");
+  check("it has two screens: the button that changes them", shown(B_SCREEN));
+  g.viewScreens = 1;
   g.capturing = true;
   updatePanel();
   const bool toldThere = overShows(g.note, cRemote) && !overShows(g.note, cOk);
@@ -3795,7 +3829,7 @@ int uiWatch(const std::string& server, const std::string& code, const std::wstri
  * A locked screen: nobody controls it (the system's secure desktop is never touched). Exit 0: it is not wanted
  * here (off, quit from its menu) – the service starts it again only at the next sign-in. */
 
-const UINT WM_AGENT_ENGINE = WM_APP + 20, WM_AGENT_TRAY = WM_APP + 21, WM_AGENT_STOP = WM_APP + 22;
+const UINT WM_AGENT_ENGINE = WM_APP + 20, WM_AGENT_TRAY = WM_APP + 21, WM_AGENT_STOP = WM_APP + 22, WM_AGENT_SCREEN = WM_APP + 24;
 const int kAgentMenuOpen = 1, kAgentMenuOff = 2, kAgentMenuQuit = 3, kAgentMenuTake = 4, kAgentMenuDismiss = 5, kAgentMenuDevices = 6;
 const UINT_PTR TIMER_AGENT_RETRY = 1, TIMER_AGENT_TOKEN = 2;
 
@@ -3807,6 +3841,8 @@ struct Agent {
   std::unique_ptr<Engine> engine;
   std::unique_ptr<HostPipeline> host;
   std::unique_ptr<Injector> injector;
+  std::vector<Monitor> monitors; // this computer's screens: who controls it may choose from them …
+  size_t monitor = 0;            // … and the one that is shared
   int session = 0;
   std::string token;           // the account's sign-in it runs with …
   std::string refused;         // … and one the server did not take: not tried again (a new one is, once the app has it)
@@ -3920,13 +3956,14 @@ void agentStart() {
     agent.token.clear();
     return agentState(L"Szünetel: a Windows nem őrzi meg ennek a gépnek a kulcsát, ezért nem tudja igazolni magát");
   }
-  std::vector<Monitor> mons = listMonitors();
-  if (mons.empty()) {
+  agent.monitors = listMonitors();
+  agent.monitor = 0; // (the main screen)
+  if (agent.monitors.empty()) {
     agentState(L"Nem találok képernyőt – újrapróbálom");
     SetTimer(agent.wnd, TIMER_AGENT_RETRY, 15000, nullptr);
     return;
   }
-  const RECT screen = mons[0].rect; // (the main screen)
+  const RECT screen = agent.monitors[0].rect;
   int session = ++agent.session;
   EngineConfig cfg;
   cfg.server = agent.server;
@@ -3946,6 +3983,7 @@ void agentStart() {
   cfg.ownDevices = !agent.smoke && loadDword(L"OwnDevices", 0) != 0;
   cfg.controlAllowed = agent.smoke || loadDword(L"AgentControl", 1) != 0;
   cfg.unattendedControl = agent.smoke || loadDword(L"AgentUnattended", 1) != 0;
+  cfg.textInput = true;
   EngineCallbacks cb;
   HWND wnd = agent.wnd;
   cb.event = [wnd, session](const Json& e) { PostMessageW(wnd, WM_AGENT_ENGINE, WPARAM(session), LPARAM(new std::string(e.dump()))); };
@@ -3953,6 +3991,10 @@ void agentStart() {
   Injector* injector = agent.injector.get();
   cb.input = [injector](const input::Event& e) { injector->apply(e); };
   cb.inputPads = [injector] { return injector->prepare(); }; // (the virtual devices, where installed)
+  cb.keyRepeat = [] { return Injector::keyRepeat(); };
+  cb.doubleClick = [] { return int(GetDoubleClickTime()); };
+  // this computer is shared as a whole here: who controls it looks at another of its screens when it wants to
+  cb.screen = [wnd, session](int n) { PostMessageW(wnd, WM_AGENT_SCREEN, WPARAM(session), LPARAM(n)); };
   auto host = std::make_shared<HostPipeline*>(nullptr);
   cb.streaming = [host](bool on) { if (*host) (*host)->setStreaming(on); };
   cb.keyframe = [host] { if (*host) (*host)->keyframe(); };
@@ -3965,6 +4007,7 @@ void agentStart() {
   o.fps = 60;
   o.audio = true;
   agent.host->start(o);
+  agent.engine->setScreens(int(agent.monitors.size()), 0);
   // the account's permanent room: the same code every time (kept), no entry password (the account's own devices)
   std::string room = agent.smoke ? agent.smokeRoom : narrow(loadString(L"AgentRoom"));
   size_t semi = room.find(';');
@@ -3974,6 +4017,32 @@ void agentStart() {
   agent.locked = agentScreenLocked();
   if (agent.locked) agent.engine->setControlLocked(true);
   agentState(L"Kapcsolódás a szerverhez…");
+}
+
+/** This screen from now on: its picture, and the places of the pointer. */
+void agentShowScreen(size_t n) {
+  if (!agent.engine || !agent.host || n >= agent.monitors.size()) return;
+  agent.monitor = n;
+  agentLog("SCREEN " + std::to_string(n + 1) + "/" + std::to_string(agent.monitors.size()));
+  if (agent.injector) agent.injector->setMonitor(agent.monitors[n].rect);
+  agent.host->show(agent.monitors[n].rect);
+  agent.engine->setScreens(int(agent.monitors.size()), int(n));
+}
+
+/** A screen came, went, was turned, or has another size. The shared one goes on; one that is gone gives its place to the
+ *  main one. */
+void agentScreensChanged() {
+  std::vector<Monitor> now = listMonitors();
+  if (!agent.engine || !agent.host || now.empty()) return; // (none: all of them are off, they come back)
+  const Monitor before = agent.monitor < agent.monitors.size() ? agent.monitors[agent.monitor] : Monitor{};
+  size_t at = 0;
+  for (size_t i = 0; i < now.size(); ++i)
+    if (now[i].device == before.device) at = i;
+  const bool same = now[at].device == before.device && EqualRect(&now[at].rect, &before.rect);
+  agent.monitors = std::move(now);
+  agent.monitor = at;
+  if (!same) return agentShowScreen(at);
+  agent.engine->setScreens(int(agent.monitors.size()), int(at));
 }
 
 /** The account's sign-in is no good (any more): nothing is shared until the app signs in again. What the app keeps is the
@@ -4196,6 +4265,10 @@ LRESULT CALLBACK agentProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (int(wp) == agent.session) agentEvent(Json::parse(*text));
     return 0;
   }
+  if (msg == WM_AGENT_SCREEN) {
+    if (int(wp) == agent.session) agentShowScreen(size_t(lp));
+    return 0;
+  }
   if (msg == WM_AGENT_TRAY) {
     const UINT ev = LOWORD(lp);
     if (ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP || ev == NIN_SELECT || ev == NIN_KEYSELECT) agentMenu();
@@ -4224,6 +4297,9 @@ LRESULT CALLBACK agentProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_AGENT_RELOAD:
       agentReload();
+      return 0;
+    case WM_DISPLAYCHANGE:
+      agentScreensChanged();
       return 0;
     case WM_AGENT_STOP: // the service ends it (it is stopping, or another user is at the screen)
     case WM_CLOSE:

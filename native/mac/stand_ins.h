@@ -15,7 +15,9 @@
 #import <objc/runtime.h>
 
 #include <atomic>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "host_mac.h"
 #include "inject_mac.h"
@@ -103,13 +105,23 @@ static bool standInScreen = true, standInAccess = true; // (Képernyőfelvétel,
 static bool standInCaptureEnded = false;
 
 namespace ss {
+// this Mac's displays, as the test has them – and what became of the choice (all on the main thread)
+static std::vector<MacDisplay> standInDisplays{{11, "1. képernyő (2560×1440) – fő", 2560, 1440}, {12, "2. képernyő (1080×1920)", 1080, 1920}};
+static std::vector<MacDisplay> standInListDisplays() { return standInDisplays; }
+static uint32_t standInShown = 0, standInPointed = 0; // (whose picture is taken, where the pointer goes)
+static int standInShows = 0;
+
 /** The sharer's picture: none is taken. */
 class StandInHost {
  public:
   using Options = MacHost::Options;
   using Info = MacHost::Info;
   explicit StandInHost(Engine&) {}
-  void start(const Options&) {}
+  void start(const Options& o) { standInShown = o.display; }
+  void show(uint32_t display) {
+    standInShown = display;
+    ++standInShows;
+  }
   void stop() {}
   void setStreaming(bool) {}
   void keyframe() {}
@@ -120,22 +132,35 @@ class StandInHost {
     return i;
   }
 };
-/** What would have been pressed here: only counted. */
+/** What would have been pressed here: only counted, and the text kept. */
 class StandInInjector {
  public:
-  void setDisplay(uint32_t) {}
-  void apply(const input::Event&) { ++posted_; }
+  void setDisplay(uint32_t display) { standInPointed = display; }
+  void apply(const input::Event& e) {
+    ++posted_;
+    if (e.type != input::kText) return;
+    std::lock_guard<std::mutex> l(mu_);
+    text_ += e.text;
+  }
+  static std::pair<double, double> keyRepeat() { return {300, 50}; }
+  std::string text() {
+    std::lock_guard<std::mutex> l(mu_);
+    return text_;
+  }
   static std::string blocked() { return standInAccess ? "" : "permission"; }
   long posted() const { return posted_.load(); }
 
  private:
   std::atomic<long> posted_{0};
+  std::mutex mu_;
+  std::string text_;
 };
 }  // namespace ss
 
 static bool standInScreenAccess() { return standInScreen; }
 static bool standInTrusted(CFDictionaryRef = nullptr) { return standInAccess; }
 
+#define listDisplays standInListDisplays
 #define MacHost StandInHost
 #define MacInjector StandInInjector
 #define CGPreflightScreenCaptureAccess standInScreenAccess

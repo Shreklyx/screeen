@@ -25,7 +25,7 @@ std::vector<Monitor> listMonitors() {
       const RECT& r = d.DesktopCoordinates;
       MONITORINFO mi{sizeof mi};
       GetMonitorInfoW(d.Monitor, &mi);
-      Monitor m{L"", r, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0};
+      Monitor m{L"", r, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0, d.DeviceName};
       out.push_back(m);
     }
   }

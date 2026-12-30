@@ -88,20 +88,23 @@ struct MacHostImplBase {
 };
 }  // namespace ss
 
-@interface SSStreamOutput : NSObject <SCStreamOutput, SCStreamDelegate>
+@interface SSStreamOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
+ @public
+  std::atomic<bool> over; // (its stream was given up: what still comes of it is not looked at)
+}
 @property(nonatomic) std::weak_ptr<ss::MacHostImplBase> owner;
 @end
 
 @implementation SSStreamOutput
 - (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
   auto o = self.owner.lock();
-  if (!o || !CMSampleBufferIsValid(sample)) return;
+  if (!o || over || !CMSampleBufferIsValid(sample)) return;
   if (type == SCStreamOutputTypeScreen) o->onVideo(sample);
   else o->onAudio(sample);
 }
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
   auto o = self.owner.lock();
-  if (o) o->onStopped(error);
+  if (o && !over) o->onStopped(error);
 }
 @end
 
@@ -121,6 +124,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   bool disposed = false; // videoQueue only, the owner may release engine after stop()
   int restarts = 0;
   double restartsSince = 0;
+  std::atomic<int> opening{0}; // (which start the system's answer belongs to: only the last one opens a stream)
   std::atomic<double> bitrate{20e6};
   // the newest picture of the screen, from the capture's queue to the video queue: never a line of them – while the
   // encoder works the next one waits here, and a newer one takes its place
@@ -166,17 +170,18 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     opts = o;
     if (!running) return; // a pending retry cannot restart a stopped capture
     auto self = shared_from_this();
+    const int mine = ++opening;
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                onScreenWindowsOnly:YES
                                                  completionHandler:^(SCShareableContent* content, NSError* error) {
-                                                   if (!self->running) return;
+                                                   if (!self->running || mine != self->opening) return;
                                                    if (!content && self->terminalError(error)) return;
                                                    if (!content && self->restarts > 0) // (starting again: a locked screen has none yet)
                                                      return dispatch_async(self->videoQueue, ^{ self->retry(); });
                                                    if (!content) return self->fail("no-screen-access");
                                                    // on the video queue, as stop() is
                                                    dispatch_async(self->videoQueue, ^{
-                                                     if (self->running) self->open(content);
+                                                     if (self->running && mine == self->opening) self->open(content);
                                                    });
                                                  }];
   }
@@ -652,17 +657,35 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     }
     double delay = ++restarts > 5 ? 5 : 1;
     auto self = shared_from_this();
+    const int since = opening;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(delay * NSEC_PER_SEC)), videoQueue, ^{
-      if (!self->running) return;
-      self->stream = nil;
-      self->discardVideo();
-      dispatch_sync(self->audioQueue, ^{ // (the sound's encoder is used there)
-        self->flac.reset();
-        self->pending.clear();
-        self->nextSourceTs = self->pendingTs = -1;
-      });
-      self->wantKey = true;
-      self->start(self->opts);
+      if (self->running && since == self->opening) self->again(); // (not when it was opened anew meanwhile)
+    });
+  }
+
+  /** The stream is given up and opened again, as the options say now. On the video queue. */
+  void again() {
+    if (output) output->over = true;
+    if (stream) [stream stopCaptureWithCompletionHandler:nil]; // (one that has stopped by itself: nothing happens)
+    stream = nil;
+    output = nil;
+    discardVideo();
+    dispatch_sync(audioQueue, ^{ // (the sound's encoder is used there)
+      flac.reset();
+      pending.clear();
+      nextSourceTs = pendingTs = -1;
+    });
+    wantKey = true;
+    start(opts);
+  }
+
+  void show(uint32_t display) {
+    auto self = shared_from_this();
+    dispatch_async(videoQueue, ^{
+      if (!self->running || self->disposed) return;
+      self->opts.display = display;
+      self->restarts = 0;
+      self->again();
     });
   }
 
@@ -689,6 +712,8 @@ void MacHost::start(const Options& options) {  // (macOS 12.3+: the app's minimu
   impl_->restarts = 0; // (a new share: a failure to start is told, not tried again)
   impl_->start(options);
 }
+
+void MacHost::show(uint32_t display) { impl_->show(display); }
 
 void MacHost::stop() { impl_->stop(); }
 

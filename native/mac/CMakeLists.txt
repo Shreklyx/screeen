@@ -36,7 +36,7 @@ if(SS_TEST_BUILD)
 endif()
 
 add_executable(ScreenShareMac MACOSX_BUNDLE
-  main_mac.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm ../common/pixel_lossless.cpp sign_local.sh
+  main_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm ws_mac.mm ../common/pixel_lossless.cpp sign_local.sh
   ${SS_LOGIN_ITEMS} ${SS_STARTER} MenuBarTemplate.png MenuBarTemplate@2x.png app.icns ${SS_STRINGS})
 # the icon (icon.png is the same picture at 1024 px), its one-coloured form for the menu bar, and the name shown
 set_source_files_properties(MenuBarTemplate.png MenuBarTemplate@2x.png app.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
@@ -69,13 +69,14 @@ set_target_properties(ScreenShareMac PROPERTIES
   MACOSX_BUNDLE_SHORT_VERSION_STRING ${SS_VERSION})
 target_include_directories(ScreenShareMac PRIVATE . ../common)
 target_compile_definitions(ScreenShareMac PRIVATE SS_VERSION="${SS_VERSION}" SS_BUILD="${SS_BUILD}")
-set_source_files_properties(main_mac.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+set_source_files_properties(main_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm ws_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_compile_options(ScreenShareMac PRIVATE -Wall -Wno-missing-field-initializers)
 set(SS_MAC_FRAMEWORKS
   "-framework CoreGraphics" "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
   "-framework VideoToolbox" "-framework ScreenCaptureKit" "-framework AudioToolbox" "-framework CoreAudio"
   "-framework QuartzCore" "-framework CoreImage" "-framework IOSurface" "-framework Metal" "-framework Security" "-framework CoreMotion"
-  "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit" "-framework GameController")
+  "-framework ServiceManagement" "-framework ApplicationServices" "-framework IOKit" "-framework GameController"
+  "-framework Carbon") # (Carbon: the keyboard layout that is chosen – there is no newer way to ask)
 target_link_libraries(ScreenShareMac PRIVATE sscore ssaudio ${SS_MAC_FRAMEWORKS})
 
 if(SS_TESTS)
@@ -90,6 +91,12 @@ if(SS_TESTS)
     "-framework Foundation" "-framework CoreGraphics" "-framework CoreAudio"
     "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox" "-framework ScreenCaptureKit")
   add_test(NAME mac_capture_stop_test COMMAND mac_capture_stop_test)
+
+  # what a controlling device's keys and text become here: the events are looked at, none is posted
+  add_executable(mac_inject_test inject_test.mm inject_mac.mm layout_mac.mm)
+  set_source_files_properties(inject_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+  target_link_libraries(mac_inject_test PRIVATE "-framework Foundation" "-framework AppKit" "-framework ApplicationServices" "-framework Carbon")
+  add_test(NAME mac_inject_test COMMAND mac_inject_test)
 
   # the QR codes the Windows app makes itself, read by the Mac's own reader
   add_executable(mac_qr_read_test qr_read_test.mm)
@@ -114,7 +121,7 @@ if(SS_TESTS)
   # question about a device that wants to be paired, the account gate and the control panel, the picture over the whole
   # screen and back (none shows a window)
   foreach(t picture_click agent account_panel full_screen)
-    add_executable(mac_${t}_test ${t}_test.mm host_mac.mm inject_mac.mm capture_mac.mm player_mac.mm ws_mac.mm
+    add_executable(mac_${t}_test ${t}_test.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm ws_mac.mm
       ../common/pixel_lossless.cpp)
     set_source_files_properties(${t}_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     target_include_directories(mac_${t}_test PRIVATE . ../common)
