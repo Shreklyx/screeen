@@ -71,6 +71,7 @@ def sign_in(page, user):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cli', type=Path)
+    parser.add_argument('--shots', type=Path, help='a folder for pictures of the page')
     args = parser.parse_args()
     http = port(socket.SOCK_STREAM)
     url = f'http://127.0.0.1:{http}'
@@ -108,7 +109,7 @@ def main():
                 assert token.exists() and token.read_text().strip(), made.stdout + made.stderr
                 with open(log, 'w') as out:
                     host = subprocess.Popen([args.cli.resolve(), 'host', '--server', url, '--account-token-file', str(token),
-                                             '--computer', 'Gamer PC:windows', '--card', RUN,
+                                             '--computer', 'Gamer PC:windows', '--card', RUN, '--log-input',
                                              '--seconds', '120', '--kind', 'remote', '--device-key', str(Path(state) / 'host.key'),
                                              '--device-name', 'Gamer PC', '--trust-file', str(trust), '--allow-pairing', '60',
                                              '--approve-pairing', '--pads', '1'], stdout=out, stderr=subprocess.STDOUT)
@@ -169,6 +170,83 @@ def main():
                 assert card['chartWorst'] <= 2, card
                 assert card['clicks']['answered'] == 30, card
                 ok('the picture is this run\'s, in order, with the right colours; 30 clicks came back on it')
+                def until(script, what):  # (the page's rules allow no eval: wait_for_function would need it)
+                    end = time.time() + 5
+                    while not page.evaluate(script):
+                        assert time.time() < end, what
+                        page.wait_for_timeout(30)
+                # the whole picture is the computer's, also where the page has its own controls while it only watches: its
+                # task bar at the very bottom, in the window and in full screen (there a small tab keeps the way back in sight)
+                def lands(x, y, what):
+                    b = page.locator('#directCanvas').bounding_box()
+                    s = min(b['width'] / 16, b['height'] / 9)
+                    seen = len(log.read_text().splitlines())
+                    page.mouse.move(b['x'] + b['width'] / 2 + (x - 0.5) * 16 * s, b['y'] + b['height'] / 2 + (y - 0.5) * 9 * s)
+                    page.wait_for_timeout(80)
+                    page.mouse.down()
+                    page.mouse.up()
+                    end = time.time() + 3
+                    at = None
+                    while time.time() < end:
+                        at = None
+                        for line in log.read_text().splitlines()[seen:]:
+                            if line.startswith('IN '):
+                                e = json.loads(line[3:])
+                                if 'to' in e:
+                                    at = e['to']
+                                if e.get('button') == 1 and e.get('down') and at:
+                                    assert abs(at[0] - x) < 0.004 and abs(at[1] - y) < 0.004, (what, at, x, y)
+                                    return
+                        time.sleep(0.03)
+                    raise AssertionError(f'{what}: no click arrived')
+                for x in (0.03, 0.5, 0.97):
+                    lands(x, 0.985, 'the bottom edge, in the window')
+                expect(page.locator('#controlHint')).to_contain_text('vissza: bal')
+                page.locator('#btnFullscreen').click()
+                until('() => Boolean(document.fullscreenElement) && canvas().getBoundingClientRect().height === innerHeight', 'full screen')  # (the chat beside it)
+                page.mouse.move(640, 400)
+                page.wait_for_timeout(300)
+                for x in (0.03, 0.5, 0.97):
+                    lands(x, 0.985, 'the bottom edge, in full screen')
+                lands(0.2, 0.01, 'the top edge, in full screen')
+                expect(page.locator('#controlHint')).to_be_visible()
+                expect(page.locator('#btnMute')).to_be_hidden()
+                if args.shots:
+                    page.screenshot(path=str(args.shots / 'iranyitas-teljes.png'))
+                page.locator('#controlHint').hover()
+                expect(page.locator('#btnMute')).to_be_visible()
+                if args.shots:
+                    page.screenshot(path=str(args.shots / 'iranyitas-teljes-nyitva.png'))
+                page.locator('#btnExitFullscreen').click()
+                until('() => !document.fullscreenElement', 'the window again')
+                extra = 7
+                ok('its bottom edge is clicked there, not on the page\'s controls: in the window and in full screen')
+                assert page.evaluate('() => canvas().style.cursor') in ('none', ''), 'one pointer over the picture'
+
+                # left Ctrl + left Alt gives the mouse and the keyboard back; AltGr (left Ctrl, right Alt) does not; K asks
+                # again – once, however long it is held
+                pressed = lambda: page.locator('#btnControl').get_attribute('aria-pressed')
+                page.keyboard.down('ControlLeft')
+                page.keyboard.down('AltRight')
+                page.wait_for_timeout(150)
+                assert pressed() == 'true', 'AltGr is a key of the computer\'s'
+                page.keyboard.up('AltRight')
+                page.keyboard.up('ControlLeft')
+                for first, second in (('ControlLeft', 'AltLeft'), ('AltLeft', 'ControlLeft')):
+                    page.keyboard.down(first)
+                    page.keyboard.down(second)
+                    expect(page.locator('#btnControl')).to_have_attribute('aria-pressed', 'false', timeout=2000)
+                    expect(page.locator('#controlHint')).to_be_hidden()
+                    page.keyboard.up(second)
+                    page.keyboard.up(first)
+                    page.keyboard.down('KeyK')
+                    for _ in range(3):
+                        page.keyboard.down('KeyK')  # (held: the browser repeats it)
+                    page.keyboard.up('KeyK')
+                    expect(page.locator('#btnControl')).to_have_attribute('aria-pressed', 'true', timeout=5000)
+                ok('left Ctrl + left Alt, in either order, gives the mouse and the keyboard back; AltGr does not; K asks again')
+                if args.shots:
+                    page.screenshot(path=str(args.shots / 'iranyitas-ablak.png'))
                 box = page.locator('#directCanvas').bounding_box()
                 cx, cy = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
                 for i in range(20):
@@ -228,13 +306,14 @@ def main():
             print('applied at the computer:', applied, '| sent by the page:', sent, flush=True)
             assert applied['abs'] >= 20, applied
             ok(f"{applied['abs']} pointer moves applied")
-            assert applied['buttonDown'] == 32 and applied['buttonUp'] == 32, applied
-            ok('the thirty clicks on the target and the two after them (left, right) pressed and released')
+            assert applied['buttonDown'] == applied['buttonUp'] == 32 + extra, applied
+            ok('the clicks on the target, on the edges and the two after them (left, right): pressed and released')
             assert applied['wheel'] == 120, applied
             ok('the wheel: one notch up')
-            assert applied['keyDown'] == applied['keyUp'] == 4, applied
+            # A, Shift, B, C; AltGr's two; the first key of each way back
+            assert applied['keyDown'] == applied['keyUp'] == 4 + 2 + 2, applied
             assert applied['keysHeld'] == 0, applied
-            ok('keys: A, Shift+B and C – every press released, C let go when control ended')
+            ok('keys: A, Shift+B and C, AltGr, the first key of each way back – every press released, C let go when control ended')
             assert applied['pads'] >= 2 and applied['padNeutral'] is True, applied
             ok('the game controller: its states applied, neutral again at the end')
         except Exception:

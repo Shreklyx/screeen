@@ -426,6 +426,8 @@
 
   /* ------------------------------------------------ the controller (one page, while control is given) */
 
+  const CTRL_LEFT = 224;
+  const ALT_LEFT = 226;
   // ev.buttons' bits (left, right, middle, back, forward) → input.h's: the same order, from bit 1
   const heldBits = (ev) => (ev.buttons & 31) << 1;
 
@@ -434,10 +436,12 @@
    * to the computer; offset() → the computer's clock minus ours (ms) or null; pads: how many virtual controllers
    * the computer has; mode: 'remote' (the pointer where it is on the picture) | 'gaming' (pointer lock: raw
    * relative motion, the OS's acceleration left out where the browser can); text: the computer takes typed text;
-   * onRelease(): everything held was let go of (the page lost the focus). Fingers are not taken from the page here: they
-   * come as what they mean (touch-control.js) through press, move, wheel, key and write.
+   * onRelease(): everything held was let go of (the page lost the focus); onTakeBack(): left Ctrl and left Alt (on a Mac
+   * left Control and left Option) together, in either order: the mouse and the keyboard are this computer's again.
+   * Fingers are not taken from the page here: they come as what they mean (touch-control.js) through press, move, wheel,
+   * key and write.
    */
-  function createController({ element, send, offset, pads = 0, mode = 'remote', text = false, onLock = () => {}, onRelease = () => {} }) {
+  function createController({ element, send, offset, pads = 0, mode = 'remote', text = false, onLock = () => {}, onRelease = () => {}, onTakeBack = () => {} }) {
     const doc = root.document;
     // (macOS tells no keyup of a key pressed with Cmd – see onKey)
     const mac = /Mac/.test(String(root.navigator?.platform || '')) || /Mac OS X/.test(String(root.navigator?.userAgent || ''));
@@ -584,6 +588,9 @@
         }
         if (events.length) push(...events);
       } else if (mode !== 'gaming' && ev.target === element) {
+        // (the computer's own pointer is in its picture: one is enough there – beside it ours is seen)
+        const cursor = buttons || absolute(ev) ? 'none' : '';
+        if (element.style.cursor !== cursor) element.style.cursor = cursor;
         moveTo(absolute(ev, buttons !== 0), !changed);
       }
     };
@@ -619,13 +626,19 @@
       ev.stopImmediatePropagation(); // (the page's own shortcuts do nothing while the computer is controlled)
       const down = ev.type === 'keydown';
       const modifier = u >= 224;
+      // (left Ctrl and left Alt, no other two: AltGr is a left Ctrl and a right Alt. The second one is not sent.)
+      if (down && ((u === CTRL_LEFT && held(ALT_LEFT)) || (u === ALT_LEFT && held(CTRL_LEFT)))) {
+        onTakeBack();
+        return true;
+      }
       // With Cmd held macOS tells no keyup of the other keys: such a key is a tap (one more for each repeat), and
       // what was down when Cmd is let go is let go with it – else it would stay held on the computer.
       if (mac && down && ev.metaKey && !modifier) {
         push({ type: EV.key, a: u, b: 1 }, { type: EV.key, a: u, b: 0 });
         return true;
       }
-      if (held(u) === (down ? 1 : 0)) return true; // (a repeat: the computer makes its own)
+      // (a repeat: the computer makes its own – and of a key that was down before control began, nothing until it is let go)
+      if (held(u) === (down ? 1 : 0) || (down && ev.repeat)) return true;
       push({ type: EV.key, a: u, b: down ? 1 : 0 });
       if (mac && !down && (u === 227 || u === 231))
         for (let k = 4; k < 224; k++) if (held(k)) push({ type: EV.key, a: k, b: 0 });

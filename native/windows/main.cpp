@@ -3037,7 +3037,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == VK_RETURN && g.modal.pairId.empty() && g.modal.controlId.empty()) g.closeModal(true);
         return 0;
       }
-      if (g.screen == Screen::Viewing) {
+      if (g.screen == Screen::Viewing && !(lp & (1 << 30))) { // (held down: once)
         if (wp == 'F' || (wp == VK_ESCAPE && g.fullscreen)) toggleFullscreen();
         else if (wp == 'S') {
           g.stats = !g.stats;
@@ -3604,6 +3604,12 @@ int uiShots(const std::wstring& dir) {
   check("Escape gives the keys back to the picture", GetFocus() == g.wnd);
   pressKeys({'K'});
   check("K closes the control panel", !g.panelOpen);
+  // held down: the keyboard repeats it, the viewer does it once
+  const bool stats = g.stats;
+  for (int i = 0; i < 4; ++i) PostMessageW(g.wnd, WM_KEYDOWN, 'S', LPARAM(MapVirtualKeyW('S', MAPVK_VK_TO_VSC)) << 16 | 1 | (i ? 1 << 30 : 0));
+  pumpFor(60);
+  check("a letter held down: once", g.stats != stats);
+  g.stats = stats;
   // a computer not paired yet: its link is asked for
   setChatOpen(false);
   g.picture = false;

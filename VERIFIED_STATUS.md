@@ -19,6 +19,22 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a páro
 
 A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
+## Irányítás asztali böngészőből (a 2.2.152 utáni kiadás, 2026. december 30. éjjel)
+
+- **Kattintható a távoli tálca.** A weboldal saját kezelősávja a kép alján ült, és láthatatlanul is elvette a kattintást. Irányításkor most a kép alatt van. Teljes képernyőn csak egy kis fül marad fent középen, az egér alatt nyílik ki.
+- **Vissza a saját gépedre.** A böngészőben is a bal Ctrl + bal Alt adja vissza az egeret és a billentyűzetet, Macen a bal Control + bal Option, bármelyik sorrendben. Az AltGr és a jobb oldali billentyűk nem.
+- **Gyorsbillentyűk.** Az F, S, M, H, C és K egy lenyomásra egyszer kapcsol, nyomva tartva sem ismétlődik, a Windows-appban sem. Ha egy billentyűt már az irányítás kezdete előtt lenyomtál, az nem íródik be a távoli gépen.
+- **Egy egérmutató.** A távoli kép fölött a böngésző saját nyila eltűnik, mellette látszik.
+
+| Ellenőrzés | Állapot | Eredmény |
+| --- | --- | --- |
+| Weboldal és szerver tesztjei | Sikeres | 233-ból 232 sikerült, 1 kimaradt |
+| Ugyanezek a C++ szerverrel | Sikeres | 60-ból 60 |
+| Natív tesztek a Macen | Sikeres | 39-ből 39 |
+| Két program közti próbák és a böngészős próbák Chrome-ban | Sikeres | mind hibátlan, a teljes kör 167 másodperc |
+| A Windows-app | Nem futott | hibátlanul lefordul, valódi Windowson nem indult el |
+| Safari, Firefox, Windowson futó böngésző | Nem futott | |
+
 ## Telefonról irányítás, szövegbevitel, képernyőváltás (a 2.2.152 utáni kiadás, 2026. december 30. este)
 
 - **Telefonról is irányíthatsz.** Egy érintés kattint, két gyors érintés duplán, a hosszú a jobb gomb. Ha a második érintésnél lent marad az ujjad, azzal húzol. Két ujjal görgetsz, széthúzva a képet nagyítod, és ebből soha nem lesz kattintás. Érintőpad módban az ujjad a távoli mutatót viszi.

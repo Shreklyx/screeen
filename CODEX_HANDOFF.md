@@ -17,6 +17,14 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 - **Not tried:** a real phone (Android Chrome, iPhone Safari), its real keyboard, a Bluetooth keyboard or mouse; Safari and Firefox. The phone here is Chromium's: its size, touch input and input method are the browser's own, the on-screen keyboard's height is played.
 - **A phone that shares its screen** needs native programs (Android MediaProjection, iOS ReplayKit). Neither Xcode nor the Android SDK is on this Mac: blocked, nothing written yet.
 
+## 2026-12-30 (night) — a computer controlled from a desktop browser (Claude Code)
+
+- **Found:** the page's own bar lies over the bottom of the picture. While it was hidden it still took the clicks, so the remote task bar could not be clicked from a browser. Now a control room has the bar under the picture; over the whole screen only a small tab stays at the top centre, which opens under the pointer; a hidden bar takes no click.
+- **Left Ctrl + left Alt** (Mac: left Control + left Option), in either order, gives mouse and keyboard back to this computer in the browser too. The second key is not sent, the first is let go. AltGr (left Ctrl + right Alt) and the right-hand keys do not count.
+- **Keys of the viewer** (F, S, M, H, C, K) switch once per press; a letter held down does nothing more, on the Windows app too. A key that was already down when control began is not typed at the other computer: its repeats came as new presses before (`control_native.py` counts them).
+- **One pointer:** over the remote picture the browser's own pointer is hidden, beside it (black bars, chat, bar) it is seen.
+- **Tried here:** `npm test` 233: 232 passed, 1 skipped; C++ server 60/60; CTest 39/39; all session scripts and browser scripts of the list below, `control_native.py` with its new checks. Windows x64 cross build only; **not run on Windows**.
+
 ## 2026-12-30 — an account's own devices, rooms and codes; three tabs (Claude Code)
 
 - **Devices.** An account's device is its X25519 public key. With the sign-in goes `device-hello`; the server answers with a key of its own for this connection, and after the sign-in the client proves the device key (`account-device {id, name, os, proof}`). Approved at once: the device that made the account, a passkey sign-in, password + authenticator code. A password alone waits for `device-approve {id, password}` from an approved one. `device-remove` ends its sign-ins and connections at once. A server from before this does not answer, and nobody waits for it.

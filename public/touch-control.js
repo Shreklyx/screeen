@@ -313,9 +313,10 @@
    * watch: the picture's frame with what belongs to it; stage: the picture's place in it; canvas(): the picture;
    * bar, field: the tools and the keyboard's field (index.html: #touchBar, #touchField); store: { get, set };
    * control(): remote-control.js' controller, or null; info(): { os, screens, screen, gaming, width (the shared picture's),
-   * doubleClickMs }; say(text), zoomed(z): what the page does; tools: what its own buttons do, by their ids.
+   * doubleClickMs }; say(text), zoomed(z), changed() – control began or ended, the tools came up or went: what the page
+   * does; tools: what its own buttons do, by their ids.
    */
-  function create({ watch, stage, canvas, bar, field, store, control, info, say, zoomed = () => {}, tools = {} }) {
+  function create({ watch, stage, canvas, bar, field, store, control, info, say, zoomed = () => {}, changed = () => {}, tools = {} }) {
     const doc = root.document;
     const $ = (id) => bar.querySelector(`#${id}`);
     const view = new View();
@@ -689,6 +690,7 @@
         room();
       } else if (doc.activeElement === field) field.blur();
       sync();
+      changed();
       fit();
     }
 
@@ -701,6 +703,7 @@
         hold = false;
         fingers.grabAtOnce = false;
         show(root.matchMedia('(hover: none) and (pointer: coarse)').matches);
+        changed();
         place();
       },
       /** Control is over (its presses are let go of by the controller). */

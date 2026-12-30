@@ -76,7 +76,8 @@ function page({ ua = 'Mozilla/5.0 (Windows NT 10.0) Chrome/159.0', mode = 'remot
     }
     return true;
   };
-  const ctl = context.ScreenShareRemote.createController({ element: picture, send: take, offset: () => 0, mode });
+  const back = { times: 0 };
+  const ctl = context.ScreenShareRemote.createController({ element: picture, send: take, offset: () => 0, mode, onTakeBack: () => { back.times++; ctl.stop(); } });
   const settle = () => new Promise((r) => { setImmediate(r); });
   let stamp = 0;
   const pointer = async (type, { x = 500, y = 400, button = -1, buttons = 0, target = picture, id = 1, ...more } = {}) => {
@@ -93,7 +94,7 @@ function page({ ua = 'Mozilla/5.0 (Windows NT 10.0) Chrome/159.0', mode = 'remot
     await settle();
   };
   const presses = (b) => got.events.filter((e) => e[0] === 'button' && e[1] === b).map((e) => e[2]);
-  return { doc, win, picture, newPicture, timers, ctl, got, pointer, key, wheel, presses, settle };
+  return { doc, win, picture, newPicture, timers, ctl, got, back, pointer, key, wheel, presses, settle };
 }
 
 const LEFT = 1, RIGHT = 2, MIDDLE = 3;
@@ -238,6 +239,49 @@ test('macOS never says the release of a key pressed with Cmd: it is a tap, and n
   await w.key('keydown', 'MetaLeft', { metaKey: true });
   await w.key('keydown', 'KeyC', { metaKey: true });
   assert.deepEqual([...w.got.keys].sort((a, b) => a - b), [6, 227]);
+});
+
+test('left Ctrl + left Alt, in either order: this computer has the keyboard back; the second key is not sent, the first let go', async () => {
+  for (const [first, second, sent] of [['ControlLeft', 'AltLeft', 224], ['AltLeft', 'ControlLeft', 226]]) {
+    const p = page();
+    await p.key('keydown', first);
+    assert.equal(p.back.times, 0, `${first} alone is a key`);
+    await p.key('keydown', second);
+    assert.equal(p.back.times, 1);
+    assert.deepEqual(p.got.events.filter((e) => e[0] === 'key'), [['key', sent, 1], ['key', sent, 0]]);
+    await p.key('keydown', second, { repeat: true });
+    assert.equal(p.back.times, 1, 'once');
+  }
+  // AltGr (Windows: a left Ctrl and a right Alt), the right ones, a mix of sides: keys like any other
+  for (const pair of [['ControlLeft', 'AltRight'], ['ControlRight', 'AltRight'], ['ControlRight', 'AltLeft'], ['AltRight', 'ControlLeft']]) {
+    const p = page();
+    for (const code of pair) await p.key('keydown', code);
+    assert.equal(p.back.times, 0, pair.join(' + '));
+    assert.equal(p.got.keys.size, 2);
+  }
+});
+
+test('a key held since before control began: its repeats are not typed at the computer', async () => {
+  const p = page();
+  await p.key('keydown', 'KeyK', { repeat: true });
+  await p.key('keydown', 'KeyK', { repeat: true });
+  await p.key('keyup', 'KeyK');
+  assert.equal(p.got.events.length, 0);
+  await p.key('keydown', 'KeyK');
+  await p.key('keydown', 'KeyK', { repeat: true }); // (the computer repeats it itself)
+  await p.key('keyup', 'KeyK');
+  assert.deepEqual(p.got.events.map((e) => e[2]), [1, 0]);
+});
+
+test('one pointer over the picture: the computer\'s own, which is in it; beside it this one\'s is seen', async () => {
+  const p = page();
+  await p.pointer('pointermove', { x: 500, y: 400 });
+  assert.equal(p.picture.style.cursor, 'none');
+  await p.pointer('pointermove', { x: 500, y: 20 }); // (the black bar above it)
+  assert.equal(p.picture.style.cursor, '');
+  await p.pointer('pointermove', { x: 500, y: 400 });
+  p.ctl.stop();
+  assert.equal(p.picture.style.cursor, '', 'back at once when control ends');
 });
 
 test('stop(): what is held is let go, the listeners are gone', async () => {

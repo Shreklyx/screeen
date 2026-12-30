@@ -2627,6 +2627,7 @@ function initViewerUi() {
       width: viewer.direct?.srcW || 0, doubleClickMs: viewer.control.doubleClickMs,
     }),
     say: (text) => toast(text, 'info', 4000),
+    changed: syncControlHint, // (its tools came up, or went)
     zoomed: () => { if (viewer.direct) viewer.direct.fitAt = 0; }, // (drawn with as many pixels as are seen now)
     tools: { touchEnd: () => setControl(false), touchScreen: nextScreen, touchMute: toggleMute, touchChat: () => toggleChat(), touchFull: toggleFullscreen },
   });
@@ -2645,17 +2646,21 @@ function initViewerUi() {
     syncMuteUi();
   });
 
+  const viewerKeys = {
+    f: toggleFullscreen,
+    m: toggleMute,
+    h: toggleSpatial,
+    s: toggleStats,
+    c: () => toggleChat(),
+    k: () => { if (!$('#btnControl').hidden) setControl(!viewer.control.want); },
+  };
   document.addEventListener('keydown', (e) => {
-    if ($('#view-viewer').hidden || e.ctrlKey || e.metaKey || e.altKey || viewer.control.ctl) return;
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+    if ($('#view-viewer').hidden || e.ctrlKey || e.metaKey || e.altKey || viewer.control.ctl || document.querySelector('dialog[open]')) return;
+    if (e.target instanceof Element && e.target.closest('input:not([type=range]), textarea, select')) return;
     const k = e.key.toLowerCase();
-    if (k === 'f') toggleFullscreen();
-    else if (k === 'm') toggleMute();
-    else if (k === 'h') toggleSpatial();
-    else if (k === 's') toggleStats();
-    else if (k === 'c') toggleChat();
-    else if (k === 'escape' && $('#watch').classList.contains('pseudo-full')) { $('#watch').classList.remove('pseudo-full'); syncFullscreenExit(); }
-    else return;
+    if (k === 'escape' && $('#watch').classList.contains('pseudo-full')) { $('#watch').classList.remove('pseudo-full'); syncFullscreenExit(); }
+    else if (!Object.hasOwn(viewerKeys, k)) return;
+    else if (!e.repeat) viewerKeys[k](); // (held down: once)
     e.preventDefault();
   });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && hasPicture()) requestWakeLock(); });
@@ -2947,10 +2952,11 @@ function syncControlUi() {
   if (!btn) return;
   const d = viewer.direct;
   btn.hidden = !(CONTROL_KINDS.has(viewer.kind) && d?.deviceAuth && d.state === 'connected');
+  $('#watch').classList.toggle('control-room', CONTROL_KINDS.has(viewer.kind)); // (the page's controls: beside the picture)
   const st = viewer.control.state;
   btn.setAttribute('aria-pressed', String(st === 'granted'));
   btn.classList.toggle('asking', st === 'asked');
-  btn.title = st === 'granted' ? 'Irányítás befejezése' : st === 'asked' ? 'Irányítás kérése…' : 'A gép irányítása';
+  btn.title = st === 'granted' ? 'Irányítás befejezése' : st === 'asked' ? 'Irányítás kérése…' : 'A gép irányítása (K)';
   btn.setAttribute('aria-label', btn.title);
   const { screens, screen } = viewer.control;
   $('#btnScreen').hidden = !(st === 'granted' && screens > 1);
@@ -3071,6 +3077,10 @@ function onControlAnswer(msg) {
       text: msg.text === true,
       onLock: () => syncControlUi(),
       onRelease: () => viewer.touch.released(),
+      onTakeBack: () => {
+        setControl(false);
+        toast(`Az egér és a billentyűzet újra ezé a gépé. ${gaming ? 'Játékhoz' : 'Irányításhoz'} nyomd meg a K-t vagy a nyíl gombot.`, 'info', 5000);
+      },
     });
     c.state = 'granted';
     syncKeyboardLock();
@@ -3078,7 +3088,7 @@ function onControlAnswer(msg) {
     fillWindow(viewer.touch.shown);
     toast(viewer.touch.shown
       ? (gaming ? 'Irányítod a gépet. Az ujjad az egeret mozgatja, egy érintés kattint.' : 'Irányítod a gépet. Egy érintés kattint, a hosszú a jobb gomb, két ujjal görgetsz.')
-      : (gaming ? 'Irányítod a gépet. Kattints a képre az egér befogásához, az Esc engedi el.' : 'Irányítod a gépet.'), 'info', 5000);
+      : `Irányítod a gépet.${gaming ? ' Kattints a képre az egér befogásához, az Esc engedi el.' : ''} Vissza: ${TAKE_BACK}. Itt maradnak például: ${STAYS_HERE}.`, 'info', 6000);
   } else {
     stopControl(false);
     c.want = false;
@@ -3086,6 +3096,21 @@ function onControlAnswer(msg) {
     if (msg.why && msg.why !== 'released') toast(CONTROL_TEXT[msg.why] || 'Az irányítás véget ért.', 'warn', 5000);
   }
   syncControlUi();
+}
+
+// the way back with a keyboard, and what never leaves this computer: the page is not told of such keys – but in full screen,
+// where the browser has a Keyboard Lock (Chromium), of most of them it is
+const TAKE_BACK = IS_MAC ? 'bal Control + bal Option' : 'bal Ctrl + bal Alt';
+const STAYS_HERE = IS_MAC ? 'Cmd+Tab, Cmd+Q, Cmd+W' : 'Alt+Tab, Ctrl+W, a Win gomb';
+
+/** The way back is in sight as long as the mouse and the keyboard are the computer's. */
+function syncControlHint() {
+  const on = Boolean(viewer.control.ctl) && !viewer.touch?.shown;
+  $('#watch').classList.toggle('controlling', on);
+  const hint = $('#controlHint');
+  hint.hidden = !on;
+  hint.textContent = `Irányítod a gépet · vissza: ${TAKE_BACK}`;
+  hint.title = `Ezen a gépen maradnak például: ${STAYS_HERE}.${navigator.keyboard?.lock ? ' Teljes képernyőn a legtöbbjük is átmegy.' : ''}`;
 }
 
 /** Control ends here: everything held is let go there (sent at once). keepWant: asked again on the next connection. */
@@ -3098,6 +3123,7 @@ function stopControl(keepWant = true) {
   c.state = keepWant && c.want ? 'asked' : 'off';
   syncKeyboardLock();
   viewer.touch?.end();
+  syncControlHint();
   if (c.state === 'off') fillWindow(false); // (else it comes back in a moment)
 }
 
