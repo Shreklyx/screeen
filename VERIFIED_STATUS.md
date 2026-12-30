@@ -19,16 +19,31 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a páro
 
 A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
+## Három fül, saját gépek jóváhagyással, biztonságosabb frissítés (a 2.2.152 utáni kiadás, 2026. december 30.)
+
+- **Három fül: Gépek, Szobák, Megosztás (Mac és weboldal).** Minden gép egy sor, külön Nézés és Irányítás gombbal. Ha az egyik most nem használható, a sor megmondja, miért, és mi segít. A fiók, az eszközök és a biztonság a profil mögött van. A Windows-appban még a régi fülek vannak.
+- **Teljes képernyő a Macen.** Csak a bal Control + bal Option lép vissza az ablakba. Az F, az Esc és a dupla kattintás nem. A Mac saját egérmutatója nem látszik a távoli kép fölött.
+- **Saját gépek párosítás nélkül.** A fiók jóváhagyott eszközei egy kattintással elérik azt a gépet, amelyiken ezt bekapcsolták. Aki csak a jelszót tudja, annak az eszköze jóváhagyásra vár. Az eltávolított eszköz azonnal kiesik, és amit lenyomva tartott, az felenged. A szerverben, a közös programmagban és a weboldalon kész. **Az appokban a kapcsolója még nincs benne, ezért ott egyelőre marad a párosítás.**
+- **Mi változik ezzel a bizalomban.** Párosításkor te hasonlítod össze a kódot a két gépen. Párosítás nélkül a szerver listája mondja meg, melyik eszköz a tiéd. Ezért ez gépenként külön kapcsoló lesz, és ha a szerver elhallgat, tíz perc után a gép senkit nem enged be ilyen alapon. A párosított eszközök ettől függetlenül bejutnak.
+- **Beírható meghívókód.** Az ideiglenes meghívóhoz kérhető egy tízbetűs kód (például k7x2p-q9m4t). Fiók és link nélkül is elég, és nem keverhető össze a hatjegyű szobakóddal.
+- **Állandó szoba törlése.** A kódja és a meghívói is megszűnnek, a nézők megtudják, miért ért véget.
+- **Frissítés.** Csak ép, ellenőrzött és elinduló frissítés kerül a helyére. Ha az új változat nem jön fel, az előző visszaáll. A „Naprakész” csak akkor jelenik meg, ha a kiadás tényleg ezt válaszolta.
+- **Tesztváltozat.** Külön app, saját névvel, beállításokkal és mappákkal, a kiadott mellett. Nem frissíti magát, és a nyilvános frissítő sem cseréli le.
+- **Tesztkép.** Minden képkocka megmondja, melyik ő, ezért képpontonként ellenőrizhető, mi hiányzik, késik vagy más színű.
+- **Tesztek.** A szerver és a weboldal 198 tesztjéből 197 sikerült, egy kimaradt, hiba nem volt. A C++ szerverrel 55 tesztből 55. Mind a 34 natív teszt átment. A két program közti próbák mind hibátlanok (párosítás, vezérlés, hang, meghívó, fiók, saját eszközök). Régi és új változat együtt: 12 párosításból 12. Chrome-ban sikerült a belépés, a megosztás, a beírható kód, az irányítás párosítással és párosítás nélkül is. A windowsos app hibátlanul lefordul.
+- **Nincs kipróbálva:** a fenti változások valódi Windows-gépen és két valódi gép között, a Mac teljes képernyője valódi kijelzőn (az app ablakában, a macOS szerepét eljátszva igen), valamint a weboldal Safariban, Firefoxban és valódi telefonon.
+- **Nyitott.** Az új szerver és weboldal csak akkor él a nyilvános címen, ha ott lefut a `deploy/install.sh`. Addig az új appok a régi szerverrel a korábbi módon működnek.
+
 ## Stabilabb kapcsolat, egérgombok és fejlesztői mód (a 2.2.152 utáni kiadás, 2026. december 29.)
 
 - **Egérgombok a böngészőben.** Több gomb egyszerre is helyesen megy át, és minden lenyomás pontosan egyszer. Megszakadt érintéskor minden gomb felenged. A kép melletti fekete sávból nem indul kattintás.
 - **Megszakított képernyőválasztás.** Ha a böngésző képernyőválasztóját bezárod, a másik lapon futó megosztás megy tovább. Eddig leállt.
 - **Hamis veszteség.** A WebSocketen átvitt képek után az app elveszettnek hitte a csomagokat, és újra kérte őket. Mérve: 30 UDP-, 100 WebSocket-, majd 30 UDP-kép után egyetlen kérés sem ment ki.
 - **UDP-relé.** Ha a relé csak az indulás után válik elérhetővé, az app most észreveszi és átvált rá.
-- **Szüneteltetés és kiléptetés.** Szünetben a nézők a szobában maradnak. A megosztó külön művelettel minden nézőt kiléptethet, és a kiléptetett eszköz nem jön vissza magától. A weboldalon gomb is van hozzá, az appokban egyelőre csak a motor tudja. A nyilvános szerver frissítése után használható.
+- **Szüneteltetés és kiléptetés.** Szünetben a nézők a szobában maradnak. A megosztó külön művelettel minden nézőt kiléptethet, és a kiléptetett eszköz nem jön vissza magától. A weboldalon és a Mac-appban gomb is van hozzá, a windowsosban egyelőre csak a motor tudja. A nyilvános szerver frissítése után használható.
 - **Régi és új változat együtt.** Mind a 12 párosítás hibátlan képet adott: régi és új megosztó, régi és új néző, régi és új szerver, közvetlen, relés és WebSocketes úton.
 - **Fejlesztői mód (devkit).** Külön eszköz a saját Windows-tesztgéphez, saját MCP-szerverrel a Claude Code-hoz. Nincs benne az appokban, a telepítőben és a weboldalon, és alapból kikapcsolt.
-- **Nincs kipróbálva:** a fejlesztői mód valódi Windows-gépen. A Windows-telepítője és a GPU-, hang- és bemeneti próbaprogramjai még készülnek. Eddig a Macen futó szimulációval, saját OpenSSH-kiszolgálóval és valódi Claude Code-dal futott végig.
+- **Nincs kipróbálva:** a fejlesztői mód valódi Windows-gépen. A Windows-telepítője elkészült, de csak szimulált Windowson futott végig (27 ellenőrzésből 27). A GPU-, hang- és bemeneti próbaprogramjai még készülnek. Eddig a Macen futó szimulációval, saját OpenSSH-kiszolgálóval és valódi Claude Code-dal futott végig.
 
 ## A késés útvonalai és az állandó elérés (a 2.2.147 utáni kiadás, 2026. december 24.)
 

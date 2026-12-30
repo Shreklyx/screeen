@@ -52,8 +52,10 @@ test('devkit: a stopped program takes everything it started with it', { skip: pr
   p.stop('cancelled');
   const r = await p.done;
   assert.equal(r.stopped, 'cancelled');
-  await new Promise((r) => setTimeout(r, 100));
-  assert.throws(() => process.kill(Number(lines[0]), 0), { code: 'ESRCH' });
+  // (what it left behind is ended with it; the system clears it away a moment later – on a busy computer a longer one)
+  const there = () => { try { return process.kill(Number(lines[0]), 0); } catch (e) { assert.equal(e.code, 'ESRCH'); return false; } };
+  for (const end = Date.now() + 3000; there() && Date.now() < end;) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(there(), false);
 });
 
 test('devkit: names Windows cannot hold, and paths that lead out, are told', () => {

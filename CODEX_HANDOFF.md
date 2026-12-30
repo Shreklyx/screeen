@@ -4,6 +4,14 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
+## 2026-12-30 — an account's own devices, rooms and codes; three tabs (Claude Code)
+
+- **Devices.** An account's device is its X25519 public key. With the sign-in goes `device-hello`; the server answers with a key of its own for this connection, and after the sign-in the client proves the device key (`account-device {id, name, os, proof}`). Approved at once: the device that made the account, a passkey sign-in, password + authenticator code. A password alone waits for `device-approve {id, password}` from an approved one. `device-remove` ends its sign-ins and connections at once. A server from before this does not answer, and nobody waits for it.
+- **Without pairing.** `EngineConfig::ownDevices` (off by default; no app sets it yet, `ss-cli host --own-devices` does): the account's approved devices control this computer while it is approved itself, for at most `ownGraceMs` (10 minutes) after the server's last word. Pairing stays as it was, and stays the strict way: there the owner compares the code, here the server's list introduces the devices.
+- **Rooms.** `account.rooms` lists the account's rooms (permanent ones wait there), `room-delete {code}` gives one up. An invitation made with `short: true` has a ten-letter code of its own (`join {code}`); a longer code is never cut to six characters, except an older app's 32-character code + key.
+- **The home screen's words** are in two places that have to agree: `native/common/computers.h` and `words` in `public/account.js`. `test/fixtures/home-words.json` holds both to it (`computers_test`, `test/home-words.test.js`).
+- **Still to do:** the switches for all this in the Mac app, the three tabs in the Windows app, then the rest of the plan. `VERIFIED_STATUS.md` says what was tried and what was not.
+
 ## 2026-12-15 — session types, device pairing, remote control (Claude Code; branch `claude/esport-2026-12-15`, merged into 2.1.0 on 2026-12-17, see the end)
 
 First stage of the esport engine + permanent remote access program. Order: session types and permissions first, so input is never reachable with a guest's code or link.
