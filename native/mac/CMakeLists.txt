@@ -91,6 +91,25 @@ if(SS_TESTS)
     "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox" "-framework ScreenCaptureKit")
   add_test(NAME mac_capture_stop_test COMMAND mac_capture_stop_test)
 
+  # the QR codes the Windows app makes itself, read by the Mac's own reader
+  add_executable(mac_qr_read_test qr_read_test.mm)
+  set_source_files_properties(qr_read_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+  target_link_libraries(mac_qr_read_test PRIVATE "-framework Foundation" "-framework CoreGraphics" "-framework CoreImage")
+  add_test(NAME mac_qr_read_test COMMAND mac_qr_read_test)
+
+  # the Windows app's own screens, drawn and pressed here (a local simulation: its Windows part is a stand-in) – and on a real
+  # server (tests/windows_screens_session.sh)
+  set_source_files_properties(../windows/test/canvas_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+  foreach(t shell live)
+    add_executable(windows_${t}_test ../windows/test/${t}_test.cpp ../windows/test/canvas_mac.mm ../windows/look.cpp
+      ../windows/widgets.cpp ../windows/shell.cpp ../windows/shell_home.cpp ../windows/shell_sharing.cpp)
+    target_include_directories(windows_${t}_test PRIVATE ../windows ../common)
+    target_compile_definitions(windows_${t}_test PRIVATE SS_VERSION="${SS_VERSION}" SS_ICON="${CMAKE_CURRENT_SOURCE_DIR}/icon.png")
+    target_compile_options(windows_${t}_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    target_link_libraries(windows_${t}_test PRIVATE sscore "-framework AppKit" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
+  endforeach()
+  add_test(NAME windows_shell_test COMMAND windows_shell_test)
+
   # the app itself, compiled into its tests: where a click on the picture lands, the always-available Mac's
   # question about a device that wants to be paired, the account gate and the control panel, the picture over the whole
   # screen and back (none shows a window)

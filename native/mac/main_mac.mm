@@ -50,7 +50,9 @@
 #include "../common/hid_keys.h"
 #include "capture_mac.h"
 #include "channel.h"
+#include "account_words.h"
 #include "computers.h"
+#include "room_code.h"
 #include "update_feed.h"
 #include "view_mode.h"
 #include "inject_mac.h"
@@ -1800,19 +1802,7 @@ static void openPrivacyPane(NSString* which) { // "ScreenCapture" | "Accessibili
 }
 
 /** Why the account refused what was asked of it. */
-static NSString* accountWhy(const std::string& c) {
-  return c == "account-auth"   ? @"Hibás jelszó."
-         : c == "account-code" ? @"Hibás kód. Nézd meg újra a hitelesítő alkalmazásban."
-         : c == "account-bad"  ? @"Az új jelszó legalább 10 karakter legyen."
-         : c == "account"      ? @"Előbb lépj be a fiókodba."
-         : c == "device"       ? @"Ezt csak egy már jóváhagyott eszközödön teheted meg."
-         : c == "notfound"     ? @"Ez már nincs a fiókodban."
-         : c == "rate"         ? @"Túl sok próbálkozás. Várj egy kicsit, és próbáld újra."
-         : c == "offline"      ? @"Nem érem el a szervert. Nézd meg az internetkapcsolatot."
-         : c == "timeout"      ? @"A szerver nem válaszolt. Próbáld újra."
-         : c == "storage"      ? @"A szerver nem tudta elmenteni. Próbáld újra később."
-                               : S("Nem sikerült (" + c + ").");
-}
+static NSString* accountWhy(const std::string& c) { return S(home::accountWhy(c)); }
 
 /** One request of a window, signed in: `answer` hears what came of it, on the main thread, once the lists say so too. */
 static void askSignedIn(const Json& m, AccountAnswer answer) {
@@ -1849,11 +1839,7 @@ static void accountEvent(const Json& e) {
       gAccountAsks.clear(); // (nobody is signed in to hear of them)
       answer = nil;
       savePassword(@"", nil, @"account-token");
-      const std::string why = e["reason"].str("");
-      gAccountError = why == "expired" ? @"A belépésed lejárt vagy visszavonták. Lépj be újra."
-                      : why == "signed-out"     ? @"A fiókodból mindenhol kijelentkeztél."
-                      : why == "device-removed" ? @"Ezt a Macet eltávolították a fiókodból. Ha újra belépsz rajta, egy másik eszközödön jóvá kell hagynod."
-                                                : @"";
+      gAccountError = S(home::signedOutWhy(e["reason"].str(""), "Ezt a Macet"));
     }
   } else if (type == "computers") {
     if (gAccount.isObject()) gAccount.set("computers", e["list"]).set("rooms", e["rooms"]);
@@ -1886,18 +1872,7 @@ static void accountEvent(const Json& e) {
         gAccountCodeNeeded = true;
         gAccountError = @"";
       } else {
-        gAccountError = c == "account-auth"      ? @"Hibás felhasználónév vagy jelszó."
-                        : c == "account-code"    ? @"Hibás kód. Nézd meg újra a hitelesítő alkalmazásban."
-                        : c == "account-exists"  ? @"Ez a név már foglalt. Válassz másikat, vagy ha a tiéd, lépj be vele."
-                        : c == "account-bad"     ? @"A név 3–32 jel lehet (kis angol betű, szám, pont, kötőjel, aláhúzás), a jelszó legalább 10 karakter."
-                        : c == "register-closed" ? @"Ezen a szerveren most nem lehet új fiókot létrehozni."
-                        : c == "rate"            ? (registering ? @"Innen most nem hozható létre több fiók. Várj egy kicsit, és próbáld újra."
-                                                                : @"Túl sok próbálkozás. Várj egy kicsit, és próbáld újra.")
-                        : c == "offline"         ? @"Nem érem el a szervert. Nézd meg az internetkapcsolatot."
-                        : c == "timeout"         ? @"A szerver nem válaszolt. Lehet, hogy még nem tud fiókokat kezelni (frissíteni kell)."
-                        : c == "storage"         ? @"A szerver nem tudta elmenteni. Próbáld újra később."
-                        : c == "account-full"    ? (registering ? @"A szerveren nincs több hely új fióknak." : @"A fiókban nincs több hely (túl sok gép vagy belépés).")
-                                                 : S("Nem sikerült (" + c + ").");
+        gAccountError = S(home::gateWhy(c, registering));
       }
     }
   }
@@ -1956,39 +1931,10 @@ static void askAccount(const std::string& server, const Json& m) {
   [NSNotificationCenter.defaultCenter postNotificationName:kAccountChanged object:nil];
 }
 
-/** The room in what was typed or pasted: its code – and from a link its own key ("abc123.<26 letters>"),
- *  which stays with it (the engine sends only the code to the server; the key proves the sharer). */
-static std::string parseCode(NSString* text) {
-  std::string s = U(text);
-  size_t hash = s.find('#');
-  if (hash != std::string::npos) s = s.substr(hash + 1);
-  std::string code, key, invite;
-  // a temporary invitation's token after "~" (as it is: its letters' case counts)
-  size_t tilde = s.find('~');
-  if (tilde != std::string::npos) {
-    for (char ch : s.substr(tilde + 1))
-      if (isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_') invite += ch;
-    s = s.substr(0, tilde);
-    if (invite.size() != 22) invite.clear();
-  }
-  bool inKey = false;
-  for (char ch : s) {
-    if (ch == '.' && !inKey) {
-      inKey = true;
-      continue;
-    }
-    char c = char(tolower(static_cast<unsigned char>(ch)));
-    if (!inKey && isalnum(static_cast<unsigned char>(c))) code += c;
-    else if (inKey && ((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7'))) key += c;
-  }
-  return (key.size() == 26 ? code + "." + key : code) + (invite.empty() ? "" : "~" + invite);
-}
-
-/** The code alone, as shown (without the key or an invitation). */
-static std::string codeOnly(const std::string& room) { return room.substr(0, std::min(room.find('.'), room.find('~'))); }
-
-/** Opened as a temporary invitation's guest: with its link – or its own code, typed. Such a one only ever watches. */
-static bool asGuest(const std::string& room) { return room.find('~') != std::string::npos || roomkey::invitePass(room); }
+/** The room in what was typed or pasted (common/room_code.h). */
+static std::string parseCode(NSString* text) { return roomcode::read(U(text)); }
+static std::string codeOnly(const std::string& room) { return roomcode::only(room); }
+static bool asGuest(const std::string& room) { return roomcode::guest(room); }
 
 /** What is open at home: one of the three tabs, or the profile. */
 enum : NSInteger { kComputersPane, kRoomsPane, kSharePane, kProfilePane };

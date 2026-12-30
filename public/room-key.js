@@ -43,6 +43,23 @@
     return new Uint8Array(out);
   }
 
+  /** The code in what was typed or pasted – a room's, a temporary invitation's own, or a whole link's –, without the rest. */
+  function parseCode(input) {
+    let s = String(input || '').trim();
+    const hash = s.indexOf('#');
+    if (hash >= 0) s = s.slice(hash + 1);
+    const tilde = s.indexOf('~');
+    if (tilde >= 0) s = s.slice(0, tilde); // (a temporary invitation's token)
+    const dot = s.indexOf('.');
+    if (dot >= 0) s = s.slice(0, dot); // (what follows is the room's key)
+    return s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+
+  /** A temporary invitation's own code (the server's: ten letters, none easy to mix up): it opens its room alone – no
+   *  account, no link – and as it is read out: k7x2p-q9m4t. */
+  const isPass = (code) => /^[abcdefghjkmnpqrstuvwxyz23456789]{10}$/.test(code);
+  const passText = (code) => `${code.slice(0, 5)}-${code.slice(5)}`;
+
   /** The room's key from a link or "code.key" (none: null). */
   function parseRoomKey(input) {
     let s = String(input || '').trim();
@@ -79,5 +96,5 @@
     return diff === 0;
   }
 
-  root.RoomKey = { base32, unbase32, parseRoomKey, parseInvite, e2eProof, e2eProofOk };
+  root.RoomKey = { base32, unbase32, parseCode, parseRoomKey, parseInvite, isPass, passText, e2eProof, e2eProofOk };
 })(globalThis);

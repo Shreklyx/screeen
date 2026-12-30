@@ -107,12 +107,6 @@ inline std::string pairingHelp(const std::string& os) {
          "A linket illeszd be ide, és ott hagyd jóvá a párosítást.";
 }
 
-/** Under the account's computers: how another one gets there, and what it takes to control it. */
-inline const char* computersNote() {
-  return "Másik géped itt jelenik meg, ha azon is belépsz ugyanebbe a fiókba. Irányítani akkor tudod, ha ott be van kapcsolva az állandó elérés, "
-         "vagy fut a Távoli asztal vagy a Távoli játék megosztás. Az első irányítás előtt a két gépet egyszer párosítani kell.";
-}
-
 class Panel {
  public:
   static constexpr size_t kMaxLog = 100;

@@ -27,7 +27,7 @@ const wchar_t* kDisplayName = SS_PICK(L"Zeylu – állandó elérés", L"Zeylu T
 const wchar_t* kFolder = SS_PICK(L"\\Screeen", L"\\ZeyluTeszt"); // in %ProgramData% and %ProgramFiles%
 const wchar_t* kDescription =
     L"Elindítja a Zeylu háttérben futó megosztóját annak a felhasználónak, aki bekapcsolta az állandó elérést, "
-    L"hogy a gép a fiókja többi gépéről elérhető legyen. Kikapcsolható a Zeylu appban (Gépeim lap).";
+    L"hogy a gép a fiókja többi gépéről elérhető legyen. Kikapcsolható a Zeylu appban, a profilodnál.";
 
 std::wstring selfPath() {
   wchar_t p[MAX_PATH * 2] = {};

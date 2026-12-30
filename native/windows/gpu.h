@@ -9,6 +9,8 @@
 #include <cstring>
 #include <string>
 
+#include "text.h"
+
 namespace ss {
 
 using Microsoft::WRL::ComPtr;
@@ -117,21 +119,5 @@ class QuadPainter {
   ComPtr<ID3D11BlendState> alpha_;
   ComPtr<ID3D11RasterizerState> raster_;
 };
-
-inline std::string narrow(const wchar_t* w) {
-  int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-  if (n <= 1) return "";
-  std::string s(size_t(n - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
-  return s;
-}
-
-inline std::wstring widen(const std::string& s) {
-  if (s.empty()) return L"";
-  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-  std::wstring w(size_t(n), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), &w[0], n);
-  return w;
-}
 
 }  // namespace ss

@@ -1,0 +1,20 @@
+{
+  "cases": [
+    {"name": "a room's code", "typed": "k7x2pq", "code": "k7x2pq", "key": "", "invite": "", "room": "k7x2pq", "guest": false, "shown": "k7x2pq"},
+    {"name": "typed in capitals, with spaces", "typed": "  K7X 2PQ ", "code": "k7x2pq", "key": "", "invite": "", "room": "k7x2pq", "guest": false, "shown": "k7x2pq"},
+    {"name": "a whole link", "typed": "https://pelda.hu/#k7x2pq.abcdefghijklmnopqrstuvwxy2", "code": "k7x2pq", "key": "abcdefghijklmnopqrstuvwxy2", "invite": "", "room": "k7x2pq.abcdefghijklmnopqrstuvwxy2", "guest": false, "shown": "k7x2pq"},
+    {"name": "a link without a key", "typed": "https://pelda.hu/#k7x2pq", "code": "k7x2pq", "key": "", "invite": "", "room": "k7x2pq", "guest": false, "shown": "k7x2pq"},
+    {"name": "code and key alone", "typed": "k7x2pq.ABCDEFGHIJKLMNOPQRSTUVWXY2", "code": "k7x2pq", "key": "abcdefghijklmnopqrstuvwxy2", "invite": "", "room": "k7x2pq.abcdefghijklmnopqrstuvwxy2", "guest": false, "shown": "k7x2pq"},
+    {"name": "a key cut short is none", "typed": "https://pelda.hu/#k7x2pq.abcdefghijklmnopqrst", "code": "k7x2pq", "key": "", "invite": "", "room": "k7x2pq", "guest": false, "shown": "k7x2pq"},
+    {"name": "a temporary invitation's link", "typed": "https://pelda.hu/#k7x2pq.abcdefghijklmnopqrstuvwxy2~AbC-dEf_GhIjKlMnOpQrSt", "code": "k7x2pq", "key": "abcdefghijklmnopqrstuvwxy2", "invite": "AbC-dEf_GhIjKlMnOpQrSt", "room": "k7x2pq.abcdefghijklmnopqrstuvwxy2~AbC-dEf_GhIjKlMnOpQrSt", "guest": true, "shown": "k7x2pq"},
+    {"name": "… its token's capitals count", "typed": "#k7x2pq.abcdefghijklmnopqrstuvwxy2~aBc-DeF_gHiJkLmNoPqRsT", "code": "k7x2pq", "key": "abcdefghijklmnopqrstuvwxy2", "invite": "aBc-DeF_gHiJkLmNoPqRsT", "room": "k7x2pq.abcdefghijklmnopqrstuvwxy2~aBc-DeF_gHiJkLmNoPqRsT", "guest": true, "shown": "k7x2pq"},
+    {"name": "… its token cut short is none", "typed": "https://pelda.hu/#k7x2pq.abcdefghijklmnopqrstuvwxy2~AbC-dEf_GhIj", "code": "k7x2pq", "key": "abcdefghijklmnopqrstuvwxy2", "invite": "", "room": "k7x2pq.abcdefghijklmnopqrstuvwxy2", "guest": false, "shown": "k7x2pq"},
+    {"name": "an invitation without the room's key", "typed": "#k7x2pq~AbC-dEf_GhIjKlMnOpQrSt", "code": "k7x2pq", "key": "", "invite": "AbC-dEf_GhIjKlMnOpQrSt", "room": "k7x2pq~AbC-dEf_GhIjKlMnOpQrSt", "guest": true, "shown": "k7x2pq"},
+    {"name": "an invitation's own code, as it is read out", "typed": "k7x2p-q9m4t", "code": "k7x2pq9m4t", "key": "", "invite": "", "room": "k7x2pq9m4t", "guest": true, "shown": "k7x2p-q9m4t"},
+    {"name": "… written as one", "typed": "K7X2PQ9M4T", "code": "k7x2pq9m4t", "key": "", "invite": "", "room": "k7x2pq9m4t", "guest": true, "shown": "k7x2p-q9m4t"},
+    {"name": "ten letters with one that is never in such a code", "typed": "k7x2pq9m4o", "code": "k7x2pq9m4o", "key": "", "invite": "", "room": "k7x2pq9m4o", "guest": false, "shown": "k7x2pq9m4o"},
+    {"name": "nothing cut to six letters", "typed": "k7x2pq9", "code": "k7x2pq9", "key": "", "invite": "", "room": "k7x2pq9", "guest": false, "shown": "k7x2pq9"},
+    {"name": "accents and signs are left out", "typed": "k7-x2.é", "code": "k7x2", "key": "", "invite": "", "room": "k7x2", "guest": false, "shown": "k7x2"},
+    {"name": "nothing", "typed": "", "code": "", "key": "", "invite": "", "room": "", "guest": false, "shown": ""}
+  ]
+}

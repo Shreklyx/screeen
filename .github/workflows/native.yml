@@ -587,7 +587,7 @@ jobs:
           # the agent: started in the signed-in user's session, or the log says why not (no one signed in at the console)
           for i in $(seq 1 40); do grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|senki nincs bejelentkezve|ügynök nem indult' "C:/ProgramData/Screeen/service.log" && break; sleep 0.5; done
           grep -qE 'ügynök elindítva|nincs bejelentkezett felhasználó|senki nincs bejelentkezve|ügynök nem indult' "C:/ProgramData/Screeen/service.log" || fail "the log says nothing about the agent"
-          # started in the runner's session: it is not turned on for this user (under Gépeim), so it ends at once (0) and waits for the next logon
+          # started in the runner's session: it is not turned on for this user (in the app's profile), so it ends at once (0) and waits for the next logon
           if grep -q 'ügynök elindítva' "C:/ProgramData/Screeen/service.log"; then
             for i in $(seq 1 30); do grep -q 'ügynök kilépett (0)' "C:/ProgramData/Screeen/service.log" && break; sleep 0.5; done
             grep -q 'ügynök kilépett (0)' "C:/ProgramData/Screeen/service.log" || fail "the agent, not turned on for this user, did not end by itself"
@@ -838,6 +838,9 @@ jobs:
       - name: "The always-available Mac on a server that wants accounts: who comes in, what they may do, its sign-in and its room"
         timeout-minutes: 4
         run: bash native/tests/mac_agent_session.sh build-arm64 8164 3564
+      - name: "The Windows app's screens on a server that wants accounts (drawn and pressed on this Mac: a simulation)"
+        timeout-minutes: 4
+        run: bash native/tests/windows_screens_session.sh build-arm64 8168 3568 "$PWD/mac-shots/windows"
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         run: native/tests/input_bench.sh build-arm64 8124 3524
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different
@@ -1121,6 +1124,7 @@ jobs:
             mac-restore.log
             mac-restore-out.log
             mac-shots/*.png
+            mac-shots/windows/*.png
           if-no-files-found: warn
       - name: "Six viewers in one app"
         run: |

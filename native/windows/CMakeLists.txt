@@ -8,7 +8,7 @@ string(REPLACE "." "," SS_VERSION_NUMBERS "${SS_VERSION},0")
 # Some resource compilers omit the referenced .ico from their dependency list.
 set_property(SOURCE app.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/app.ico")
 add_executable(ScreenShare WIN32
-  main.cpp ui.cpp host.cpp inject.cpp local_hid.cpp vinput_client.cpp pads_win.cpp capture.cpp nvenc.cpp mfenc.cpp player.cpp audio.cpp update.cpp service.cpp ws_winhttp.cpp tls_schannel.cpp ../common/pixel_lossless.cpp app.rc)
+  main.cpp shell.cpp shell_home.cpp shell_sharing.cpp widgets.cpp ui.cpp look.cpp host.cpp inject.cpp local_hid.cpp vinput_client.cpp pads_win.cpp capture.cpp nvenc.cpp mfenc.cpp player.cpp audio.cpp update.cpp service.cpp ws_winhttp.cpp tls_schannel.cpp ../common/pixel_lossless.cpp app.rc)
 target_include_directories(ScreenShare PRIVATE . ../common ../third_party/nvenc)
 target_compile_definitions(ScreenShare PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00 SS_VERSION="${SS_VERSION}" SS_BUILD="${SS_BUILD}")
 set(SS_APP_NAME "Zeylu")

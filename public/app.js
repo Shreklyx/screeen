@@ -112,23 +112,7 @@ const store = {
   },
 };
 
-function parseCode(input) {
-  let s = String(input || '').trim();
-  const hash = s.indexOf('#');
-  if (hash >= 0) s = s.slice(hash + 1);
-  const tilde = s.indexOf('~');
-  if (tilde >= 0) s = s.slice(0, tilde); // (a temporary invitation's token)
-  const dot = s.indexOf('.');
-  if (dot >= 0) s = s.slice(0, dot); // (what follows is the room's key)
-  return s.toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-/** A temporary invitation's own code (the server's: ten letters, none easy to mix up): it opens its room alone – no
- *  account, no link – and as it is read out: k7x2p-q9m4t. */
-const isPass = (code) => /^[abcdefghjkmnpqrstuvwxyz23456789]{10}$/.test(code);
-const passText = (code) => `${code.slice(0, 5)}-${code.slice(5)}`;
-
-const { base32, unbase32, parseRoomKey, parseInvite, e2eProof, e2eProofOk } = window.RoomKey; // (room-key.js)
+const { base32, unbase32, parseCode, parseRoomKey, parseInvite, isPass, passText, e2eProof, e2eProofOk } = window.RoomKey; // (room-key.js)
 const ACCOUNT = window.ScreenShareAccount; // the gate, the account and its computers (account.js)
 
 // remote control from the browser: paired devices only (remote-control.js – the apps' protocol)
