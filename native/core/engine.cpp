@@ -22,6 +22,13 @@ constexpr char kLosslessProfile[] = "slp1-flac-f32-v1"; // lossless (SLP1; SLP2:
 constexpr char kHevcProfile[] = "hevc-flac-f32-v1";     // H.265 (the default)
 constexpr char kHevcOpusProfile[] = "hevc-opus-v1";      // H.265 with Opus sound (gaming: see opusWanted)
 constexpr double kControlAnswerMs = 60000; // time for a person to answer an acknowledged request
+#if defined(_WIN32)
+constexpr char kDeviceOs[] = "windows"; // (what this device is, in the account's list of devices)
+#elif defined(__APPLE__)
+constexpr char kDeviceOs[] = "mac";
+#else
+constexpr char kDeviceOs[] = "linux";
+#endif
 bool hevcFamily(const std::string& p) { return p == kHevcProfile || p == kHevcOpusProfile; }
 
 /** One H.265 access unit as the encoders give it and the decoders take it: Annex B – a start code, then a
@@ -56,6 +63,11 @@ const std::map<std::string, std::string> kWhy = {
     {"insecure", "a kapcsolat nem igazolta a szoba kulcsát – valaki közbeállhatott"},
     {"device", "ez a gép csak a párosított eszközeidet engedi be (távoli asztal / játék)"},
 };
+
+/** A temporary invitation's own code (server/server.js: INVITE_CODE) – longer than a room's, and without a link. */
+bool invitePass(const std::string& code) {
+  return code.size() == 10 && code.find_first_not_of("abcdefghjkmnpqrstuvwxyz23456789") == std::string::npos;
+}
 
 }  // namespace
 
@@ -174,6 +186,7 @@ bool shared(const X25519& mine, const std::string& otherPub, uint8_t out[32]) {
   Bytes p = base64Decode(otherPub);
   return p.size() == 32 && mine.shared(p.data(), out);
 }
+// (role: "viewer" to the computer it controls; "account" to the server at a sign-in: its fresh key, then our own)
 std::string proof(const uint8_t secret[32], const char* role, const std::string& session, const std::string& ephemeral) {
   std::string msg = std::string("ss-device-v1|") + role + "|" + session + "|" + ephemeral;
   uint8_t mac[32];
@@ -226,6 +239,9 @@ std::string viewerWhyText(const std::string& why) {
     return "A megosztó H.265-ben küldi a képet, de ez a gép nem tudja lejátszani (nincs H.265-dekóder – Windowson a "
            "Microsoft Store „HEVC-videobővítmények” csomagja adja). Telepítsd, majd csatlakozz újra.";
   if (why == "profile") return "A megosztó képformátumát ez az alkalmazás nem tudja lejátszani – frissítsd az alkalmazást.";
+  if (why == "device")
+    return "Ez a gép nem engedi be ezt az eszközt. Hagyd jóvá az eszközt a fiókodban (Eszközök), vagy párosítsd a géppel. "
+           "Ha korábban működött, a gépnél nézd meg, be van-e kapcsolva a saját eszközök elérése.";
   return whyText(why);
 }
 
@@ -306,6 +322,8 @@ struct Engine::Impl {
   std::unique_ptr<WebSocket> ws;
   bool wsOpen = false, wsWanted = false;
   int wsGen = 0, wsAttempt = 0, wsTimer = 0;
+  double heard = 0;               // when the server last said anything on this connection
+  int quietTimer = 0;             // … and what it is asked when it says nothing for long (see listen)
   std::string mode; // "", "host", "viewer"
 
   /* ---- the account: resumed on every connection, before the room (its answer first: the room is then the
@@ -321,6 +339,15 @@ struct Engine::Impl {
   bool roomAwait = false;         // host / join sent, its answer not here yet
   bool roomHeld = false;          // host / join waits for the account's answer
   std::deque<Json> accountQueue;  // the app's requests, in order
+  // the device this sign-in is on (cfg.device), told to the server with a proof of its key: once a connection
+  std::string helloKey;           // the server's fresh key for it (none: a server from before the devices)
+  bool deviceSent = false;
+  Json accountHeld;               // the sign-in's answer, given to the app with the device's (one event, not two)
+  // sharer: the account's approved devices but this one (key → name), as the server last said – see cfg.ownDevices
+  std::map<std::string, std::string> ownList;
+  bool ownApproved = false;       // this computer is one of the approved
+  int ownTimer = 0;               // the server is away: how long its last word still counts
+  std::string needs, computerTold; // (computer-state: what this computer waits for; what was said last)
   bool keep = false; // the room is kept when this engine ends (keepRoom)
   std::string myName, myId; // the chat: the name given (""= the server's), who we are in the room ("host" or a viewer's id)
 
@@ -347,6 +374,7 @@ struct Engine::Impl {
     std::string profile;   // the session's picture format (the one the sharer's picture was in when it started)
     std::string offerPub;  // our fresh public key in this session's offer
     bool deviceAuth = false;  // control sessions: a paired device, proven in this connection (its key in the keys)
+    bool ownDevice = false;   // … let in as one of the account's approved devices, not as a paired one
     std::string devicePub, deviceName;
     double controlRequest = 0; // latest request number on this direct connection (0 for older viewers)
     std::string controlPrompt; // local dialog token, invalidated on cancellation or disconnect
@@ -355,6 +383,8 @@ struct Engine::Impl {
     std::string invite;    // (which one)
   };
   std::string inviteToken, guestToken, inviteAccess; // (viewer) the invitation in the link; ours from the server
+  bool passCode = false;   // (viewer) the code is an invitation's own, not a room's
+  std::string guestOf;     // (viewer) the invitation guestToken belongs to
   double inviteExpires = 0;
   double pairingUntil = 0; // (sharer) devices may ask to be paired until then
   int pairingTimer = 0;
@@ -447,9 +477,11 @@ struct Engine::Impl {
     bool localGaming = false; // presentation hint only, never grants or removes privileges
     std::string profile; // the session's picture format (from the sharer's offer)
     bool deviceAuth = false; // control sessions: our paired computer, both device keys in the keys
+    std::string ownHost; // … or (not paired) an approved one of the account: its key
   };
   std::unique_ptr<View> view;
   bool pairWanted = false;   // (viewer) requestPairing: ask when the computer's offer comes
+  bool deviceRefused = false; // (viewer) the computer we know does not let this device in (any more)
   SessionType viewKind = SessionType::ScreenShare; // (viewer) this session's kind: the config's, or the room's
   std::string pairedHost;    // (viewer) the computer we were just paired with (until the app restarts us)
   std::string pairNonce;
@@ -527,6 +559,7 @@ struct Engine::Impl {
     ev.text = [this, gen](std::string text) {
       loop.post([this, gen, text] {
         if (gen != wsGen) return;
+        heard = nowMs();
         Json msg = Json::parse(text);
         if (msg.isObject() && msg["t"].isString()) onSignalMessage(msg);
       });
@@ -540,6 +573,8 @@ struct Engine::Impl {
     accountQueue.clear();
     wsWanted = false;
     loop.cancel(wsTimer);
+    loop.cancel(quietTimer);
+    quietTimer = 0;
     wsGen++;
     if (ws) ws->close();
     ws.reset();
@@ -550,10 +585,31 @@ struct Engine::Impl {
     if (ws && wsOpen) ws->sendText(msg.dump());
   }
 
+  /** A connection can be dead without a word (another network, the computer slept): then nobody could take a device's
+   *  yes back here, and this computer would not be reachable while it thinks that it is. A server that is quiet is
+   *  asked – the question it always answers –, and one that does not answer is connected to again. (A server from
+   *  before the devices never answers it: it is not asked, see helloKey.) */
+  void listen() {
+    if (quietTimer) return;
+    quietTimer = loop.setTimer(cfg.quietMs, [this] {
+      if (!wsOpen || helloKey.empty()) return;
+      const double quiet = nowMs() - heard;
+      if (quiet < cfg.quietMs) return;
+      if (quiet < 3 * cfg.quietMs) return send(Json::object().set("t", "device-hello"));
+      wsGen++;
+      if (ws) ws->close();
+      onSignalClosed();
+    }, true);
+  }
+
   void onSignalOpen() {
     wsOpen = true;
     wsAttempt = 0;
-    if (!accountToken.empty()) sendAccount(Json::object().set("t", "account-resume").set("token", accountToken), false);
+    heard = nowMs();
+    if (!accountToken.empty()) {
+      askHello();
+      sendAccount(Json::object().set("t", "account-resume").set("token", accountToken), false);
+    }
     if (mode == "host") sendHost();      // (held until the account answered)
     else if (mode == "viewer") sendJoin();
     pump();
@@ -562,12 +618,17 @@ struct Engine::Impl {
   void onSignalClosed() {
     ws.reset();
     wsOpen = false;
+    loop.cancel(quietTimer);
+    quietTimer = 0;
     pairRequests.clear();
     withdrawPairRequest("gone");
     pairNonce.clear();
     pairHostDev.clear();
     accountConnLost();
     if (!wsWanted) return;
+    // (nobody can tell us now that a device is no longer the account's: the server's last word counts for a while)
+    if (mode == "host" && !ownList.empty() && !ownTimer)
+      ownTimer = loop.setTimer(std::max(0.0, cfg.ownGraceMs - (nowMs() - heard)), [this] { forgetDevices(); });
     if (!accountQueue.empty()) { // (asked for, and the server cannot be reached: the app is told, it asks again if it still wants it)
       accountQueue.clear();
       accountError("offline");
@@ -596,7 +657,15 @@ struct Engine::Impl {
       accountEvent("computers", msg);
       return pump();
     }
-    if (t == "account" || t == "account-totp" || (t == "error" && accountAwait)) return onAccountMessage(t, msg);
+    if (t == "device-hello") {
+      helloKey = msg["key"].str("");
+      return listen();
+    }
+    if (t == "devices") {
+      learnDevices(msg["list"]);
+      return accountEvent("devices", msg);
+    }
+    if (t == "account" || t == "account-totp" || t == "room-deleted" || (t == "error" && accountAwait)) return onAccountMessage(t, msg);
     if (t == "chat" || t == "chat-limit") return onChat(t, msg);
     if (mode == "host") onHostMessage(t, msg);
     else if (mode == "viewer") onViewerMessage(t, msg);
@@ -621,6 +690,97 @@ struct Engine::Impl {
     emit(e);
   }
 
+  /** With the sign-in: the server's fresh key, for the proof of our device's. (A server from before the devices does
+   *  not answer; the sign-in's own answer, which comes after it, says so.) */
+  void askHello() {
+    if (cfg.device && helloKey.empty()) send(Json::object().set("t", "device-hello"));
+  }
+
+  /** Signed in: which device this is. Its answer is the account's again, and goes to the app in the sign-in's place. */
+  bool tellDevice(const Json& account) {
+    uint8_t secret[32];
+    if (!cfg.device || helloKey.empty() || deviceSent || !device::shared(cfg.device->key, helloKey, secret)) return false;
+    deviceSent = true;
+    accountHeld = account;
+    const std::string me = device::pubOf(cfg.device->key);
+    sendAccount(Json::object().set("t", "account-device").set("id", me).set("name", cfg.device->name).set("os", kDeviceOs)
+                    .set("proof", device::proof(secret, "account", helloKey, me)), awaitUser);
+    return true;
+  }
+  void giveHeldAccount() {
+    if (!accountHeld.isObject()) return;
+    Json held = std::move(accountHeld);
+    accountHeld = Json();
+    accountEvent("account", held);
+  }
+
+  /** The account's devices, as the server says them now. */
+  void learnDevices(const Json& list) {
+    if (!list.isArray()) return; // (a server from before them)
+    const std::string me = cfg.device ? device::pubOf(cfg.device->key) : std::string();
+    ownList.clear();
+    ownApproved = false;
+    for (const Json& d : list.items()) {
+      if (!d["approved"].b(false) || !d["id"].isString()) continue;
+      if (d["id"].str() == me) ownApproved = true;
+      else ownList[d["id"].str()] = d["name"].str("");
+    }
+    loop.cancel(ownTimer);
+    ownTimer = 0;
+    checkOwnDevices();
+  }
+  void forgetDevices() {
+    loop.cancel(ownTimer);
+    ownTimer = 0;
+    ownList.clear();
+    ownApproved = false;
+    checkOwnDevices();
+  }
+  /** The name of one of the account's approved devices, when those come in here without pairing. */
+  std::optional<std::string> ownDevice(const std::string& pub) const {
+    auto it = ownList.find(pub);
+    if (!cfg.ownDevices || !ownApproved || it == ownList.end()) return std::nullopt;
+    return it->second;
+  }
+  /** Who came in as one of the account's devices and is none any more goes, at once. */
+  void checkOwnDevices() {
+    std::vector<std::string> out;
+    for (auto& kv : viewers) if (kv.second.direct && kv.second.ownDevice && !ownDevice(kv.second.devicePub)) out.push_back(kv.first);
+    for (const auto& id : out) {
+      if (controller == id) endControl("device", true);
+      refuseDevice(viewers.at(id));
+    }
+    // (the viewer: the computer it watches as the account's own is not that any more)
+    if (mode == "viewer" && view && !view->ownHost.empty() && !ownDevice(view->ownHost)) {
+      closeView();
+      sendToHost(Json::object().set("type", "direct-fail").set("why", "device"));
+      viewState(notPairedText());
+    }
+  }
+  /** Why a computer that is not paired with this device is not connected to. */
+  std::string notPairedText() const {
+    if (cfg.ownDevices && accountOn && !ownApproved)
+      return "Ez az eszköz még jóváhagyásra vár a fiókodban. Engedélyezd egy már jóváhagyott eszközödön (Eszközök), vagy párosítsd ezzel a géppel.";
+    return "Ehhez a géphez előbb párosítani kell az eszközödet (a gép tulajdonosa engedélyezi).";
+  }
+  void refuseDevice(Viewer& v) {
+    send(Json::object().set("t", "signal").set("to", v.id).set("data", Json::object().set("type", "unsupported").set("why", "device")));
+    v.ownDevice = false;
+    directFailed(v, "device");
+  }
+
+  /** What the account's other devices see of this computer, besides that it is there: told when it changes. */
+  void tellComputer() {
+    if (!wsOpen || !computerSent) return;
+    auto it = viewers.find(controller);
+    Json m = Json::object().set("t", "computer-state").set("always", cfg.alwaysOn).set("own", cfg.ownDevices).set("locked", controlLocked)
+                 .set("busy", it == viewers.end() ? std::string() : it->second.deviceName).set("needs", needs);
+    const std::string text = m.dump();
+    if (text == computerTold) return;
+    computerTold = text;
+    send(m);
+  }
+
   void accountError(const std::string& code, bool wrong = false) {
     emit(Json::object().set("type", "account-error").set("code", code).set("wrong", wrong));
   }
@@ -635,7 +795,8 @@ struct Engine::Impl {
     accountTimer = loop.setTimer(10000, [this] {
       accountTimer = 0;
       if (!accountAwait) return;
-      if (awaitUser) accountError("timeout");
+      if (accountHeld.isObject()) giveHeldAccount();
+      else if (awaitUser) accountError("timeout");
       accountAwait = awaitUser = false;
       pump();
     });
@@ -652,21 +813,30 @@ struct Engine::Impl {
     if (roomAwait || accountQueue.empty()) return;
     Json m = accountQueue.front();
     accountQueue.pop_front();
+    const std::string t = m["t"].str();
+    if (t == "account-login" || t == "account-register" || t == "account-resume") {
+      deviceSent = computerSent = false; // (a new sign-in: the device and the computer are told again)
+      computerTold.clear();
+      askHello();
+    }
     sendAccount(m, true);
   }
 
   void accountConnLost() {
-    if (accountAwait && awaitUser) accountError("offline"); // (not sent again: the app asks again if it still wants it)
+    if (accountHeld.isObject()) giveHeldAccount(); // (signed in it is; the device is told on the next connection)
+    else if (accountAwait && awaitUser) accountError("offline"); // (not sent again: the app asks again if it still wants it)
     accountAwait = awaitUser = false;
     loop.cancel(accountTimer);
     accountTimer = 0;
-    accountOn = computerSent = roomAwait = roomHeld = false;
+    accountOn = computerSent = roomAwait = roomHeld = deviceSent = false;
+    helloKey.clear();
+    computerTold.clear();
   }
 
   void accountRequest(const Json& req) {
     static const char* const kinds[] = {"account-login", "account-register", "account-logout", "account-revoke-sessions",
                                         "account-password", "account-delete", "account-totp", "account-totp-on",
-                                        "account-totp-off", "computer-remove"};
+                                        "account-totp-off", "computer-remove", "device-approve", "device-remove", "room-delete"};
     const std::string t = req.isObject() ? req["t"].str() : std::string();
     if (t == "account-resume") { // (the app's start: its kept sign-in – every connection resumes it)
       if (!req["token"].isString() || req["token"].str().empty()) return;
@@ -692,11 +862,16 @@ struct Engine::Impl {
       loop.cancel(accountTimer);
       accountTimer = 0;
     }
-    if (t == "error") {
+    if (t == "room-deleted") {
+      accountEvent("room-deleted", msg);
+    } else if (t == "error" && awaitKind == "account-device") {
+      giveHeldAccount(); // (signed in all the same: not as this device)
+    } else if (t == "error") {
       const std::string c = msg["code"].str("error");
       if ((!fromUser || awaitKind == "account-resume") && c == "account-auth" && !accountOn) {
         // the kept sign-in is no good (it ran out, or it was signed out elsewhere): the app forgets it
         accountToken.clear();
+        forgetDevices();
         emit(Json::object().set("type", "account").set("user", Json()).set("reason", "expired"));
       } else {
         accountError(c, msg["wrong"].b(false));
@@ -706,7 +881,20 @@ struct Engine::Impl {
     } else if (msg["user"].isString()) {
       accountOn = true;
       if (msg["token"].isString()) accountToken = msg["token"].str();
-      accountEvent("account", msg);
+      learnDevices(msg["devices"]);
+      if (fromUser || awaitKind == "account-resume") {
+        awaitUser = fromUser;
+        if (tellDevice(msg)) return;
+        awaitUser = false;
+      }
+      if (accountHeld.isObject()) { // (the sign-in's token, with the account as this device sees it)
+        Json whole = msg;
+        if (accountHeld["token"].isString()) whole.set("token", accountHeld["token"]);
+        accountHeld = Json();
+        accountEvent("account", whole);
+      } else {
+        accountEvent("account", msg);
+      }
       // this computer in the account's list (its own key; once a connection)
       const std::string id = !cfg.computerId.empty() ? cfg.computerId : cfg.device ? device::pubOf(cfg.device->key) : std::string();
       if (!id.empty() && !cfg.computerOs.empty() && !computerSent) {
@@ -714,11 +902,15 @@ struct Engine::Impl {
         Json m = Json::object();
         m.set("t", "computer").set("id", id).set("name", cfg.computerName).set("os", cfg.computerOs);
         sendAccount(m, false);
+        tellComputer();
         return;
       }
     } else {
-      accountOn = computerSent = false;
+      accountOn = computerSent = deviceSent = false;
+      computerTold.clear();
+      accountHeld = Json();
       accountToken.clear();
+      forgetDevices();
       Json e = Json::object();
       e.set("type", "account").set("user", Json()).set("reason", msg["reason"].str(""));
       emit(e);
@@ -962,6 +1154,7 @@ struct Engine::Impl {
       return;
     }
     pairedHost = hpub;
+    deviceRefused = false;
     emit(Json::object().set("type", "paired").set("pub", hpub).set("name", name).set("code", device::code(hpub, vpub, viewSession)));
   }
 
@@ -1010,6 +1203,7 @@ struct Engine::Impl {
     }
     if (!controlSession(cfg.sessionType) || !v.deviceAuth || v.guest) return controlReply(v, false, "session");
     if (!cb.input) return controlReply(v, false, "unsupported");
+    if (!cfg.controlAllowed) return controlReply(v, false, "disabled");
     if (const std::string why = inputBlockedWhy(); !why.empty()) return controlReply(v, false, why);
     if (controlLocked) return controlReply(v, false, "locked");
     if (controller == id) return controlReply(v, true);
@@ -1051,6 +1245,7 @@ struct Engine::Impl {
     }
     if (!controlSession(cfg.sessionType) || !v.deviceAuth || v.guest) return; // (watching sessions, guests: never)
     if (!cb.input) return controlReply(v, false, "unsupported");
+    if (!cfg.controlAllowed) return controlReply(v, false, "disabled");
     if (const std::string why = inputBlockedWhy(); !why.empty()) return controlReply(v, false, why);
     if (controlLocked) return controlReply(v, false, "locked");
     if (!controller.empty() && controller != id) endControl("other", true);
@@ -1063,6 +1258,7 @@ struct Engine::Impl {
     loop.cancel(inputTimer);
     inputTimer = loop.setTimer(50, [this] { inputRx.tick(nowMs(), inputSink()); }, true);
     emit(Json::object().set("type", "control").set("id", id).set("on", true));
+    tellComputer();
     emitViewers();
   }
 
@@ -1073,15 +1269,39 @@ struct Engine::Impl {
     controlLocked = locked;
     if (locked) {
       if (mode == "host") closePairing("locked");
-      for (auto& kv : viewers) {
-        Viewer& v = kv.second;
-        if (v.controlPrompt.empty()) continue;
-        v.controlPrompt.clear();
-        controlReply(v, false, "locked");
-      }
-      endControl("locked", true);
+      denyControl("locked");
     }
+    tellComputer();
     emit(Json::object().set("type", "control-locked").set("locked", locked));
+  }
+
+  /** Nobody controls this computer from now on, for this reason: who does, and who is waiting for the owner's yes. */
+  void denyControl(const char* why) {
+    for (auto& kv : viewers) {
+      Viewer& v = kv.second;
+      if (v.controlPrompt.empty()) continue;
+      v.controlPrompt.clear();
+      controlReply(v, false, why);
+    }
+    endControl(why, true);
+  }
+
+  void setControlAllowed(bool on) {
+    if (on == cfg.controlAllowed) return;
+    cfg.controlAllowed = on;
+    if (!on) denyControl("disabled");
+  }
+
+  void setOwnDevices(bool on) {
+    if (on == cfg.ownDevices) return;
+    cfg.ownDevices = on;
+    checkOwnDevices();
+    tellComputer();
+  }
+
+  void setNeeds(const std::string& what) {
+    needs = what;
+    tellComputer();
   }
 
   /** This computer's own part of the way of the input (arrival at the socket → applied), in microseconds. */
@@ -1104,6 +1324,7 @@ struct Engine::Impl {
     e.set("type", "control").set("id", id).set("on", false).set("why", why);
     if (!inputProcUs.empty()) e.set("inputProcUs", inputProcSummary()); // (what that control measured here)
     emit(e);
+    tellComputer();
   }
 
   // viewer
@@ -1329,11 +1550,12 @@ struct Engine::Impl {
     else if (t == "direct") onDirectSession(msg);
     else if (t == "count") emitViewers(int(msg["n"].num()));
     else if (t == "dismiss-ok") dismissed(true);
-    else if (t == "replaced") {
+    else if (t == "replaced" || t == "closed") { // (closed: its account gave the room up, with its code and invitations)
+      const std::string why = t == "closed" ? msg["reason"].str("closed") : t;
       clearHost();
-      status("A szobát egy másik ablak vette át.", "warn");
+      status(why == "replaced" ? "A szobát egy másik ablak vette át." : "Ezt a szobát törölték, a megosztás véget ért.", "warn");
       Json e = Json::object();
-      e.set("type", "closed").set("reason", "replaced");
+      e.set("type", "closed").set("reason", why);
       emit(e);
       mode.clear();
       closeUnlessSignedIn();
@@ -1389,7 +1611,8 @@ struct Engine::Impl {
     Json o = Json::object();
     o.set("id", i["id"].str()).set("expires", i["expires"].num()).set("uses", i["uses"]).set("viewers", i["viewers"].num())
         .set("access", i["access"].b(false)).set("label", i["label"].str()).set("watching", i["watching"].num())
-        .set("admitted", i["admitted"].num()).set("session", i["session"].b(false)).set("numeric", i["numeric"].b(false));
+        .set("admitted", i["admitted"].num()).set("session", i["session"].b(false)).set("numeric", i["numeric"].b(false))
+        .set("short", i["short"].b(false));
     return o;
   }
 
@@ -1399,6 +1622,7 @@ struct Engine::Impl {
     e.set("type", "invite").set("link", site + "#" + code + "." + roomkey::base32(roomKey) + "~" + msg["token"].str());
     // its numeric access code, drawn by the server (shown once too): the guest types it
     if (msg["code"].isString()) e.set("code", msg["code"].str());
+    if (msg["pass"].isString()) e.set("pass", msg["pass"].str()); // (its own code, and once too)
     emit(e);
   }
 
@@ -1408,7 +1632,7 @@ struct Engine::Impl {
     emit(Json::object().set("type", "invites").set("list", out).set("only", only));
   }
 
-  void createInvite(int ttlSec, int uses, int viewersMax, const std::string& pw, const std::string& label, bool numeric) {
+  void createInvite(int ttlSec, int uses, int viewersMax, const std::string& pw, const std::string& label, bool numeric, bool shortCode) {
     if (mode != "host" || code.empty()) return emit(Json::object().set("type", "invite-error").set("code", "not-hosting"));
     if (controlSession(cfg.sessionType)) return emit(Json::object().set("type", "invite-error").set("code", "kind"));
     Json m = Json::object();
@@ -1416,6 +1640,7 @@ struct Engine::Impl {
     if (numeric) m.set("numeric", true);
     else if (!pw.empty()) m.set("access", pw);
     if (!label.empty()) m.set("label", label);
+    if (shortCode) m.set("short", true);
     send(m);
   }
 
@@ -1588,15 +1813,18 @@ struct Engine::Impl {
       v.verified = !psk.empty();
       v.deviceAuth = false;
       if (controlSession(cfg.sessionType)) {
-        // remote desktop / gaming: only a paired device, which proves its key now – and both put the two device
-        // keys' secret in this connection's keys. Anyone else (a guest's code or link) gets nothing at all.
+        // remote desktop / gaming: only a paired device – or, where the owner chose so, an approved one of the
+        // account –, which proves its key now; and both put the two device keys' secret in this connection's keys.
+        // Anyone else (a guest's code or link) gets nothing at all.
         const std::string dpub = data["device"].str("");
         std::optional<std::string> name;
         if (cfg.device && !dpub.empty() && cfg.pairedDevice) name = cfg.pairedDevice(dpub);
+        v.ownDevice = !name;
+        if (!name) name = ownDevice(dpub);
         uint8_t secret[32];
         if (!name || !device::shared(cfg.device->key, dpub, secret) ||
             !device::equal(device::proof(secret, "viewer", v.session, data["pub"].str()), data["deviceProof"].str("")))
-          return directFailed(v, "device");
+          return refuseDevice(v);
         psk = device::psk(secret, psk, v.session, v.offerPub, data["pub"].str());
         v.deviceAuth = true;
         v.devicePub = dpub;
@@ -1782,6 +2010,7 @@ struct Engine::Impl {
       Json o = Json::object();
       o.set("id", v.id).set("n", v.n).set("name", v.name);
       if (v.guest) o.set("guest", true).set("invite", v.invite);
+      if (v.deviceAuth) o.set("device", v.deviceName).set("own", v.ownDevice);
       std::string state = v.unsupported ? "unsupported" : !v.direct ? "retrying" : v.state;
       o.set("state", state).set("path", v.path);
       if (v.direct && !v.profile.empty()) {
@@ -1860,6 +2089,7 @@ struct Engine::Impl {
     }
     clearPairRequest();
     pairedHost.clear();
+    deviceRefused = false;
     mode = "viewer";
     everJoined = false;
     roomEpoch.reset();
@@ -1868,8 +2098,12 @@ struct Engine::Impl {
     roomKey = roomkey::fromRoom(c);
     // a temporary invitation (watching only): its token goes to the server, which checks it
     std::string inv = roomkey::invitation(c);
-    if (inv != inviteToken) guestToken.clear();
-    inviteToken = inv;
+    // … or the invitation's own code, typed in the room's place
+    passCode = inv.empty() && roomKey.empty() && invitePass(viewCode);
+    if (passCode) inv = viewCode;
+    if (inv != guestOf) guestToken.clear();
+    guestOf = inv;
+    inviteToken = passCode ? std::string() : inv;
     inviteExpires = 0;
     viewKind = cfg.sessionType;
     viewClosed = false;
@@ -1901,9 +2135,9 @@ struct Engine::Impl {
     Json m = Json::object();
     m.set("t", "join").set("code", viewCode).set("caps", caps);
     // (remote desktop / gaming: which device this is – the server lets no one else in; the sharer checks its proof)
-    if (!inviteToken.empty()) {
+    if (!inviteToken.empty() || passCode) {
       // a guest: the invitation instead of the room's password (and no device key: guests only watch)
-      m.set("invite", inviteToken);
+      if (!passCode) m.set("invite", inviteToken);
       if (!guestToken.empty()) m.set("guest", guestToken);
       if (!access.empty()) m.set("inviteAccess", access);
     } else {
@@ -1930,12 +2164,12 @@ struct Engine::Impl {
       }
       e.set("type", "joined").set("code", msg["code"].str(viewCode) + (roomKey.size() == 16 ? "." + roomkey::base32(roomKey) : ""));
       e.set("kind", sessionTypeName(viewKind));
-      if (!inviteToken.empty()) {
+      if (!inviteToken.empty() || passCode) {
         // (the server's token for this guest: coming back after a lost connection uses no more of the invitation)
         if (msg["guest"].isString()) guestToken = msg["guest"].str();
         inviteExpires = msg["inviteExpires"].num(); // (0: until the sharer ends the session)
         e.set("guest", true).set("inviteExpires", inviteExpires);
-        e.set("code", e["code"].str() + "~" + inviteToken);
+        e.set("code", passCode ? viewCode : e["code"].str() + "~" + inviteToken); // (what brings this guest back)
       }
       emit(e);
       chatJoined(msg["id"].str(), msg);
@@ -1956,7 +2190,13 @@ struct Engine::Impl {
         return;
       }
       if (c == "invite") { // final: no retrying with an invitation that is not good (any more)
-        viewState(inviteToken.empty() ? "Ebbe a szobába csak meghívóval lehet belépni." : "Ez a meghívó lejárt, elfogyott vagy visszavonták. Kérj újat a megosztótól.");
+        viewState(passCode              ? "Ez az ideiglenes kód nem jó, lejárt, elfogyott vagy visszavonták. Kérj újat a megosztótól."
+                  : inviteToken.empty() ? "Ebbe a szobába csak meghívóval lehet belépni."
+                                        : "Ez a meghívó lejárt, elfogyott vagy visszavonták. Kérj újat a megosztótól.");
+        return;
+      }
+      if (c == "device") { // final: a control room, and our sign-in is not on this device (or it has no key)
+        viewState("Ez a gép csak a fiókod saját eszközeit engedi be. Jelentkezz be újra ezen az eszközön.");
         return;
       }
       if (c == "owner") { // final: a computer's control room lets in only its account's own devices
@@ -2004,6 +2244,7 @@ struct Engine::Impl {
     emit(e);
     viewState(why == "timeout"       ? "A megosztó nem tért vissza, a szoba bezárult."
               : why == "dismissed"   ? "A megosztó minden nézőt kiléptetett. Ha újra nézni szeretnéd, nyisd meg ismét a szobát."
+              : why == "deleted"     ? "Ezt a szobát törölték: a kódja és a meghívói sem élnek már."
               : why == "revoked"     ? "A megosztó visszavonta a meghívódat."
               : why == "expired"     ? "A meghívód lejárt."
               : why == "ended"       ? "A megosztó befejezte a megosztást, ezzel a meghívód is megszűnt."
@@ -2054,8 +2295,10 @@ struct Engine::Impl {
     } else if (type == "pair-ok" || type == "pair-no") {
       onPairAnswer(data);
     } else if (type == "unsupported") {
+      const std::string why = data["why"].str("profile");
+      deviceRefused = why == "device";
       closeView();
-      viewState(viewerWhyText(data["why"].str("profile")));
+      viewState(viewerWhyText(why), false, deviceRefused);
     } else if (type == "offer") {
       // the sharer chose WebRTC (it shares from a browser that cannot do direct mode)
       closeView();
@@ -2120,14 +2363,15 @@ struct Engine::Impl {
       // remote desktop / gaming: only our paired computer (its device key) – then our device key goes in too
       const std::string hostDev = data["device"].str("");
       std::string want = pairedHost.empty() ? cfg.expectHost : pairedHost;
+      view->ownHost.clear();
       if (!hostDev.empty() && cfg.pairedDevice && cfg.pairedDevice(hostDev)) want = hostDev; // (one of our computers)
+      else if (want.empty() && ownDevice(hostDev)) want = view->ownHost = hostDev;           // (… as the account says)
       uint8_t secret[32];
-      if (!cfg.device || want.empty() || !device::equal(hostDev, want) || !device::shared(cfg.device->key, hostDev, secret)) {
+      if (!cfg.device || want.empty() || !device::equal(hostDev, want) || !device::shared(cfg.device->key, hostDev, secret) || (pairWanted && deviceRefused)) {
         closeView();
         if (pairWanted && cfg.device && roomKey.size() == 16 && !hostDev.empty()) { sendPairRequest(hostDev); return; }
         sendToHost(Json::object().set("type", "direct-fail").set("why", "device"));
-        viewState(want.empty() ? "Ehhez a géphez előbb párosítani kell az eszközödet (a gép tulajdonosa engedélyezi)."
-                               : "Ez nem a párosított géped – nem csatlakozom.", false, want.empty());
+        viewState(want.empty() ? notPairedText() : "Ez nem a párosított géped – nem csatlakozom.", false, want.empty());
         if (!want.empty() && !hostDev.empty() && !device::equal(hostDev, want)) emit(Json::object().set("type", "pair-error").set("why", "insecure"));
         return;
       }
@@ -2316,10 +2560,10 @@ void Engine::setRoomOptions(bool permanent, const std::string& access) {
 }
 
 void Engine::createInvite(int ttlSec, int uses, int viewers, const std::string& password, const std::string& label,
-                          bool numericCode) {
+                          bool numericCode, bool shortCode) {
   Impl* impl = impl_.get();
-  impl->loop.post([impl, ttlSec, uses, viewers, password, label, numericCode] {
-    impl->createInvite(ttlSec, uses, viewers, password, label, numericCode);
+  impl->loop.post([impl, ttlSec, uses, viewers, password, label, numericCode, shortCode] {
+    impl->createInvite(ttlSec, uses, viewers, password, label, numericCode, shortCode);
   });
 }
 
@@ -2420,6 +2664,21 @@ void Engine::allowControl(const std::string& viewerId, bool allow, const std::st
 void Engine::setControlLocked(bool locked) {
   Impl* impl = impl_.get();
   impl->loop.post([impl, locked] { impl->setControlLocked(locked); });
+}
+
+void Engine::setOwnDevices(bool on) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, on] { impl->setOwnDevices(on); });
+}
+
+void Engine::setControlAllowed(bool on) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, on] { impl->setControlAllowed(on); });
+}
+
+void Engine::setNeeds(const std::string& needs) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, needs] { impl->setNeeds(needs); });
 }
 
 void Engine::requestControl(bool want) {

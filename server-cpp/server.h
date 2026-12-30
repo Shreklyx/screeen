@@ -128,6 +128,7 @@ struct Client {
   std::string account{}, sessionHash{}, computer{}, totpPending{};
   std::string helloScalar{}, helloPub{}; // this connection's fresh key pair, for a device's proof (device-hello)
   std::string deviceId{}; // the device signed in here (its key: proven on this connection)
+  bool strong = false; // signed in with more than a password: that device will be an approved one (account-device)
   std::optional<ComputerState> computerState{};
   struct { std::string challenge, mode, user; int64_t expires = 0; } passkey{}; // a passkey ceremony under way
 };
@@ -217,8 +218,8 @@ class Rooms {
   void sendComputers(const std::string& user);
   void sendDevices(const std::string& user);
   Object accountInfo(const Account&, const Client&, const std::string& token = {}) const;
-  std::string newSession(Account&, const Object& m, bool strong, const std::optional<Device>&, std::string& hash);
-  void signIn(Client&, const std::string& user, const std::string& hash, const std::optional<Device>&);
+  std::string newSession(Account&, const std::string& label, std::string& hash, const std::string& device = {});
+  void signIn(Client&, const std::string& user, const std::string& hash, bool strong = false, const std::string& device = {});
   void signOut(Client&);
   bool signedIn(const Client& c) const { return !c.account.empty() && accounts.contains(c.account); }
   void signOutAll(const std::string& user, Client* except = nullptr, const std::function<bool(const Client&)>& which = {}, const char* reason = "signed-out");

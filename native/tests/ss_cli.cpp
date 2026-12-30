@@ -408,6 +408,13 @@ static int host(int argc, char** argv) {
   trusted.load();
   cfg.pairedDevice = [&trusted](const std::string& pub) { return trusted.find(pub); };
   cfg.unattendedControl = !flag(argc, argv, "--ask-control");
+  // --own-devices: the account's approved devices come in without pairing (--own-off-at S: until then); --own-grace-ms:
+  // how long the server's last word counts; --watch-only: nobody controls (--watch-only-at S: from then on)
+  cfg.ownDevices = flag(argc, argv, "--own-devices");
+  cfg.ownGraceMs = std::stod(arg(argc, argv, "--own-grace-ms", "600000"));
+  cfg.quietMs = std::stod(arg(argc, argv, "--quiet-ms", "15000"));
+  cfg.controlAllowed = !flag(argc, argv, "--watch-only");
+  cfg.alwaysOn = flag(argc, argv, "--always-on");
   const bool approvePairing = flag(argc, argv, "--approve-pairing");
   const double pairDelay = std::stod(arg(argc, argv, "--pair-answer-delay-ms", "0"));
   std::mutex pairMu;
@@ -415,8 +422,8 @@ static int host(int argc, char** argv) {
   Applied applied;
   Engine* hostEngine = nullptr;
   const bool logViewers = flag(argc, argv, "--log-viewers"); // (the viewers' list as it changes: their lines)
-  // temporary invitations: --invite TTL:USES:VIEWERS[:PASSWORD|#] once the room is there (TTL 0: until the
-  // session ends; #: a numeric access code), --revoke-after S,
+  // temporary invitations: --invite TTL:USES:VIEWERS[:PASSWORD|#[:short]] once the room is there (TTL 0: until the
+  // session ends; #: a numeric access code; short: with a code of its own, too), --revoke-after S,
   // --invite-only-after S (seconds from the start)
   const std::string inviteSpec = arg(argc, argv, "--invite");
   const double revokeAfter = std::stod(arg(argc, argv, "--revoke-after", "0"));
@@ -444,7 +451,8 @@ static int host(int argc, char** argv) {
         // (TTL 0: until the sharer ends the session; PASSWORD "#": a numeric access code the server draws)
         const bool numeric = f.size() > 3 && f[3] == "#";
         hostEngine->createInvite(std::atoi(f[0].c_str()), f.size() > 1 ? std::atoi(f[1].c_str()) : 1,
-                                 f.size() > 2 ? std::atoi(f[2].c_str()) : 1, f.size() > 3 && !numeric ? f[3] : "", "", numeric);
+                                 f.size() > 2 ? std::atoi(f[2].c_str()) : 1, f.size() > 3 && !numeric ? f[3] : "", "", numeric,
+                                 f.size() > 4 && f[4] == "short");
       }
     }
     if (e["type"].str() == "invite") {
@@ -453,6 +461,7 @@ static int host(int argc, char** argv) {
       if (inviteId.empty()) inviteId = e["id"].str();
       // (code.key~token: the guest's link; then its id, and its numeric access code if it has one)
       line("INVITE " + link.substr(link.find('#') + 1) + " " + e["id"].str() + (e["code"].isString() ? " " + e["code"].str() : ""));
+      if (e["pass"].isString()) line("PASS " + e["pass"].str()); // (the invitation's own code)
     }
     if (e["type"].str() == "pair-request" && hostEngine) {
       if (pairDelay > 0) {
@@ -499,6 +508,7 @@ static int host(int argc, char** argv) {
   chat.engine = &engine;
   engine.setName(arg(argc, argv, "--name"));
   if (kbpsMax > 0) engine.setTargetKbps(kbpsMax);
+  if (!arg(argc, argv, "--needs").empty()) engine.setNeeds(arg(argc, argv, "--needs"));
   if (!arg(argc, argv, "--allow-pairing").empty()) engine.allowPairing(std::stod(arg(argc, argv, "--allow-pairing")));
   std::string resume = arg(argc, argv, "--resume");
   size_t colon = resume.find(':');
@@ -542,6 +552,8 @@ static int host(int argc, char** argv) {
   // --lock-at S / --unlock-at S: the screen locked (as the always-available host does on the system's lock)
   const double lockAt = std::stod(arg(argc, argv, "--lock-at", "0")), unlockAt = std::stod(arg(argc, argv, "--unlock-at", "0"));
   bool locked = false, unlocked = false;
+  const double ownOffAt = std::stod(arg(argc, argv, "--own-off-at", "0")), watchOnlyAt = std::stod(arg(argc, argv, "--watch-only-at", "0"));
+  bool ownOff = false, watchOnly = false;
   const double pauseAt = std::stod(arg(argc, argv, "--pause-at", "0")), liveAt = std::stod(arg(argc, argv, "--live-at", "0"));
   const double dismissAt = std::stod(arg(argc, argv, "--dismiss-at", "0"));
   bool paused = false, live = false, dismissed = false;
@@ -565,6 +577,16 @@ static int host(int argc, char** argv) {
       unlocked = true;
       engine.setControlLocked(false);
       line("UNLOCKED");
+    }
+    if (ownOffAt > 0 && !ownOff && nowMs() - start >= ownOffAt * 1000) {
+      ownOff = true;
+      engine.setOwnDevices(false);
+      line("OWN-OFF");
+    }
+    if (watchOnlyAt > 0 && !watchOnly && nowMs() - start >= watchOnlyAt * 1000) {
+      watchOnly = true;
+      engine.setControlAllowed(false);
+      line("WATCH-ONLY");
     }
     if (pauseAt > 0 && !paused && nowMs() - start >= pauseAt * 1000) {
       paused = true;
@@ -729,6 +751,7 @@ static int view(int argc, char** argv) {
   cfg.device = deviceArg(argc, argv);
   accountArgs(argc, argv, cfg);
   cfg.expectHost = arg(argc, argv, "--expect-host");
+  cfg.ownDevices = flag(argc, argv, "--own-devices"); // (the account's approved computers: without pairing)
   // --follow-kind: the room's kind decides (as the apps); --trust-file: the computers paired with (kept on pairing)
   cfg.followRoomKind = flag(argc, argv, "--follow-kind");
   Trusted trusted;
@@ -1054,9 +1077,9 @@ static int view(int argc, char** argv) {
 
 /** ss-cli account: the app's own sign-in, without a room. --token-file FILE: the sign-in kept there (read at
  *  the start, written when a new one comes, emptied when signed out). Then, in order: --register USER:PW:HOSTPW,
- *  --login USER:PW[:CODE], --remove-computer ID, --logout, --logout-all PW; --seconds S: how long it stays on
- *  (the computers' list as it changes: COMPUTERS lines). With --device-key and --computer NAME:OS it is that
- *  computer. */
+ *  --login USER:PW[:CODE], --approve ID:PW, --remove-device ID:PW, --delete-room CODE, --remove-computer ID, --logout,
+ *  --logout-all PW; --seconds S: how long it stays on (the computers' and the devices' list as they change: COMPUTERS
+ *  and DEVICES lines). With --device-key the sign-in is on that device, and with --computer NAME:OS it is that computer. */
 static int account(int argc, char** argv) {
   EngineConfig cfg;
   cfg.server = arg(argc, argv, "--server", "http://127.0.0.1:8090");
@@ -1079,6 +1102,7 @@ static int account(int argc, char** argv) {
       answers++;
     }
     if (type == "computers") line("COMPUTERS " + e["list"].dump());
+    if (type == "devices" || (type == "account" && e["devices"].isArray())) line("DEVICES " + (type == "devices" ? e["list"] : e["devices"]).dump());
     if (type == "account-error") {
       std::lock_guard<std::mutex> l(mu);
       answers++;
@@ -1110,6 +1134,11 @@ static int account(int argc, char** argv) {
     if (p.size() > 2) m.set("code", p[2]);
     engine.account(m);
   }
+  for (const char* what : {"approve", "remove"}) {
+    const auto p = split(arg(argc, argv, what[0] == 'a' ? "--approve" : "--remove-device"));
+    if (p.size() == 2) engine.account(Json::object().set("t", std::string("device-") + what).set("id", p[0]).set("password", p[1]));
+  }
+  if (!arg(argc, argv, "--delete-room").empty()) engine.account(Json::object().set("t", "room-delete").set("code", arg(argc, argv, "--delete-room")));
   if (!arg(argc, argv, "--remove-computer").empty()) engine.account(Json::object().set("t", "computer-remove").set("id", arg(argc, argv, "--remove-computer")));
   if (flag(argc, argv, "--logout")) engine.account(Json::object().set("t", "account-logout"));
   if (!arg(argc, argv, "--logout-all").empty()) engine.account(Json::object().set("t", "account-revoke-sessions").set("password", arg(argc, argv, "--logout-all")));

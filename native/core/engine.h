@@ -53,6 +53,21 @@ struct EngineConfig {
   // sharer, control sessions: a paired device controls at once (the owner allowed it when pairing); false: the
   // owner is asked each time (control-request)
   bool unattendedControl = true;
+  // sharer, control sessions: the account's own approved devices come in without being paired – its owner chose so at
+  // this computer (setOwnDevices). Which they are is the server's word (the devices of the account this app is signed
+  // in to); that one holds its key is proven in every connection, as by a paired one. Only while this computer is an
+  // approved device itself, and only as long as the server can take a yes back: ownGraceMs after its last word those
+  // that came in so are sent out, until it is heard again. (Paired devices are this computer's own: they stay.)
+  // The viewer: the account's approved computers are connected to without pairing, on the same word.
+  bool ownDevices = false;
+  double ownGraceMs = 10 * 60 * 1000;
+  // signed in on a device: a server that says nothing for this long is asked whether it is there, and one that does not
+  // answer for three times as long is connected to again
+  double quietMs = 15 * 1000;
+  // sharer, control sessions: the devices that come in may control this computer; false: only watch it
+  bool controlAllowed = true;
+  // sharer: this is the computer's always-available sharing (its owner's other devices see it: "computers")
+  bool alwaysOn = false;
   // viewer, control sessions: the computer we connect to – its device public key (base64), from pairing.
   // Empty: we can only pair (requestPairing), never control.
   std::string expectHost;
@@ -127,20 +142,28 @@ struct EngineCallbacks {
    *   paired {pub, name, code}                              both: done – keep the other side's key
    *   pair-error {why: closed|denied|unsupported|insecure}  viewer: not paired
    *   the account (accountToken, account()):
-   *   account      {user, totp, computers, computer, passkeys, token?, reason?}  signed in (token: a new sign-in –
-   *                                                         keep it, encrypted) – or out (user null; reason
-   *                                                         "expired": the kept token is no good, "signed-out")
-   *   computers    {list: [{id, name, os, added, online, room, kind}]}  the account's computers, as they change
+   *   account      {user, totp, computers, rooms, computer, devices, device, passkeys, token?, reason?}  signed in
+   *                                                         (token: a new sign-in – keep it, encrypted) – or out
+   *                                                         (user null; reason "expired": the kept token is no good,
+   *                                                         "signed-out", "device-removed")
+   *   computers    {list: [{id, name, os, added, online, room, kind, rooms, approved, always, own, locked, busy,
+   *                 needs}], rooms: [{code, kind, permanent, sharing, live, computer}]}  the account's computers and
+   *                                                         the rooms it opened, as they change
+   *   devices      {list: [{id, name, os, added, seen, approved}], device}  the devices the account is signed in on
+   *                                                         (device: this one's id)
+   *   room-deleted {code}                                   account("room-delete"): the room is given up
    *   account-totp {secret, uri}                            a new authenticator secret, to confirm with a code
    *   account-error {code, wrong}                           account-auth (wrong password), account-code (a code is
    *                                                         needed; wrong: it was not right), rate, account-bad,
    *                                                         account-exists, account-full, register-closed, storage,
+   *                                                         device (only an approved device may do it), notfound,
    *                                                         offline, timeout
    *   remote control (control sessions, paired devices only; one viewer at a time):
    *   control-request {id, n, name, prompt}                sharer: a viewer asks to control this computer
    *   control {id, on, why}                                sharer: who controls it now (on) or no longer
    *   control {state: asked|granted|denied|off, why, pads} viewer: whether our input reaches the sharer (why
    *                                                        "unsupported": that computer cannot be controlled;
+   *                                                        "disabled": its owner lets it only be watched;
    *                                                        "permission": its owner has not allowed it there yet)
    *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
    */
@@ -228,6 +251,15 @@ class Engine {
    *  loses control ("locked") and a request is refused ("locked") until it is unlocked. The picture goes on
    *  (what the system shows of a locked screen). Input never reaches a locked or protected desktop from here. */
   void setControlLocked(bool locked);
+  /** Sharer: whether the account's approved devices come in without being paired (EngineConfig::ownDevices). Off:
+   *  those that came in so are sent out at once. */
+  void setOwnDevices(bool on);
+  /** Sharer: whether the devices that come in may control this computer (EngineConfig::controlAllowed). Off: who did
+   *  loses control at once ("disabled"), and goes on watching. */
+  void setControlAllowed(bool on);
+  /** Sharer: what this computer still waits for at its owner – "capture" (the picture is not allowed), "input" (nobody
+   *  can control it) or "" –: its owner's other devices see it in "computers". */
+  void setNeeds(const std::string& needs);
   /** Viewer: asks the sharer for control (true) – or gives it back (false: what we hold is released there). */
   void requestControl(bool want);
   /** Viewer: input events for the sharer's computer – any thread; nothing is sent without control. */
@@ -244,15 +276,17 @@ class Engine {
    *  them at a time, with its own password ("" = none) or, with numericCode, a 6-digit access code the server
    *  draws (five wrong codes and the invitation is gone). Guests only watch: never control, pairing, clipboard
    *  or files. The "invite" event brings its link and code (shown once: the server keeps only hashes);
-   *  "invites" lists them all. */
+   *  "invites" lists them all. shortCode: it has a code of its own too (the event's "pass", 10 letters): typed alone
+   *  it opens the room – without the link's key, so the guest cannot check that it is the sharer it reached. */
   void createInvite(int ttlSec, int uses, int viewers, const std::string& password = "", const std::string& label = "",
-                    bool numericCode = false);
+                    bool numericCode = false, bool shortCode = false);
   /** Sharer: the invitation is no more; its guests are put out at once. */
   void revokeInvite(const std::string& id);
   /** Sharer: only invited guests come in (those in it without an invitation are put out). */
   void setInviteOnly(bool on);
 
-  /** Viewer: joins a room by its code (or "code.key" from a link: the key never goes to the server). */
+  /** Viewer: joins a room by its code ("code.key" from a link: the key never goes to the server), or by a temporary
+   *  invitation's own code. */
   void join(const std::string& code);
   /** Viewer: the room's entry password (before join, or after a "join-error" with code "access": then it
    *  joins again with it). */
@@ -271,9 +305,11 @@ class Engine {
    *  "account-register" {user, password, label, hostPassword? (only a server from before open registration asks
    *  for it: "auth")}, "account-logout", "account-revoke-sessions"
    *  {password}, "account-password" {password, newPassword, label}, "account-delete" {password}, "account-totp",
-   *  "account-totp-on" {code}, "account-totp-off" {password, code}, "computer-remove" {id}; and at the app's
+   *  "account-totp-on" {code, password?}, "account-totp-off" {password, code}, "computer-remove" {id},
+   *  "device-approve" / "device-remove" {id, password}, "room-delete" {code}; and at the app's
    *  start "account-resume" {token}: its kept sign-in (resumed on every connection from then). One at a time, never
-   *  while a room is being opened or joined; the answer comes as an event ("account", "account-error", …). An
+   *  while a room is being opened or joined; the answer comes as an event ("account", "account-error", …). With
+   *  `device` in the config the sign-in is on that device: it proves its key to the server. An
    *  engine that was asked this keeps its connection to the server while signed in (the app's own sign-in). */
   void account(const Json& request);
 

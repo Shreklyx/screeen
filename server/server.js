@@ -581,7 +581,7 @@ export function createApp(config = loadConfig()) {
   // account's signed-in devices. The account's devices see its computers in `computers`: online or not, the room
   // each is in, and what it says of itself (`computer-state`); and in `rooms` the rooms the account opened.
   //
-  // Every sign-in says which device it is on, and proves that device's own key (`devices`; `device-hello`). The sharer
+  // After a sign-in the app says which device it is on, and proves that device's own key (`account-device`). The sharer
   // lets in a device it is paired with – or, where its owner chose so, one the account has approved: the device made
   // the account, it signed in with more than a password (a passkey, or an authenticator code), or an approved one said
   // yes to it. Whoever knows the password alone gets no further than an unapproved device: on an account that has an
@@ -655,11 +655,10 @@ export function createApp(config = loadConfig()) {
       passkeys: (a.passkeys || []).map(({ id, name, added }) => ({ id, name, added })), ...(token ? { token } : {}) };
   }
 
-  /** The device a sign-in is on – its own key, its name and system –, if it proved that it holds the key: with the
-   * secret its key and this connection's fresh one share. (An older app does not say.) */
-  function deviceOf(conn, msg) {
-    const d = msg.device;
-    if (!conn.hello || !d || typeof d !== 'object' || typeof d.id !== 'string' || !DEVICE_KEY.test(d.id) || typeof d.proof !== 'string') return null;
+  /** The device in the message – its own key, its name and system –, if it proved that it holds the key: with the
+   * secret its key and this connection's fresh one share. */
+  function deviceOf(conn, d) {
+    if (!conn.hello || typeof d.id !== 'string' || !DEVICE_KEY.test(d.id) || typeof d.proof !== 'string') return null;
     const secret = own.x25519(conn.hello.scalar, Buffer.from(d.id, 'base64'));
     if (!secret || !own.equal(Buffer.from(deviceProof(secret, conn.hello.pub, d.id)), Buffer.from(d.proof))) return null;
     return { id: d.id, name: cleanText(d.name, ACCOUNT_LIMITS.computerName) || 'Eszköz', os: typeof d.os === 'string' && ACCOUNT_LIMITS.os.test(d.os) ? d.os : 'web' };
@@ -680,25 +679,24 @@ export function createApp(config = loadConfig()) {
     return { ...a, devices: [...devices, { id, name, os, added: now, seen: now, approved: yes }] };
   }
 
-  // A new sign-in: its token (once, to this device), its hash kept; old and expired ones go. `strong`: it proved more
-  // than a password, so its device is approved.
-  function newSession(a, msg, strong, device) {
+  // A new sign-in: its token (once, to this device), its hash kept; old and expired ones go.
+  function newSession(a, label, device = null) {
     const token = crypto.randomBytes(32).toString('base64url');
     const now = Date.now();
     const sessions = a.sessions.filter((x) => x.expires > now).sort((x, y) => x.expires - y.expires);
     while (sessions.length >= ACCOUNT_LIMITS.sessions) sessions.shift();
     const hash = sessionHash(token);
-    const next = device ? withDevice(a, device, strong) : a;
-    const listed = device && next.devices.some((d) => d.id === device.id);
-    sessions.push({ hash, expires: now + ACCOUNT_LIMITS.sessionMs, label: cleanText(msg.label, ACCOUNT_LIMITS.computerName), device: listed ? device.id : null });
-    return { account: { ...next, sessions }, token, hash };
+    sessions.push({ hash, expires: now + ACCOUNT_LIMITS.sessionMs, label: cleanText(label, ACCOUNT_LIMITS.computerName), device });
+    return { account: { ...a, sessions }, token, hash };
   }
 
-  function signIn(conn, user, hash, device) {
+  // `strong`: it proved more than a password, so the device it is on is approved (see account-device)
+  function signIn(conn, user, hash, strong = false, device = null) {
     if (conn.account && conn.account !== user) signOut(conn);
     conn.account = user;
     conn.sessionHash = hash;
-    conn.deviceId = device && accounts.get(user).devices.some((d) => d.id === device.id) ? device.id : null;
+    conn.deviceId = device;
+    conn.strong = strong;
     if (!accountConns.has(user)) accountConns.set(user, new Set());
     accountConns.get(user).add(conn);
   }
@@ -720,6 +718,7 @@ export function createApp(config = loadConfig()) {
     conn.account = null;
     conn.sessionHash = null;
     conn.deviceId = null;
+    conn.strong = false;
     const wasComputer = conn.computer;
     conn.computer = null;
     conn.computerState = null;
@@ -762,13 +761,40 @@ export function createApp(config = loadConfig()) {
   const DUMMY_PASSWORD = hashAccess(crypto.randomBytes(16).toString('hex'));
 
   const accountHandlers = {
-    // before a sign-in: this connection's fresh key, for the proof of the device's own (see deviceOf)
+    // this connection's fresh key, for the proof of the device's own (see deviceOf). Asked for with the sign-in, not
+    // before it: a server from before the devices says nothing, and nobody waits for that.
     'device-hello'(conn) {
       if (!conn.hello) {
         const scalar = crypto.randomBytes(32);
         conn.hello = { scalar, pub: own.x25519(scalar).toString('base64') };
       }
       send(conn, { t: 'device-hello', key: conn.hello.pub });
+    },
+
+    // … and the device the sign-in is on: {id, name, os, proof}. The one that has just made the account, or signed in
+    // with more than a password, is approved; a kept sign-in carried to another device makes that one a new device
+    'account-device'(conn, msg) {
+      const a = conn.account && accounts.get(conn.account);
+      if (!a) return send(conn, { t: 'error', code: 'account' });
+      const device = deviceOf(conn, msg);
+      if (!device || (conn.deviceId && conn.deviceId !== device.id)) return send(conn, { t: 'error', code: 'device' });
+      const known = a.devices.find((d) => d.id === device.id);
+      const session = a.sessions.find((x) => x.hash === conn.sessionHash);
+      // (written when something changed, and once a day)
+      const changed = !known || known.name !== device.name || known.os !== device.os || Date.now() - known.seen > DAY ||
+        (conn.strong && !known.approved) || session?.device !== device.id;
+      if (changed) {
+        const next = withDevice(a, device, conn.strong);
+        const listed = next.devices.some((d) => d.id === device.id) ? device.id : null;
+        const account = { ...next, sessions: next.sessions.map((x) => (x.hash === conn.sessionHash ? { ...x, device: listed } : x)) };
+        if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
+        conn.deviceId = listed;
+      } else conn.deviceId = device.id;
+      conn.strong = false;
+      send(conn, accountInfo(accounts.get(a.user), conn));
+      if (!changed) return;
+      sendDevices(a.user);
+      sendComputers(a.user); // (a computer's approval is its device's)
     },
 
     // a new account: where an account opens the rooms, anyone makes one (a few an hour from one address), unless
@@ -788,11 +814,10 @@ export function createApp(config = loadConfig()) {
       }
       if (accounts.size >= ACCOUNT_LIMITS.accounts) return send(conn, { t: 'error', code: 'account-full' });
       if (config.requireAccount && registerLimiter.limited(conn.ip)) return send(conn, { t: 'error', code: 'rate' });
-      const device = deviceOf(conn, msg);
-      const { account, token, hash } = newSession({ user, password: hashAccess(msg.password), totp: null, totpLast: 0, sessions: [], computers: [], passkeys: [], devices: [] }, msg, true, device);
+      const { account, token, hash } = newSession({ user, password: hashAccess(msg.password), totp: null, totpLast: 0, sessions: [], computers: [], passkeys: [], devices: [] }, msg.label);
       if (!commitAccount(user, account)) return send(conn, { t: 'error', code: 'storage' });
       registerLimiter.hit(conn.ip);
-      signIn(conn, user, hash, device);
+      signIn(conn, user, hash, true);
       send(conn, accountInfo(account, conn, token));
     },
 
@@ -815,13 +840,11 @@ export function createApp(config = loadConfig()) {
         }
         current = { ...a, totpLast: step };
       }
-      const device = deviceOf(conn, msg);
-      const { account, token, hash } = newSession(current, msg, Boolean(a.totp), device);
+      const { account, token, hash } = newSession(current, msg.label);
       if (!commitAccount(user, account)) return send(conn, { t: 'error', code: 'storage' });
-      signIn(conn, user, hash, device);
+      signIn(conn, user, hash, Boolean(a.totp));
       send(conn, accountInfo(account, conn, token));
       sendComputers(user);
-      sendDevices(user);
     },
 
     // a device signed in before (its token kept, encrypted where the platform can)
@@ -841,22 +864,13 @@ export function createApp(config = loadConfig()) {
         authLimiter.hit(conn.ip);
         return send(conn, { t: 'error', code: 'account-auth' });
       }
-      // The device it is on, if it says so (a kept token on another device: that one is new, and waits for a yes); a
-      // device in use stays signed in. Written when something changed, and once a day.
-      const session = found.sessions.find((x) => x.hash === foundHash);
-      const device = deviceOf(conn, msg);
-      const known = device && found.devices.find((d) => d.id === device.id);
-      const told = Boolean(device && (!known || known.name !== device.name || known.os !== device.os || now - known.seen > DAY || session.device !== device.id));
-      const renew = session.expires - now < ACCOUNT_LIMITS.sessionMs - DAY;
-      if (told || renew) {
-        let account = told ? withDevice(found, device, false) : found;
-        const on = told ? (account.devices.some((d) => d.id === device.id) ? device.id : null) : session.device;
-        account = { ...account, sessions: account.sessions.map((x) => (x.hash === foundHash ? { ...x, device: on, expires: renew ? now + ACCOUNT_LIMITS.sessionMs : x.expires } : x)) };
+      // (a device in use stays signed in: another thirty days, written once a day)
+      if (found.sessions.find((x) => x.hash === foundHash).expires - now < ACCOUNT_LIMITS.sessionMs - DAY) {
+        const account = { ...found, sessions: found.sessions.map((x) => (x.hash === foundHash ? { ...x, expires: now + ACCOUNT_LIMITS.sessionMs } : x)) };
         if (commitAccount(found.user, account)) found = account; // (not written: it goes on as it was)
       }
-      signIn(conn, found.user, foundHash, device);
+      signIn(conn, found.user, foundHash);
       send(conn, accountInfo(found, conn));
-      if (told) sendDevices(found.user);
     },
 
     'account-logout'(conn) {
@@ -896,11 +910,10 @@ export function createApp(config = loadConfig()) {
       }
       if (!validPassword(msg.newPassword)) return send(conn, { t: 'error', code: 'account-bad' });
       // every other sign-in ends (see devicesLeft); this device gets a new one
-      const here = a.devices.find((d) => d.id === conn.deviceId) || null;
-      const { account, token, hash } = newSession({ ...a, password: hashAccess(msg.newPassword), sessions: [], devices: devicesLeft(a, conn) }, msg, false, here);
+      const { account, token, hash } = newSession({ ...a, password: hashAccess(msg.newPassword), sessions: [], devices: devicesLeft(a, conn) }, msg.label, conn.deviceId);
       if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
       signOutAll(a.user, conn);
-      signIn(conn, a.user, hash, here);
+      signIn(conn, a.user, hash, false, conn.deviceId);
       send(conn, accountInfo(account, conn, token));
     },
 
@@ -1022,13 +1035,11 @@ export function createApp(config = loadConfig()) {
       const count = verifyAssertion(msg, key, { challenge: pending.challenge, origin: conn.origin, rpId: new URL(conn.origin).hostname });
       if (count === null) return fail();
       const passkeys = a.passkeys.map((k) => (k.id === key.id ? { ...k, count } : k));
-      const device = deviceOf(conn, msg);
-      const { account, token, hash } = newSession({ ...a, passkeys }, msg, true, device);
+      const { account, token, hash } = newSession({ ...a, passkeys }, msg.label);
       if (!commitAccount(a.user, account)) return send(conn, { t: 'error', code: 'storage' });
-      signIn(conn, a.user, hash, device);
+      signIn(conn, a.user, hash, true);
       send(conn, accountInfo(account, conn, token));
       sendComputers(a.user);
-      sendDevices(a.user);
     },
 
     // a device that signed in with the password alone: an approved one says yes to it (with the account's password)
@@ -1641,6 +1652,7 @@ export function createApp(config = loadConfig()) {
       sessionHash: null,
       hello: null, // this connection's fresh key pair, for a device's proof (see device-hello)
       deviceId: null, // … and the device it is signed in on (its key: proven here)
+      strong: false, // … with more than a password: that device will be an approved one (see account-device)
       computer: null, // this connection is that computer of the account (its key)
       computerState: null, // … and what it says of itself (see computer-state)
       totpPending: null,

@@ -59,6 +59,8 @@ jobs:
         run: native/tests/sharing_session.sh build 8142 3542
       - name: "Accounts in the app: kept sign-in, My Computers, the account's own control room"
         run: native/tests/account_session.sh build 8123 3523
+      - name: "The account's own computers without pairing: approved devices only, taken back at once; codes and rooms"
+        run: native/tests/own_devices_session.sh build 8200 3600
       # The sound paths measured on this machine: raw PCM, FLAC, Opus 2.5 / 5 ms (delay, bitrate, CPU)
       - name: "Sound paths: PCM / FLAC / Opus measured"
         run: build/audio_bench 10

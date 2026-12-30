@@ -96,10 +96,14 @@ function lab(t, extra = {}) {
   };
   return self;
 }
+/** A sign-in, then the device it is on: the account as that device sees it (with the sign-in's token). */
 async function signIn(c, msg, on) {
-  if (!on) return c.ask(msg);
+  const a = await c.ask(msg);
+  return on && a.t === 'account' && a.user ? { ...await onDevice(c, on), token: a.token } : a;
+}
+async function onDevice(c, on) {
   const { key } = await c.ask({ t: 'device-hello' }, is('device-hello'));
-  return c.ask({ ...msg, device: introduce(on, key) });
+  return c.ask({ t: 'account-device', ...introduce(on, key) });
 }
 const login = (user, more = {}) => ({ t: 'account-login', user, password: PASSWORD, ...more });
 const register = (user) => ({ t: 'account-register', user, password: PASSWORD });
@@ -136,8 +140,8 @@ test('the device that made the account is approved; one with only the password w
   const [, older] = await s.signedIn(login('anna'));
   assert.equal(older.device, null);
   assert.equal(older.devices.length, 2);
-  const [, odd] = await s.signedIn({ ...login('anna'), device: { id: 'nem-kulcs', name: 'x' } });
-  assert.equal(odd.device, null);
+  const out = await s.connect();
+  assert.equal((await onDevice(out, mac)).code, 'account', 'nothing without a sign-in');
 });
 
 test('a device proves its key: nobody signs in as another\'s, whose id is in the list', async (t) => {
@@ -146,12 +150,6 @@ test('a device proves its key: nobody signs in as another\'s, whose id is in the
   const mac = device('MacBook', 'mac');
   await s.signedIn(register('anna'), mac);
   const thief = device('Tolvaj');
-  const pretend = async (make) => {
-    const c = await s.connect();
-    const { key } = await c.ask({ t: 'device-hello' }, is('device-hello'));
-    const a = await c.ask({ ...login('anna'), device: make(key) });
-    return [c, a];
-  };
   // (the password is right: it is signed in – on no device; nothing in the list has changed)
   for (const make of [
     () => ({ id: mac.id, name: 'MacBook', os: 'mac' }), // no proof
@@ -159,8 +157,12 @@ test('a device proves its key: nobody signs in as another\'s, whose id is in the
     (key) => introduce({ ...thief, id: mac.id }, key), // … made for the other's id
     () => introduce(mac, device('Más kapcsolat').id), // a proof made for another connection
     () => ({ id: Buffer.alloc(32).toString('base64'), name: 'Nulla', os: 'web', proof: Buffer.alloc(16).toString('base64') }), // a key of low order
+    () => ({ id: 'nem-kulcs', name: 'x', os: 'web', proof: 'x' }),
   ]) {
-    const [c, a] = await pretend(make);
+    const [c, a] = await s.signedIn(login('anna'));
+    assert.equal((await c.ask({ t: 'account-device', ...introduce(mac, newKey()) })).code, 'device', 'nothing to prove with before the connection has its key');
+    const { key } = await c.ask({ t: 'device-hello' }, is('device-hello'));
+    assert.equal((await c.ask({ t: 'account-device', ...make(key) })).code, 'device');
     assert.equal(a.user, 'anna');
     assert.equal(a.device, null);
     assert.deepEqual(names(a.devices), ['MacBook']);
@@ -168,9 +170,10 @@ test('a device proves its key: nobody signs in as another\'s, whose id is in the
     // … nor is it that computer
     assert.equal((await c.ask({ t: 'computer', id: mac.id, name: 'MacBook', os: 'mac' })).code, 'account-bad');
   }
-  // without having asked for the connection's key there is nothing to prove with
-  const [, early] = await s.signedIn({ ...login('anna'), device: introduce(mac, newKey()) });
-  assert.equal(early.device, null);
+  // a connection is on one device
+  const [c] = await s.signedIn(login('anna'), thief);
+  assert.equal((await onDevice(c, device('Másik'))).code, 'device');
+  assert.equal((await onDevice(c, thief)).device, thief.id);
 });
 
 test('the password alone does not make a trusted device: no passkey, no authenticator, no approval taken from others', async (t) => {
@@ -245,10 +248,10 @@ test('a passkey: only a trusted device adds one, and a sign-in with it approves 
   assert.equal((await ask(mac, { t: 'passkey-register', ...key.create(opt, s.origin), name: 'iCloud' })).passkeys.length, 1);
 
   const next = await s.connect({ page: true });
-  const { key: hello } = await next.ask({ t: 'device-hello' }, is('device-hello'));
   const login2 = await ask(next, { t: 'passkey-options', mode: 'login' });
   const ipad = device('iPad');
-  const me = await ask(next, { t: 'passkey-login', ...key.get(login2, s.origin), device: introduce(ipad, hello) });
+  assert.equal((await ask(next, { t: 'passkey-login', ...key.get(login2, s.origin) })).user, 'anna');
+  const me = await onDevice(next, ipad);
   assert.equal(me.device, ipad.id);
   assert.deepEqual(names(me.devices), ['MacBook', 'Telefon (vár)', 'iPad']);
 
