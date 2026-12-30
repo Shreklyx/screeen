@@ -48,6 +48,10 @@ jobs:
       # off the account is out at once
       - name: The account's own computer from a browser, without pairing
         run: python test/browser/own_native.py "$PWD/build-native/ss-cli"
+      # … and from a phone's browser (its size, its fingers, its keyboard's way of writing): where each touch lands, what
+      # it means, what is typed; the tools and the keyboard never cover the picture
+      - name: A phone as the computer's mouse and keyboard
+        run: python test/browser/phone_session.py "$PWD/build-native/ss-cli"
 
   # The native server (server-cpp – not deployed yet, the Node server stays until this matches it):
   # built, and the very same server tests run against it.

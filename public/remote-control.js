@@ -14,8 +14,11 @@
 //  - Input: INPUT packets (input.h's format, built here byte for byte as input::Sender), sent the moment an
 //    event happens – no buffering, smoothing or acceleration; each packet carries the last two blocks again
 //    (a lost packet is rebuilt from the next), and what is held is sent every 100 ms (nothing stays stuck).
+//  - Text (what a phone's keyboard writes): in numbered pieces, each sent again until the computer says it has it –
+//    neither lost nor doubled –, and what has to come after it (a key, a click) waits for it.
 //
-// window.ScreenShareRemote: { protocol, getDevice, paired, InputPacker, hidUsage, padState, createController }
+// window.ScreenShareRemote: { protocol, getDevice, paired, InputPacker, hidUsage, padState, createController,
+//                             Typist, characters, typable }
 
 (function (root) {
   const enc = new TextEncoder();
@@ -178,17 +181,29 @@
 
   /* ------------------------------------------------ input packets (input.h) */
 
-  const EV = { moveRel: 1, moveAbs: 2, button: 3, wheel: 4, key: 5, state: 6, pad: 7 };
+  const EV = { moveRel: 1, moveAbs: 2, button: 3, wheel: 4, key: 5, state: 6, pad: 7, text: 8 };
   const SIZE = { 1: 5, 2: 5, 3: 3, 4: 5, 5: 4, 6: 34, 7: 14 };
   const MAX_PACKET = 1100;
   const REDUNDANT = 2;
   const MAX_EVENTS = 64;
+  const MAX_TEXT = 240; // bytes of one piece of text
   const STATE_EVERY_MS = 100;
   const MAX_PADS = 4;
   const i16 = (v) => Math.max(-32768, Math.min(32767, Math.round(v)));
 
   /** One event's bytes (big-endian, as encodeEvent). */
   function encodeEvent(e) {
+    if (e.type === EV.text) { // { n: which piece, bytes: its UTF-8 }
+      const len = e.bytes?.length || 0;
+      if (!len || len > MAX_TEXT) return null;
+      const text = new Uint8Array(6 + len);
+      text[0] = e.type;
+      new DataView(text.buffer).setUint32(1, e.n >>> 0);
+      text[5] = len;
+      text.set(e.bytes, 6);
+      return text;
+    }
+    if (!SIZE[e.type]) return null;
     const out = new Uint8Array(SIZE[e.type]);
     const v = new DataView(out.buffer);
     out[0] = e.type;
@@ -251,6 +266,122 @@
     reset() { this.recent = []; }
   }
 
+  /* ------------------------------------------------ typed text (input.h's kText) */
+
+  const PICTOGRAPH = /\p{Extended_Pictographic}/u;
+  const FLAG = /^[\u{1f1e6}-\u{1f1ff}]$/u; // (two of them make one flag)
+  const PART = /^[\ufe0e\ufe0f\u20e3\u{1f3fb}-\u{1f3ff}\u{e0020}-\u{e007f}]$/u; // a variation, a keycap, a skin tone, a tag
+  const MARK = /^\p{M}+$/u; // an accent of its own
+  const JOINER = '\u200d';
+
+  /** A text's characters as its writer counts them – what one Backspace takes away: an emoji is one, whatever it is put
+   *  together from. (An accent of its own is one too.) */
+  function characters(text) {
+    const out = [];
+    let flags = 0;
+    let joined = false;
+    for (const c of String(text)) {
+      const last = out.length - 1;
+      const flag = FLAG.test(c);
+      const joins = c === JOINER && last >= 0 && PICTOGRAPH.test(out[last]);
+      if (last >= 0 && (joined || joins || PART.test(c) || (flag && flags % 2))) out[last] += c;
+      else out.push(c);
+      flags = flag ? flags + 1 : 0;
+      joined = joins;
+    }
+    return out;
+  }
+
+  /** What of a text can be typed: line ends as \n; no other control characters but \b and \t, nothing invisible that only
+   *  marks a place, no half of a character; a letter and its accent as the one letter a keyboard writes. */
+  function typable(text) {
+    let out = '';
+    for (const c of String(text).replace(/\r\n?|[\u2028\u2029]/g, '\n').normalize('NFC')) {
+      const v = c.codePointAt(0);
+      if (v < 32 ? v === 8 || v === 9 || v === 10 : v < 127 || (v >= 160 && (v < 0xd800 || v > 0xdfff) && v !== 0x200b && v !== 0xfeff)) out += c;
+    }
+    return out;
+  }
+
+  /** What goes to the computer in its order although packets get lost: text in pieces that carry their number – sent again
+   *  until the computer says how many it has –, and between them the events that have to wait for the text before them. */
+  class Typist {
+    /** push(...events): sends them now; now(): ms. */
+    constructor(push, now) {
+      this.push = push;
+      this.now = now;
+      this.next = 0;     // the next piece's number
+      this.sent = [];    // pieces the computer has not said it has: { event, at }
+      this.waiting = []; // what comes after them: { parts, at } – a text – or { events }
+    }
+
+    /** Something is still on its way, or waits. */
+    get busy() { return this.sent.length > 0 || this.waiting.length > 0; }
+
+    write(text) {
+      const parts = []; // (never cut: a character with its accents, an emoji)
+      for (const c of characters(typable(text))) {
+        if (parts.length && MARK.test(c) && enc.encode(parts[parts.length - 1] + c).length <= MAX_TEXT) parts[parts.length - 1] += c;
+        else if (enc.encode(c).length <= MAX_TEXT) parts.push(c);
+        else parts.push(...c); // (longer than a piece: nothing a keyboard writes)
+      }
+      if (!parts.length) return;
+      this.waiting.push({ parts, at: 0 });
+      this.go();
+    }
+
+    /** Events for after the text that is on its way – at once, when none is. */
+    then(...events) {
+      const last = this.waiting[this.waiting.length - 1];
+      const move = (e) => e.type === EV.moveAbs;
+      if (last?.events && events.length === 1 && move(events[0]) && last.events.every(move)) last.events = events; // (only where it is now)
+      else this.waiting.push({ events });
+      this.go();
+    }
+
+    go() {
+      while (this.waiting.length) {
+        const first = this.waiting[0];
+        if (first.events) {
+          if (this.sent.length) return;
+          this.waiting.shift();
+          this.push(...first.events);
+          continue;
+        }
+        if (this.sent.length >= Typist.AHEAD) return;
+        const bytes = [];
+        while (first.at < first.parts.length) {
+          const more = enc.encode(first.parts[first.at]);
+          if (bytes.length + more.length > MAX_TEXT) break;
+          bytes.push(...more);
+          first.at++;
+        }
+        if (first.at >= first.parts.length) this.waiting.shift();
+        const event = { type: EV.text, n: this.next++, bytes: Uint8Array.from(bytes) };
+        this.sent.push({ event, at: this.now() });
+        this.push(event);
+      }
+    }
+
+    /** The computer has this many pieces. */
+    typed(count) {
+      while (this.sent.length && this.sent[0].event.n < count) this.sent.shift();
+      this.go();
+    }
+
+    /** Asked now and then: what the computer has not said it has for a while goes again. */
+    again() {
+      const t = this.now();
+      if (!this.sent.length || t - this.sent[0].at < Typist.AGAIN_MS) return;
+      for (const s of this.sent) s.at = t;
+      this.push(...this.sent.map((s) => s.event));
+    }
+
+    clear() { this.sent = []; this.waiting = []; }
+  }
+  Typist.AHEAD = 4;       // pieces on their way at once (they fit one packet, when they go again)
+  Typist.AGAIN_MS = 250;
+
   /** KeyboardEvent.code → USB HID keyboard usage (page 7): the physical key, the same on every layout. */
   const HID = (() => {
     const m = {};
@@ -302,9 +433,11 @@
    * element: the picture (a canvas, its intrinsic size the shared picture's); send(body) → bool: the INPUT packet
    * to the computer; offset() → the computer's clock minus ours (ms) or null; pads: how many virtual controllers
    * the computer has; mode: 'remote' (the pointer where it is on the picture) | 'gaming' (pointer lock: raw
-   * relative motion, the OS's acceleration left out where the browser can).
+   * relative motion, the OS's acceleration left out where the browser can); text: the computer takes typed text;
+   * onRelease(): everything held was let go of (the page lost the focus). Fingers are not taken from the page here: they
+   * come as what they mean (touch-control.js) through press, move, wheel, key and write.
    */
-  function createController({ element, send, offset, pads = 0, mode = 'remote', onLock = () => {} }) {
+  function createController({ element, send, offset, pads = 0, mode = 'remote', text = false, onLock = () => {}, onRelease = () => {} }) {
     const doc = root.document;
     // (macOS tells no keyup of a key pressed with Cmd – see onKey)
     const mac = /Mac/.test(String(root.navigator?.platform || '')) || /Mac OS X/.test(String(root.navigator?.userAgent || ''));
@@ -321,6 +454,7 @@
     let wheelX = 0;
     let padTimer = 0;
     let sent = 0;
+    let noPressUntil = 0; // another of the computer's screens was asked for: a click on the old picture is not meant for it
     const now = () => root.performance.timeOrigin + root.performance.now();
 
     const flush = () => {
@@ -336,14 +470,17 @@
     };
     const push = (...events) => {
       for (const e of events) {
+        if (((e.type === EV.button && e.b) || e.type === EV.wheel) && now() < noPressUntil) continue;
         if (e.type === EV.key) { const bit = 1 << (e.a % 8); keys[e.a >> 3] = e.b ? keys[e.a >> 3] | bit : keys[e.a >> 3] & ~bit; }
         if (e.type === EV.button) buttons = e.b ? buttons | (1 << e.a) : buttons & ~(1 << e.a);
         queue.push(e);
       }
       if (!flushQueued) { flushQueued = true; queueMicrotask(flush); } // (what one event brings goes in one packet, at once)
     };
+    const typist = new Typist(push, () => root.performance.now());
     const held = (u) => (keys[u >> 3] >> (u % 8)) & 1;
     const heartbeat = () => {
+      typist.again();
       const events = [{ type: EV.state, buttons, keys: keys.slice() }];
       for (let i = 0; i < MAX_PADS; i++) if (used & (1 << i)) events.push({ type: EV.pad, a: i, pad: padNow[i] || NEUTRAL });
       push(...events);
@@ -355,6 +492,7 @@
       for (let b = 1; b <= 5; b++) if (buttons & (1 << b)) events.push({ type: EV.button, a: b, b: 0 });
       for (let i = 0; i < MAX_PADS; i++) if ((used & (1 << i)) && !samePad(padNow[i], NEUTRAL)) { padNow[i] = NEUTRAL; events.push({ type: EV.pad, a: i, pad: NEUTRAL }); }
       if (events.length) push(...events);
+      onRelease();
     };
 
     const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
@@ -428,6 +566,7 @@
     // pointermove is); a browser without it – or before its first – pointermove
     let raw = false;
     const onMove = (ev) => {
+      if (ev.pointerType === 'touch') return;
       const changed = syncButtons(ev); // (and its place is sent with it)
       if (changed) ev.preventDefault();
       if (ev.type === 'pointerrawupdate') raw = true;
@@ -449,13 +588,14 @@
       }
     };
     const onDown = (ev) => {
+      if (ev.pointerType === 'touch') return;
       syncButtons(ev); // (gaming, not captured yet: this click only captures the pointer)
       if (!locked() && ev.target !== element) return;
       ev.preventDefault();
       if (mode === 'gaming' && !locked()) lock();
     };
-    const onUp = (ev) => { if (syncButtons(ev)) ev.preventDefault(); };
-    const onCancel = (ev) => { syncButtons(ev, true); };
+    const onUp = (ev) => { if (ev.pointerType !== 'touch' && syncButtons(ev)) ev.preventDefault(); };
+    const onCancel = (ev) => { if (ev.pointerType !== 'touch') syncButtons(ev, true); };
     const onWheel = (ev) => {
       if (!locked() && ev.target !== element) return;
       ev.preventDefault();
@@ -470,10 +610,11 @@
       wheelX -= wx;
       if (wy || wx) push({ type: EV.wheel, a: wy, b: wx });
     };
-    const onKey = (ev) => {
-      if (editable(ev.target)) return;
+    const onKey = (ev) => { if (!editable(ev.target)) key(ev); };
+    /** A real keyboard's key: it goes as the key it is (true), and does nothing here. */
+    function key(ev) {
       const u = hidUsage(ev.code);
-      if (!u) return;
+      if (!u) return false;
       ev.preventDefault();
       ev.stopImmediatePropagation(); // (the page's own shortcuts do nothing while the computer is controlled)
       const down = ev.type === 'keydown';
@@ -482,13 +623,14 @@
       // what was down when Cmd is let go is let go with it – else it would stay held on the computer.
       if (mac && down && ev.metaKey && !modifier) {
         push({ type: EV.key, a: u, b: 1 }, { type: EV.key, a: u, b: 0 });
-        return;
+        return true;
       }
-      if (held(u) === (down ? 1 : 0)) return; // (a repeat: the computer makes its own)
+      if (held(u) === (down ? 1 : 0)) return true; // (a repeat: the computer makes its own)
       push({ type: EV.key, a: u, b: down ? 1 : 0 });
       if (mac && !down && (u === 227 || u === 231))
         for (let k = 4; k < 224; k++) if (held(k)) push({ type: EV.key, a: k, b: 0 });
-    };
+      return true;
+    }
     const onContext = (ev) => { if (ev.target === element || locked()) ev.preventDefault(); };
     const onAux = (ev) => { if (ev.target === element || locked()) ev.preventDefault(); }; // (back / forward: not the page's history)
     const onMouseUp = (ev) => { if (ev.button === 3 || ev.button === 4) ev.preventDefault(); };
@@ -537,10 +679,53 @@
     const beat = root.setInterval(heartbeat, STATE_EVERY_MS);
     if (pads > 0 && root.navigator.getGamepads) padTimer = root.setInterval(pollPads, 4); // (the browser's own rate is the limit)
 
+    // What a finger or a button of this page presses: held beside the mouse's own, let go of like it. It waits for the text
+    // that is still on its way (a click elsewhere must not overtake it: the rest would be written there).
+    const FINGERS = 'fingers';
+    const press = (button, down) => {
+      const p = pointers.get(FINGERS) || { down: 0, skip: 0, at: 0 };
+      p.down = down ? p.down | (1 << button) : p.down & ~(1 << button);
+      if (p.down) pointers.set(FINGERS, p);
+      else pointers.delete(FINGERS);
+      typist.then({ type: EV.button, a: button, b: down ? 1 : 0 });
+    };
+    const place = (x, y) => ({ type: EV.moveAbs, a: Math.round(Math.max(0, Math.min(1, x)) * 65535), b: Math.round(Math.max(0, Math.min(1, y)) * 65535) });
+
     return {
       lock,
+      mode,
+      text,
       get sent() { return sent; },
       get usedPads() { return padSlots.length; },
+      /** Where on the shared picture a place of the page is ({ x, y }: 0…1 each way); null: beside it – clamp: its edge there. */
+      at(clientX, clientY, clamp = false) {
+        const e = absolute({ clientX, clientY }, clamp);
+        return e && { x: e.a / 65535, y: e.b / 65535 };
+      },
+      /** Where the pointer was sent last (0…1); null: not yet. */
+      get pointer() { return lastAbs && { x: lastAbs.a / 65535, y: lastAbs.b / 65535 }; },
+      point(x, y) { typist.then(lastAbs = place(x, y)); },
+      /** Relative, in the mouse's own counts (a game). */
+      by(dx, dy) {
+        for (; dx || dy; dx -= i16(dx), dy -= i16(dy)) {
+          if (!i16(dx) && !i16(dy)) return;
+          typist.then({ type: EV.moveRel, a: i16(dx), b: i16(dy) });
+        }
+      },
+      press,
+      click(button) { press(button, true); press(button, false); },
+      /** In 1/120 of a notch: up and right positive. */
+      wheel(up, right) { if (i16(up) || i16(right)) typist.then({ type: EV.wheel, a: i16(up), b: i16(right) }); },
+      key(usage, down) { typist.then({ type: EV.key, a: usage, b: down ? 1 : 0 }); },
+      /** A real keyboard's event from a field of the page that writes for the computer. */
+      realKey: (ev) => key(ev),
+      /** Typed as text, not as keys (\b, \t and \n are Backspace, Tab and Enter). false: this computer's app cannot yet. */
+      write(what) { if (text) typist.write(what); return text; },
+      typed(count) { typist.typed(count); },
+      get writing() { return typist.busy; },
+      /** Presses and the wheel do nothing for so long (ms) – 0: from now on they do again. */
+      holdBack(ms) { noPressUntil = ms > 0 ? now() + ms : 0; },
+      release: releaseAll,
       /** The picture is on another canvas now (the drawing context of the old one was lost): control goes on there. */
       attach(fresh) {
         if (stopped || fresh === element) return;
@@ -552,6 +737,7 @@
       /** Everything let go (sent at once), the listeners gone. */
       stop() {
         if (stopped) return;
+        typist.clear();
         releaseAll();
         heartbeat(); // (and what is held now: nothing)
         flush();
@@ -565,5 +751,5 @@
     };
   }
 
-  root.ScreenShareRemote = { protocol, getDevice, paired, InputPacker, encodeEvent, hidUsage, padState, createController, EV, isPub };
+  root.ScreenShareRemote = { protocol, getDevice, paired, InputPacker, encodeEvent, hidUsage, padState, createController, Typist, characters, typable, EV, isPub };
 })(typeof window !== 'undefined' ? window : globalThis);

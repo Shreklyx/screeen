@@ -19,12 +19,34 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a páro
 
 A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
+## Telefonról irányítás, szövegbevitel, képernyőváltás (a 2.2.152 utáni kiadás, 2026. december 30. este)
+
+- **Telefonról is irányíthatsz.** Egy érintés kattint, két gyors érintés duplán, a hosszú a jobb gomb. Ha a második érintésnél lent marad az ujjad, azzal húzol. Két ujjal görgetsz, széthúzva a képet nagyítod, és ebből soha nem lesz kattintás. Érintőpad módban az ujjad a távoli mutatót viszi.
+- **Eszköztár.** Billentyűzet, jobb gomb, húzás, képernyőváltás, némítás, chat, teljes képernyő, a különleges billentyűk (Ctrl, Alt, Shift, Win vagy Cmd, Esc, Tab, Enter, nyilak, F1–F12), Másolás és Beillesztés. Összecsukható, de az Irányítás vége akkor is egy érintés.
+- **Fülek alul.** Kis képernyőn a Gépek, a Szobák és a Megosztás alul van, a hüvelykujj alatt. A vezérlők nézés közben a kép alatt vannak, nem rajta.
+- **Szöveg szövegként.** Az ékezetes betűk, az emojik, a billentyűzet javításai és a hosszú szövegek egyszer és sorrendben érkeznek meg, akkor is, ha csomagok vesznek el. A távoli gép billentyűzetkiosztása nem számít.
+- **Képernyőváltás.** Ha a távoli gépnek több képernyője van, egy gombbal válthatsz. Amíg az új kép nincs itt, a kattintás vár, így nem talál el semmit vaktában.
+- **Kijavítva.** Irányítás közben a dupla kattintás a saját ablakodat is teljes képernyőre váltotta. Teljes képernyőn nem látszottak az üzenetek. A weboldal tíz másodperc után feladta az irányítás kérését, pedig a tulajdonosnak hatvan van válaszolni.
+
+| Ellenőrzés | Állapot | Eredmény |
+| --- | --- | --- |
+| Weboldal és szerver tesztjei | Sikeres | 229-ből 227 sikerült, 2 kimaradt, hiba nem volt |
+| Ugyanezek a C++ szerverrel | Sikeres | 60-ból 60 |
+| Natív tesztek a Macen | Sikeres | 39-ből 39 |
+| Két program közti próbák | Sikeres | 205 ellenőrzés, hiba nélkül |
+| Telefonos próba Chrome-ban, telefon méretű és érintésű oldallal | Sikeres | 31 ellenőrzés: sarkok és közép állva, fekve, nagyítva, eltolva, elforgatva, a másik képernyőn és teljes képernyőn |
+| A Windows-app fordítása | Sikeres | hibátlanul lefordul |
+| A Windows-app futtatása | Nem futott | nincs beállított Windows-tesztgép |
+| Valódi Android- vagy iPhone-telefon, valódi billentyűzettel | Nem futott | ehhez a te telefonod kell |
+| Safari, Firefox | Nem futott | |
+| A telefon mint megosztó | Blokkolt | natív Android- és iOS-program kell hozzá; ezen a Macen nincs Android SDK és Xcode |
+
 ## Három fül, saját gépek jóváhagyással, biztonságosabb frissítés (a 2.2.152 utáni kiadás, 2026. december 30.)
 
-- **Három fül: Gépek, Szobák, Megosztás (Mac és weboldal).** Minden gép egy sor, külön Nézés és Irányítás gombbal. Ha az egyik most nem használható, a sor megmondja, miért, és mi segít. A fiók, az eszközök és a biztonság a profil mögött van. A Windows-appban még a régi fülek vannak.
+- **Három fül: Gépek, Szobák, Megosztás (Mac, Windows és weboldal).** Minden gép egy sor, külön Nézés és Irányítás gombbal. Ha az egyik most nem használható, a sor megmondja, miért, és mi segít. A fiók, az eszközök és a biztonság a profil mögött van. A windowsos felületet eddig csak a Macen, kirajzolva próbáltuk ki, valódi Windowson nem.
 - **Teljes képernyő a Macen.** Csak a bal Control + bal Option lép vissza az ablakba. Az F, az Esc és a dupla kattintás nem. A Mac saját egérmutatója nem látszik a távoli kép fölött.
-- **Saját gépek párosítás nélkül.** A fiók jóváhagyott eszközei egy kattintással elérik azt a gépet, amelyiken ezt bekapcsolták. Aki csak a jelszót tudja, annak az eszköze jóváhagyásra vár. Az eltávolított eszköz azonnal kiesik, és amit lenyomva tartott, az felenged. A szerverben, a közös programmagban és a weboldalon kész. **Az appokban a kapcsolója még nincs benne, ezért ott egyelőre marad a párosítás.**
-- **Mi változik ezzel a bizalomban.** Párosításkor te hasonlítod össze a kódot a két gépen. Párosítás nélkül a szerver listája mondja meg, melyik eszköz a tiéd. Ezért ez gépenként külön kapcsoló lesz, és ha a szerver elhallgat, tíz perc után a gép senkit nem enged be ilyen alapon. A párosított eszközök ettől függetlenül bejutnak.
+- **Saját gépek párosítás nélkül.** A fiók jóváhagyott eszközei egy kattintással elérik azt a gépet, amelyiken ezt bekapcsolták. Aki csak a jelszót tudja, annak az eszköze jóváhagyásra vár. Az eltávolított eszköz azonnal kiesik, és amit lenyomva tartott, az felenged. A szerverben, a közös programmagban, a weboldalon, a Mac- és a Windows-appban is kész. Az appokban külön kapcsoló, alapból ki van kapcsolva.
+- **Mi változik ezzel a bizalomban.** Párosításkor te hasonlítod össze a kódot a két gépen. Párosítás nélkül a szerver listája mondja meg, melyik eszköz a tiéd. Ezért ez gépenként külön kapcsoló, és ha a szerver elhallgat, tíz perc után a gép senkit nem enged be ilyen alapon. A párosított eszközök ettől függetlenül bejutnak.
 - **Beírható meghívókód.** Az ideiglenes meghívóhoz kérhető egy tízbetűs kód (például k7x2p-q9m4t). Fiók és link nélkül is elég, és nem keverhető össze a hatjegyű szobakóddal.
 - **Állandó szoba törlése.** A kódja és a meghívói is megszűnnek, a nézők megtudják, miért ért véget.
 - **Frissítés.** Csak ép, ellenőrzött és elinduló frissítés kerül a helyére. Ha az új változat nem jön fel, az előző visszaáll. A „Naprakész” csak akkor jelenik meg, ha a kiadás tényleg ezt válaszolta.

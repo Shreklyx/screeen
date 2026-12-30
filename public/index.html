@@ -19,6 +19,7 @@
   <script src="direct-web.js" defer></script>
   <script src="room-key.js" defer></script>
   <script src="remote-control.js" defer></script>
+  <script src="touch-control.js" defer></script>
   <script src="account.js" defer></script>
   <script src="app.js" defer></script>
 </head>
@@ -106,9 +107,12 @@
     <section id="view-home" data-view class="home" hidden>
       <div class="home-nav">
         <div class="tabs home-tabs" role="tablist" aria-label="Fő részek">
-          <button id="tab-computers" type="button" role="tab" aria-controls="pane-computers" aria-selected="true">Gépek</button>
-          <button id="tab-rooms" type="button" role="tab" aria-controls="pane-rooms" aria-selected="false" tabindex="-1">Szobák</button>
-          <button id="tab-share" type="button" role="tab" aria-controls="pane-share" aria-selected="false" tabindex="-1">Megosztás</button>
+          <button id="tab-computers" type="button" role="tab" aria-controls="pane-computers" aria-selected="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/></svg>Gépek</button>
+          <button id="tab-rooms" type="button" role="tab" aria-controls="pane-rooms" aria-selected="false" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="9" r="3.2"/><path d="M3 19c.7-3.2 3-4.8 6-4.8s5.3 1.6 6 4.8"/><path d="M15.5 6.2a3 3 0 0 1 0 5.6M17.5 14.6c1.9.7 3 2.2 3.5 4.4"/></svg>Szobák</button>
+          <button id="tab-share" type="button" role="tab" aria-controls="pane-share" aria-selected="false" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14.5V4M8 7.5l4-4 4 4"/><path d="M5 12.5V18a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5.5"/></svg>Megosztás</button>
         </div>
         <button id="profileButton" class="btn profile-button" type="button" aria-controls="pane-profile" aria-pressed="false" aria-label="Profil és beállítások" title="Profil és beállítások">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="4"/><path d="M4.5 20c1-4 4-6 7.5-6s6.5 2 7.5 6"/></svg>
@@ -460,7 +464,7 @@
     <section id="view-viewer" data-view class="viewer" hidden>
       <div id="watch" class="watch">
       <div id="player" class="player ui-visible">
-        <canvas id="directCanvas" hidden></canvas>
+        <div id="picturePlace" class="picture-place"><canvas id="directCanvas" hidden></canvas></div>
 
         <div id="overlay" class="overlay">
           <div class="overlay-box">
@@ -498,6 +502,7 @@
           <button id="btnControl" class="icon-btn control-btn" type="button" aria-label="A gép irányítása" title="A gép irányítása" aria-pressed="false" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5l11 8.5-5 1 3 6-2.5 1.2-3-6-3.5 3.3z"/></svg>
           </button>
+          <button id="btnScreen" class="icon-btn screen-btn" type="button" aria-label="Váltás a gép másik képernyőjére" title="Váltás a gép másik képernyőjére" hidden></button>
           <button id="btnStats" class="icon-btn" type="button" aria-label="Statisztika (S)" title="Statisztika (S)">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V11M10 19V5M15 19v-6M20 19V8"/></svg>
           </button>
@@ -506,6 +511,33 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
           </button>
         </div>
+      </div>
+      <!-- a phone as the computer's mouse and keyboard (touch-control.js): here only while it controls -->
+      <div id="touchBar" class="touch-bar" role="toolbar" aria-label="Irányítás érintéssel" hidden>
+        <div class="touch-line">
+          <div class="touch-row touch-tools">
+            <button id="touchKeyboard" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M8 14.5h8"/></svg><span>Billentyűzet</span></button>
+            <button id="touchWay" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11.5V5.8a1.6 1.6 0 0 1 3.2 0v5l4.3.9a2 2 0 0 1 1.6 2.2l-.6 4.2a3 3 0 0 1-3 2.6h-2.6a3 3 0 0 1-2.5-1.3L6 14.9a1.5 1.5 0 0 1 2.3-1.9z"/></svg><span id="touchWayText">Közvetlen</span></button>
+            <button id="touchRight" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 3v7M6 10h12"/><path d="M12.8 4.2c2.6.4 4.3 2.3 4.4 5h-4.4z" fill="currentColor"/></svg><span>Jobb gomb</span></button>
+            <button id="touchHold" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18M12 3 9.5 5.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M3 12l2.5-2.5M3 12l2.5 2.5M21 12l-2.5-2.5M21 12l-2.5 2.5"/></svg><span>Húzás</span></button>
+            <button id="touchKeys" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="8" width="8" height="8" rx="2"/><rect x="13" y="8" width="8" height="8" rx="2"/></svg><span>Billentyűk</span></button>
+            <button id="touchScreen" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="12" height="9" rx="1.5"/><path d="M17.5 9H20a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 20 18h-9"/></svg><span id="touchScreenText"></span></button>
+            <button id="touchMute" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg><span>Némítás</span></button>
+            <button id="touchChat" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 5.5h15v10h-9l-4.5 3.5v-3.5h-1.5z"/></svg><span>Chat</span></button>
+            <button id="touchFull" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>Teljes képernyő</span></button>
+          </div>
+          <button id="touchEnd" class="touch-end" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg><span>Irányítás vége</span></button>
+          <button id="touchFold" class="touch-fold" type="button" aria-expanded="true" aria-label="Eszköztár összecsukása"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5l6 6 6-6"/></svg></button>
+        </div>
+        <div class="touch-row touch-keys" role="group" aria-label="Billentyűk">
+          <button type="button" data-mod="224" aria-pressed="false">Ctrl</button><button type="button" data-mod="226" aria-pressed="false">Alt</button><button type="button" data-mod="225" aria-pressed="false">Shift</button><button type="button" data-mod="227" aria-pressed="false">Win</button>
+          <button type="button" data-key="41">Esc</button><button type="button" data-key="43">Tab</button><button type="button" data-key="40" aria-label="Enter">⏎ Enter</button><button type="button" data-key="42" aria-label="Törlés visszafelé">⌫</button>
+          <button type="button" data-key="80" aria-label="Balra nyíl">←</button><button type="button" data-key="82" aria-label="Felfelé nyíl">↑</button><button type="button" data-key="81" aria-label="Lefelé nyíl">↓</button><button type="button" data-key="79" aria-label="Jobbra nyíl">→</button>
+          <button id="touchCopy" type="button">Másolás</button><button id="touchPaste" type="button">Beillesztés</button>
+          <button type="button" data-key="76">Del</button><button type="button" data-key="74">Home</button><button type="button" data-key="77">End</button><button type="button" data-key="75" aria-label="Page Up">PgUp</button><button type="button" data-key="78" aria-label="Page Down">PgDn</button>
+          <button type="button" data-key="58">F1</button><button type="button" data-key="59">F2</button><button type="button" data-key="60">F3</button><button type="button" data-key="61">F4</button><button type="button" data-key="62">F5</button><button type="button" data-key="63">F6</button><button type="button" data-key="64">F7</button><button type="button" data-key="65">F8</button><button type="button" data-key="66">F9</button><button type="button" data-key="67">F10</button><button type="button" data-key="68">F11</button><button type="button" data-key="69">F12</button>
+        </div>
+        <textarea id="touchField" class="touch-field" rows="1" autocapitalize="none" autocomplete="off" enterkeyhint="enter" aria-label="Gépelés a távoli gépre" tabindex="-1"></textarea>
       </div>
       <aside id="viewerChat" class="chat-panel" hidden aria-labelledby="viewerChatTitle">
         <div class="chat-head">

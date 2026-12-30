@@ -369,6 +369,7 @@ input[type="password"] {
   border: 1px solid var(--border);
 }
 .player video, .player canvas { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+.picture-place { position: absolute; inset: 0; overflow: hidden; } /* the picture's place: made bigger with two fingers it stays in it */
 /* ---------- the desktop app: an app, not a website ---------- */
 :root:not(.in-app) .app-only { display: none; }
 .in-app .web-only, .in-app .hero, .in-app .features, .in-app .howto, .in-app #downloads, .in-app #iosInstall { display: none !important; }
@@ -621,7 +622,7 @@ input[type="password"] {
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.2s, transform 0.2s;
-  z-index: 50;
+  z-index: 1100; /* (over the picture that fills an iPhone's window too) */
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.warn { border-color: rgba(255, 181, 71, 0.5); }
@@ -647,7 +648,7 @@ input[type="password"] {
   .features { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .card > .btn, .join .btn, .share-form .btn { width: 100%; }
   .player { border-radius: 12px; max-height: none; }
-  .volume, .latency, #viewerInfo { display: none; }
+  .volume, .latency, #viewerInfo, #displayHz { display: none; }
   .controls { opacity: 1; padding: 18px 10px 10px; gap: 8px; }
   .stats { left: 8px; right: 8px; top: 8px; min-width: 0; }
 }
@@ -1013,6 +1014,10 @@ h2, h3, .card-head h2 { font-weight: 700; }
 .hero, .choice, .share-setup, .features li, .downloads, .host > *, .viewer, .app-hero {
   animation: rise 0.75s var(--spring) both, fade-in 0.45s var(--ease) both;
 }
+/* (once it is over it must leave nothing behind: an animation that keeps its end holds what is "fixed" in it – the picture
+   that fills an iPhone's window, a phone's tools – to this box instead of the window) */
+.viewer { animation-fill-mode: backwards; }
+.viewer:has(> .pseudo-full), .viewer:has(> .touching) { animation: none; }
 .choice:nth-child(2) { animation-delay: 0.05s, 0.05s; }
 .choice:nth-child(3) { animation-delay: 0.1s, 0.1s; }
 .features li:nth-child(1) { animation-delay: 0.1s, 0.1s; }
@@ -1110,7 +1115,7 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
 @keyframes box-out { to { opacity: 0; transform: translateY(-8px) scale(0.96); } }
 #overlayText.swap { animation: text-swap 0.4s var(--ease); }
 @keyframes text-swap { from { opacity: 0; transform: translateY(6px); } }
-#directCanvas.arrive { animation: arrive 0.8s var(--ease) both; }
+#directCanvas.arrive { animation: arrive 0.8s var(--ease); }
 @keyframes arrive { from { opacity: 0; transform: scale(1.02); } }
 .access-form { animation: rise 0.6s var(--spring) both, fade-in 0.3s var(--ease) both; }
 .controls { transition: opacity 0.3s var(--ease), transform 0.55s var(--spring); }
@@ -1256,8 +1261,8 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
 
 @media (max-width: 720px) {
   /* a question before the first picture needs its own height here: the player grows with it, above the controls */
-  .watch:not(:fullscreen):not(.pseudo-full) > .player:has(> #directCanvas[hidden]):has(> .overlay:not([hidden]) .overlay-actions:not(:empty)) { aspect-ratio: auto; }
-  .watch:not(:fullscreen):not(.pseudo-full) > .player > #directCanvas[hidden] + .overlay:has(.overlay-actions:not(:empty)) { position: relative; padding: 30px 16px 78px; }
+  .watch:not(:fullscreen):not(.pseudo-full) > .player:has(#directCanvas[hidden]):has(> .overlay:not([hidden]) .overlay-actions:not(:empty)) { aspect-ratio: auto; }
+  .watch:not(:fullscreen):not(.pseudo-full) > .player > .picture-place:has(#directCanvas[hidden]) + .overlay:has(.overlay-actions:not(:empty)) { position: relative; padding: 30px 16px 78px; }
 }
 @media (max-width: 560px) {
   .account { padding: 20px 16px; }
@@ -1273,4 +1278,111 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
 }
 @media (prefers-reduced-motion: reduce) {
   .gate.waiting > * { animation: none; }
+}
+
+/* the computer's other screen: which one it is, of how many */
+.controls .screen-btn { width: auto; min-width: 36px; padding: 0 11px; font: inherit; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+/* ---------- A phone as the computer's mouse and keyboard (touch-control.js) ----------
+ * The picture and, under it, the tools have the part of the window that can be seen: not the part under the on-screen
+ * keyboard (--room-…: touch-control.js), nor what a camera cut-out or a rounded corner takes. */
+.watch.touching {
+  position: fixed; inset: auto; left: 0; right: 0; top: var(--room-top, 0px); z-index: 1000;
+  width: auto; height: var(--room-height, 100dvh); flex-direction: column; gap: 0; background: #000;
+  overscroll-behavior: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+.watch.touching > .player { flex: 1 1 0; width: 100%; height: auto; min-height: 0; max-height: none; aspect-ratio: auto; border: 0; border-radius: 0; box-shadow: none; }
+.watch.touching .picture-place { touch-action: none; }
+.watch.touching .controls { display: none; } /* (the tools have what is needed of them) */
+.watch.touching > .chat-panel { position: absolute; inset: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left)); z-index: 8; width: auto; height: auto; max-height: none; border-radius: 18px; background: rgba(28, 28, 31, 0.97); -webkit-user-select: text; user-select: text; }
+/* clear of the cut-out and of the corners, the picture made bigger too */
+.watch.touching .picture-place, .watch.pseudo-full .picture-place, .watch:fullscreen .picture-place { left: env(safe-area-inset-left, 0px); right: env(safe-area-inset-right, 0px); top: env(safe-area-inset-top, 0px); }
+.watch.pseudo-full:not(.touching) .picture-place, .watch:fullscreen:not(.touching) .picture-place, .watch.folded .picture-place { bottom: env(safe-area-inset-bottom, 0px); }
+
+.touch-bar {
+  position: relative; flex: none; z-index: 6; display: grid; gap: 6px;
+  padding: 6px max(6px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
+  background: #1c1c1f; border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+.keyboard-up .touch-bar { padding-bottom: 6px; } /* (the keyboard is under it, not the edge of the screen) */
+.touch-line { display: flex; gap: 6px; min-width: 0; }
+.touch-row { display: flex; gap: 6px; min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; touch-action: pan-x; }
+.touch-row::-webkit-scrollbar { display: none; }
+.touch-tools { flex: 1; }
+.touch-bar button {
+  flex: none; display: grid; justify-items: center; align-content: center; gap: 2px; min-width: 60px; min-height: 48px; padding: 4px 8px;
+  border: 0; border-radius: 12px; background: rgba(255, 255, 255, 0.1); color: var(--text);
+  font: inherit; font-size: 11px; line-height: 1.2; white-space: nowrap; cursor: pointer; touch-action: pan-x; -webkit-tap-highlight-color: transparent;
+}
+.touch-bar button:active { background: rgba(255, 255, 255, 0.26); }
+.touch-bar button:disabled { opacity: 0.55; }
+.touch-bar button:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.8); outline-offset: -2px; }
+.touch-bar button[aria-pressed="true"] { background: #f2f2f5; color: #121214; }
+.touch-bar button.locked { box-shadow: inset 0 -4px 0 var(--ok); }
+.touch-bar svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.touch-bar .touch-end { background: rgba(255, 69, 58, 0.24); }
+.touch-bar .touch-end:active { background: rgba(255, 69, 58, 0.5); }
+.touch-bar .touch-fold { min-width: 44px; }
+#touchChat.unread { box-shadow: inset 0 -4px 0 var(--warn); }
+.touch-keys { display: none; }
+.keys-open .touch-keys { display: flex; }
+.touch-keys button { min-width: 46px; min-height: 44px; padding: 4px 11px; font-size: 14px; }
+/* where the on-screen keyboard writes: there, but not to be seen (what it writes is seen on the computer) */
+.touch-field {
+  position: absolute; left: 0; bottom: 0; z-index: -1; width: 100%; height: 1px; padding: 0; border: 0; margin: 0; opacity: 0;
+  font-size: 16px; resize: none; pointer-events: none; color: transparent; background: transparent; caret-color: transparent;
+}
+/* upright there is room under the picture: every tool, every key is in sight (with the keyboard up they are one line each) */
+@media (orientation: portrait) {
+  .touching:not(.keyboard-up):not(.folded) .touch-line { flex-wrap: wrap; }
+  .touching:not(.keyboard-up):not(.folded) .touch-tools { display: contents; }
+  .touching:not(.keyboard-up):not(.folded) .touch-line button { flex: 1 1 auto; min-width: 52px; padding: 4px 5px; }
+  .touching.keys-open:not(.keyboard-up):not(.folded) .touch-keys { flex-wrap: wrap; overflow: hidden auto; max-height: calc(var(--room-height, 100dvh) * 0.42); touch-action: pan-y; }
+  .touching:not(.keyboard-up):not(.folded) .touch-keys button { flex: 1 1 auto; max-width: 33%; touch-action: pan-y; }
+}
+/* messages: at the top of what can be seen – not under the phone's keyboard, not on the tools */
+body:has(.watch.touching) .toast { top: calc(var(--room-top, 0px) + max(10px, env(safe-area-inset-top, 0px))); bottom: auto; }
+/* folded: only the way back and the way to unfold, beside the picture where it leaves room */
+.folded .touch-bar { position: absolute; right: max(8px, env(safe-area-inset-right)); bottom: max(8px, env(safe-area-inset-bottom)); padding: 0; background: none; border: 0; }
+.folded .touch-tools, .folded.keys-open .touch-keys { display: none; }
+.folded .touch-bar button { background: rgba(44, 44, 48, 0.82); }
+.folded .touch-bar .touch-end { background: rgba(120, 32, 28, 0.82); }
+.folded .touch-end span { display: none; }
+.folded .touch-end { min-width: 48px; }
+.folded .touch-fold svg { transform: rotate(180deg); }
+/* held sideways: little height – the tools without their words, with the keys in one line */
+@media (orientation: landscape) and (max-height: 520px) {
+  .touching:not(.folded) .touch-bar { grid-template-columns: minmax(0, 1fr); gap: 4px; padding-top: 4px; }
+  .touch-bar button { min-height: 40px; min-width: 48px; }
+  .touch-tools span { font-size: 10px; }
+  .touch-keys button { min-height: 38px; }
+  .touching.keyboard-up:not(.folded) .touch-bar { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .touching.keyboard-up:not(.keys-open) .touch-bar { grid-template-columns: minmax(0, 1fr); }
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  .folded .touch-line { flex-direction: column; }
+}
+
+/* Watching on a phone held upright: the picture is small and there is room under it – the controls do not cover it */
+@media (max-width: 720px) and (orientation: portrait) {
+  .watch:not(:fullscreen):not(.pseudo-full):not(.touching) > .player { overflow: visible; margin-bottom: 62px; }
+  .watch:not(:fullscreen):not(.pseudo-full):not(.touching) > .player > :is(.picture-place, .overlay) { border-radius: inherit; }
+  .watch:not(:fullscreen):not(.pseudo-full):not(.touching) .controls { left: 0; right: 0; bottom: -62px; transform: none; }
+}
+
+/* ---------- Small screens: the three tabs at the bottom, under the thumb ---------- */
+.home-tabs svg { display: none; }
+@media (max-width: 720px) {
+  .home-nav { margin: 0; }
+  .home { padding-bottom: calc(74px + env(safe-area-inset-bottom, 0px)); }
+  .tabs.home-tabs {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; gap: 4px;
+    padding: 6px max(10px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+    border-radius: 0; border-top: 1px solid rgba(255, 255, 255, 0.12); background: rgba(28, 28, 31, 0.94); box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.35);
+    backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+  }
+  .tabs.home-tabs button { display: grid; justify-items: center; gap: 2px; min-height: 52px; padding: 5px 4px; border-radius: 14px; font-size: 12px; }
+  .home-tabs svg { display: block; width: 23px; height: 23px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .profile-button { position: fixed; z-index: 31; top: max(7px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)); width: 44px; height: 44px; }
+  .toast { bottom: calc(84px + env(safe-area-inset-bottom, 0px)); }
 }

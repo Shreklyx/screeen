@@ -170,8 +170,15 @@ function glassLight() {
 }
 
 let toastTimer;
+/** A message is seen in full screen too: there the browser shows nothing but the element that fills it. */
+function placeToast() {
+  const home = document.fullscreenElement || document.webkitFullscreenElement || document.body;
+  if ($('#toast').parentNode !== home) home.append($('#toast'));
+}
+
 function toast(message, kind = 'info', ms = 4000) {
   const el = $('#toast');
+  placeToast();
   el.textContent = message;
   el.className = `toast show ${kind}`;
   clearTimeout(toastTimer);
@@ -1988,7 +1995,11 @@ const viewer = {
   computer: null, // one of the account's computers (the account's list: name, os), when opened from there
   wantPair: false, // the owner was asked to pair: the next offer brings the pairing request
   pair: null, // the pairing on its way: { host, nonce, session }
-  control: { want: false, state: 'off', pads: 0, ctl: null, askTimer: 0 },
+  // remote control: what is wanted, how it stands; request: the number of the question asked last (an answer says which);
+  // screens, screen: the computer's, and the one it shares now
+  control: { want: false, state: 'off', pads: 0, ctl: null, askTimer: 0, answerTimer: 0, request: 0, os: '', doubleClickMs: 0, screens: 1, screen: 0, screenTimer: 0, awaited: false },
+  touch: null, // fingers as its mouse and keyboard (touch-control.js)
+  ownFull: false, // the window was filled for them (not by the viewer: it goes back by itself)
 };
 
 const canvas = () => $('#directCanvas');
@@ -2492,7 +2503,9 @@ function syncSpatialUi() {
 }
 
 function syncMuteUi() {
-  $('#btnMute').classList.toggle('muted', viewer.muted || viewer.volume === 0);
+  const muted = viewer.muted || viewer.volume === 0;
+  $('#btnMute').classList.toggle('muted', muted);
+  $('#touchMute').setAttribute('aria-pressed', String(muted));
   $('#volume').value = String(viewer.muted ? 0 : viewer.volume);
   syncDirectVolume();
 }
@@ -2509,6 +2522,7 @@ function syncFullscreenExit() {
   const active = Boolean(document.fullscreenElement || document.webkitFullscreenElement || $('#watch').classList.contains('pseudo-full'));
   $('#btnExitFullscreen').hidden = !active;
   $('#btnFullscreen').setAttribute('aria-pressed', String(active));
+  placeToast();
 }
 
 // Browser RAF sampling estimates presentation cadence, not the physical monitor EDID refresh.
@@ -2571,7 +2585,8 @@ function showControls() {
 function initViewerUi() {
   const player = $('#player');
   viewerChat();
-  canvas().addEventListener('dblclick', toggleFullscreen);
+  // (on the picture – whichever canvas shows it –, and not while a computer is controlled: that double click is its own)
+  $('#picturePlace').addEventListener('dblclick', () => { if (!viewer.control.ctl) toggleFullscreen(); });
   player.addEventListener('pointermove', showControls);
   player.addEventListener('pointerdown', showControls);
 
@@ -2603,6 +2618,19 @@ function initViewerUi() {
   estimateDisplayHz();
   $('#btnStats').addEventListener('click', toggleStats);
   $('#btnControl').addEventListener('click', () => setControl(!viewer.control.want));
+  $('#btnScreen').addEventListener('click', nextScreen);
+  viewer.touch = window.ScreenShareTouch.create({
+    watch: $('#watch'), stage: $('#picturePlace'), bar: $('#touchBar'), field: $('#touchField'), canvas, store,
+    control: () => viewer.control.ctl,
+    info: () => ({
+      os: viewer.control.os, screens: viewer.control.screens, screen: viewer.control.screen, gaming: viewer.kind === 'gaming',
+      width: viewer.direct?.srcW || 0, doubleClickMs: viewer.control.doubleClickMs,
+    }),
+    say: (text) => toast(text, 'info', 4000),
+    zoomed: () => { if (viewer.direct) viewer.direct.fitAt = 0; }, // (drawn with as many pixels as are seen now)
+    tools: { touchEnd: () => setControl(false), touchScreen: nextScreen, touchMute: toggleMute, touchChat: () => toggleChat(), touchFull: toggleFullscreen },
+  });
+  $('#touchFull').hidden = !($('#watch').requestFullscreen || $('#watch').webkitRequestFullscreen); // (an iPhone: the window is full already)
   document.addEventListener('fullscreenchange', syncKeyboardLock);
   $('#btnChat').addEventListener('click', () => toggleChat());
   $('#btnChatClose').addEventListener('click', () => toggleChat(false));
@@ -2924,6 +2952,10 @@ function syncControlUi() {
   btn.classList.toggle('asking', st === 'asked');
   btn.title = st === 'granted' ? 'Irányítás befejezése' : st === 'asked' ? 'Irányítás kérése…' : 'A gép irányítása';
   btn.setAttribute('aria-label', btn.title);
+  const { screens, screen } = viewer.control;
+  $('#btnScreen').hidden = !(st === 'granted' && screens > 1);
+  $('#btnScreen').textContent = `${screen + 1}/${screens}`;
+  viewer.touch?.sync();
 }
 
 function setControl(want) {
@@ -2931,7 +2963,7 @@ function setControl(want) {
   c.want = want;
   if (!want) {
     stopControl(false);
-    DIRECT?.sendControl({ want: false });
+    askedControl(false);
     syncControlUi();
     return;
   }
@@ -2941,28 +2973,94 @@ function setControl(want) {
   syncControlUi();
 }
 
-/** Asked until the computer answers (a lost packet is asked again). */
-function askControl() {
+const CONTROL_ASK_MS = 400;
+const CONTROL_ANSWER_MS = 60000; // the owner's time to say yes (the apps': engine.h kControlAnswerMs)
+const askedControl = (want) => DIRECT?.sendControl({ want, request: viewer.control.request });
+function stopAsking() {
   const c = viewer.control;
   clearInterval(c.askTimer);
+  clearTimeout(c.answerTimer);
+  c.askTimer = c.answerTimer = 0;
+}
+
+/** Asked until the computer answers (a lost packet is asked again). While its owner is asked: less often – the answer can
+ *  be lost too. Each question has its number: an answer to an older one is not taken for this one's. */
+function askControl() {
+  const c = viewer.control;
+  stopAsking();
   if (!c.want || viewer.direct?.state !== 'connected') return;
   c.state = 'asked';
-  DIRECT.sendControl({ want: true });
+  c.request++;
+  askedControl(true);
   let tries = 0;
+  let ticks = 0;
   c.askTimer = setInterval(() => {
-    if (c.state !== 'asked' || !c.want || viewer.direct?.state !== 'connected' || ++tries > 25) { clearInterval(c.askTimer); return; }
-    DIRECT.sendControl({ want: true });
-  }, 400);
+    if (c.state !== 'asked' || !c.want || viewer.direct?.state !== 'connected') { stopAsking(); return; }
+    if (c.answerTimer && ++ticks % 6) return;
+    if (++tries > 25) { if (!c.answerTimer) controlTimedOut(); return; }
+    askedControl(true);
+  }, CONTROL_ASK_MS);
+}
+
+function controlTimedOut() {
+  stopAsking();
+  viewer.control.want = false;
+  viewer.control.state = 'off';
+  askedControl(false);
+  toast(CONTROL_TEXT.timeout, 'warn', 5000);
+  syncControlUi();
+}
+
+const SCREEN_CHANGE_MS = 4000; // another screen was chosen: no longer than this are clicks held back
+/** Another of the computer's screens, please: asked until it is there. What is clicked meanwhile is on the old picture. */
+function nextScreen() {
+  const c = viewer.control;
+  if (!c.ctl || c.screens < 2) return;
+  const wanted = (c.screen + 1) % c.screens;
+  c.awaited = false;
+  c.ctl.holdBack(SCREEN_CHANGE_MS);
+  clearInterval(c.screenTimer);
+  let tries = 0;
+  const ask = () => {
+    if (!c.ctl || c.screen === wanted || ++tries > 20) { clearInterval(c.screenTimer); return; }
+    DIRECT.sendControl({ screen: wanted });
+  };
+  c.screenTimer = setInterval(ask, CONTROL_ASK_MS);
+  ask();
+}
+
+/** The computer says how many screens it has and which one it shares. */
+function onScreens(msg) {
+  const c = viewer.control;
+  const before = c.screen;
+  c.screens = Math.max(1, Math.min(16, Math.trunc(msg.screens)));
+  c.screen = Math.max(0, Math.min(c.screens - 1, Math.trunc(Number(msg.screen)) || 0));
+  if (msg.granted === true || c.screen === before) return;
+  c.awaited = true; // (its picture begins with a whole one: see drawDirectFrame)
+  c.ctl?.holdBack(SCREEN_CHANGE_MS);
 }
 
 function onControlAnswer(msg) {
   const c = viewer.control;
+  if (Number.isFinite(msg.typed)) { c.ctl?.typed(msg.typed); return; }
+  if (Number.isFinite(msg.screens)) {
+    onScreens(msg);
+    if (typeof msg.granted !== 'boolean') { syncControlUi(); return; }
+  } else if (msg.granted === true) { c.screens = 1; c.screen = 0; }
+  if (Number.isFinite(msg.request) && msg.request !== c.request) return;
+  if (msg.pending === true) {
+    if (c.askTimer && !c.answerTimer) c.answerTimer = setTimeout(controlTimedOut, CONTROL_ANSWER_MS);
+    return;
+  }
   if (typeof msg.granted !== 'boolean') return;
-  clearInterval(c.askTimer);
+  stopAsking();
   if (msg.granted) {
-    if (!c.want) { DIRECT.sendControl({ want: false }); return; }
+    if (!c.want) { askedControl(false); return; }
     if (c.ctl) return; // (granted again: the same control)
     c.pads = Math.max(0, Math.min(4, Math.trunc(Number(msg.pads)) || 0));
+    c.os = typeof msg.os === 'string' ? msg.os : '';
+    c.doubleClickMs = msg.doubleClick >= 100 && msg.doubleClick <= 5000 ? msg.doubleClick : 0;
+    c.awaited = false;
     const gaming = viewer.kind === 'gaming';
     c.ctl = REMOTE.createController({
       element: canvas(),
@@ -2970,11 +3068,17 @@ function onControlAnswer(msg) {
       offset: () => viewer.direct?.offset ?? NaN,
       pads: c.pads,
       mode: gaming ? 'gaming' : 'remote',
+      text: msg.text === true,
       onLock: () => syncControlUi(),
+      onRelease: () => viewer.touch.released(),
     });
     c.state = 'granted';
     syncKeyboardLock();
-    toast(gaming ? 'Irányítod a gépet. Kattints a képre az egér befogásához, az Esc engedi el.' : 'Irányítod a gépet.', 'info', 5000);
+    viewer.touch.begin();
+    fillWindow(viewer.touch.shown);
+    toast(viewer.touch.shown
+      ? (gaming ? 'Irányítod a gépet. Az ujjad az egeret mozgatja, egy érintés kattint.' : 'Irányítod a gépet. Egy érintés kattint, a hosszú a jobb gomb, két ujjal görgetsz.')
+      : (gaming ? 'Irányítod a gépet. Kattints a képre az egér befogásához, az Esc engedi el.' : 'Irányítod a gépet.'), 'info', 5000);
   } else {
     stopControl(false);
     c.want = false;
@@ -2987,11 +3091,24 @@ function onControlAnswer(msg) {
 /** Control ends here: everything held is let go there (sent at once). keepWant: asked again on the next connection. */
 function stopControl(keepWant = true) {
   const c = viewer.control;
-  clearInterval(c.askTimer);
+  stopAsking();
+  clearInterval(c.screenTimer);
   c.ctl?.stop();
   c.ctl = null;
   c.state = keepWant && c.want ? 'asked' : 'off';
   syncKeyboardLock();
+  viewer.touch?.end();
+  if (c.state === 'off') fillWindow(false); // (else it comes back in a moment)
+}
+
+/** A phone that controls a computer: the picture and the tools have the whole window – and only for so long. */
+function fillWindow(on) {
+  const watch = $('#watch');
+  if (on === viewer.ownFull) return;
+  if (on && (watch.classList.contains('pseudo-full') || document.fullscreenElement || document.webkitFullscreenElement)) return;
+  viewer.ownFull = on;
+  watch.classList.toggle('pseudo-full', on);
+  syncFullscreenExit();
 }
 
 /** In full screen while controlling: the keys the browser keeps for itself (Esc, Alt+Tab…) go to the computer too,
@@ -3136,8 +3253,10 @@ function drawDirectFrame(d, frame) {
     d.srcH = frame.displayHeight;
     d.fitAt = now;
     const dpr = window.devicePixelRatio || 1;
-    const box = el.clientWidth > 0 ? el : el.parentElement; // (the first frame: the canvas is still hidden – the player's size)
-    const fit = box.clientWidth > 0 && box.clientHeight > 0 ? Math.min(1, (box.clientWidth * dpr) / d.srcW, (box.clientHeight * dpr) / d.srcH) : 1;
+    const box = el.clientWidth > 0 ? el : el.parentElement; // (the first frame: the canvas is still hidden – its place's size)
+    const seen = dpr * (viewer.touch?.zoom || 1); // (a part of it made bigger here is drawn with more pixels)
+    let fit = box.clientWidth > 0 && box.clientHeight > 0 ? Math.min(1, (box.clientWidth * seen) / d.srcW, (box.clientHeight * seen) / d.srcH) : 1;
+    if (IS_IOS) fit = Math.min(fit, Math.max(Math.sqrt((2560 * 1440) / (d.srcW * d.srcH)), Math.min(1, (box.clientWidth * dpr) / d.srcW)));
     d.drawW = Math.max(2, Math.round(d.srcW * fit));
     d.drawH = Math.max(2, Math.round(d.srcH * fit));
   }
@@ -3145,12 +3264,17 @@ function drawDirectFrame(d, frame) {
   const h = d.drawH;
   const capture = d.pending.get(frame.timestamp);
   d.pending.delete(frame.timestamp);
+  if (d.screenFrom !== undefined && frame.timestamp >= d.screenFrom) { // (the other screen's picture is here: clicks are meant for it)
+    d.screenFrom = undefined;
+    viewer.control.ctl?.holdBack(0);
+  }
   try {
     let target = el;
     for (let tries = 0; tries < 2; tries++) {
       if (target.width !== w || target.height !== h) {
         target.width = w;
         target.height = h;
+        viewer.touch?.fit();
       }
       const r = pictureRenderer(target, frame);
       try {
@@ -3308,8 +3432,11 @@ async function playDirectAudio(d, meta, data) {
 function onDirectMedia(meta, data) {
   const d = viewer.direct;
   if (!d?.negotiated || host.code || !meta) return;
-  if (meta.stream === 0) decodeDirectVideo(d, meta, data);
-  else if (meta.stream === 1 && (meta.sub & 8) && (meta.sub >> 4) >= 1 && (meta.sub >> 4) <= 8 && (meta.sub & 3) < Math.ceil((meta.sub >> 4) / 2)) playDirectAudio(d, meta, data);
+  if (meta.stream === 0) {
+    // (another of the computer's screens was asked for: its picture begins with a whole one)
+    if (viewer.control.awaited && (meta.key || d.profile === SLP1_PROFILE)) { viewer.control.awaited = false; d.screenFrom = Math.round(meta.ts); }
+    decodeDirectVideo(d, meta, data);
+  } else if (meta.stream === 1 && (meta.sub & 8) && (meta.sub >> 4) >= 1 && (meta.sub >> 4) <= 8 && (meta.sub & 3) < Math.ceil((meta.sub >> 4) / 2)) playDirectAudio(d, meta, data);
   else rejectViewProfile();
 }
 
@@ -3481,6 +3608,7 @@ function viewerChat() {
 
 function renderChatBadge() {
   const badge = $('#chatBadge');
+  $('#touchChat').classList.toggle('unread', viewer.unread > 0);
   badge.hidden = !viewer.unread;
   badge.textContent = viewer.unread > 99 ? '99+' : String(viewer.unread || '');
 }
