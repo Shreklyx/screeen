@@ -2,9 +2,9 @@
 # The account's own computers without pairing, end to end (the server, the native engine – ss-cli): only an approved
 # device, only where the owner turned it on, only as long as both hold; what the owner takes back ends at once, also
 # with a key held down, and also when the server cannot be asked any more. The computer's state as the other devices see
-# it; a temporary invitation's own code; a room given up.
+# it; a temporary invitation's own code; a room given up; an owner who wants to be asked before each control.
 # Usage: [SCREEEN_SERVER_BINARY=…] native/tests/own_devices_session.sh BUILD_DIR [HTTP_PORT] [UDP_PORT]
-# (Four parts side by side, each with a server of its own: HTTP_PORT … +12, UDP_PORT … +12.)
+# (Five parts side by side, each with a server of its own: HTTP_PORT … +16, UDP_PORT … +16.)
 set -u
 B=${1:-build}
 PORT0=${2:-8170}
@@ -58,6 +58,7 @@ part1() {
   check "a device that waits for a yes: no picture, no control – and it says why" "$(events "$d/waiting.log")" \
     sh -c "grep -q '\"frames\":0,' '$d/waiting.log' && grep '^EVENT' '$d/waiting.log' | grep -qF 'jóváhagyásra vár' && ! grep -q '^STREAMING on' '$d/pc.log'"
   approve "$d" "$srv" "$phone"
+  check "the yes: its answer says which request it is about" "$(events "$d/approve.log")" event "$d/approve.log" '"type":"account"' '"to":"device-approve"'
   "$cli" account --server "$srv" --token-file "$d/pc.token" --device-key "$d/pc.key" --device-name "Irodai gép" --seconds 13 > "$d/list.log" & l=$!
   "$cli" view --server "$srv" --code "$room" --seconds 5 --follow-kind --own-devices --control 300 --device-key "$d/phone.key" --device-name "Telefon" --account-token-file "$d/phone.token" --verify-pattern > "$d/phone.log"
   check "approved: picture and control without link, code or pairing" "$(events "$d/phone.log"); tail -1 '$d/phone.log'" \
@@ -80,18 +81,19 @@ part1() {
   check "no key is left held down at the computer" "grep '^INPUT' '$d/pc.log'" sh -c "[ $(num "$d/pc.log" INPUT keyDown) = $(num "$d/pc.log" INPUT keyUp) ] && [ $(num "$d/pc.log" INPUT keysHeld) = 0 ] && [ $(num "$d/pc.log" INPUT keyDown) -ge 3 ]"
 }
 
-# 2. the owner's own switches at the computer: only watching; then no unpaired device any more – a paired one stays
+# 2. the owner's own switches at the computer: only watching; then no unpaired device any more – a paired one stays, until
+#    its pairing is taken back
 part2() {
   local d=$dir/2 port=$((PORT0 + 4)) srv phone room h p q
   srv="http://127.0.0.1:$port"
   serve "$d" "$port" $((UDP0 + 4)); household "$d" "$srv"; phone=$(dev_of "$d/phone-login.log"); approve "$d" "$srv" "$phone"
   "$cli" account --server "$srv" --login "anna:jelszo-12345" --device-key "$d/tablet.key" --device-name "Tablet" --token-file "$d/tablet.token" --seconds 1 > "$d/tablet-login.log"
   echo "$(dev_of "$d/tablet-login.log") Tablet" > "$d/pc.trust" # (paired with the computer; never approved in the account)
-  "$cli" host --server "$srv" --pattern --seconds 16 --kind remote --own-devices --watch-only-at 5 --own-off-at 10 --device-key "$d/pc.key" --device-name "Irodai gép" --trust-file "$d/pc.trust" \
+  "$cli" host --server "$srv" --pattern --seconds 18 --kind remote --own-devices --watch-only-at 5 --own-off-at 10 --unpair-at 13 --device-key "$d/pc.key" --device-name "Irodai gép" --trust-file "$d/pc.trust" \
     --account-token-file "$d/pc.token" --computer "Irodai gép:windows" > "$d/pc.log" & h=$!
   room=$(room_of "$d/pc.log")
   dev_of "$d/pc.log" | sed 's/$/ Irodai gép/' > "$d/tablet.trust"
-  "$cli" view --server "$srv" --code "$room" --seconds 13 --follow-kind --trust-file "$d/tablet.trust" --device-key "$d/tablet.key" --device-name "Tablet" --account-token-file "$d/tablet.token" > "$d/tablet.log" & q=$!
+  "$cli" view --server "$srv" --code "$room" --seconds 15 --follow-kind --trust-file "$d/tablet.trust" --device-key "$d/tablet.key" --device-name "Tablet" --account-token-file "$d/tablet.token" > "$d/tablet.log" & q=$!
   "$cli" view --server "$srv" --code "${room%%.*}" --seconds 12 --follow-kind --own-devices --control 200 --keep-control --hold-at-end --device-key "$d/phone.key" --device-name "Telefon" --account-token-file "$d/phone.token" > "$d/phone.log" & p=$!
   wait_for "$d/pc.log" WATCH-ONLY 100
   sleep 1
@@ -100,7 +102,9 @@ part2() {
   check "asked for again: refused, the picture stays" "$(events "$d/ask.log")" sh -c "grep '^EVENT' '$d/ask.log' | grep '\"type\":\"control\"' | grep -q disabled && [ $(num "$d/ask.log" RESULT frames) -gt 20 ]"
   wait $p $q
   check "own devices turned off at the computer: the unpaired one goes at once" "tail -1 '$d/phone.log'" at_least "$(num "$d/phone.log" RESULT lastGap)" 700
-  check "the paired one (never approved in the account) watches on" "tail -1 '$d/tablet.log'" sh -c "[ $(num "$d/tablet.log" RESULT frames) -gt 300 ] && [ $(num "$d/tablet.log" RESULT lastGap) -lt 400 ]"
+  check "the paired one (never approved in the account) watches on" "tail -1 '$d/tablet.log'" sh -c "[ $(num "$d/tablet.log" RESULT frames) -gt 540 ] && [ $(num "$d/tablet.log" RESULT maxGap) -lt 400 ]"
+  check "… until its pairing is taken back: out at once, too" "$(events "$d/tablet.log"); tail -1 '$d/tablet.log'" \
+    sh -c "[ $(num "$d/tablet.log" RESULT lastGap) -ge 700 ] && [ $(num "$d/tablet.log" RESULT frames) -lt 840 ] && grep '^EVENT' '$d/tablet.log' | grep -q '\"unpaired\":true'"
   wait $h
   check "no key is left held down" "grep '^INPUT' '$d/pc.log'" test "$(num "$d/pc.log" INPUT keysHeld)" = 0
 }
@@ -159,9 +163,32 @@ part4() {
   kill -INT $h 2>/dev/null; wait $h
 }
 
-mkdir -p "$dir"/{1,2,3,4}
-for n in 1 2 3 4; do part$n > "$dir/$n/result" 2> "$dir/$n/errors" & running[n]=$!; done
+# 5. the owner wants to be asked: which device it is (its own name, not the one its user writes), a yes, a no – and a
+#    question nobody needs an answer to any more is taken back
+part5() {
+  local d=$dir/5 port=$((PORT0 + 16)) srv phone room h n
+  srv="http://127.0.0.1:$port"
+  serve "$d" "$port" $((UDP0 + 16)); household "$d" "$srv"; phone=$(dev_of "$d/phone-login.log"); approve "$d" "$srv" "$phone"
+  "$cli" host --server "$srv" --pattern --seconds 16 --kind remote --own-devices --ask-control yes,no,- --device-key "$d/pc.key" --device-name "Irodai gép" \
+    --account-token-file "$d/pc.token" --computer "Irodai gép:windows" > "$d/pc.log" & h=$!
+  room=$(room_of "$d/pc.log"); room=${room%%.*}
+  for n in yes no gone; do
+    "$cli" view --server "$srv" --code "$room" --seconds 2.5 --follow-kind --own-devices --control 200 --name "Becenév" --device-key "$d/phone.key" --device-name "Telefon" --account-token-file "$d/phone.token" > "$d/$n.log"
+  done
+  check "asked each time, with the device's own name" "$(events "$d/pc.log")" sh -c "[ \$(grep '^EVENT' '$d/pc.log' | grep '\"type\":\"control-request\"' | grep -c '\"device\":\"Telefon\"') = 3 ]"
+  check "a yes: it controls, and the owner sees which device" "$(events "$d/yes.log")" \
+    sh -c "grep '^EVENT' '$d/yes.log' | grep '\"type\":\"control\"' | grep -q granted && grep '^EVENT' '$d/pc.log' | grep '\"type\":\"control\"' | grep '\"on\":true' | grep -q '\"device\":\"Telefon\"'"
+  check "a no: it does not, the picture stays" "$(events "$d/no.log")" sh -c "grep '^EVENT' '$d/no.log' | grep '\"type\":\"control\"' | tail -1 | grep -q denied && [ $(num "$d/no.log" RESULT frames) -gt 30 ]"
+  sleep 0.5
+  check "gone without an answer: the question is taken back, that one only" "$(events "$d/pc.log")" sh -c "
+    last=\$(grep '^EVENT' '$d/pc.log' | grep '\"type\":\"control-request\"' | tail -1 | sed -E 's/.*\"prompt\":\"([0-9a-f]+)\".*/\1/')
+    [ \$(grep -c '\"type\":\"control-closed\"' '$d/pc.log') = 1 ] && grep '\"type\":\"control-closed\"' '$d/pc.log' | grep -q \"\$last\""
+  kill -INT $h; wait $h
+}
+
+mkdir -p "$dir"/{1,2,3,4,5}
+for n in 1 2 3 4 5; do part$n > "$dir/$n/result" 2> "$dir/$n/errors" & running[n]=$!; done
 wait "${running[@]}"
-cat "$dir"/{1,2,3,4}/result
-grep -hv "Killed\|Terminated\|Interrupt" "$dir"/{1,2,3,4}/errors >&2
-[ "$(cat "$dir"/{1,2,3,4}/result | grep -c '^ok')" -ge 23 ] && ! grep -q '^not ok' "$dir"/{1,2,3,4}/result
+cat "$dir"/{1,2,3,4,5}/result
+grep -hv "Killed\|Terminated\|Interrupt" "$dir"/{1,2,3,4,5}/errors >&2
+[ "$(cat "$dir"/{1,2,3,4,5}/result | grep -c '^ok')" -ge 29 ] && ! grep -q '^not ok' "$dir"/{1,2,3,4,5}/result

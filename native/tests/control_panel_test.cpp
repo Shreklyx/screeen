@@ -48,7 +48,9 @@ int main() {
   CHECK(p.view().main.id.empty() && p.view().second.id == "pair"); // (still connecting: pairing is there if it has to be)
   in.unpaired = true;
   CHECK(p.describe(in, day).main.id == "pair" && p.describe(in, day).sub == "Az első alkalommal párosítani kell a két gépet.");
-  in.unpaired = false;
+  in.waiting = true; // (it would let us in, were this device approved)
+  CHECK(p.describe(in, day).main.id == "pair" && p.describe(in, day).sub.find("még jóváhagyásra vár") != std::string::npos);
+  in.unpaired = in.waiting = false;
   CHECK(p.log().size() == 1 && p.log()[0].text == "Beléptél a szobába" && p.log()[0].detail == "Fiókkal: anna");
   CHECK(row(p.view(), "access").state == "Fiókkal" && row(p.view(), "access").detail == "anna" && row(p.view(), "remote").state == "ANNA-PC");
   const int drawn = p.revision();

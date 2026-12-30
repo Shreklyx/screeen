@@ -29,7 +29,8 @@ struct Input {
   double wayMs = 0;            // of it the network
   bool window = false;         // the picture is in a window, not over the whole screen
   bool sound = false, muted = false;
-  bool unpaired = false;       // the other computer lets in only paired devices, and this one is not
+  bool unpaired = false;       // the other computer lets in only paired devices, and this one is not –
+  bool waiting = false;        // … but a yes in the account would do: this device still waits for it
   std::string control = "off"; // off, asked, granted, denied
   std::string note;            // why it was refused or ended, when the other computer said so
   bool capturing = false;      // our mouse and keyboard go there now
@@ -161,7 +162,8 @@ class Panel {
     v.sub = in.capturing   ? "Vissza a saját gépedre: " + in.keys + "."
             : in.kind.empty() ? "Csatlakozás a szobához…"
             : !control     ? "Ebben a szobában csak nézni lehet."
-            : in.unpaired  ? "Az első alkalommal párosítani kell a két gépet."
+            : in.unpaired  ? in.waiting ? "Ez az eszköz még jóváhagyásra vár: engedélyezd egy már jóváhagyott eszközödön. Vagy párosítsd a két gépet."
+                                        : "Az első alkalommal párosítani kell a két gépet."
             : !in.picture  ? "Még nincs kép a másik gépről."
             : granted      ? "Kattints a képre, ha a távoli gépet akarod irányítani."
             : asked        ? "Irányítást kértél. A másik gépen most döntenek róla."

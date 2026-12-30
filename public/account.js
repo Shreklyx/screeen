@@ -74,7 +74,8 @@ window.ScreenShareAccount = (() => {
       const old = !Array.isArray(a.devices); // (a server from before the devices)
       const card = (state, help, watch, control, look = 'online sharing') => ({ state: systemOf(c.os, state), help, watch, control, look });
       if (a.computer && c.id === a.computer) {
-        return card('Ez a gép', !room ? 'A többi eszközöd most nem éri el. Ehhez kapcsold be az állandó elérést.'
+        return card('Ez a gép', c.busy ? `Most ${c.busy} irányítja.`
+          : !room ? 'A többi eszközöd most nem éri el. Ehhez kapcsold be az állandó elérést.'
           : old || (c.own && c.approved) ? 'A többi eszközöd eléri.'
           : c.own ? 'Csak a párosított eszközeid érik el, amíg ezt a gépet jóvá nem hagyod: Profil, Eszközök.' : 'Csak a párosított eszközeid érik el.');
       }
@@ -103,7 +104,7 @@ window.ScreenShareAccount = (() => {
       }
       if (c.busy) return card(`Foglalt – ${c.busy} irányítja`, 'Ha innen irányítod, átveszed tőle.', room, room);
       return card(ready, known ? '' : !c.approved && !deviceIn(a, c.id) ? 'Frissítsd rajta a Zeylut, és lépj be rajta újra – vagy párosítsd egyszer a teljes linkjével.'
-        : !c.own ? 'Csak párosított eszközt enged be. Párosítsd egyszer a teljes linkjével.'
+        : !c.own ? 'Csak párosított eszközt enged be. Párosítsd egyszer a teljes linkjével, vagy kapcsold be rajta a saját eszközeid elérését.'
         : !some ? 'A fiókodban még nincs jóváhagyott eszköz, ezért párosítsd egyszer a teljes linkjével.' : '', room, room);
     },
 
@@ -271,11 +272,14 @@ window.ScreenShareAccount = (() => {
     return listOf(state.computers).find((c) => c.id === id) || null;
   }
 
-  /** The sign-in kept in this browser goes. */
+  /** The sign-in kept in this browser goes – and what the page has shown of the account. */
   function forget() {
     tokenHere = state = null;
     store.remove(TOKEN_KEY);
     registering = codeNeeded = false;
+    for (const id of ['#accountUser', '#computerList', '#roomList', '#deviceList', '#deviceNoticeText', '#deviceNoticeButtons', '#passkeyList']) $(id).replaceChildren();
+    for (const id of ['#securityPassword', '#securityCode']) $(id).value = '';
+    closeTotpSetup();
   }
 
   /** Another connection of the page signs in too (sharing and watching have their own): rooms open to accounts only. */
@@ -682,6 +686,13 @@ window.ScreenShareAccount = (() => {
     }
   }
 
+  /** The authenticator's secret is not kept in the page once it is set up (or given up). */
+  function closeTotpSetup() {
+    $('#totpSetup').hidden = true;
+    $('#totpSecret').textContent = '';
+    $('#totpLink').removeAttribute('href');
+  }
+
   async function totp() {
     securityError(null);
     if (state.totp) {
@@ -710,7 +721,7 @@ window.ScreenShareAccount = (() => {
       return;
     }
     if (await guarded(() => request({ t: 'account-totp-on', code: $('#securityCode').value.trim(), ...(password ? { password } : {}) }))) {
-      $('#totpSetup').hidden = true;
+      closeTotpSetup();
       renderSecurity();
     }
   }

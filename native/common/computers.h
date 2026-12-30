@@ -90,7 +90,8 @@ inline Computer computer(const Json& c, const Json& account, const Paired& paire
   std::string what;
   if (out.own) {
     what = "Ez a gép";
-    out.help = control.empty()                                          ? "A többi eszközöd most nem éri el. Ehhez kapcsold be az állandó elérést."
+    out.help = !busy.empty()                                            ? "Most " + busy + " irányítja."
+               : control.empty()                                          ? "A többi eszközöd most nem éri el. Ehhez kapcsold be az állandó elérést."
                : old || (c["own"].b(false) && c["approved"].b(false)) ? "A többi eszközöd eléri."
                : c["own"].b(false)                                    ? "Csak a párosított eszközeid érik el, amíg ezt a gépet jóvá nem hagyod: Profil, Eszközök."
                                                                       : "Csak a párosított eszközeid érik el.";
@@ -140,7 +141,7 @@ inline Computer computer(const Json& c, const Json& account, const Paired& paire
         } else if (!known && !c["approved"].b(false) && !deviceIn(account, out.id)) { // (its app is from before the devices)
           out.help = "Frissítsd rajta a Zeylut, és lépj be rajta újra – vagy párosítsd egyszer a teljes linkjével.";
         } else if (!known && !wants) {
-          out.help = "Csak párosított eszközt enged be. Párosítsd egyszer a teljes linkjével.";
+          out.help = "Csak párosított eszközt enged be. Párosítsd egyszer a teljes linkjével, vagy kapcsold be rajta a saját eszközeid elérését.";
         } else if (!known && !some) {
           out.help = "A fiókodban még nincs jóváhagyott eszköz, ezért párosítsd egyszer a teljes linkjével.";
         }
@@ -267,5 +268,15 @@ inline const Json* computerSharing(const Json& account, const std::string& code)
       if (r.code == code) return &c;
   return nullptr;
 }
+
+/** This device only waits for a yes in the account: the computer that shares this room would let it in then. (Paired with
+ *  it, it gets in all the same.) */
+inline bool waitsForYes(const Json& account, const std::string& code) {
+  const Json* c = computerSharing(account, code);
+  return c && (*c)["own"].b(false) && someApproved(account) && !canApprove(account);
+}
+
+/** A temporary invitation's own code, as it is told on: "k7x2p-q9m4t". */
+inline std::string passText(const std::string& pass) { return pass.size() == 10 ? pass.substr(0, 5) + "-" + pass.substr(5) : pass; }
 
 }  // namespace ss::home

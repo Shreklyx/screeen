@@ -35,6 +35,7 @@ enum class SessionType { ScreenShare, Cinema, RemoteDesktop, EsportGaming, Local
 // Engine::audioWanted: the sound formats the connected viewers take
 constexpr int kAudioFlac = 1, kAudioOpus = 2;
 const char* sessionTypeName(SessionType t); // "screen", "cinema", "remote", "gaming" (the server's names)
+constexpr double kControlAnswerMs = 60000; // a person's time to answer a control-request
 inline constexpr bool controlSession(SessionType t) { return t == SessionType::RemoteDesktop || t == SessionType::EsportGaming; }
 inline constexpr bool gamingSession(SessionType t) { return t == SessionType::EsportGaming || t == SessionType::LocalGaming; }
 
@@ -114,7 +115,7 @@ struct EngineConfig {
 struct EngineCallbacks {
   /**
    * What the UI shows, as JSON: {"type": …}
-   *   status       {text, kind: ok|warn|error|""}         the connection to the server
+   *   status       {text, kind: ok|warn|error|"", offline} the connection to the server (offline: there is none now)
    *   hosted       {code, link, token, changed}            the room is ready (token: to take it back later)
    *   host-error   {code: account|auth|rate|full|offline|…} sharing could not start (account: sign in first)
    *   viewers      {list: [{id, n, state, path, fps, kbps, rtt, lat, why}], count}
@@ -158,9 +159,13 @@ struct EngineCallbacks {
    *                                                         account-exists, account-full, register-closed, storage,
    *                                                         device (only an approved device may do it), notfound,
    *                                                         offline, timeout
+   *                                                         (all of these: `to` – the request of account() it answers)
    *   remote control (control sessions, paired devices only; one viewer at a time):
-   *   control-request {id, n, name, prompt}                sharer: a viewer asks to control this computer
-   *   control {id, on, why}                                sharer: who controls it now (on) or no longer
+   *   control-request {id, n, name, device, prompt}        sharer: a viewer asks to control this computer (its owner has
+   *                                                        kControlAnswerMs to say; device: its device's own name)
+   *   control-closed {id, prompt}                          sharer: … and that question is over without an answer: withdrawn,
+   *                                                        asked anew, or its viewer is gone
+   *   control {id, on, why, n, name, device}               sharer: who controls it now (on) or no longer
    *   control {state: asked|granted|denied|off, why, pads} viewer: whether our input reaches the sharer (why
    *                                                        "unsupported": that computer cannot be controlled;
    *                                                        "disabled": its owner lets it only be watched;
@@ -254,9 +259,14 @@ class Engine {
   /** Sharer: whether the account's approved devices come in without being paired (EngineConfig::ownDevices). Off:
    *  those that came in so are sent out at once. */
   void setOwnDevices(bool on);
+  /** Sharer: a pairing was taken back (pairedDevice says so from now on): who came in with it is sent out at once. */
+  void pairedChanged();
   /** Sharer: whether the devices that come in may control this computer (EngineConfig::controlAllowed). Off: who did
    *  loses control at once ("disabled"), and goes on watching. */
   void setControlAllowed(bool on);
+  /** Sharer: whether they control it at once, or the owner is asked each time (EngineConfig::unattendedControl): from the
+   *  next time one asks. */
+  void setUnattended(bool on);
   /** Sharer: what this computer still waits for at its owner – "capture" (the picture is not allowed), "input" (nobody
    *  can control it) or "" –: its owner's other devices see it in "computers". */
   void setNeeds(const std::string& needs);
@@ -326,6 +336,9 @@ Bytes unbase32(const std::string& s);
 /** The key from "code.key" (none: empty). */
 Bytes fromRoom(const std::string& room);
 std::string invitation(const std::string& room);
+/** A temporary invitation's own code, typed in a room's place: ten letters (server/server.js: INVITE_CODE) – longer than a
+ *  room's, and without a link. */
+bool invitePass(const std::string& code);
 /** What proves that one side ("host" or "viewer") holds the key: over its public key and the session. */
 std::string proof(const Bytes& key, const char* role, const std::string& session, const std::string& pub);
 }  // namespace roomkey

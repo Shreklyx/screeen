@@ -9,6 +9,7 @@
 #include <chrono>
 #include <regex>
 #include <thread>
+#include <utility>
 
 #include "clock.h"
 
@@ -21,7 +22,6 @@ namespace {
 constexpr char kLosslessProfile[] = "slp1-flac-f32-v1"; // lossless (SLP1; SLP2: tiles::profile)
 constexpr char kHevcProfile[] = "hevc-flac-f32-v1";     // H.265 (the default)
 constexpr char kHevcOpusProfile[] = "hevc-opus-v1";      // H.265 with Opus sound (gaming: see opusWanted)
-constexpr double kControlAnswerMs = 60000; // time for a person to answer an acknowledged request
 #if defined(_WIN32)
 constexpr char kDeviceOs[] = "windows"; // (what this device is, in the account's list of devices)
 #elif defined(__APPLE__)
@@ -63,11 +63,6 @@ const std::map<std::string, std::string> kWhy = {
     {"insecure", "a kapcsolat nem igazolta a szoba kulcsát – valaki közbeállhatott"},
     {"device", "ez a gép csak a párosított eszközeidet engedi be (távoli asztal / játék)"},
 };
-
-/** A temporary invitation's own code (server/server.js: INVITE_CODE) – longer than a room's, and without a link. */
-bool invitePass(const std::string& code) {
-  return code.size() == 10 && code.find_first_not_of("abcdefghjkmnpqrstuvwxyz23456789") == std::string::npos;
-}
 
 }  // namespace
 
@@ -142,6 +137,10 @@ std::string invitation(const std::string& room) {
   for (char c : t)
     if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') return {};
   return t;
+}
+
+bool invitePass(const std::string& code) {
+  return code.size() == 10 && code.find_first_not_of("abcdefghjkmnpqrstuvwxyz23456789") == std::string::npos;
 }
 
 }  // namespace roomkey
@@ -335,6 +334,7 @@ struct Engine::Impl {
   bool computerSent = false;      // this connection told the server it is our computer
   bool accountAwait = false, awaitUser = false; // an account request's answer is due (the app's own: awaitUser)
   std::string awaitKind;          // which request it was
+  std::string asked;              // the app's own one (a sign-in: also while its device is told)
   int accountTimer = 0;
   bool roomAwait = false;         // host / join sent, its answer not here yet
   bool roomHeld = false;          // host / join waits for the account's answer
@@ -524,9 +524,10 @@ struct Engine::Impl {
     if (cb.event) cb.event(ev);
   }
 
-  void status(const std::string& text, const std::string& kind = "") {
+  void status(const std::string& text, const std::string& kind = "", bool offline = false) {
     Json e = Json::object();
     e.set("type", "status").set("text", text).set("kind", kind);
+    if (offline) e.set("offline", true);
     emit(e);
   }
 
@@ -630,17 +631,16 @@ struct Engine::Impl {
     if (mode == "host" && !ownList.empty() && !ownTimer)
       ownTimer = loop.setTimer(std::max(0.0, cfg.ownGraceMs - (nowMs() - heard)), [this] { forgetDevices(); });
     if (!accountQueue.empty()) { // (asked for, and the server cannot be reached: the app is told, it asks again if it still wants it)
-      accountQueue.clear();
-      accountError("offline");
+      for (const Json& m : std::exchange(accountQueue, {})) accountError("offline", false, m["t"].str());
       if (mode.empty() && !signedInHere()) return closeSignal();
     }
     if (mode == "host") {
-      if (!code.empty()) status("Megszakadt a kapcsolat a szerverrel, újracsatlakozás… (a nézők látnak tovább)", "warn");
+      if (!code.empty()) status("Megszakadt a kapcsolat a szerverrel, újracsatlakozás… (a nézők látnak tovább)", "warn", true);
       else if (hostPending) hostFailed("offline");
     } else if (mode == "viewer" && !(view && view->state == "connected")) {
       viewState("Megszakadt a kapcsolat a szerverrel, újracsatlakozás…");
     } else if (mode.empty() && accountStay) {
-      status("Nem érem el a szervert. Újrapróbálom…", "warn"); // (the app's sign-in waits for it)
+      status("Nem érem el a szervert. Újrapróbálom…", "warn", true); // (the app's sign-in waits for it)
     }
     double delay = std::min(10000.0, 500.0 * std::pow(2, wsAttempt++));
     wsTimer = loop.setTimer(delay, [this] { if (wsWanted && !ws) openSignal(); });
@@ -649,12 +649,14 @@ struct Engine::Impl {
   void onSignalMessage(const Json& msg) {
     const std::string t = msg["t"].str();
     if (t == "computers") {
+      std::string to;
       if (accountAwait && awaitKind == "computer-remove") { // (its answer is the list)
+        if (awaitUser) to = asked;
         accountAwait = awaitUser = false;
         loop.cancel(accountTimer);
         accountTimer = 0;
       }
-      accountEvent("computers", msg);
+      accountEvent("computers", msg, to);
       return pump();
     }
     if (t == "device-hello") {
@@ -683,10 +685,12 @@ struct Engine::Impl {
     if (!signedInHere()) closeSignal();
   }
 
-  void accountEvent(const char* type, const Json& msg) {
+  /** (to: the app's request it answers – see Engine::account) */
+  void accountEvent(const char* type, const Json& msg, const std::string& to = "") {
     Json e = Json::object();
     for (const auto& [k, v] : msg.fields()) if (k != "t") e.set(k, v);
     e.set("type", type);
+    if (!to.empty()) e.set("to", to);
     emit(e);
   }
 
@@ -711,7 +715,7 @@ struct Engine::Impl {
     if (!accountHeld.isObject()) return;
     Json held = std::move(accountHeld);
     accountHeld = Json();
-    accountEvent("account", held);
+    accountEvent("account", held, awaitUser ? asked : "");
   }
 
   /** The account's devices, as the server says them now. */
@@ -742,10 +746,21 @@ struct Engine::Impl {
     if (!cfg.ownDevices || !ownApproved || it == ownList.end()) return std::nullopt;
     return it->second;
   }
-  /** Who came in as one of the account's devices and is none any more goes, at once. */
-  void checkOwnDevices() {
+  /** The name of a device that comes in here: a paired one – or (own) one of the account's. */
+  std::optional<std::string> letsIn(const std::string& pub, bool& own) const {
+    std::optional<std::string> name;
+    if (cfg.device && !pub.empty() && cfg.pairedDevice) name = cfg.pairedDevice(pub);
+    own = !name;
+    return name ? name : ownDevice(pub);
+  }
+  /** Who is not let in any more goes, at once: what came in as one of the account's devices and is none now – and, when
+   *  the app says that a pairing was taken back (paired), what came in with that. */
+  void checkOwnDevices(bool paired = false) {
     std::vector<std::string> out;
-    for (auto& kv : viewers) if (kv.second.direct && kv.second.ownDevice && !ownDevice(kv.second.devicePub)) out.push_back(kv.first);
+    for (auto& [id, v] : viewers) {
+      if (!v.direct || !v.deviceAuth) continue;
+      if (paired ? !letsIn(v.devicePub, v.ownDevice) : v.ownDevice && !ownDevice(v.devicePub)) out.push_back(id);
+    }
     for (const auto& id : out) {
       if (controller == id) endControl("device", true);
       refuseDevice(viewers.at(id));
@@ -781,8 +796,10 @@ struct Engine::Impl {
     send(m);
   }
 
-  void accountError(const std::string& code, bool wrong = false) {
-    emit(Json::object().set("type", "account-error").set("code", code).set("wrong", wrong));
+  void accountError(const std::string& code, bool wrong = false, const std::string& to = "") {
+    Json e = Json::object().set("type", "account-error").set("code", code).set("wrong", wrong);
+    if (!to.empty()) e.set("to", to);
+    emit(e);
   }
 
   void sendAccount(const Json& m, bool fromUser) {
@@ -796,7 +813,7 @@ struct Engine::Impl {
       accountTimer = 0;
       if (!accountAwait) return;
       if (accountHeld.isObject()) giveHeldAccount();
-      else if (awaitUser) accountError("timeout");
+      else if (awaitUser) accountError("timeout", false, asked);
       accountAwait = awaitUser = false;
       pump();
     });
@@ -819,12 +836,13 @@ struct Engine::Impl {
       computerTold.clear();
       askHello();
     }
+    asked = t;
     sendAccount(m, true);
   }
 
   void accountConnLost() {
     if (accountHeld.isObject()) giveHeldAccount(); // (signed in it is; the device is told on the next connection)
-    else if (accountAwait && awaitUser) accountError("offline"); // (not sent again: the app asks again if it still wants it)
+    else if (accountAwait && awaitUser) accountError("offline", false, asked); // (not sent again: the app asks again if it still wants it)
     accountAwait = awaitUser = false;
     loop.cancel(accountTimer);
     accountTimer = 0;
@@ -847,8 +865,8 @@ struct Engine::Impl {
       if (again && accountQueue.size() < 8) accountQueue.push_back(req);
       return pump();
     }
-    if (std::none_of(std::begin(kinds), std::end(kinds), [&](const char* k) { return t == k; })) return accountError("account-bad");
-    if (accountQueue.size() >= 8) return accountError("rate");
+    if (std::none_of(std::begin(kinds), std::end(kinds), [&](const char* k) { return t == k; })) return accountError("account-bad", false, t);
+    if (accountQueue.size() >= 8) return accountError("rate", false, t);
     accountStay = true;
     accountQueue.push_back(req);
     if (!wsOpen) openSignal();
@@ -857,15 +875,18 @@ struct Engine::Impl {
 
   void onAccountMessage(const std::string& t, const Json& msg) {
     const bool fromUser = awaitUser;
+    const std::string to = accountAwait && fromUser ? asked : "";
     if (t != "account" || accountAwait) { // (an account message nobody asked for: signed out on another device)
       accountAwait = awaitUser = false;
       loop.cancel(accountTimer);
       accountTimer = 0;
     }
     if (t == "room-deleted") {
-      accountEvent("room-deleted", msg);
+      accountEvent("room-deleted", msg, to);
     } else if (t == "error" && awaitKind == "account-device") {
+      awaitUser = fromUser;
       giveHeldAccount(); // (signed in all the same: not as this device)
+      awaitUser = false;
     } else if (t == "error") {
       const std::string c = msg["code"].str("error");
       if ((!fromUser || awaitKind == "account-resume") && c == "account-auth" && !accountOn) {
@@ -874,10 +895,10 @@ struct Engine::Impl {
         forgetDevices();
         emit(Json::object().set("type", "account").set("user", Json()).set("reason", "expired"));
       } else {
-        accountError(c, msg["wrong"].b(false));
+        accountError(c, msg["wrong"].b(false), to);
       }
     } else if (t == "account-totp") {
-      accountEvent("account-totp", msg);
+      accountEvent("account-totp", msg, to);
     } else if (msg["user"].isString()) {
       accountOn = true;
       if (msg["token"].isString()) accountToken = msg["token"].str();
@@ -891,9 +912,9 @@ struct Engine::Impl {
         Json whole = msg;
         if (accountHeld["token"].isString()) whole.set("token", accountHeld["token"]);
         accountHeld = Json();
-        accountEvent("account", whole);
+        accountEvent("account", whole, to);
       } else {
-        accountEvent("account", msg);
+        accountEvent("account", msg, to);
       }
       // this computer in the account's list (its own key; once a connection)
       const std::string id = !cfg.computerId.empty() ? cfg.computerId : cfg.device ? device::pubOf(cfg.device->key) : std::string();
@@ -913,6 +934,7 @@ struct Engine::Impl {
       forgetDevices();
       Json e = Json::object();
       e.set("type", "account").set("user", Json()).set("reason", msg["reason"].str(""));
+      if (!to.empty()) e.set("to", to);
       emit(e);
       if (mode.empty() && accountQueue.empty() && !accountAwait) {
         closeSignal();
@@ -1185,6 +1207,18 @@ struct Engine::Impl {
     if (ep) ep->sendControl(v.id, reply);
   }
 
+  /** What the sharer is told about a viewer's control says who that is: the name it goes by, and its device's own name. */
+  Json who(const Viewer& v, const char* type) const {
+    return Json::object().set("type", type).set("id", v.id).set("n", v.n).set("name", v.name).set("device", v.deviceName);
+  }
+
+  /** The question about this one at the sharer is over without an answer from there (withdrawn, asked anew, gone). */
+  void endPrompt(Viewer& v) {
+    if (v.controlPrompt.empty()) return;
+    emit(Json::object().set("type", "control-closed").set("id", v.id).set("prompt", v.controlPrompt));
+    v.controlPrompt.clear();
+  }
+
   void onHostControl(const std::string& id, const Json& c) {
     auto it = viewers.find(id);
     if (it == viewers.end() || !it->second.direct || !c["want"].isBool()) return;
@@ -1193,11 +1227,11 @@ struct Engine::Impl {
     if (request < v.controlRequest) return; // delayed datagram from an older request
     const bool retry = request > 0 && request == v.controlRequest;
     if (request > v.controlRequest) {
-      v.controlPrompt.clear();
+      endPrompt(v);
       v.controlRequest = request;
     }
     if (!c["want"].b()) {
-      v.controlPrompt.clear();
+      endPrompt(v);
       if (controller == id) endControl("released", true);
       return;
     }
@@ -1212,7 +1246,7 @@ struct Engine::Impl {
 
     const double now = nowMs();
     if (!v.controlPrompt.empty() && now >= v.controlUntil) {
-      v.controlPrompt.clear();
+      endPrompt(v);
       if (retry) return controlReply(v, false, "timeout");
     }
     if (v.controlPrompt.empty()) {
@@ -1223,7 +1257,7 @@ struct Engine::Impl {
       }
       v.controlPrompt = randomHex(16);
       v.controlUntil = now + kControlAnswerMs;
-      emit(Json::object().set("type", "control-request").set("id", id).set("n", v.n).set("name", v.name).set("prompt", v.controlPrompt));
+      emit(who(v, "control-request").set("prompt", v.controlPrompt));
     }
     // A lost acknowledgement can be resent without opening another dialog.
     ep->sendControl(id, Json::object().set("pending", true).set("request", request));
@@ -1257,7 +1291,7 @@ struct Engine::Impl {
     controlReply(v, true);
     loop.cancel(inputTimer);
     inputTimer = loop.setTimer(50, [this] { inputRx.tick(nowMs(), inputSink()); }, true);
-    emit(Json::object().set("type", "control").set("id", id).set("on", true));
+    emit(who(v, "control").set("on", true));
     tellComputer();
     emitViewers();
   }
@@ -1280,7 +1314,7 @@ struct Engine::Impl {
     for (auto& kv : viewers) {
       Viewer& v = kv.second;
       if (v.controlPrompt.empty()) continue;
-      v.controlPrompt.clear();
+      endPrompt(v);
       controlReply(v, false, why);
     }
     endControl(why, true);
@@ -1601,7 +1635,7 @@ struct Engine::Impl {
     if (it == viewers.end() || !v["guest"].b(false)) return;
     it->second.guest = true;
     cancelPairRequest(it->second);
-    it->second.controlPrompt.clear();
+    endPrompt(it->second);
     it->second.invite = v["invite"].str();
     if (controller == it->second.id) endControl("taken", true);
     emitViewers();
@@ -1731,7 +1765,7 @@ struct Engine::Impl {
   void stopDirectViewer(Viewer& v) {
     loop.cancel(v.directTimer);
     cancelPairRequest(v);
-    v.controlPrompt.clear();
+    endPrompt(v);
     v.controlRequest = 0;
     if (controller == v.id) endControl("gone", false);
     if (!v.direct) return;
@@ -1817,10 +1851,7 @@ struct Engine::Impl {
         // account –, which proves its key now; and both put the two device keys' secret in this connection's keys.
         // Anyone else (a guest's code or link) gets nothing at all.
         const std::string dpub = data["device"].str("");
-        std::optional<std::string> name;
-        if (cfg.device && !dpub.empty() && cfg.pairedDevice) name = cfg.pairedDevice(dpub);
-        v.ownDevice = !name;
-        if (!name) name = ownDevice(dpub);
+        const std::optional<std::string> name = letsIn(dpub, v.ownDevice);
         uint8_t secret[32];
         if (!name || !device::shared(cfg.device->key, dpub, secret) ||
             !device::equal(device::proof(secret, "viewer", v.session, data["pub"].str()), data["deviceProof"].str("")))
@@ -2099,7 +2130,7 @@ struct Engine::Impl {
     // a temporary invitation (watching only): its token goes to the server, which checks it
     std::string inv = roomkey::invitation(c);
     // … or the invitation's own code, typed in the room's place
-    passCode = inv.empty() && roomKey.empty() && invitePass(viewCode);
+    passCode = inv.empty() && roomKey.empty() && roomkey::invitePass(viewCode);
     if (passCode) inv = viewCode;
     if (inv != guestOf) guestToken.clear();
     guestOf = inv;
@@ -2676,6 +2707,14 @@ void Engine::setControlAllowed(bool on) {
   impl->loop.post([impl, on] { impl->setControlAllowed(on); });
 }
 
+void Engine::setUnattended(bool on) {
+  auto impl = impl_.get();
+  impl->loop.post([impl, on] { impl->cfg.unattendedControl = on; });
+}
+void Engine::pairedChanged() {
+  auto impl = impl_.get();
+  impl->loop.post([impl] { impl->checkOwnDevices(true); });
+}
 void Engine::setNeeds(const std::string& needs) {
   Impl* impl = impl_.get();
   impl->loop.post([impl, needs] { impl->setNeeds(needs); });

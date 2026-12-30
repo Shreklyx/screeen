@@ -103,6 +103,13 @@ int main() {
   const Json two = Json::parse(R"({"device":"b","devices":[{"id":"a","approved":true},{"id":"b","approved":false}]})");
   CHECK(approved(two, "a") && !approved(two, "b") && !approved(two, "") && !canApprove(two) && !canApprove(Json()));
 
+  // a yes in the account would do: only where that computer lets the account's own devices in
+  const Json waits = Json::parse(R"({"device":"b","devices":[{"id":"a","approved":true},{"id":"b","approved":false}],"computers":[
+    {"id":"a","online":true,"own":true,"rooms":[{"code":"abc123","kind":"remote"}]},
+    {"id":"c","online":true,"own":false,"rooms":[{"code":"def456","kind":"remote"}]}]})");
+  CHECK(waitsForYes(waits, "abc123") && !waitsForYes(waits, "def456") && !waitsForYes(waits, "zzz999") && !waitsForYes(Json(), "abc123"));
+  CHECK(passText("k7x2pq9m4t") == "k7x2p-q9m4t" && passText("abc123") == "abc123");
+
   // nothing to read: nothing shown
   CHECK(computers(Json()).empty() && openRooms(Json::object()).empty() && devices(Json()).empty() && deviceNotice(Json()).empty());
 

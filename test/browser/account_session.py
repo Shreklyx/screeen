@@ -127,12 +127,15 @@ def main():
                 page.locator("#securityCode").fill(totp(secret, step))
                 page.locator("#totpButton").click()
                 expect(page.locator("#totpState")).to_contain_text("Bekapcsolva", timeout=10000)
+                assert secret and not page.locator("#totpSecret").text_content(), "the authenticator's secret is still in the page"
 
                 # signing out is asked first; then only the gate is left. Back in with the passkey alone (no password, no code)
                 page.locator("#accountLogout").click()
                 page.locator("#askCancel").click()
                 expect(page.locator("#view-home")).to_be_visible()
                 sign_out(page)
+                for id in ("#accountUser", "#computerList", "#deviceList", "#passkeyList"):
+                    assert not page.locator(id).text_content(), f"signed out, and {id} still holds what was there"
                 page.locator("#accountPasskey").click()
                 expect(page.locator("#accountUser")).to_have_text("anna", timeout=10000)
 
