@@ -61,6 +61,7 @@ static Json shown(const Side& s, const Json& want) {
   }
   Json all = Json::object().set("computer", s.computer).set("path", s.path).set("crumbs", listOf(s.crumbs)).set("free", s.free).set("empty", s.empty).set("rows", rows);
   all.set("search", s.search).set("searching", s.searching).set("loading", s.loading).set("more", s.more).set("takes", s.takes).set("gives", s.gives).set("notes", notes);
+  all.set("old", s.old).set("opened", s.opened).set("came", s.came);
   Json only = Json::object();
   for (const auto& k : want.fields()) only.set(k.first, all[k.first]);
   return only;

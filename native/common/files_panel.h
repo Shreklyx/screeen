@@ -103,6 +103,9 @@ struct Side {
   bool down = false;
   std::vector<Row> rows;
   int revision = 0; // another number whenever the rows are others, or in another order
+  int opened = 0;   // … and whenever it is another folder
+  bool old = false; // the rows are still the ones of the folder before: nothing is opened or copied of them
+  std::string came; // the folder that was left by going up: where one goes on in the list
 };
 
 struct Card { // a transfer
@@ -225,7 +228,7 @@ class Panel {
 
   void open(bool there, size_t row) {
     Side& s = sides_[there];
-    if (row >= s.rows.size() || !s.rows[row].opens()) return;
+    if (s.old || row >= s.rows.size() || !s.rows[row].opens()) return;
     const Row r = s.rows[row];
     if (r.kind == "p") s.place = r.id, s.way.clear();
     else if (r.kind == "v") s.path = r.id;
@@ -241,27 +244,34 @@ class Panel {
   bool canGoUp(bool there) const { return there ? !sides_[1].place.empty() && (places_.size() > 1 || !sides_[1].way.empty()) : !sides_[0].path.empty(); }
   void up(bool there) {
     Side& s = sides_[there];
-    if (!s.search.empty()) s.search.clear(); // (out of the search, back to its folder)
-    else if (!canGoUp(there)) return;
-    else if (!there) s.path = parent(s.path);
-    else if (s.way.empty()) s.place.clear();
-    else s.way.pop_back();
+    std::string from;
+    if (!s.search.empty()) {
+      s.search.clear(); // (out of the search, back to its folder)
+    } else {
+      if (!canGoUp(there)) return;
+      from = left(there, s.crumbs.empty() ? 0 : s.crumbs.size() - 1);
+      if (!there) s.path = parent(s.path);
+      else if (s.way.empty()) s.place.clear();
+      else s.way.pop_back();
+    }
     list(there);
+    s.came = from;
   }
 
   /** One of the crumbs. */
   void jump(bool there, size_t crumb) {
     Side& s = sides_[there];
-    if (crumb >= s.crumbs.size()) return;
+    if (crumb >= s.crumbs.size() || (there && s.place.empty())) return;
     s.search.clear();
+    const std::string from = left(there, crumb + 1);
     if (there) {
-      if (s.place.empty()) return;
       if (places_.size() > 1 && crumb == 0) s.place.clear(), s.way.clear();
       else s.way.resize(std::min(s.way.size(), crumb - (places_.size() > 1 ? 1 : 0)));
     } else {
       for (size_t n = s.crumbs.size() - 1; n > crumb; n--) s.path = parent(s.path);
     }
     list(there);
+    s.came = from;
   }
 
   /** A folder of this computer, by its path (one the person chose; a place of the side bar). */
@@ -344,7 +354,7 @@ class Panel {
   /** Whether that button does something for these rows. */
   bool copies(bool toThere, const std::vector<size_t>& chosen) const {
     const std::vector<Row>& rows = sides_[!toThere].rows;
-    return cannot(toThere).empty() && std::any_of(chosen.begin(), chosen.end(), [&](size_t i) { return i < rows.size() && rows[i].copies(); });
+    return cannot(toThere).empty() && !sides_[!toThere].old && std::any_of(chosen.begin(), chosen.end(), [&](size_t i) { return i < rows.size() && rows[i].copies(); });
   }
 
   /** The chosen rows of one side into the folder that is open on the other; their number. */
@@ -494,6 +504,7 @@ class Panel {
     std::map<Way, std::vector<std::string>> by; // (what a search found is in many folders: from there a transfer for each)
     size_t links = 0;
     n = 0;
+    if (from.old) return say("Ennek a mappának a tartalma még nem érkezett meg."), std::vector<Json>();
     for (const size_t i : rows) {
       if (i >= from.rows.size()) continue;
       const Row& r = from.rows[i];
@@ -557,8 +568,10 @@ class Panel {
       ask_(stop);
     }
     at = Listing();
+    if (there && files_ && !place(s.place)) s.place.clear(), s.way.clear(); // (not connected now: it goes on in the same folder later)
+    if (const std::string now = folder(there); now != opened_[there]) opened_[there] = now, s.opened++, s.old = !s.rows.empty();
     s.crumbs = crumbs(there);
-    s.empty.clear();
+    s.empty.clear(), s.came.clear();
     s.loading = s.searching = s.more = false;
     revision_++;
     if (there) {
@@ -566,9 +579,7 @@ class Panel {
       s.gives = p && (*p)["read"].b(false), s.takes = p && (*p)["write"].b(false);
       s.free = p && (*p)["free"].isString() ? "Szabad hely: " + filewords::size(bytesOf((*p)["free"])) : "";
       if (!files_ || !p) {
-        s.path.clear(), s.rows.clear(), s.search.clear(), s.revision++;
-        if (files_) s.place.clear(), s.way.clear(); // (not connected now: it goes on in the same folder later)
-        s.crumbs = crumbs(there);
+        s.path.clear(), s.rows.clear(), s.search.clear(), s.revision++, s.old = false;
         if (!files_) s.empty = filewords::noFiles(why_);
         else if (places_.empty()) s.empty = filewords::noFiles("none");
         else
@@ -589,8 +600,23 @@ class Panel {
     s.loading = true;
     if (s.search.empty()) return ask(there, Json::object().set("do", "list").set("hidden", s.hidden), Asked::List);
     s.searching = true;
-    s.rows.clear(), s.revision++;
+    s.rows.clear(), s.revision++, s.old = false;
     ask(there, Json::object().set("do", "find").set("text", s.search).set("hidden", s.hidden), Asked::Find);
+  }
+
+  /** Which folder is open there. */
+  std::string folder(bool there) const {
+    std::string f = there ? sides_[1].place : sides_[0].path;
+    if (there)
+      for (const std::string& w : sides_[1].way) f += "\n" + w;
+    return f;
+  }
+  /** What that part of the way is called in the list of the folder above it. */
+  std::string left(bool there, size_t crumb) const {
+    const Side& s = sides_[there];
+    if (crumb == 0 || crumb >= s.crumbs.size()) return "";
+    if (there || crumb > 1) return s.crumbs[crumb];
+    return ""; // (a drive goes by its name there, not by its path)
   }
 
   const Json* place(const std::string& id) const {
@@ -652,14 +678,14 @@ class Panel {
       if (!end && at.what != Asked::Find) return; // (a folder is shown when all of it is here; what is found, as it comes)
       s.rows = at.rows;
       sort(s);
-      s.revision++;
+      s.revision++, s.old = false;
       if (!end) return;
       at.number = -1;
       s.loading = s.searching = false;
       s.more = e["more"].b(false);
       if (e["free"].isString()) s.free = "Szabad hely: " + filewords::size(bytesOf(e["free"]));
       else if (!there && s.path.empty()) s.free.clear();
-      if (e.has("path")) s.path = e["path"].str("");
+      if (e.has("path")) s.path = e["path"].str(""), opened_[there] = folder(there); // (the same one, as this computer writes it)
       s.crumbs = crumbs(there);
       if (e.has("no")) {
         const std::string no = e["no"].str("");
@@ -813,6 +839,7 @@ class Panel {
   Ask ask_;
   Side sides_[2]; // here, there
   Listing at_[2];
+  std::string opened_[2]; // which folder each shows
   std::map<double, bool> folders_; // new folders being made: which side
   std::set<double> mine_;          // transfers asked for here
   bool files_ = false;
