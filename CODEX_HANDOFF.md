@@ -4,6 +4,14 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
+## 2026-12-31 — a sharer that froze when its viewer left, and sound tests that a slow Mac spoiled (Claude Code)
+
+- **The sharer's engine could stop for good** when a viewer left just while the connection over the server (`/direct`, TCP) was being made: our own WebSocket (`native/core/ws_plain.cpp`) looked whether it had been closed meanwhile and ended while it still held the lock that ending takes. The reader waited for itself, `close()` for the reader, the engine's loop for `close()`: every viewer's picture stopped, and the app could not be closed. The Windows app uses this connection (with the system's TLS), and `ws_winhttp.cpp` had the same line. The Mac app has one of its own (`NSURLSession`) without it. `sscore_test` closes a hundred connections while they are being made: with the old code it hangs.
+- **Run 159 published nothing:** `windows_sound_test viewer` failed on GitHub's Mac. The pretended output's thread woke late and spoiled a measurement of 400 ms; the app was not at fault. Each format is a scene of its own now and is measured up to five times; so in `mac_audio_out_test`.
+- **How to find such things here:** the later steps of the Mac job at background priority (`taskpolicy -b`, `CI=true`: slow cores, late timers). That is how the freeze showed: `card_session.sh` never ended. With both fixed all of them pass that way: the two sound simulations, the Mac app's own tests (full screen 118), the test card (lossless and H.265, three routes each), the account, the always-available Mac, the Windows app's screens, the input bench.
+- **Tried here besides:** `npm test` 271: 270 passed, 1 skipped. C++ server 60/60. CTest 46/46. Sound to a browser 12, Chrome 7. Windows x64 cross build only.
+- **Only on GitHub:** the app's signature, the keychain and the smoke steps of the built app. `mac_full_screen_test` passed there whole (118) in run 159; it still only warns. **Next:** let it fail the job.
+
 ## 2026-12-31 — full screen and one pointer (Claude Code)
 
 - **Places are pixels.** `native/common/pointer.h` (and `wire()` in `public/remote-control.js`): the viewer finds the pixel of the shared picture under its pointer and sends that one as 0…65535, rounded up; the sharer takes the nearest (`fromWire`). A sharer from before cut down and comes to the same pixel. macOS tells the pointer in fractions (`pixelAt`, exact); Windows and many browsers tell whole pixels (`pixelUnder`: one of those drawn under ours, first and last reached). `forSendInput` gives Windows the middle of the pixel; the Mac sharer scales to `size - 0.5` point.
