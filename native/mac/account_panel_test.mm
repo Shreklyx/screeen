@@ -286,7 +286,7 @@ static void security(SSWin* win, const std::string& server) {
           if (at.length) pass = [asked substringWithRange:at];
           return (bool)pass;
         }) && [asked containsString:@"Most látod utoljára"], "an invitation with a code to type: shown once, as it is told on");
-  check([[win inviteChoices].itemArray.lastObject.title containsString:@"beírható kóddal is"], "… and listed as such");
+  check(wait(10, ^{ return [[win inviteChoices].itemArray.lastObject.title containsString:@"beírható kóddal is"]; }), "… and listed as such"); // (the list comes by itself)
   NSTask* guest = cli(@"guest.log", @[ @"view", @"--server", srv, @"--code", [pass ?: @"" stringByReplacingOccurrencesOfString:@"-" withString:@""], @"--name", @"Vendég Vera", @"--seconds", @"20" ]);
   check(wait(15, ^{ return within(view(@"viewersGroup"), @"Vendég Vera"); }), "with that code alone, and no account: the guest is in");
   shot(win, @"elo-9-megosztas");
