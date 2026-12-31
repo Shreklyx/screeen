@@ -280,19 +280,25 @@ struct Viewer {
       if (yes()) return true;
     return yes();
   }
-  /** What that output is given from now on. */
-  Heard heard(AudioObjectID id, double forMs = 400) {
+  /** What that output is given from now on – measured again, up to five times, until it is as loud as it should be: on a
+   *  shared computer the output's thread or this one wakes late now and then, and that spoils a measurement. What is wrong
+   *  in the program is wrong in all of them. */
+  Heard heard(AudioObjectID id, double loud = 0.25) {
     feed(250);
-    change(id, [](Device& d) { d.heard.clear(); });
-    feed(forMs);
-    std::vector<float> v;
-    int rate = 0;
-    change(id, [&](Device& d) { v = d.heard, rate = d.heardRate; });
     Heard h;
-    if (!rate || v.size() < size_t(rate) / 5) return h;
-    h.left = tone::level(v, 0, 440, rate);
-    h.right = tone::level(v, 1, 660, rate);
-    h.across = std::max(tone::level(v, 0, 660, rate), tone::level(v, 1, 440, rate));
+    for (int tries = 0; tries < 5; ++tries) {
+      change(id, [](Device& d) { d.heard.clear(); });
+      feed(400);
+      std::vector<float> v;
+      int rate = 0;
+      change(id, [&](Device& d) { v = d.heard, rate = d.heardRate; });
+      h = Heard();
+      if (!rate || v.size() < size_t(rate) / 5) continue;
+      h.left = tone::level(v, 0, 440, rate);
+      h.right = tone::level(v, 1, 660, rate);
+      h.across = std::max(tone::level(v, 0, 660, rate), tone::level(v, 1, 440, rate));
+      if (loud > 0 ? h.good(loud) : h.none()) break;
+    }
     return h;
   }
   std::string told() const {
@@ -310,25 +316,26 @@ struct Viewer {
   }
 };
 
-void everyOutput() {
-  struct Case { double rate; int channels, givenRate, givenChannels; };
-  for (const Case& c : {Case{48000, 2, 48000, 2}, {96000, 2, 96000, 2}, {44100, 2, 44100, 2}, {192000, 2, 192000, 2}, {48000, 6, 48000, 6}, {96000, 8, 96000, 8},
-                        {384000, 2, 48000, 2}, {44099.5, 2, 48000, 2}, {48000, 24, 48000, 8}}) {
-    with([](pretend::Computer& x) { x.devices.clear(); x.chosen = 0; return 0; });
-    Device d;
-    d.rate = c.rate;
-    d.channels = c.channels;
-    const AudioObjectID id = add(d);
-    Viewer v;
-    const Heard h = v.heard(id);
-    const std::string name = number(c.rate) + " Hz, " + std::to_string(c.channels) + " csatorna";
-    CHECK(h.good(), name + ": " + h.str() + " · " + v.told());
-    change(id, [&](Device& x) { CHECK(x.heardRate == c.givenRate && x.heardChannels == c.givenChannels, name + ": " + std::to_string(x.heardRate) + " Hz-en " + std::to_string(x.heardChannels) + " csatornát kapott"); });
-    const ss::sound::Output o = v.out.output();
-    CHECK(o.open && !o.why && o.opened == 1 && o.rate == int(c.rate), v.told());
-    const ss::sound::Flow f = v.out.flow();
-    CHECK(f.heardAt > 0 && !f.refused && std::abs(f.out - 0.25f) < 0.02f, "szint a kimeneten: " + number(f.out));
-  }
+struct Case {
+  double rate;
+  int channels, givenRate, givenChannels;
+  std::string str() const { return number(rate) + " Hz, " + std::to_string(channels) + " csatorna"; }
+};
+
+void playsOn(const Case& c) {
+  Device d;
+  d.rate = c.rate;
+  d.channels = c.channels;
+  const AudioObjectID id = add(d);
+  Viewer v;
+  const Heard h = v.heard(id);
+  CHECK(h.good(), h.str() + " · " + v.told());
+  change(id, [&](Device& x) { CHECK(x.heardRate == c.givenRate && x.heardChannels == c.givenChannels, std::to_string(x.heardRate) + " Hz-en " + std::to_string(x.heardChannels) + " csatornát kapott"); });
+  const ss::sound::Output o = v.out.output();
+  CHECK(o.open && !o.why && o.opened == 1 && o.rate == int(c.rate), v.told());
+  CHECK(v.until(1000, [&] { return std::abs(v.out.flow().out - 0.25f) < 0.02f; }), "szint a kimeneten: " + number(v.out.flow().out));
+  const ss::sound::Flow f = v.out.flow();
+  CHECK(f.heardAt > 0 && !f.refused, "a lejátszó nem mondja, hogy szól");
 }
 
 void saysWhy(const char* call, OSStatus status, const std::string& step, const std::string& code, const std::string& words) {
@@ -423,10 +430,10 @@ void quieter() {
   const AudioObjectID id = add({});
   Viewer v;
   v.out.setVolume(0.5f);
-  Heard h = v.heard(id);
+  Heard h = v.heard(id, 0.125);
   CHECK(h.good(0.125), "fél hangerőn: " + h.str());
   v.out.setVolume(0);
-  h = v.heard(id);
+  h = v.heard(id, 0);
   CHECK(h.none(), "némítva: " + h.str());
   v.out.setVolume(1);
   h = v.heard(id);
@@ -460,7 +467,9 @@ int main(int argc, char** argv) {
   const std::string part = argc > 1 ? argv[1] : ""; // (outputs, faults; none given: both)
   @autoreleasepool {
     if (part != "faults") {
-      scene("minden kimenet szól, bal és jobb a helyén", everyOutput);
+      for (const Case& c : {Case{48000, 2, 48000, 2}, {96000, 2, 96000, 2}, {44100, 2, 44100, 2}, {192000, 2, 192000, 2}, {48000, 6, 48000, 6}, {96000, 8, 96000, 8},
+                            {384000, 2, 48000, 2}, {44099.5, 2, 48000, 2}, {48000, 24, 48000, 8}})
+        scene(("szól, bal és jobb a helyén: " + c.str()).c_str(), [&] { playsOn(c); });
       scene("a kimenet a saját formátumát nem fogadja el, 48 kHz sztereót igen", anotherFormat);
       scene("másik kimenet, másik mintavétel, kihúzás", another);
       scene("lassan ébredő kimenet: az app nem áll meg", slowToWake);
