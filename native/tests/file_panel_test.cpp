@@ -46,6 +46,7 @@ static Json said(const std::string& what, const Json& a) {
   if (what == "join") return Panel::join(s(1), s(2));
   if (what == "hostRoute") return filewords::hostRoute(f[1]);
   if (what == "hostLine") return filewords::hostLine(f[1]);
+  if (what == "leaving") return filewords::leaving(int(n(1)));
   return "?";
 }
 
@@ -67,13 +68,18 @@ static Json shown(const Side& s, const Json& want) {
 static Json shown(const Card& c, const Json& want) {
   Json actions = Json::array();
   for (const panel::Action& a : c.actions) actions.push(a.id);
-  Json all = Json::object().set("id", c.id).set("title", c.title).set("route", c.route).set("line", c.line).set("percent", c.percent).set("tone", toneOf(c.tone)).set("actions", actions).set("over", c.over).set("folder", c.folder);
+  Json all = Json::object().set("id", c.id).set("title", c.title).set("route", c.route).set("line", c.line).set("percent", c.percent).set("tone", toneOf(c.tone)).set("actions", actions).set("over", c.over).set("folder", c.folder).set("sure", c.sure);
   Json only = Json::object();
   for (const auto& k : want.fields()) only.set(k.first, all[k.first]);
   return only;
 }
-static Json shown(const Question* q) {
+static Json shown(const Question* q, const Json& want) {
   if (!q) return Json();
+  if (want.has("heading")) { // (as it is read)
+    Json options = Json::array();
+    for (const Question::Option& o : q->options()) options.push(Json::array().push(o.id).push(o.label).push(o.detail));
+    return Json::object().set("heading", q->heading()).set("body", q->body()).set("options", options).set("forRest", q->forRest()).set("goOn", q->goOn());
+  }
   Json all = Json::object().set("id", q->id).set("title", q->title).set("text", q->text).set("full", q->full).set("rest", double(q->rest()));
   if (q->at < q->taken.size()) {
     const Question::Taken& t = q->taken[q->at];
@@ -88,7 +94,7 @@ static void play(const Json& c) {
   Panel p(c["host"].str(""), c["hostName"].str(""), c["home"].str(""), [&](const Json& r) {
     if (r.has("ask") && r["do"].str() != "stop") asked.push_back(r);
     news.push_back(r);
-  });
+  }, c["ownName"].str(""));
   int step = 0;
   for (const Json& s : c["steps"].items()) {
     step++;
@@ -129,6 +135,7 @@ static void play(const Json& c) {
       else if (what == "press") p.press(t(1), t(2));
       else if (what == "later") p.later();
       else if (what == "giveUp") p.giveUp();
+      else if (what == "forgetOver") p.forgetOver();
       else if (what == "answer") p.answer(t(1), t(2), b(3));
       else same(at, what, "something that is known");
     } else if (s.has("asked")) {
@@ -150,11 +157,22 @@ static void play(const Json& c) {
       for (size_t i = 0; i < p.cards().size(); i++) got.push(shown(p.cards()[i], i < want.size() ? want[i] : Json::object().set("title", "")));
       same(at + ", cards", got.dump(), s["cards"].dump());
     } else if (s.has("question")) {
-      same(at + ", question", shown(p.question()).dump(), s["question"].dump());
+      same(at + ", question", shown(p.question(), s["question"]).dump(), s["question"].dump());
     } else if (s.has("notice")) {
       same(at + ", notice", p.notice(), s["notice"].str(""));
     } else if (s.has("summary")) {
       same(at + ", summary", p.summary(), s["summary"].str(""));
+    } else if (s.has("summaryOf")) {
+      same(at + ", summaryOf", Panel::summaryOf(s["summaryOf"].items()[0], s["summaryOf"].items()[1].str("")), s["summaryOf"].items()[2].str(""));
+    } else if (s.has("where")) {
+      same(at + ", where", p.where(s["where"].items()[0].b(false)), s["where"].items()[1].str(""));
+    } else if (s.has("target")) {
+      same(at + ", target", p.target(s["target"].items()[0].b(false)), s["target"].items()[1].str(""));
+    } else if (s.has("counted")) {
+      std::vector<size_t> rows;
+      for (const Json& x : s["counted"].items()[1].items()) rows.push_back(size_t(x.num(0)));
+      const bool there = s["counted"].items()[0].b(false);
+      same(at + ", counted", p.counted(there, rows) + (p.copies(!there, rows) ? " +" : ""), s["counted"].items()[2].str(""));
     } else if (s.has("cannot")) {
       same(at + ", cannot", p.cannot(s["cannot"].items()[0].b(false)), s["cannot"].items()[1].str(""));
     } else if (s.has("details")) {

@@ -34,6 +34,10 @@ std::string fitting(const std::string& name, System system);
 /** The n-th name beside one that is taken: "kép.jpg" → "kép (2).jpg", "mentés.tar.gz" → "mentés (2).tar.gz". */
 std::string another(const std::string& name, unsigned n);
 
+/** Small letters, the accents stay ("KÉPEK" → "képek"): as Windows takes two names for the same. Latin letters; others as
+ *  they are. */
+std::string lowered(const std::string& s);
+
 /** As one looks for a name: small letters, without accents ("Jelentés" → "jelentes"). Latin letters; others as they are. */
 std::string folded(const std::string& s);
 

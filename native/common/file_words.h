@@ -139,6 +139,12 @@ inline std::string line(const Json& t) {
   return "";
 }
 
+/** The connection is about to be given up while so many are on their way. */
+inline std::string leaving(int running) {
+  return running == 1 ? "Még tart egy átvitel ezzel a géppel. Kapcsolat nélkül megáll, de semmi sem vész el: a következő kapcsolatnál onnan folytatódik, ahol tartott."
+                      : "Még tart " + std::to_string(running) + " átvitel ezzel a géppel. Kapcsolat nélkül megállnak, de semmi sem vész el: a következő kapcsolatnál onnan folytatódnak, ahol tartottak.";
+}
+
 /** What another computer does with this one's files (an entry of the exchange's `host`): from where to where, how far. */
 inline std::string hostRoute(const Json& h) {
   const std::string who = h["device"].str("Egy másik eszköz"), here = "Ez a gép: " + h["path"].str("");

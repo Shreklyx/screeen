@@ -70,6 +70,9 @@ struct EngineConfig {
   double quietMs = 15 * 1000;
   // sharer, control sessions: the devices that come in may control this computer; false: only watch it
   bool controlAllowed = true;
+  // sharer, control sessions: they may see and hear it; false: neither picture nor sound goes out, and nobody controls
+  // what is not seen (the files have a switch of their own: exchange)
+  bool viewingAllowed = true;
   // sharer: the app can write text as text (EngineCallbacks::input's kText), not only press keys: a phone's keyboard then
   // types here what it says, on any layout
   bool textInput = false;
@@ -186,12 +189,14 @@ struct EngineCallbacks {
    *                                                        viewer: whether our input reaches the sharer (why
    *                                                        "unsupported": that computer cannot be controlled;
    *                                                        "disabled": its owner lets it only be watched;
-   *                                                        "permission": its owner has not allowed it there yet);
+   *                                                        "permission": its owner has not allowed it there yet;
+   *                                                        "view": its owner does not let it be seen);
    *                                                        granted: whether it takes text as text (kText), how many
    *                                                        screens it has, and which one we see
    *   typed {pieces}                                       viewer: so many pieces of our text (kText) are there now
    *   screens {screens, screen}                            viewer in control: that changed (chooseScreen)
    *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
+   *   files-with {host}                                    viewer, with an exchange: the computer's key it knows this one by
    */
   std::function<void(const Json& event)> event;
   // sharer
@@ -294,6 +299,9 @@ class Engine {
   /** Sharer: whether the devices that come in may control this computer (EngineConfig::controlAllowed). Off: who did
    *  loses control at once ("disabled"), and goes on watching. */
   void setControlAllowed(bool on);
+  /** Sharer: whether they may see and hear this computer (EngineConfig::viewingAllowed). Off: its picture and its sound stop
+   *  at once, and who controlled it does no longer ("view"). */
+  void setViewingAllowed(bool on);
   /** Sharer: whether they control it at once, or the owner is asked each time (EngineConfig::unattendedControl): from the
    *  next time one asks. */
   void setUnattended(bool on);

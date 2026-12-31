@@ -14,9 +14,8 @@
 #include <functional>
 
 #include "stand_ins.h"
-#define main screenShareMain
+#define SS_MAIN screenShareMain
 #include "main_mac.mm"
-#undef main
 #include "test_kit.h"
 
 @interface SSWin (AccountPanelTest)
@@ -404,8 +403,57 @@ static void live(const std::string& server, const std::string& room) {
   [named(view(@"computersPane"), @"Irányítás") performClick:nil];
   check(wait(15, ^{ return [[win valueForKey:@"picture"] boolValue] && named(view(@"panelView"), @"Távoli gép irányítása") != nil; }), "the second time: one button, and it can be controlled");
 
+  // files: one from there to here, one from here to there – each only under its name once all of it is here and its sum fits
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSString *shared = [@(getenv("SS_DIR")) stringByAppendingPathComponent:@"kozos"], *mine = S(standInUsual()[0].path);
+  NSData* big = [fm contentsAtPath:[shared stringByAppendingPathComponent:@"Nyári képek.zip"]];
+  check(wait(10, ^{ return within(view(@"panelView"), @"Másolhatsz"); }) && big.length > 1000000, "files: its owner allows a folder, the panel says so");
+  [win showFiles:nil];
+  SSFilesWindow* files = [win valueForKey:@"files"];
+  auto rowOf = [&](bool there, const char* name) {
+    const std::vector<filepanel::Row>& rows = files.panel.side(there).rows;
+    const auto at = std::find_if(rows.begin(), rows.end(), [&](const filepanel::Row& r) { return r.name == name; });
+    return at == rows.end() ? -1 : int(at - rows.begin());
+  };
+  auto table = [&](bool there) {
+    return (NSTableView*)[[files valueForKey:there ? @"far" : @"here"] valueForKey:@"table"];
+  };
+  const bool offered = wait(10, ^{ return rowOf(true, "Közös") >= 0; });
+  seen = files.window.contentView; // (a failed check tells what is in there)
+  check(offered && rowOf(true, "Csak innen") >= 0 && files.panel.side(false).path == U(mine), "its folders are offered; on this side the downloads (the test's own)");
+  check(within(files.window.contentView, @"Irodai gép") && within(files.window.contentView, S(macComputerName())), "both computers are named");
+  auto openThere = [&](const char* name) {
+    [table(true) selectRowIndexes:[NSIndexSet indexSetWithIndex:NSUInteger(rowOf(true, name))] byExtendingSelection:NO];
+    [[files valueForKey:@"far"] performSelector:@selector(openChosen)]; // (as Return does)
+  };
+  openThere("Csak innen");
+  check(wait(10, ^{ return files.panel.side(true).place.length() && !files.panel.side(true).loading; }) && !files.panel.cannot(true).empty(), "one of them only to be copied from: nothing can be put there, and it says so");
+  [[files valueForKey:@"far"] performSelector:@selector(goUp)];
+  check(wait(10, ^{ return rowOf(true, "Közös") >= 0; }), "(back to its folders)");
+  openThere("Közös");
+  check(wait(10, ^{ return rowOf(true, "Nyári képek.zip") >= 0; }) && files.panel.cannot(true).empty(), "the other one, both ways: what is in it");
+  auto copy = [&](bool toThere, const char* name) {
+    [table(!toThere) selectRowIndexes:[NSIndexSet indexSetWithIndex:NSUInteger(rowOf(!toThere, name))] byExtendingSelection:NO];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSTableViewSelectionDidChangeNotification object:table(!toThere)];
+    [named(files.window.contentView, S(filepanel::Panel::copyLabel(toThere))) performClick:nil];
+  };
+  copy(false, "Nyári képek.zip");
+  NSString* here = [mine stringByAppendingPathComponent:@"Nyári képek.zip"];
+  check(wait(20, ^{ return [[fm contentsAtPath:here] isEqualToData:big]; }) && [big isEqualToData:[fm contentsAtPath:[shared stringByAppendingPathComponent:@"Nyári képek.zip"]]], "copied here: byte for byte, and still there");
+  check(wait(10, ^{ return within(files.window.contentView, @"Kész, ellenőrizve"); }) && [win filesRunning] == 0, "… the window says it is done and checked");
+  [@"tőlem, neked\n" writeToFile:[mine stringByAppendingPathComponent:@"levél.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  [[files valueForKey:@"here"] performSelector:@selector(refresh)];
+  check(wait(10, ^{ return rowOf(false, "levél.txt") >= 0; }), "a new file on this side: there once it is refreshed");
+  copy(true, "levél.txt");
+  check(wait(20, ^{ return [[NSString stringWithContentsOfFile:[shared stringByAppendingPathComponent:@"levél.txt"] encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"tőlem, neked\n"]; }), "copied there, too");
+  check(wait(10, ^{ return rowOf(true, "levél.txt") >= 0; }), "… and is in that folder's list by itself");
+  runFor(0.3);
+  draw(files.window.contentView, @"elo-3b-fajlok");
+  seen = win.window.contentView;
+
   // the same computer only watched: the picture comes, control is not even asked for – and can be, from inside
   [named(view(@"panelView"), @"Kilépés a szobából") performClick:nil];
+  check(![win valueForKey:@"files"], "out of the room: its files window goes with it");
   [win openPane:kComputersPane];
   check(wait(5, ^{ return named(view(@"computersPane"), @"Nézés").enabled; }), "back in the list once more");
   [named(view(@"computersPane"), @"Nézés") performClick:nil];
@@ -634,6 +682,44 @@ int main(int argc, char** argv) {
     flip(@"controlSwitch");
     check(!agentControlOn() && ((NSSwitch*)view(@"controlSwitch")).state == NSControlStateValueOff, "this Mac only to be watched");
     flip(@"controlSwitch");
+    flip(@"viewSwitch");
+    check(!agentViewOn() && agentControlOn() && !((NSSwitch*)view(@"controlSwitch")).enabled && ((NSSwitch*)view(@"controlSwitch")).state == NSControlStateValueOff, "not even to be watched: then nobody drives it either – what was chosen for that is kept");
+    flip(@"viewSwitch");
+    check(agentViewOn() && ((NSSwitch*)view(@"controlSwitch")).enabled && ((NSSwitch*)view(@"controlSwitch")).state == NSControlStateValueOn, "… and is there again with it");
+
+    // files: off until the owner turns them on; then which folders, and which way
+    auto places = [&] { return view(@"places"); };
+    check(!agentFilesOn() && ((NSSwitch*)view(@"filesSwitch")).state == NSControlStateValueOff && places().hidden && !says(@"Az eszközeid által elérhető mappák"), "no files until the owner says so, and nothing about folders");
+    const std::string papers = standInUsual()[2].path;
+    standInRefused = {{papers, "denied"}};
+    flip(@"filesSwitch");
+    check(agentFilesOn() && within(places(), @"Letöltések") && within(places(), @"Asztal") && within(places(), @"Dokumentumok") && says(@"Az eszközeid által elérhető mappák"), "files on: the usual folders, to begin with");
+    check(wait(5, ^{ return within(places(), @"A macOS nem engedi megnyitni."); }) && standInTried == 3 && times(places(), @"A macOS nem engedi megnyitni.") == 1,
+          "… each opened once right then, while the owner is at the Mac: the one that macOS refuses says where that is allowed");
+    [scroller.contentView scrollToPoint:NSMakePoint(0, NSMaxY([places() convertRect:places().bounds toView:scroller.documentView]) - NSHeight(scroller.contentView.bounds) + 60)];
+    [scroller reflectScrolledClipView:scroller.contentView];
+    shot(win, @"mac-29-fajlok-engedelye");
+    standInRefused.clear();
+    [win refreshAgent]; // (back from System Settings)
+    check(wait(5, ^{ return !within(places(), @"A macOS nem engedi megnyitni."); }), "allowed there meanwhile: seen by itself");
+    NSPopUpButton* way = (NSPopUpButton*)described(places(), @"Irány: Asztal");
+    [way selectItemAtIndex:1];
+    [NSApp sendAction:way.action to:way.target from:way];
+    check(agentPlaces().size() == 3 && agentPlaces()[1].read && !agentPlaces()[1].write && agentPlaces()[0].write, "one folder: only to be copied from");
+    [described(places(), @"Mappa elvétele: Dokumentumok") performClick:nil];
+    check(agentPlaces().size() == 2 && !within(places(), @"Dokumentumok"), "one taken off the list");
+    asked = @"";
+    [win addPlaces:@[ S(papers + "/Számlák") ]];
+    check(agentPlaces().size() == 3 && !asked.length && within(places(), @"Számlák") && agentPlaces()[2].read && agentPlaces()[2].write, "one more, chosen by the owner");
+    [win addPlaces:@[ S(papers + "/Számlák") ]];
+    check(agentPlaces().size() == 3 && [asked containsString:@"Ezt a mappát nem adtuk hozzá"], "the same once more: not twice, and it says why");
+    [win addPlaces:@[ NSHomeDirectory(), S(papers) ]];
+    check(agentPlaces().size() == 4 && agentPlaces()[3].path == papers && [asked containsString:@"Biztosan ezt a mappát adod meg?"], "the whole home folder: what that means is asked first; without a yes only the next one is added");
+    while (!agentPlaces().empty()) [described(places(), @"Mappa elvétele: ") performClick:nil];
+    check(within(places(), S(places::kNoFolders)) && named(places(), S(places::kAdd)), "none left: said so, with the way to add one");
+    flip(@"filesSwitch");
+    check(!agentFilesOn() && places().hidden, "files off: the list goes, what is in it is kept for later");
+    setHere(kAgentPlaces, nil);
     answer(@[]);
     [described(view(@"paired"), @"Párosítás megszüntetése: Béla telefonja") performClick:nil];
     NSDictionary* left = [NSUserDefaults.standardUserDefaults dictionaryForKey:kAgentPaired];
@@ -690,6 +776,8 @@ int main(int argc, char** argv) {
     tell("{\"type\":\"view-state\",\"picture\":true}");
     tell("{\"type\":\"control\",\"state\":\"denied\",\"why\":\"disabled\"}");
     check(says(@"a tulajdonosa kikapcsolta rajta az irányítást"), "a computer only to be watched: said so, when control is asked for");
+    tell("{\"type\":\"control\",\"state\":\"denied\",\"why\":\"view\"}");
+    check(says(@"nem engedi a képernyő nézését, így irányítani sem lehet"), "… and one that is not even to be watched now");
     [win endSession];
     [win show:view(@"home")];
     account(anna);
@@ -746,6 +834,58 @@ int main(int argc, char** argv) {
     check(back && [((NSButton*)view(@"controlButton")).title isEqualToString:back.title], "a remote desktop: a button gives it back, in the panel and in the bar");
     [back performClick:nil];
     check(![[win valueForKey:@"capturing"] boolValue] && says(@"te kapcsoltad ki"), "… and it does");
+
+    // files between the two computers: from the bar, the control panel and the menu – one window
+    NSMenuItem* menuFiles = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(showFiles:) keyEquivalent:@""];
+    auto files = [&](const std::string& json) { [win filesEvent:Json::parse(json).set("type", "files")]; };
+    auto window = [&] { return (SSFilesWindow*)[win valueForKey:@"files"]; };
+    check(view(@"filesButton").hidden && !within(view(@"panelView"), @"Fájlok") && ![win validateMenuItem:menuFiles], "a computer that has nothing to do with files: no button, no row, nothing in the menu");
+    [NSNotificationCenter.defaultCenter removeObserver:win name:kFilesTold object:nil]; // (what its exchange tells is told here, too)
+    tell("{\"type\":\"files-with\",\"host\":\"PC\"}");
+    check(!view(@"filesButton").hidden && within(view(@"panelView"), @"Nem érhető el") && [win validateMenuItem:menuFiles], "one that knows files: the button is there; whether it lets us is not known yet");
+    files("{\"what\":\"there\",\"host\":\"PC\",\"files\":false,\"why\":\"off\",\"places\":[]}");
+    check(within(view(@"panelView"), S(filewords::noFiles("off"))), "its owner does not allow files: said so");
+    files("{\"what\":\"there\",\"host\":\"MASIK\",\"files\":true,\"places\":[{\"id\":\"a\",\"name\":\"Letöltések\",\"read\":true,\"write\":true}]}");
+    check(!within(view(@"panelView"), @"Másolhatsz"), "what another computer allows is not this one's");
+    files("{\"what\":\"there\",\"host\":\"PC\",\"files\":true,\"places\":[]}");
+    check(within(view(@"panelView"), S(filewords::noFiles("none"))), "allowed, but no folder given: that, too");
+    files("{\"what\":\"there\",\"host\":\"PC\",\"files\":true,\"os\":\"windows\",\"name\":\"Irodai gép\",\"places\":[{\"id\":\"a\",\"name\":\"Letöltések\",\"read\":true,\"write\":true}]}");
+    check(within(view(@"panelView"), @"Másolhatsz") && [view(@"filesButton").toolTip containsString:@"⌘J"], "allowed: files can be copied");
+    setHere(kFilesHere, nil);
+    [(NSButton*)view(@"filesButton") performClick:nil];
+    SSFilesWindow* first = window();
+    check(first && [first.window.title containsString:@"Irodai gép"] && first.pasteboard == StandInPasteboard.generalPasteboard && first.panel.side(false).path == standInUsual()[0].path,
+          "the button: a window of its own, with that computer's name; on this side the downloads");
+    [named(view(@"panelView"), @"Fájlok…") performClick:nil];
+    [win showFiles:nil];
+    check(window() == first, "… the same one from the panel and from the menu");
+    files("{\"what\":\"transfers\",\"list\":[{\"id\":\"t1\",\"host\":\"PC\",\"state\":\"moving\",\"name\":\"Nyaralás\",\"bytes\":\"1000000\",\"safe\":\"340000\"},{\"id\":\"t2\",\"host\":\"MASIK\",\"state\":\"moving\",\"name\":\"Más\",\"bytes\":\"1000\",\"safe\":\"0\"}]}");
+    check(within(view(@"panelView"), @"1 átvitel, 34%") && [win filesRunning] == 1, "one is on its way: the panel says how far, only this connection's");
+    [win.window layoutIfNeeded];
+    shot(win, @"mac-30-fajlok-a-savban");
+    asked = @"";
+    [named(view(@"bar"), @"Kapcsolat bontása") performClick:nil];
+    check([asked containsString:@"Bontod a kapcsolatot?"] && [asked containsString:@"onnan folytatódik, ahol tartott"] && view(@"viewer").superview, "leaving meanwhile: asked first, and that nothing is lost; Mégse stays");
+    asked = @"";
+    check(![win windowShouldClose:win.window] && [asked containsString:@"Bezárod?"] && view(@"viewer").superview, "… closing the window: the same");
+    files("{\"what\":\"ask\",\"id\":\"t1\",\"host\":\"PC\",\"list\":[]}");
+    check(window() == first, "a question about it goes into the window that is open");
+    [first.window performClose:nil];
+    if (window()) [first windowWillClose:[NSNotification notificationWithName:NSWindowWillCloseNotification object:first.window]]; // (it was never on the screen)
+    check(!window(), "(that window closed)");
+    [win setValue:@YES forKey:@"capturing"];
+    files("{\"what\":\"ask\",\"id\":\"t2\",\"host\":\"PC\",\"list\":[]}");
+    check(!window() && within(view(@"note"), @"Egy fájlátvitel a válaszodra vár"), "a question while the other computer is driven: a note over the picture, no window takes the keyboard");
+    [win setValue:@NO forKey:@"capturing"];
+    files("{\"what\":\"ask\",\"id\":\"t3\",\"host\":\"PC\",\"list\":[]}");
+    SSFilesWindow* second = window();
+    check(second && second != first, "… when this Mac has the keyboard: its window opens with it");
+    [second close];
+    files("{\"what\":\"ask\",\"id\":\"t3\",\"host\":\"PC\",\"list\":[]}");
+    check(!window(), "… once: it is not opened again and again for the same one");
+    files("{\"what\":\"transfers\",\"list\":[]}");
+    check([win filesRunning] == 0 && within(view(@"panelView"), @"Másolhatsz"), "nothing on its way any more");
+    [win updatePanel];
 
     // a double click beside the picture is not for this window while the other computer is driven
     __block int fullScreens = 0;

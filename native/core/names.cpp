@@ -96,6 +96,29 @@ std::string another(const std::string& name, unsigned n) {
   return head(name.substr(0, dot), kLongest - number.size() - (name.size() - dot)) + number + name.substr(dot);
 }
 
+std::string lowered(const std::string& s) {
+  std::string l;
+  for (size_t i = 0; i < s.size(); i++) {
+    const auto c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) {
+      l += char(std::tolower(c));
+      continue;
+    }
+    if (c < 0xC3 || c > 0xC5 || i + 1 >= s.size()) {
+      l += s[i];
+      continue;
+    }
+    unsigned u = unsigned(c & 0x1F) << 6 | (static_cast<unsigned char>(s[++i]) & 0x3F);
+    if (u >= 0xC0 && u <= 0xDE && u != 0xD7) u += 0x20;
+    else if (u == 0x178) u = 0xFF; // (Ÿ)
+    else if ((u >= 0x139 && u <= 0x148) || (u >= 0x179 && u <= 0x17E)) u += u & 1; // (there the capital is the odd one)
+    else if (u >= 0x100 && u <= 0x177 && u != 0x130 && u != 0x131 && u != 0x138 && u != 0x149) u |= 1;
+    l += char(0xC0 | u >> 6);
+    l += char(0x80 | (u & 0x3F));
+  }
+  return l;
+}
+
 std::string folded(const std::string& s) {
   // U+00C0 … U+017F
   static const char letters[] =

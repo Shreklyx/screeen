@@ -2,9 +2,10 @@
 # The account's own computers without pairing, end to end (the server, the native engine – ss-cli): only an approved
 # device, only where the owner turned it on, only as long as both hold; what the owner takes back ends at once, also
 # with a key held down, and also when the server cannot be asked any more. The computer's state as the other devices see
-# it; a temporary invitation's own code; a room given up; an owner who wants to be asked before each control.
+# it; a temporary invitation's own code; a room given up; an owner who wants to be asked before each control, or does not
+# let the screen be seen.
 # Usage: [SCREEEN_SERVER_BINARY=…] native/tests/own_devices_session.sh BUILD_DIR [HTTP_PORT] [UDP_PORT]
-# (Five parts side by side, each with a server of its own: HTTP_PORT … +16, UDP_PORT … +16.)
+# (Six parts side by side, each with a server of its own: HTTP_PORT … +20, UDP_PORT … +20.)
 set -u
 B=${1:-build}
 PORT0=${2:-8170}
@@ -186,9 +187,35 @@ part5() {
   kill -INT $h; wait $h
 }
 
-mkdir -p "$dir"/{1,2,3,4,5}
-for n in 1 2 3 4 5; do part$n > "$dir/$n/result" 2> "$dir/$n/errors" & running[n]=$!; done
+# 6. the screen is not to be seen: neither picture nor sound goes, nobody controls what is not seen, and it is said why;
+#    let be seen again, all of it is back
+part6() {
+  local d=$dir/6 port=$((PORT0 + 20)) srv phone room h p gap
+  srv="http://127.0.0.1:$port"
+  serve "$d" "$port" $((UDP0 + 20)); household "$d" "$srv"; phone=$(dev_of "$d/phone-login.log"); approve "$d" "$srv" "$phone"
+  "$cli" host --server "$srv" --pattern --tone --seconds 16 --kind remote --own-devices --view-off-at 5 --view-on-at 10 --device-key "$d/pc.key" --device-name "Irodai gép" \
+    --account-token-file "$d/pc.token" --computer "Irodai gép:windows" > "$d/pc.log" & h=$!
+  room=$(room_of "$d/pc.log"); room=${room%%.*}
+  watch() { "$cli" view --server "$srv" --code "$room" --follow-kind --own-devices --control 200 --device-key "$d/phone.key" --device-name "Telefon" --account-token-file "$d/phone.token" --seconds "$@"; }
+  watch 12 --keep-control --hold-at-end > "$d/phone.log" & p=$!
+  wait_for "$d/pc.log" VIEW-OFF 100
+  sleep 1
+  check "the screen is not to be seen: control ends at once, and it is said why" "$(events "$d/phone.log")" \
+    sh -c "grep '^EVENT' '$d/phone.log' | grep '\"type\":\"control\"' | tail -1 | grep -q '\"view\"' && grep '^EVENT' '$d/phone.log' | grep '\"type\":\"view-state\"' | tail -1 | grep -q 'nem engedi a képernyő nézését'"
+  watch 2 > "$d/late.log"
+  check "… who comes now gets no picture and no sound, is told the same, and cannot control" "$(events "$d/late.log"); tail -1 '$d/late.log'" \
+    sh -c "[ $(num "$d/late.log" RESULT frames) = 0 ] && [ $(num "$d/late.log" RESULT audio) = 0 ] && grep '^EVENT' '$d/late.log' | grep -q 'nem engedi a képernyő nézését' && grep '^EVENT' '$d/late.log' | grep '\"type\":\"control\"' | grep -q '\"view\"'"
+  wait $p
+  gap=$(num "$d/phone.log" RESULT maxGap)
+  check "… nothing was sent meanwhile, and it goes on by itself when it may be seen again" "tail -1 '$d/phone.log'" sh -c "[ $gap -ge 4500 ] && [ $gap -lt 7000 ] && [ $(num "$d/phone.log" RESULT lastGap) -lt 500 ]"
+  check "… nor was anything captured or encoded then" "grep '^STREAMING' '$d/pc.log'" sh -c "[ \$(grep -c '^STREAMING on' '$d/pc.log') = 2 ]"
+  wait $h
+  check "… no key is left held down" "grep '^INPUT' '$d/pc.log'" test "$(num "$d/pc.log" INPUT keysHeld)" = 0
+}
+
+mkdir -p "$dir"/{1,2,3,4,5,6}
+for n in 1 2 3 4 5 6; do part$n > "$dir/$n/result" 2> "$dir/$n/errors" & running[n]=$!; done
 wait "${running[@]}"
-cat "$dir"/{1,2,3,4,5}/result
-grep -hv "Killed\|Terminated\|Interrupt" "$dir"/{1,2,3,4,5}/errors >&2
-[ "$(cat "$dir"/{1,2,3,4,5}/result | grep -c '^ok')" -ge 29 ] && ! grep -q '^not ok' "$dir"/{1,2,3,4,5}/result
+cat "$dir"/{1,2,3,4,5,6}/result
+grep -hv "Killed\|Terminated\|Interrupt" "$dir"/{1,2,3,4,5,6}/errors >&2
+[ "$(cat "$dir"/{1,2,3,4,5,6}/result | grep -c '^ok')" -ge 34 ] && ! grep -q '^not ok' "$dir"/{1,2,3,4,5,6}/result

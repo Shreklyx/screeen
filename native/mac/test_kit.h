@@ -58,8 +58,8 @@ static bool pick(NSMenu* menu, NSString* title) { // (chosen in a menu that is n
 
 static NSMutableArray<NSTask*>* others = [NSMutableArray array];
 
-/** ss-cli with these words, its lines in SS_DIR/log. */
-static NSTask* cli(NSString* log, NSArray<NSString*>* words) {
+/** ss-cli with these words, its lines in SS_DIR/log; `asked`: what it is asked for meanwhile (--files). */
+static NSTask* cli(NSString* log, NSArray<NSString*>* words, NSPipe* asked = nil) {
   NSString* dir = @(getenv("SS_DIR"));
   NSTask* t = [NSTask new];
   t.executableURL = [NSURL fileURLWithPath:@(getenv("SS_CLI"))];
@@ -68,6 +68,7 @@ static NSTask* cli(NSString* log, NSArray<NSString*>* words) {
   NSString* path = [dir stringByAppendingPathComponent:log];
   [NSFileManager.defaultManager createFileAtPath:path contents:nil attributes:nil];
   t.standardOutput = [NSFileHandle fileHandleForWritingAtPath:path];
+  if (asked) t.standardInput = asked;
   [t launchAndReturnError:nil];
   [others addObject:t];
   return t;

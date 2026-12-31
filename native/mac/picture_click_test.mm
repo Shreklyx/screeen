@@ -5,9 +5,8 @@
 // This target compiles the app's window here to drive it as it runs. The window is never shown, nothing is
 // captured, no server is asked, the keychain is not touched and no setting is saved.
 #include "stand_ins.h"
-#define main screenShareMain
+#define SS_MAIN screenShareMain
 #include "main_mac.mm"
-#undef main
 
 @interface SSWin (PictureClickTest)
 - (void)show:(NSView*)v;

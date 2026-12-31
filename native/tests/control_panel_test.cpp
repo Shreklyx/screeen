@@ -205,6 +205,30 @@ int main() {
   in.window = true;
   CHECK(!late(71, -1, 0) && !late(80, -1, 0)); // (not known)
 
+  // files: nothing of the kind, not allowed, allowed, on their way – and what changes in it is logged, but not the connection's own ups and downs
+  CHECK(row(p.view(), "files").id.empty() && p.view().files.id.empty());
+  in.files = "off";
+  in.filesText = "Ezen a gépen nincs engedélyezve a fájlátvitel.";
+  p.update(in, at + 90000);
+  const size_t entries = p.log().size();
+  CHECK(row(p.view(), "files").state == "Nem érhető el" && row(p.view(), "files").detail == in.filesText && p.view().files.id == "files");
+  in.files = "on";
+  in.filesText.clear();
+  p.update(in, at + 91000);
+  CHECK(row(p.view(), "files").state == "Másolhatsz" && row(p.view(), "files").tone == Tone::On && p.log().size() == entries + 1 && p.log()[0].text == "Másolhatsz fájlokat a két gép között");
+  in.filesText = "2 átvitel, 34%";
+  p.update(in, at + 92000);
+  CHECK(row(p.view(), "files").state == "2 átvitel, 34%" && row(p.view(), "files").tone == Tone::Remote && p.log().size() == entries + 1);
+  in.files = "offline";
+  p.update(in, at + 93000);
+  in.files = "on";
+  p.update(in, at + 94000);
+  CHECK(p.log().size() == entries + 1);
+  in.files = "off";
+  in.filesText = "Ezen a gépen nincs engedélyezve a fájlátvitel.";
+  p.update(in, at + 95000);
+  CHECK(p.log().size() == entries + 2 && p.log()[0].text == "A fájlátvitelt kikapcsolták" && p.log()[0].detail == in.filesText);
+
   // a watching room: nothing about control, no buttons for it
   const int before = p.revision();
   p.clear();

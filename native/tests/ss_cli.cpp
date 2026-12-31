@@ -476,11 +476,12 @@ static int host(int argc, char** argv) {
   cfg.exchange = exchangeArg(argc, argv);
   // --own-devices: the account's approved devices come in without pairing (--own-off-at S: until then); --unpair-at S: the
   // pairings are taken back; --own-grace-ms: how long the server's last word counts; --watch-only: nobody controls
-  // (--watch-only-at S: from then on)
+  // (--watch-only-at S: from then on); --no-view: its owner does not let it be seen (--view-off-at S, --view-on-at S)
   cfg.ownDevices = flag(argc, argv, "--own-devices");
   cfg.ownGraceMs = std::stod(arg(argc, argv, "--own-grace-ms", "600000"));
   cfg.quietMs = std::stod(arg(argc, argv, "--quiet-ms", "15000"));
   cfg.controlAllowed = !flag(argc, argv, "--watch-only");
+  cfg.viewingAllowed = !flag(argc, argv, "--no-view");
   cfg.alwaysOn = flag(argc, argv, "--always-on");
   const bool approvePairing = flag(argc, argv, "--approve-pairing");
   const double pairDelay = std::stod(arg(argc, argv, "--pair-answer-delay-ms", "0"));
@@ -661,6 +662,8 @@ static int host(int argc, char** argv) {
   const double ownOffAt = std::stod(arg(argc, argv, "--own-off-at", "0")), watchOnlyAt = std::stod(arg(argc, argv, "--watch-only-at", "0"));
   const double unpairAt = std::stod(arg(argc, argv, "--unpair-at", "0"));
   bool ownOff = false, watchOnly = false, unpaired = false;
+  const double viewOffAt = std::stod(arg(argc, argv, "--view-off-at", "0")), viewOnAt = std::stod(arg(argc, argv, "--view-on-at", "0"));
+  bool viewOff = false, viewOn = false;
   const double pauseAt = std::stod(arg(argc, argv, "--pause-at", "0")), liveAt = std::stod(arg(argc, argv, "--live-at", "0"));
   const double dismissAt = std::stod(arg(argc, argv, "--dismiss-at", "0"));
   bool paused = false, live = false, dismissed = false;
@@ -720,6 +723,16 @@ static int host(int argc, char** argv) {
       watchOnly = true;
       engine.setControlAllowed(false);
       line("WATCH-ONLY");
+    }
+    if (viewOffAt > 0 && !viewOff && nowMs() - start >= viewOffAt * 1000) {
+      viewOff = true;
+      engine.setViewingAllowed(false);
+      line("VIEW-OFF");
+    }
+    if (viewOnAt > 0 && !viewOn && nowMs() - start >= viewOnAt * 1000) {
+      viewOn = true;
+      engine.setViewingAllowed(true);
+      line("VIEW-ON");
     }
     if (pauseAt > 0 && !paused && nowMs() - start >= pauseAt * 1000) {
       paused = true;

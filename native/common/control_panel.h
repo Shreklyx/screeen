@@ -41,18 +41,20 @@ struct Input {
   bool mouseMissing = false;   // the mouse chosen for it is not there
   bool pad = false;            // a game controller is connected to this computer
   int remotePads = 0;          // the virtual controllers of the other one (0: ours does not reach it)
+  std::string files;           // files between the two: on, or why not (off, control, old, offline); empty: nothing of the kind
+  std::string filesText;       // … what is on its way now ("2 átvitel, 34%"), or what stands against it, in words
   std::string user;            // the account we came in with
   bool guest = false;          // … or with a temporary invitation,
   double guestUntil = 0;       // which lasts until then (ms since 1970; 0: as long as the sharing does)
 };
 
 struct Row {
-  std::string id; // remote, mouse, keyboard, pad, control, picture, sound, access
+  std::string id; // remote, mouse, keyboard, pad, control, files, picture, sound, access
   std::string title, state, detail;
   Tone tone = Tone::Off;
 };
 
-/** A button: what it does (back, start, ask, cancel, pair, give-up) and what it says. Empty id: no button. */
+/** A button: what it does (back, start, ask, cancel, pair, give-up, files) and what it says. Empty id: no button. */
 struct Action {
   std::string id, label;
 };
@@ -63,6 +65,7 @@ struct View {
   std::string last;     // the last time everything came back: when and why
   std::vector<Row> rows;
   Action main, second;
+  Action files; // the window with both computers' files
 };
 
 struct Entry {
@@ -188,6 +191,13 @@ class Panel {
                        : asked                    ? Row{"control", "Engedély", "Kérve", "A másik gépen döntenek", Tone::Warn}
                        : in.control == "denied"   ? Row{"control", "Engedély", "Nem kaptad meg", in.note, Tone::Warn}
                                                   : Row{"control", "Engedély", "Nincs", "", Tone::Off});
+      if (!in.files.empty()) {
+        const bool on = in.files == "on";
+        v.rows.push_back(on && !in.filesText.empty() ? Row{"files", "Fájlok", in.filesText, "", Tone::Remote}
+                         : on                        ? Row{"files", "Fájlok", "Másolhatsz", "", Tone::On}
+                                                     : Row{"files", "Fájlok", "Nem érhető el", in.filesText, Tone::Off});
+        v.files = {"files", "Fájlok…"};
+      }
     }
     const std::string quicker = !slow_ || !in.picture || !in.window ? "" // (while it is driven, F is the other computer's)
                                 : in.capturing ? " · teljes képernyőn gyorsabb lehet" : " · teljes képernyőn (F) gyorsabb lehet";
@@ -290,6 +300,11 @@ class Panel {
       else if (was.control == "granted") add(at, "Elvették az irányítást", now.note, Tone::Warn);
       else if (was.control == "asked") add(at, "Nincs már függő kérésed", gaveUp_ ? "" : now.note, Tone::Off);
       gaveUp_ = false;
+    }
+    // (that the connection was lost, or came back, the picture says already)
+    if (now.files != was.files && now.files != "offline" && was.files != "offline" && !was.files.empty()) {
+      if (now.files == "on") add(at, "Másolhatsz fájlokat a két gép között", "", Tone::On);
+      else if (was.files == "on") add(at, "A fájlátvitelt kikapcsolták", now.filesText, Tone::Warn);
     }
     if (now.muted != was.muted) add(at, now.muted ? "Hang ki" : "Hang be", "", now.muted ? Tone::Off : Tone::On);
     if (controlKind(now.kind)) {

@@ -1,6 +1,6 @@
 // What the app's own tests give it instead of this Mac's own: the keychain, the clipboard, the screen and its sound, the
-// input that goes to it, the permissions, the login item, the place in the menu bar. Nothing of this Mac's is read, changed
-// or asked for.
+// input that goes to it, the permissions, the folders, the login item, the place in the menu bar. Nothing of this Mac's is
+// read, changed or asked for.
 //
 // Included before main_mac.mm, which is compiled into those tests (its own includes come first here, so that the names
 // below are the app's only).
@@ -15,10 +15,12 @@
 #import <objc/runtime.h>
 
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "files_window.h"
 #include "host_mac.h"
 #include "inject_mac.h"
 
@@ -167,6 +169,36 @@ static bool standInTrusted(CFDictionaryRef = nullptr) { return standInAccess; }
 #define CGRequestScreenCaptureAccess standInScreenAccess
 #define AXIsProcessTrusted standInTrusted
 #define AXIsProcessTrustedWithOptions standInTrusted
+
+/* ---- the folders: this one's, gone with the test – and what the app would keep about its transfers, in there too */
+
+static NSString* standInFolder() {
+  static NSString* dir = nil;
+  if (dir) return dir;
+  char real[PATH_MAX]; // (as the exchange names it: without the link that a temporary folder's path has in it)
+  dir = [@(realpath(NSTemporaryDirectory().fileSystemRepresentation, real) ?: "/private/tmp") stringByAppendingPathComponent:[@"ss-mac-test-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+  for (NSString* one in @[ @"notes", @"Letöltések", @"Asztal", @"Dokumentumok" ])
+    [NSFileManager.defaultManager createDirectoryAtPath:[dir stringByAppendingPathComponent:one] withIntermediateDirectories:YES attributes:nil error:nil];
+  atexit([] { [NSFileManager.defaultManager removeItemAtPath:dir error:nil]; });
+  return dir;
+}
+static NSString* standInNotes() { return [standInFolder() stringByAppendingPathComponent:@"notes"]; }
+static std::vector<ss::places::Place> standInUsual() {
+  std::vector<ss::places::Place> all;
+  for (NSString* one in @[ @"Letöltések", @"Asztal", @"Dokumentumok" ]) all.push_back({[standInFolder() stringByAppendingPathComponent:one].UTF8String, one.UTF8String});
+  return all;
+}
+static std::map<std::string, std::string> standInRefused; // folder → why macOS does not let it be opened
+static std::atomic<int> standInTried{0};
+static std::string standInTry(const std::string& path) {
+  standInTried++;
+  const auto no = standInRefused.find(path);
+  return no == standInRefused.end() ? "" : no->second;
+}
+
+#define macFilesNotes standInNotes
+#define macUsualFolders standInUsual
+#define macTryFolder standInTry
 
 /* ---- how long a question about control waits for its answer: the app's own time, or the test's */
 

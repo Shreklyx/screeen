@@ -8,9 +8,8 @@
 //   mac_agent_test --live SERVER   on a real server (tests/mac_agent_session.sh), with the account's other devices; the
 //                                  settings are kept in a place of the test's own, as the app's are, and taken away again
 #include "stand_ins.h"
-#define main screenShareMain
+#define SS_MAIN screenShareMain
 #include "main_mac.mm"
-#undef main
 #include "test_kit.h"
 
 @implementation SSAgent (AgentTest)
@@ -345,6 +344,55 @@ static void live(NSString* srv) {
   theAppSets(@[ @"write", own, @"agentControl", @"-bool", @"true" ]);
   check([agent choose:@"Kapcsolat bontása"] && log(@"DISMISSED ok") && says(@"Elérhető: a fiókod") && told(@"control.log", @"kiléptetett"), "sent out from the menu: it is gone, and is told so");
   [v terminate];
+
+  // files: none until the app turns them on – and then in the folders given there, shown in the menu, stopped here or there
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSString *given = [standInFolder() stringByAppendingPathComponent:@"Asztal"], *taken = [@(realpath(getenv("SS_DIR"), nullptr)) stringByAppendingPathComponent:@"telefon"];
+  [fm createDirectoryAtPath:taken withIntermediateDirectories:YES attributes:nil error:nil];
+  NSMutableData* film = [NSMutableData dataWithLength:24000000]; // (more than what may be on its way at once)
+  arc4random_buf(film.mutableBytes, film.length);
+  [film writeToFile:[given stringByAppendingPathComponent:@"Nagy film.mov"] atomically:YES];
+  [@"titok" writeToFile:[standInFolder() stringByAppendingPathComponent:@"titok.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  const std::string place = places::id(U(given));
+  NSPipe* phoneAsks = [NSPipe pipe];
+  auto ask = [&](const Json& r) { [phoneAsks.fileHandleForWriting writeData:[S(r.dump() + "\n") dataUsingEncoding:NSUTF8StringEncoding]]; };
+  auto get = [&](int n, const char* name) { return Json::object().set("do", "get").set("ask", n).set("place", place).set("way", Json::array()).set("names", Json::array().push(name)).set("to", U(taken)); };
+  v = cli(@"files.log", [watch arrayByAddingObjectsFromArray:@[ @"--files", @"phone-notes", @"--disk-mbps", @"6", @"--seconds", @"45" ]], phoneAsks);
+  auto fromMac = [&](NSString* text) { return told(@"files.log", text); };
+  check(fromMac(@"\"why\":\"off\"") && says(@"Elérhető – most Anna telefonja nézi"), "files are not turned on: the phone is told so");
+  theAppSets(@[ @"write", own, @"agentPlaces", @"-string", S(places::text({{U(given), "Közös"}})) ]);
+  theAppSets(@[ @"write", own, @"agentFiles", @"-bool", @"true" ]);
+  check(fromMac(@"\"files\":true") && fromMac(@"\"name\":\"Közös\""), "turned on in the app: the phone sees that folder, without coming in again");
+  ask(get(1, "Nagy film.mov"));
+  __block NSString* menu = @"";
+  check(says(@"nézi · fájlmásolás folyik") && log(@"FILES begin") && wait(5, ^{ return [(menu = [agent menu]) containsString:@"Asztal → Anna telefonja"]; }) && [menu containsString:@"Átvitel leállítása"],
+        "a film goes to the phone: said here, with the way to stop it");
+  printf("      (menu: %s)\n", menu.UTF8String);
+  check([agent choose:@"Átvitel leállítása"] && fromMac(@"\"why\":\"stopped\"") && log(@"FILES end") && says(@"Elérhető – most Anna telefonja nézi") && ![[agent menu] containsString:@"Átvitel leállítása"],
+        "stopped from the menu: over at once, and the phone is told why");
+  check(![fm fileExistsAtPath:[taken stringByAppendingPathComponent:@"Nagy film.mov"]], "… there is no file under its name yet");
+  NSString* made = nil;
+  for (NSString* l in [logOf(@"files.log") componentsSeparatedByString:@"\n"])
+    if ([l hasPrefix:@"FILES "] && [l containsString:@"\"what\":\"made\""]) made = S(Json::parse(U([l substringFromIndex:6]))["id"].str(""));
+  ask(Json::object().set("do", "go").set("id", U(made)));
+  check(wait(15, ^{ return [[fm contentsAtPath:[taken stringByAppendingPathComponent:@"Nagy film.mov"]] isEqualToData:film]; }), "it goes on when the phone wants it to: all of it, byte for byte");
+  ask(Json::object().set("do", "get").set("ask", 2).set("place", place).set("way", Json::array().push("..")).set("names", Json::array().push("titok.txt")).set("to", U(taken)));
+  check(fromMac(@"\"why\":\"name\"") && ![fm fileExistsAtPath:[taken stringByAppendingPathComponent:@"titok.txt"]],
+        "a file beside that folder: not for the phone");
+  theAppSets(@[ @"write", own, @"agentView", @"-bool", @"false" ]);
+  check(says(@"Anna telefonja kapcsolódott, a képernyőt nem látja") && fromMac(@"nem engedi a képernyő nézését"), "the screen is not to be seen any more: the phone stays, and is told");
+  [@"kicsi" writeToFile:[given stringByAppendingPathComponent:@"kicsi.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  ask(get(3, "kicsi.txt"));
+  check(wait(8, ^{ return [fm fileExistsAtPath:[taken stringByAppendingPathComponent:@"kicsi.txt"]]; }), "… files are allowed apart from it");
+  theAppSets(@[ @"write", own, @"agentView", @"-bool", @"true" ]);
+  check(says(@"Elérhető – most Anna telefonja nézi"), "(to be seen again)");
+  ask(get(4, "Nagy film.mov").set("way", Json::array()));
+  check(wait(5, ^{ return [logOf(@"files.log") containsString:@"\"what\":\"ask\""]; }), "the same film once more: the phone is asked, nothing is written over");
+  theAppSets(@[ @"write", own, @"agentFiles", @"-bool", @"false" ]);
+  check(wait(5, ^{ return [logOf(@"files.log") componentsSeparatedByString:@"\"why\":\"off\""].count > 2; }), "files turned off in the app: no more, at once");
+  [v terminate];
+  [phoneAsks.fileHandleForWriting closeFile];
+  check(says(@"Elérhető: a fiókod"), "(it leaves)");
 
   // taken back while it controls
   v = view(@"again.log", @[ @"--control", @"200", @"--keep-control" ], 30);

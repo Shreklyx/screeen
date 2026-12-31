@@ -47,9 +47,8 @@ static int associated = 1; // (0: the pointer stands still)
 #define MacInputCapture PlayedCapture
 #define MacKeyboardWatch PlayedWatch
 #define CGAssociateMouseAndMouseCursorPosition(on) (associated = (on))
-#define main screenShareMain
+#define SS_MAIN screenShareMain
 #include "main_mac.mm"
-#undef main
 
 @interface SSWin (FullScreenTest)
 - (void)event:(const std::string&)text session:(int)session;

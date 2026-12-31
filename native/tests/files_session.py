@@ -301,6 +301,15 @@ def rights(dir):
         v.end()
         v = home.view(h, *home.files('phone'), '--control', 1000, '--keep-control', seconds=12)
         check(v.wait(lambda: v.there().get('files')), 'jogok: … az igen után van', v.there())
+        v.end()
+        # its screen is not to be seen: the files have a switch of their own
+        h.end()
+        h = home.host(*home.files('pc'), '--no-view')
+        v = home.view(h, *home.files('phone'), seconds=5)
+        v.wait(lambda: v.there().get('files'))
+        get = v.make({'do': 'get', 'names': ['onnan.bin'], 'place': 'p', 'way': [], 'to': str(home.mine)})
+        t = v.until(get, 'done', 'failed')
+        check(t.get('state') == 'done' and sha(home.mine / 'onnan.bin') == sha(home.theirs / 'onnan.bin') and v.result().get('frames') == 0, 'jogok: kikapcsolt nézésnél is megy a fájl, a kép nem', (t, v.result()))
     finally:
         home.end()
 

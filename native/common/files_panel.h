@@ -110,6 +110,7 @@ struct Card { // a transfer
   double part = -1; // 0…1: how much of the bar; below 0: none
   panel::Tone tone = panel::Tone::Off;
   std::vector<panel::Action> actions; // pause, go, cancel, retry, choose, folder, details, forget
+  std::string sure; // cancel: what is lost with it – to be asked first (empty: nothing, it can go at once)
   bool put = false, over = false;
   std::string folder; // where it is on this computer now (to be opened)
 };
@@ -124,7 +125,12 @@ struct Question {
     std::string note;         // why it cannot take its place
     bool replaces = true;
   };
+  /** One of the ways to go on with a name that is taken. */
+  struct Option {
+    std::string id, label, detail; // both, name (a new one is typed), skip, replace
+  };
   std::string id, title, text;
+  bool put = false;
   std::vector<Taken> taken; // what is to be answered
   uint64_t more = 0;        // … and so many that are not in the list
   bool full = false;
@@ -133,6 +139,36 @@ struct Question {
   Json said = Json::array();
   /** How many more it could be said for at once. */
   uint64_t rest() const { return (taken.size() > at + 1 ? taken.size() - at - 1 : 0) + more; }
+  const Taken* now() const { return at < taken.size() ? &taken[at] : nullptr; }
+
+  /* what is asked, in words */
+  std::string heading() const {
+    if (now()) return "„" + now()->name + "” már van " + (put ? "a másik gépen" : "ezen a gépen");
+    return full ? "Nincs elég szabad hely" : "Nem minden fér el azon a meghajtón";
+  }
+  std::string body() const {
+    const Taken* t = now();
+    if (!t) return "Átvitel: " + title + "\n" + text;
+    std::string s = "Átvitel: " + title;
+    if (t->path != t->name) s += "\nHelye: " + t->path;
+    s += "\nJön: " + t->comes;
+    if (!t->there.empty()) s += "\nOtt van: " + t->there;
+    if (!t->note.empty()) s += "\n" + t->note;
+    return s;
+  }
+  std::vector<Option> options() const {
+    const Taken* t = now();
+    if (!t) return {};
+    std::vector<Option> all = {{"both", "Mindkettő megtartása", "Az új a következő szabad nevet kapja."},
+                               {"name", "Átnevezés", "Az új ezen a néven kerül a meglévő mellé:"},
+                               {"skip", "Kihagyás", "Marad a meglévő, az új nem jön át."}};
+    if (t->replaces) all.push_back({"replace", "Felülírás", "A meglévőt az új váltja fel, de csak akkor, ha az egész megérkezett és ellenőrizve van."});
+    return all;
+  }
+  /** "A többi 12-re is ez érvényes" (empty: there is no other). */
+  std::string forRest() const { return rest() ? "A többire is ez érvényes (még " + filewords::count(rest()) + ")" : ""; }
+  /** The button that goes on, where nothing is to be chosen. */
+  std::string goOn() const { return now() ? "Rendben" : full ? "Újra megnézem" : "Folytatás ezek nélkül"; }
 };
 
 struct Details {
@@ -143,12 +179,12 @@ struct Details {
 class Panel {
  public:
   using Ask = std::function<void(const Json& request)>;
-  /** host: the other computer's key; home: the folder to begin with here. */
-  Panel(std::string host, const std::string& hostName, const std::string& home, Ask ask) : host_(std::move(host)), ask_(std::move(ask)) {
+  /** host: the other computer's key; home: the folder to begin with here; ownName: this computer's. */
+  Panel(std::string host, const std::string& hostName, const std::string& home, Ask ask, const std::string& ownName = "") : host_(std::move(host)), ask_(std::move(ask)) {
     sides_[1].there = true;
     sides_[1].computer = hostName;
     sides_[1].empty = filewords::noFiles("offline");
-    sides_[0].computer = "Ez a gép";
+    sides_[0].computer = ownName.empty() ? "Ez a gép" : "Ez a gép: " + ownName;
     sides_[0].path = home;
     list(false);
     ask_(Json::object().set("do", "state"));
@@ -274,6 +310,43 @@ class Panel {
     return "";
   }
 
+  /** The folder that is open there, with its computer: "Irodai PC: Letöltések / Munka", "Ez a gép: /Users/x/Letöltések"
+   *  (empty: none is). */
+  std::string where(bool there) const {
+    const Side& s = sides_[there];
+    if (!there) return s.path.empty() ? "" : "Ez a gép: " + s.path;
+    if (!files_ || s.place.empty()) return "";
+    std::string all;
+    for (size_t i = places_.size() > 1 ? 1 : 0; i < s.crumbs.size(); i++) all += (all.empty() ? "" : " / ") + s.crumbs[i];
+    return s.computer + ": " + all;
+  }
+  /** Beside the button that copies: to where, or why not. */
+  std::string target(bool toThere) const {
+    const std::string no = cannot(toThere);
+    return no.empty() ? "Ide: " + where(toThere) : no;
+  }
+  static const char* copyLabel(bool toThere) { return toThere ? "Másolás a másik gépre" : "Másolás erre a gépre"; }
+  /** "12 elem · 3 kijelölve (45 MB)" */
+  std::string counted(bool there, const std::vector<size_t>& chosen) const {
+    const Side& s = sides_[there];
+    if (s.rows.empty() && chosen.empty()) return "";
+    std::string t = (s.more ? "Az első " : "") + filewords::count(s.rows.size()) + (there && s.place.empty() ? " mappa" : " elem");
+    if (chosen.empty()) return t;
+    uint64_t bytes = 0;
+    bool files = true; // (how much is in a folder is not known yet)
+    for (const size_t i : chosen) {
+      if (i >= s.rows.size()) continue;
+      files = files && (s.rows[i].kind == "f" || s.rows[i].kind == "x");
+      bytes += s.rows[i].bytes;
+    }
+    return t + " · " + filewords::count(chosen.size()) + " kijelölve" + (files ? " (" + filewords::size(bytes) + ")" : "");
+  }
+  /** Whether that button does something for these rows. */
+  bool copies(bool toThere, const std::vector<size_t>& chosen) const {
+    const std::vector<Row>& rows = sides_[!toThere].rows;
+    return cannot(toThere).empty() && std::any_of(chosen.begin(), chosen.end(), [&](size_t i) { return i < rows.size() && rows[i].copies(); });
+  }
+
   /** The chosen rows of one side into the folder that is open on the other; their number. */
   size_t copy(bool toThere, const std::vector<size_t>& rows) {
     if (const std::string no = cannot(toThere); !no.empty()) return say(no), 0;
@@ -310,8 +383,27 @@ class Panel {
   /* ---- what is on its way */
 
   const std::vector<Card>& cards() const { return cards_; }
-  /** "2 átvitel fut, 45%" – "" when nothing is on its way. */
+  bool anyOver() const { return std::any_of(cards_.begin(), cards_.end(), [](const Card& c) { return c.over; }); }
+  /** All that is over leaves the list (its files stay). */
+  void forgetOver() {
+    for (const Card& c : cards_)
+      if (c.over) ask_(Json::object().set("do", "forget").set("id", c.id));
+  }
+  /** "2 átvitel, 45%" – "" when nothing is on its way. */
   std::string summary() const { return summary_; }
+  /** The same of what the exchange tells ({what: "transfers"}), for one computer's window that has no panel open (host
+   *  empty: of all). */
+  static std::string summaryOf(const Json& e, const std::string& host = "", int* running = nullptr) {
+    int n = 0;
+    double all = 0, safe = 0;
+    for (const Json& t : e["list"].items()) {
+      if (filewords::over(t["state"].str("")) || (!host.empty() && t["host"].str("") != host)) continue;
+      n++;
+      all += double(bytesOf(t["bytes"])), safe += double(bytesOf(t["safe"]));
+    }
+    if (running) *running = n;
+    return !n ? "" : std::to_string(n) + " átvitel" + (all > 0 ? ", " + filewords::percent(safe / all) : "");
+  }
   int running() const { return running_; }
   /** The newest one of this window (to be shown first). */
   const std::string& last() const { return last_; }
@@ -617,8 +709,7 @@ class Panel {
 
   void onTransfers(const Json& e) {
     cards_.clear();
-    running_ = 0;
-    double all = 0, safe = 0;
+    summary_ = summaryOf(e, "", &running_);
     std::set<std::string> asked;
     bool again[2] = {};
     std::vector<const Json*> newest; // (what is over: the last one first, after what is not)
@@ -652,17 +743,14 @@ class Panel {
       if (over && (t["bad"].num(0) || t["left"].num(0))) button("details", "Részletek…");
       if (!put && state == "done") button("folder", "Mappa megnyitása"), c.folder = t["here"].str("");
       if (over) button("forget", "Eltávolítás a listáról");
-      if (!over) {
-        running_++;
-        all += double(bytesOf(t["bytes"])), safe += double(bytesOf(t["safe"]));
-      }
+      if (const uint64_t safe = bytesOf(t["safe"]); !over && safe) c.sure = "Az eddig átvitt " + filewords::size(safe) + " félkész rész törlődik. Az eredeti fájlok megmaradnak.";
       // what came to an end since the last time: the folder it went to is shown anew
       std::string& was = states_[id];
-      if (!was.empty() && was != state && over && ours) again[put] = true;
+      if ((was.empty() ? listed_ : was != state) && over && ours) again[put] = true; // (a small one may be done before it is told of)
       was = state;
       cards_.push_back(std::move(c));
     }
-    summary_ = !running_ ? "" : (running_ == 1 ? "1 átvitel" : std::to_string(running_) + " átvitel") + (all > 0 ? ", " + filewords::percent(safe / all) : "");
+    listed_ = true;
     questions_.erase(std::remove_if(questions_.begin(), questions_.end(), [&](const Question& q) { return !asked.count(q.id); }), questions_.end());
     for (const bool there : {false, true})
       if (again[there] && !sides_[there].loading && sides_[there].search.empty() && (there ? !sides_[1].place.empty() : !sides_[0].path.empty())) list(there);
@@ -673,6 +761,7 @@ class Panel {
     const bool put = e["put"].b(false);
     Question q;
     q.id = e["id"].str("");
+    q.put = put;
     q.title = filewords::title(e["name"].str(""), uint64_t(e["more"].num(0)));
     auto about = [](const Json& size, const Json& modified) {
       const std::string d = dateText(modified.num(0));
@@ -731,6 +820,7 @@ class Panel {
   std::vector<Json> places_;
   std::vector<Card> cards_;
   std::map<std::string, std::string> states_; // (what each was the last time)
+  bool listed_ = false;                       // (… and whether there was one)
   std::vector<Question> questions_;
   std::set<std::string> later_;
   std::vector<Json> marked_; // (Ctrl+C in a list)

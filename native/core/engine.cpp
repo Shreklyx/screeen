@@ -493,6 +493,7 @@ struct Engine::Impl {
     Json report;
     uint64_t frames = 0;
     bool picture = false;
+    bool allowed = true;     // (its owner lets it be seen: "view")
     bool negotiated = false;
     bool localGaming = false; // presentation hint only, never grants or removes privileges
     std::string profile; // the session's picture format (from the sharer's offer)
@@ -1331,6 +1332,7 @@ struct Engine::Impl {
     }
     if (!controlSession(cfg.sessionType) || !v.deviceAuth || v.guest) return controlReply(v, false, "session");
     if (!cb.input) return controlReply(v, false, "unsupported");
+    if (!cfg.viewingAllowed) return controlReply(v, false, "view");
     if (!cfg.controlAllowed) return controlReply(v, false, "disabled");
     if (const std::string why = inputBlockedWhy(); !why.empty()) return controlReply(v, false, why);
     if (controlLocked) return controlReply(v, false, "locked");
@@ -1379,6 +1381,7 @@ struct Engine::Impl {
     }
     if (!controlSession(cfg.sessionType) || !v.deviceAuth || v.guest) return; // (watching sessions, guests: never)
     if (!cb.input) return controlReply(v, false, "unsupported");
+    if (!cfg.viewingAllowed) return controlReply(v, false, "view");
     if (!cfg.controlAllowed) return controlReply(v, false, "disabled");
     if (const std::string why = inputBlockedWhy(); !why.empty()) return controlReply(v, false, why);
     if (controlLocked) return controlReply(v, false, "locked");
@@ -1424,6 +1427,23 @@ struct Engine::Impl {
     if (on == cfg.controlAllowed) return;
     cfg.controlAllowed = on;
     if (!on) denyControl("disabled");
+  }
+
+  /** Whether the picture and the sound go out now. */
+  bool shown() const { return live && cfg.viewingAllowed; }
+  void tellLive() { send(Json::object().set("t", "state").set("live", shown())); }
+  /** … and that it is its owner's doing, to one that is connected (again and again: a control message may get lost; an app
+   *  from before this says that the sharing is paused). */
+  void tellShown(const Viewer& v) {
+    if (ep && v.direct && v.state == "connected") ep->sendControl(v.id, Json::object().set("view", cfg.viewingAllowed));
+  }
+  void setViewingAllowed(bool on) {
+    if (on == cfg.viewingAllowed) return;
+    cfg.viewingAllowed = on;
+    if (!on) denyControl("view");
+    for (const auto& kv : viewers) tellShown(kv.second);
+    tellLive();
+    updateStreaming();
   }
 
   void setOwnDevices(bool on) {
@@ -1547,9 +1567,21 @@ struct Engine::Impl {
     }, true);
   }
 
+  /** Its owner lets us see it, or no longer: what was seen last goes too. */
+  void onShown(bool yes) {
+    if (!view || yes == view->allowed) return;
+    view->allowed = yes;
+    if (!yes) view->picture = false;
+    viewState(yes ? viewLive ? "Kép betöltése…" : pausedText() : pausedText());
+  }
+  std::string pausedText() const {
+    return view && !view->allowed ? "A gép tulajdonosa most nem engedi a képernyő nézését. Ha engedi, itt lesz a kép." : "A megosztás szünetel. Amint folytatódik, itt lesz a kép.";
+  }
+
   void onViewControl(const Json& c) {
     if (c["sound"].isObject()) return onHostSound(sound::sourceFrom(c["sound"]));
     if (c["files"].isObject()) return onPassage(c["files"]["v"].num(0) >= 1);
+    if (c["view"].isBool()) return onShown(c["view"].b());
     if (c["typed"].isNumber()) return emit(Json::object().set("type", "typed").set("pieces", c["typed"].num()));
     if (c["screens"].isNumber()) {
       const int before = hostScreen;
@@ -1689,6 +1721,7 @@ struct Engine::Impl {
     loop.cancel(passageTimer);
     passageTimer = 0;
     if (!cfg.exchange || !view || !view->deviceAuth) return;
+    emit(Json::object().set("type", "files-with").set("host", view->hostDev));
     auto ask = [this] { if (ep && view) ep->sendControl("host", Json::object().set("files", 1)); };
     ask();
     passageTimer = loop.setTimer(500, [this, ask, tries = 0]() mutable {
@@ -1840,7 +1873,7 @@ struct Engine::Impl {
     e.set("permanent", res["permanent"].b(false)).set("access", res["access"].b(false));
     emit(e);
     status("Kapcsolódva. A nézők a linkkel vagy a kóddal csatlakozhatnak.", "ok");
-    send(Json::object().set("t", "state").set("live", live));
+    tellLive();
     std::map<std::string, bool> present;
     for (const Json& v : res["viewers"].items()) present[v["id"].str()] = true;
     std::vector<std::string> gone;
@@ -2121,6 +2154,7 @@ struct Engine::Impl {
       // (a new way while the old one still worked: nothing is lost, the picture just goes on)
       if (!moved || info["gap"].b(false)) encoderKeyframe();
       if (!moved) tellSound(v);
+      if (!moved && !cfg.viewingAllowed) tellShown(v);
     } else if (state == "failed") {
       const Json& d = info["diag"];
       bool nothing = d.isObject() && !d["server"].b() && !d["turn"].b() && !d["tcp"].b();
@@ -2242,8 +2276,8 @@ struct Engine::Impl {
         any = true;
         mask |= kv.second.profile == kHevcOpusProfile ? kAudioOpus : kAudioFlac;
       }
-    audioMask = mode == "host" && live ? mask : 0;
-    bool on = mode == "host" && live && any;
+    audioMask = mode == "host" && shown() ? mask : 0;
+    bool on = mode == "host" && shown() && any;
     if (on == streaming) return;
     streaming = on;
     if (cb.streaming) cb.streaming(on);
@@ -2261,6 +2295,7 @@ struct Engine::Impl {
         data.set("encodeMs", std::isnan(encodeMs) ? Json() : Json(encodeMs));
         send(Json::object().set("t", "signal").set("to", v.id).set("data", data));
         tellSound(v);
+        if (!cfg.viewingAllowed) tellShown(v);
       }
     }
     emitViewers();
@@ -2437,7 +2472,7 @@ struct Engine::Impl {
       emit(e);
       chatJoined(msg["id"].str(), msg);
       if (!msg["hostPresent"].b(false)) viewState("A megosztó épp nincs bent. Várakozás…");
-      else if (!viewLive) viewState("A megosztás szünetel. Amint folytatódik, itt lesz a kép.");
+      else if (!viewLive) viewState(pausedText());
       else if (!(view && view->picture)) viewState("Csatlakozva. Kép betöltése…");
     } else if (t == "error" && joinPending) {
       joinPending = false;
@@ -2485,7 +2520,7 @@ struct Engine::Impl {
       onViewDirectSession(msg);
     } else if (t == "state" || t == "host-back") {
       viewLive = msg["live"].b(false);
-      if (!viewLive) viewState("A megosztás szünetel. Amint folytatódik, itt lesz a kép.");
+      if (!viewLive) viewState(pausedText());
       else if (view && view->picture) viewState("", true);
       else viewState("Kép betöltése…");
     } else if (t == "host-away") {
@@ -2808,7 +2843,7 @@ void Engine::setLive(bool live) {
   Impl* impl = impl_.get();
   impl->loop.post([impl, live] {
     impl->live = live;
-    impl->send(Json::object().set("t", "state").set("live", live));
+    impl->tellLive();
     impl->updateStreaming();
   });
 }
@@ -2899,7 +2934,7 @@ void Engine::sendVideo(const uint8_t* data, size_t n, bool key, double captureMs
   if (key) impl->hevcNeedsKey = false;
   auto copy = std::make_shared<Bytes>(data, data + n);
   impl->loop.post([impl, copy, key, captureMs, tsUs, again] {
-    if (impl->ep && impl->mode == "host" && !impl->lossless) {
+    if (impl->ep && impl->mode == "host" && !impl->lossless && impl->cfg.viewingAllowed) {
       MediaMeta m; m.stream = 0; m.key = key; m.ts = tsUs; m.capture = captureMs; m.again = again && !key;
       impl->ep->sendMedia(m, copy->data(), copy->size());
     }
@@ -2914,7 +2949,7 @@ void Engine::sendLosslessVideo(std::vector<uint8_t> data, double captureMs, doub
   auto copy = std::make_shared<Bytes>(std::move(data));
   impl->loop.post([impl, copy, captureMs, tsUs] {
     // (in H.265 now: a lossless frame from before the switch is not sent)
-    if (impl->ep && impl->mode == "host" && impl->lossless) {
+    if (impl->ep && impl->mode == "host" && impl->lossless && impl->cfg.viewingAllowed) {
       MediaMeta m; m.stream = 0; m.key = true; m.independent = true; m.ts = tsUs; m.capture = captureMs;
       impl->ep->sendIndependent(m, copy);
     }
@@ -2955,6 +2990,11 @@ void Engine::setOwnDevices(bool on) {
 void Engine::setControlAllowed(bool on) {
   Impl* impl = impl_.get();
   impl->loop.post([impl, on] { impl->setControlAllowed(on); });
+}
+
+void Engine::setViewingAllowed(bool on) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, on] { impl->setViewingAllowed(on); });
 }
 
 void Engine::setUnattended(bool on) {
@@ -3022,7 +3062,7 @@ void Engine::sendAudioPacket(int sub, const uint8_t* data, size_t n, double tsUs
   auto copy = std::make_shared<Bytes>(data, data + n);
   impl->loop.post([impl, copy, sub, tsUs] {
     --impl->audioPending;
-    if (!impl->ep || impl->mode != "host") return;
+    if (!impl->ep || impl->mode != "host" || !impl->cfg.viewingAllowed) return;
     MediaMeta m;
     m.stream = 1;
     m.sub = sub;

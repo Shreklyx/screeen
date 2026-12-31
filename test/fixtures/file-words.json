@@ -54,6 +54,8 @@
     ["noFiles", "old", "A másik gépen régebbi Zeylu fut, amely még nem tud fájlokat átvinni. Frissítsd ott az alkalmazást."],
     ["noFiles", "none", "A gép tulajdonosa egyetlen mappát sem jelölt ki."],
     ["noFiles", "offline", "Most nincs kapcsolat ezzel a géppel."],
+    ["leaving", 1, "Még tart egy átvitel ezzel a géppel. Kapcsolat nélkül megáll, de semmi sem vész el: a következő kapcsolatnál onnan folytatódik, ahol tartott."],
+    ["leaving", 3, "Még tart 3 átvitel ezzel a géppel. Kapcsolat nélkül megállnak, de semmi sem vész el: a következő kapcsolatnál onnan folytatódnak, ahol tartottak."],
     ["why", "", true, ""],
     ["why", "queue", true, "Sorban áll, az előtte lévők után indul."],
     ["why", "offline", true, "Nincs kapcsolat a másik géppel. Amint újra van, onnan megy tovább, ahol tartott."],
@@ -129,10 +131,10 @@
     },
     {
       "name": "from folder to folder, on both sides",
-      "host": "pc", "hostName": "Dolgozó", "home": "/Users/x",
+      "host": "pc", "hostName": "Dolgozó", "home": "/Users/x", "ownName": "Anna gépe",
       "steps": [
         {"event": {"what": "answer", "ask": -1, "rows": [["b.txt", "f", "1500", 1798699980000, false], ["Képek", "d", "0", 1798664700000, false], ["ábra 10.png", "f", "20", 1793610000000, false], ["ábra 2.png", "f", "999500", 1793610000000, false], ["régi", "l", "0", 1793610000000, false]], "end": true, "path": "/Users/x", "free": "11800000000"}},
-        {"side": [false, {"path": "/Users/x", "free": "Szabad hely: 11,8 GB", "loading": false, "rows": [["d", "Képek", ""], ["f", "ábra 2.png", "1 MB"], ["f", "ábra 10.png", "20 bájt"], ["f", "b.txt", "1,5 kB"], ["l", "régi", ""]], "empty": ""}]},
+        {"side": [false, {"computer": "Ez a gép: Anna gépe", "path": "/Users/x", "free": "Szabad hely: 11,8 GB", "loading": false, "rows": [["d", "Képek", ""], ["f", "ábra 2.png", "1 MB"], ["f", "ábra 10.png", "20 bájt"], ["f", "b.txt", "1,5 kB"], ["l", "régi", ""]], "empty": ""}]},
         {"do": ["order", false, "size"]},
         {"side": [false, {"rows": [["d", "Képek", ""], ["f", "ábra 2.png", "1 MB"], ["f", "b.txt", "1,5 kB"], ["f", "ábra 10.png", "20 bájt"], ["l", "régi", ""]]}]},
         {"do": ["order", false, "size"]},
@@ -217,8 +219,19 @@
         {"do": ["copy", true, [0, 1]]},
         {"notice": "Nyiss meg egy mappát a másik gépen."},
         {"asked": []},
+        {"where": [true, ""]},
+        {"target": [true, "Nyiss meg egy mappát a másik gépen."]},
+        {"counted": [true, [], "3 mappa"]},
+        {"counted": [false, [1], "3 elem · 1 kijelölve (3 bájt)"]},
         {"do": ["open", true, 0]},
         {"event": {"what": "answer", "ask": -1, "rows": [["nagy.iso", "f", "5000000000", 0, false], ["Munka", "d", "0", 0, false]], "end": true}},
+        {"where": [true, "Dolgozó: Letöltések"]},
+        {"target": [true, "Ide: Dolgozó: Letöltések"]},
+        {"target": [false, "Ide: Ez a gép: /Users/x"]},
+        {"counted": [false, [], "3 elem"]},
+        {"counted": [false, [1], "3 elem · 1 kijelölve (3 bájt) +"]},
+        {"counted": [false, [0, 1], "3 elem · 2 kijelölve +"]},
+        {"counted": [false, [2], "3 elem · 1 kijelölve"]},
         {"asked": [{"do": "list", "hidden": false, "host": "pc", "place": "d", "way": []}]},
         {"do": ["copy", true, []]},
         {"notice": "Jelölj ki legalább egy fájlt vagy mappát."},
@@ -331,13 +344,15 @@
           {"id": "kettő", "put": false, "name": "nagy.iso", "more": 0, "host": "pc", "hostName": "DOLGOZO-PC", "placeName": "Letöltések", "here": "/Users/x", "way": [], "state": "paused", "why": "user", "files": 1, "done": 0, "bytes": "660000000", "safe": "0"}]}},
         {"summary": "2 átvitel, 12%"},
         {"cards": [
-          {"id": "egy", "title": "Képek és még 1 elem", "route": "Ez a gép → DOLGOZO-PC: Letöltések / Munka / 2026", "line": "120 MB / 340 MB a lemezen · 3 / 12 fájl · 11 MB/s · még kb. 20 másodperc", "percent": "35%", "tone": "remote", "actions": ["pause", "cancel"], "over": false},
-          {"id": "kettő", "title": "nagy.iso", "route": "DOLGOZO-PC: Letöltések → /Users/x", "line": "Áll: Te állítottad meg.", "percent": "0%", "tone": "warn", "actions": ["go", "cancel"], "over": false},
-          {"id": "kész", "title": "régi.txt", "route": "Ez a gép → DOLGOZO-PC: Letöltések", "line": "Kész, ellenőrizve: 1 fájl, 10 bájt · 2026. 12. 30. 21:05", "percent": "", "tone": "on", "actions": ["forget"], "over": true}]},
+          {"id": "egy", "title": "Képek és még 1 elem", "route": "Ez a gép → DOLGOZO-PC: Letöltések / Munka / 2026", "line": "120 MB / 340 MB a lemezen · 3 / 12 fájl · 11 MB/s · még kb. 20 másodperc", "percent": "35%", "tone": "remote", "actions": ["pause", "cancel"], "over": false, "sure": "Az eddig átvitt 120 MB félkész rész törlődik. Az eredeti fájlok megmaradnak."},
+          {"id": "kettő", "title": "nagy.iso", "route": "DOLGOZO-PC: Letöltések → /Users/x", "line": "Áll: Te állítottad meg.", "percent": "0%", "tone": "warn", "actions": ["go", "cancel"], "over": false, "sure": ""},
+          {"id": "kész", "title": "régi.txt", "route": "Ez a gép → DOLGOZO-PC: Letöltések", "line": "Kész, ellenőrizve: 1 fájl, 10 bájt · 2026. 12. 30. 21:05", "percent": "", "tone": "on", "actions": ["forget"], "over": true, "sure": ""}]},
         {"do": ["press", "egy", "pause"]},
         {"do": ["press", "kettő", "go"]},
         {"do": ["press", "kész", "forget"]},
         {"asked": [{"do": "pause", "id": "egy"}, {"do": "go", "id": "kettő"}, {"do": "forget", "id": "kész"}]},
+        {"do": ["forgetOver"]},
+        {"asked": [{"do": "forget", "id": "kész"}]},
         {"event": {"what": "transfers", "list": [
           {"id": "egy", "put": true, "name": "Képek", "more": 1, "host": "pc", "hostName": "DOLGOZO-PC", "placeName": "Letöltések", "here": "", "way": [], "state": "failed", "why": "some", "files": 12, "done": 11, "bad": 1, "left": 1, "bytes": "340000000", "safe": "300000000", "ended": 1798664700000},
           {"id": "kettő", "put": false, "name": "nagy.iso", "more": 0, "host": "pc", "hostName": "DOLGOZO-PC", "placeName": "Letöltések", "here": "/Users/x", "way": [], "state": "done", "why": "", "files": 1, "done": 1, "bytes": "660000000", "safe": "660000000", "ended": 1798699980000}]}},
@@ -365,10 +380,19 @@
         {"event": {"what": "ask", "host": "pc", "id": "egy", "put": true, "name": "Képek", "more": 0, "need": "400", "free": "5000000", "short": false, "count": 4, "list": [
           [1, "Képek/a.jpg", "3200000", 1798699980000, "3100000", 1798664700000, "same"], [2, "Képek/b", "100", 1798699980000, "0", 0, "kind"], [3, "Képek/c.jpg", "100", 0, "100", 0, "same"], [4, "Képek/film.mkv", "9000000000", 0, "0", 0, "big"]]}},
         {"question": {"id": "egy", "title": "Képek", "text": "A másik gépen 3 ilyen nevű már van. A célmeghajtó fájlrendszere ekkora fájlt nem tárolhat, ezért kimarad: Képek/film.mkv (9 GB).", "full": false, "rest": 2, "now": ["Képek/a.jpg", "a.jpg", "3,2 MB, 2026. 12. 31. 06:53", "3,1 MB, 2026. 12. 30. 21:05", true]}},
+        {"question": {"heading": "„a.jpg” már van a másik gépen", "body": "Átvitel: Képek\nHelye: Képek/a.jpg\nJön: 3,2 MB, 2026. 12. 31. 06:53\nOtt van: 3,1 MB, 2026. 12. 30. 21:05", "options": [
+          ["both", "Mindkettő megtartása", "Az új a következő szabad nevet kapja."],
+          ["name", "Átnevezés", "Az új ezen a néven kerül a meglévő mellé:"],
+          ["skip", "Kihagyás", "Marad a meglévő, az új nem jön át."],
+          ["replace", "Felülírás", "A meglévőt az új váltja fel, de csak akkor, ha az egész megérkezett és ellenőrizve van."]], "forRest": "A többire is ez érvényes (még 2)", "goOn": "Rendben"}},
         {"do": ["answer", "both", "a/b.jpg"]},
         {"notice": "Ilyen név nem adható: egyetlen név legyen, perjel nélkül."},
         {"do": ["answer", "both", "a – új.jpg"]},
         {"question": {"id": "egy", "title": "Képek", "text": "A másik gépen 3 ilyen nevű már van. A célmeghajtó fájlrendszere ekkora fájlt nem tárolhat, ezért kimarad: Képek/film.mkv (9 GB).", "full": false, "rest": 1, "now": ["Képek/b", "b", "100 bájt, 2026. 12. 31. 06:53", "", false]}},
+        {"question": {"heading": "„b” már van a másik gépen", "body": "Átvitel: Képek\nHelye: Képek/b\nJön: 100 bájt, 2026. 12. 31. 06:53\nOtt mappa van ezen a néven, itt fájl – vagy fordítva. Csak más néven férhet mellé.", "options": [
+          ["both", "Mindkettő megtartása", "Az új a következő szabad nevet kapja."],
+          ["name", "Átnevezés", "Az új ezen a néven kerül a meglévő mellé:"],
+          ["skip", "Kihagyás", "Marad a meglévő, az új nem jön át."]], "forRest": "A többire is ez érvényes (még 1)", "goOn": "Rendben"}},
         {"asked": []},
         {"do": ["answer", "replace"]},
         {"do": ["answer", "skip"]},
@@ -383,6 +407,7 @@
         {"asked": [{"do": "choose", "id": "egy", "one": [[1, "replace"]], "rest": "replace"}]},
         {"event": {"what": "ask", "host": "pc", "id": "egy", "put": false, "name": "Képek", "more": 0, "need": "5000000000", "free": "4000000000", "short": true, "count": 0, "list": []}},
         {"question": {"id": "egy", "title": "Képek", "text": "Ezen a gépen nincs elég hely: 5 GB kellene, és 4 GB a szabad, amelyből egy kevésnek meg kell maradnia.", "full": true, "rest": 0}},
+        {"question": {"heading": "Nincs elég szabad hely", "body": "Átvitel: Képek\nEzen a gépen nincs elég hely: 5 GB kellene, és 4 GB a szabad, amelyből egy kevésnek meg kell maradnia.", "options": [], "forRest": "", "goOn": "Újra megnézem"}},
         {"do": ["answer", ""]},
         {"asked": [{"do": "choose", "id": "egy", "one": [], "rest": "both"}]},
         {"event": {"what": "ask", "host": "pc", "id": "egy", "put": false, "name": "Képek", "more": 0, "need": "5000000000", "free": "4000000000", "short": true, "count": 0, "list": []}},
@@ -390,7 +415,26 @@
         {"asked": [{"do": "cancel", "id": "egy"}]},
         {"event": {"what": "ask", "host": "pc", "id": "egy", "put": false, "name": "Képek", "more": 0, "need": "5", "free": "4", "short": true, "count": 0, "list": []}},
         {"event": {"what": "transfers", "list": [{"id": "egy", "put": false, "name": "Képek", "host": "pc", "state": "cancelled", "files": 4, "bytes": "400", "safe": "0"}]}},
-        {"question": null}
+        {"question": null},
+        {"event": {"what": "ask", "host": "pc", "id": "nagy", "put": true, "name": "Filmek", "more": 0, "need": "9000000000", "free": "50000000000", "short": false, "count": 1, "list": [[0, "Filmek/film.mkv", "9000000000", 0, "0", 0, "big"]]}},
+        {"question": {"heading": "Nem minden fér el azon a meghajtón", "body": "Átvitel: Filmek\nA célmeghajtó fájlrendszere ekkora fájlt nem tárolhat, ezért kimarad: Filmek/film.mkv (9 GB).", "options": [], "forRest": "", "goOn": "Folytatás ezek nélkül"}},
+        {"do": ["answer", ""]},
+        {"asked": [{"do": "choose", "id": "nagy", "one": [], "rest": "both"}]}
+      ]
+    },
+    {
+      "name": "how much is on its way, for a window without the panel",
+      "host": "pc", "hostName": "Dolgozó", "home": "/",
+      "steps": [
+        {"summaryOf": [{"what": "transfers", "list": []}, "", ""]},
+        {"summaryOf": [{"what": "transfers", "list": [
+          {"id": "egy", "host": "pc", "state": "moving", "bytes": "1000", "safe": "250"},
+          {"id": "kettő", "host": "másik", "state": "paused", "bytes": "1000", "safe": "750"},
+          {"id": "három", "host": "pc", "state": "done", "bytes": "5000", "safe": "5000"}]}, "", "2 átvitel, 50%"]},
+        {"summaryOf": [{"what": "transfers", "list": [
+          {"id": "egy", "host": "pc", "state": "moving", "bytes": "1000", "safe": "250"},
+          {"id": "kettő", "host": "másik", "state": "paused", "bytes": "1000", "safe": "750"}]}, "pc", "1 átvitel, 25%"]},
+        {"summaryOf": [{"what": "transfers", "list": [{"id": "egy", "host": "pc", "state": "listing", "bytes": "0", "safe": "0"}]}, "pc", "1 átvitel"]}
       ]
     }
   ]

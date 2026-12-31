@@ -31,6 +31,7 @@
 #include <mutex>
 #include <optional>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -44,9 +45,12 @@
 #include <sysexits.h>
 
 #include "clock.h"
+#include "disk.h"
 #include "engine.h"
+#include "exchange.h"
 #include "host_mac.h"
 #include "../common/control_panel.h"
+#include "../common/file_places.h"
 #include "../common/hid_keys.h"
 #include "../common/pointer.h"
 #include "capture_mac.h"
@@ -57,6 +61,7 @@
 #include "update_feed.h"
 #include "view_mode.h"
 #include "views_mac.h"
+#include "files_window.h"
 #include "inject_mac.h"
 #include "layout_mac.h"
 #include "audio_out_mac.h"
@@ -938,7 +943,7 @@ static void setText(NSTextField* l, const std::string& text) {
   if (!(self = [super initWithFrame:NSZeroRect])) return nil;
   static const std::map<std::string, NSString*> symbols = {
       {"remote", @"desktopcomputer"}, {"mouse", @"computermouse.fill"}, {"keyboard", @"keyboard.fill"}, {"pad", @"gamecontroller.fill"},
-      {"control", @"checkmark.shield.fill"}, {"picture", @"photo.fill"}, {"sound", @"speaker.wave.2.fill"}, {"access", @"person.crop.circle.fill"}};
+      {"control", @"checkmark.shield.fill"}, {"files", @"folder.fill"}, {"picture", @"photo.fill"}, {"sound", @"speaker.wave.2.fill"}, {"access", @"person.crop.circle.fill"}};
   auto it = symbols.find(which);
   self.translatesAutoresizingMaskIntoConstraints = NO;
   _icon = [NSImageView imageViewWithImage:symbol(it == symbols.end() ? @"circle.fill" : it->second, 13)];
@@ -989,7 +994,7 @@ static void setText(NSTextField* l, const std::string& text) {
 /** Which computer is driven, what is on, the switch back, the log – and the ways out. Its words and its log come
  *  from common/control_panel.h, the same as on Windows. */
 @interface SSControlPanel : NSView
-@property(nonatomic, copy) void (^onAction)(NSString* what); // back, start, ask, cancel, pair, give-up – close, leave, quit
+@property(nonatomic, copy) void (^onAction)(NSString* what); // back, start, ask, cancel, pair, give-up, files – close, leave, quit
 - (void)show:(const panel::View&)v log:(const panel::Panel&)p;
 @end
 
@@ -1000,7 +1005,7 @@ static void setText(NSTextField* l, const std::string& text) {
   SSGroup* _group;
   std::vector<std::string> _ids;
   std::map<std::string, SSPanelRow*> _rows;
-  NSButton *_main, *_second;
+  NSButton *_main, *_second, *_files;
   std::string _mainId, _secondId;
   int _revision;
 }
@@ -1042,14 +1047,16 @@ static void setText(NSTextField* l, const std::string& text) {
   _main = button(@"", nil, self, @selector(main));
   _main.controlSize = NSControlSizeLarge;
   _second = button(@"", nil, self, @selector(second));
+  _files = button(@"", @"folder", self, @selector(files));
+  _files.imageHugsTitle = YES;
   _group = [SSGroup new];
   NSTextField* logHead = label(@"Napló", 12, NSFontWeightSemibold, NSColor.secondaryLabelColor);
   _log = label(@"", 11.5, NSFontWeightRegular, NSColor.labelColor, wide - 8);
-  NSStackView* all = vstack(@[ _card, _main, _second, _group, logHead, _log ], 10);
+  NSStackView* all = vstack(@[ _card, _main, _second, _files, _group, logHead, _log ], 10);
   all.alignment = NSLayoutAttributeLeading;
   all.detachesHiddenViews = YES;
   [all setCustomSpacing:4 afterView:logHead];
-  for (NSView* v in @[ _card, _main, _second, _group ]) stretch(v, all);
+  for (NSView* v in @[ _card, _main, _second, _files, _group ]) stretch(v, all);
   NSView* page = [SSFlipped new];
   page.translatesAutoresizingMaskIntoConstraints = NO;
   [page addSubview:all];
@@ -1095,6 +1102,7 @@ static void setText(NSTextField* l, const std::string& text) {
 - (void)quit { [self tell:"quit"]; }
 - (void)main { [self tell:_mainId]; }
 - (void)second { [self tell:_secondId]; }
+- (void)files { [self tell:"files"]; }
 
 - (void)show:(const panel::View&)v log:(const panel::Panel&)p {
   const bool remote = v.tone == panel::Tone::Remote;
@@ -1131,6 +1139,8 @@ static void setText(NSTextField* l, const std::string& text) {
   _secondId = v.second.id;
   _second.hidden = v.second.id.empty();
   _second.title = S(v.second.label);
+  _files.hidden = v.files.id.empty();
+  _files.title = S(v.files.label);
 
   if (_revision == p.revision()) return;
   _revision = p.revision();
@@ -1177,6 +1187,9 @@ static void setText(NSTextField* l, const std::string& text) {
 - (void)endSession;
 - (void)agentRenewed:(NSString*)why;
 - (bool)busy;
+- (void)filesEvent:(const Json&)e; // (what the app's exchange tells)
+- (int)filesRunning;
+- (void)leaving:(NSString*)title ok:(NSString*)ok action:(void (^)(void))action otherwise:(void (^)(void))otherwise;
 - (void)ask:(NSString*)title text:(NSString*)text ok:(NSString*)ok cancel:(NSString*)cancel danger:(BOOL)danger action:(void (^)(void))action;
 - (void)ask:(NSString*)title text:(NSString*)text ok:(NSString*)ok cancel:(NSString*)cancel danger:(BOOL)danger action:(void (^)(void))action otherwise:(void (^)(void))otherwise;
 - (void)askFor:(NSString*)title
@@ -1295,7 +1308,10 @@ static void introduce(EngineConfig& cfg, bool device) {
    sees it change). Kept in the app's settings ---- */
 
 static NSString* const kOwnDevices = @"ownDevices";     // the account's approved devices come in without pairing (nothing kept: they do not)
+static NSString* const kAgentView = @"agentView";       // … may see its screen and hear its sound (nothing kept: on)
 static NSString* const kAgentControl = @"agentControl"; // … and may control it; off: they only watch (nothing kept: on)
+static NSString* const kAgentFiles = @"agentFiles";     // … copy files, in the folders below (nothing kept: off)
+static NSString* const kAgentPlaces = @"agentPlaces";   // those folders and their direction (places::text; nothing kept: the usual three)
 static NSString* const kAgentPaired = @"agentPaired";   // the devices paired with this Mac: {key: name}
 static NSString* const kUnattended = @"agentUnattended"; // they control it without a question here each time (nothing kept: on, as on Windows)
 
@@ -1304,7 +1320,46 @@ static bool settingOn(NSString* key, bool otherwise) {
   return [v isKindOfClass:NSNumber.class] ? v.boolValue : otherwise;
 }
 static bool ownDevicesComeIn() { return settingOn(kOwnDevices, false); }
+static bool agentViewOn() { return settingOn(kAgentView, true); }
 static bool agentControlOn() { return settingOn(kAgentControl, true); }
+static bool agentFilesOn() { return settingOn(kAgentFiles, false); }
+
+/** The folders of this Mac that those devices may use – only once the owner has switched that on, too. */
+static std::vector<places::Place> agentPlaces() {
+  if (NSString* kept = [NSUserDefaults.standardUserDefaults stringForKey:kAgentPlaces]) return places::from(U(kept));
+  return macUsualFolders();
+}
+
+/* ---- files between this Mac and the account's other computers: one exchange for the app, windows and sessions come and go ---- */
+
+static NSString* const kFilesHere = @"filesHere";   // the folder of this Mac that a „Fájlok” window showed last
+static NSString* const kFilesTold = @"SSFilesTold"; // gFilesTold is something new
+static Json gFilesTold;
+static std::shared_ptr<Exchange> gExchange;
+
+/** asks: this Mac's user may copy from here, too (the agent only does what its owner's devices ask for). */
+static std::shared_ptr<Exchange> makeExchange(bool asks, void (^tell)(const Json& e)) {
+  files::Setup s;
+  s.notes = U(macFilesNotes());
+  s.os = "mac";
+  s.name = macComputerName();
+  s.asks = asks;
+  void (^told)(const Json&) = [tell copy];
+  return std::make_shared<Exchange>(s, [told](const Json& e) {
+    const std::string text = e.dump(); // (told on a thread of its own)
+    dispatch_async(dispatch_get_main_queue(), ^{ told(Json::parse(text)); });
+  });
+}
+
+/** The app's own, from its first control session on until it ends. */
+static const std::shared_ptr<Exchange>& appExchange() {
+  if (!gExchange)
+    gExchange = makeExchange(true, ^(const Json& e) {
+      gFilesTold = e;
+      [NSNotificationCenter.defaultCenter postNotificationName:kFilesTold object:nil];
+    });
+  return gExchange;
+}
 
 /** The permanent room this Mac made is gone (its account gave it up): the next sharing gets a new one. */
 static void forgetPermanentRoom(const std::string& code) {
@@ -1710,9 +1765,12 @@ static void setOpensFull(const std::string& id, bool on) {
   NSTextField *_devicesTitle, *_devicesNote;
   bool _fullAtPicture; // this computer opens over the whole screen: once, when its picture is here
   SSGroup* _agentGroup; // always available: the login item, who comes in and what they may do, the permissions it needs
-  NSSwitch *_ownSwitch, *_controlSwitch;
-  NSView *_ownRow, *_controlRow;
+  NSSwitch *_ownSwitch, *_viewSwitch, *_controlSwitch, *_filesSwitch;
+  NSView *_ownRow, *_viewRow, *_controlRow, *_filesRow;
   NSTextField* _alwaysNote;
+  SSGroup* _places;     // the folders those devices may use
+  NSTextField *_placesTitle, *_placesNote;
+  std::map<std::string, std::string> _placeWhy; // … the ones that cannot be opened now, and why (disk::word)
   SSGroup* _paired;     // the devices paired with this Mac
   NSTextField* _pairedTitle;
   NSTextField* _accNote;
@@ -1832,6 +1890,14 @@ static void setOpensFull(const std::string& id, bool on) {
   NSButton *_fullButton, *_fullWords;
   double _fracX, _fracY, _scrollY, _scrollX;
   uint32_t _heldFlags;
+  // files between this Mac and the computer that is watched (a control session)
+  std::string _filesHost; // its key ("": nothing of the kind)
+  Json _filesThere;       // what it allows (exchange.h: there; null: not told yet)
+  std::string _filesNow;  // … what is on its way with it, in a few words
+  int _filesRunning;
+  std::set<std::string> _filesAsked; // the transfers whose question came up here already
+  SSFilesWindow* _files;
+  NSButton* _filesButton;
 }
 
 - (instancetype)initFrom:(SSWin*)from watch:(BOOL)watch {
@@ -2269,6 +2335,7 @@ static void setOpensFull(const std::string& id, bool on) {
   _pane = std::clamp<NSInteger>([ud integerForKey:@"homeTab"], kComputersPane, kSharePane); // (nothing kept: Gépek)
   [self qualityChanged];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountChanged) name:kAccountChanged object:nil];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(filesTold) name:kFilesTold object:nil];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displaysChanged) name:NSApplicationDidChangeScreenParametersNotification object:nil];
   resumeAccount([self server]);
   [self accountChanged];
@@ -2600,24 +2667,35 @@ static void setOpensFull(const std::string& id, bool on) {
   NSTextField* always = title(@"Ennek a Macnek az állandó elérése");
   _agentGroup = [SSGroup new];
   _ownSwitch = makeSwitch(NO);
+  _viewSwitch = makeSwitch(YES);
   _controlSwitch = makeSwitch(YES);
-  for (NSSwitch* s in @[ _ownSwitch, _controlSwitch ]) s.target = self;
+  _filesSwitch = makeSwitch(NO);
+  for (NSSwitch* s in @[ _ownSwitch, _viewSwitch, _controlSwitch, _filesSwitch ]) s.target = self;
   _ownSwitch.action = @selector(ownSwitched);
+  _viewSwitch.action = @selector(viewSwitched);
   _controlSwitch.action = @selector(controlSwitched);
+  _filesSwitch.action = @selector(filesSwitched);
   _ownRow = formRow(@"Saját eszközeim párosítás nélkül", @"amelyeket a fiókodban jóváhagytál", _ownSwitch);
-  _controlRow = formRow(@"Irányíthatják is", @"kikapcsolva csak nézhetik", _controlSwitch);
+  _viewRow = formRow(S(places::kView), S(places::kViewHint), _viewSwitch);
+  _controlRow = formRow(S(places::kControl), S(places::kControlHint), _controlSwitch);
+  _filesRow = formRow(S(places::kFiles), S(places::kFilesHint), _filesSwitch);
   _ownSwitch.accessibilityLabel = @"Saját eszközeim párosítás nélkül";
-  _controlSwitch.accessibilityLabel = @"Irányíthatják is";
+  _viewSwitch.accessibilityLabel = S(places::kView);
+  _controlSwitch.accessibilityLabel = S(places::kControl);
+  _filesSwitch.accessibilityLabel = S(places::kFiles);
   _alwaysNote = note(@"");
+  _placesTitle = title(S(places::kFolders));
+  _places = [SSGroup new];
+  _placesNote = note(S(places::kFoldersNote));
   _pairedTitle = title(@"Ezzel a Mackel párosítva");
   _paired = [SSGroup new];
   _accNote = label(@"", 12, NSFontWeightRegular, NSColor.systemRedColor, kHomeWidth);
   _accNote.alignment = NSTextAlignmentCenter;
   _accNote.hidden = YES;
-  _profilePane = vstack(@[ _accWho, _devicesTitle, _devices, _devicesNote, always, _agentGroup, _alwaysNote, _accNote, _pairedTitle, _paired ], 8);
-  for (NSView* v in @[ _accWho, _devicesNote, _alwaysNote, _accNote ]) [_profilePane setCustomSpacing:20 afterView:v];
-  for (NSView* v in @[ _accWho, _devices, _agentGroup, _paired ]) stretch(v, _profilePane);
-  for (NSView* v in @[ _devicesTitle, _devicesNote, always, _alwaysNote, _pairedTitle ]) stretch(v, _profilePane, 12);
+  _profilePane = vstack(@[ _accWho, _devicesTitle, _devices, _devicesNote, always, _agentGroup, _alwaysNote, _placesTitle, _places, _placesNote, _accNote, _pairedTitle, _paired ], 8);
+  for (NSView* v in @[ _accWho, _devicesNote, _alwaysNote, _placesNote, _accNote ]) [_profilePane setCustomSpacing:20 afterView:v];
+  for (NSView* v in @[ _accWho, _devices, _agentGroup, _places, _paired ]) stretch(v, _profilePane);
+  for (NSView* v in @[ _devicesTitle, _devicesNote, always, _alwaysNote, _placesTitle, _placesNote, _pairedTitle ]) stretch(v, _profilePane, 12);
   // (the permissions and the login item change in System Settings: shown again when we come back)
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshAgent) name:NSApplicationDidBecomeActiveNotification object:nil];
 }
@@ -3009,11 +3087,14 @@ static std::optional<home::Device> deviceOf(NSView* sender) {
   NSView* axControl = [NSView new];
   sizeTo(axControl, 1, 1);
   if (!ax) axControl = button(@"Beállítások…", nil, self, @selector(agentAccessibility));
-  const bool on = state == LoginItem::On, own = ownDevicesComeIn(), control = agentControlOn();
+  const bool on = state == LoginItem::On, own = ownDevicesComeIn(), view = agentViewOn();
   _ownSwitch.state = own ? NSControlStateValueOn : NSControlStateValueOff;
-  _controlSwitch.state = control ? NSControlStateValueOn : NSControlStateValueOff;
+  _viewSwitch.state = view ? NSControlStateValueOn : NSControlStateValueOff;
+  _controlSwitch.state = view && agentControlOn() ? NSControlStateValueOn : NSControlStateValueOff;
+  _controlSwitch.enabled = view; // (nobody drives what they cannot see)
+  _filesSwitch.state = agentFilesOn() ? NSControlStateValueOn : NSControlStateValueOff;
   NSMutableArray<NSView*>* rows = [NSMutableArray arrayWithObject:formRow(@"Bejelentkezéskor indul", gAgentRenewing ? @"újraindul ezzel a verzióval…" : loginItemText(state), toggle)];
-  if (on) [rows addObjectsFromArray:@[ _ownRow, _controlRow ]];
+  if (on) [rows addObjectsFromArray:@[ _ownRow, _viewRow, _controlRow, _filesRow ]];
   [rows addObjectsFromArray:@[
     formRow(@"Képernyőfelvétel", screen ? @"engedélyezve" : @"nincs engedély: enélkül nincs kép", screenControl),
     formRow(@"Kisegítő hozzáférés", ax ? @"engedélyezve" : @"nincs engedély: enélkül nem irányítható", axControl),
@@ -3026,8 +3107,143 @@ static std::optional<home::Device> deviceOf(NSView* sender) {
          : @"Bekapcsolva ez a Mac ablak nélkül is elérhető. A menüsorban látod, ki kapcsolódik, és ott azonnal le is állíthatod.",
       comeIn ? @"A fiókodban jóváhagyott eszközeid párosítás nélkül érik el, más csak akkor, ha ezzel a Mackel párosítottad."
              : @"Csak azok az eszközök érik el, amelyeket ezzel a Mackel párosítottál."];
+  [self placeRows];
   [self pairedRows];
   [self applyShare]; // (Távoli asztal says whether it is on)
+}
+
+/** The folders the devices that come in may use: each with its direction, and why it cannot be opened now, if so. */
+- (void)placeRows {
+  const bool on = loginItemState() == LoginItem::On && agentFilesOn();
+  _placesTitle.hidden = _places.hidden = _placesNote.hidden = !on;
+  if (!on) return;
+  NSMutableArray<NSView*>* rows = [NSMutableArray array];
+  const std::vector<places::Place> all = agentPlaces();
+  const std::vector<std::string> names = places::titles(all);
+  for (size_t i = 0; i < all.size(); i++) {
+    NSString* path = S(all[i].path);
+    NSPopUpButton* way = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    for (const char* w : places::kWays) [way addItemWithTitle:S(w)];
+    [way selectItemAtIndex:places::way(all[i])];
+    way.controlSize = NSControlSizeSmall;
+    way.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    way.target = self;
+    way.action = @selector(placeWay:);
+    way.translatesAutoresizingMaskIntoConstraints = NO;
+    way.accessibilityLabel = S("Irány: " + names[i]);
+    NSButton* off = iconButton(@"minus.circle", self, @selector(placeOff:));
+    off.toolTip = off.accessibilityLabel = S("Mappa elvétele: " + names[i]);
+    way.identifier = off.identifier = path;
+    const auto why = _placeWhy.find(all[i].path);
+    const std::string help = why == _placeWhy.end() ? ""
+                             : why->second == "denied" ? "A macOS nem engedi megnyitni. Rendszerbeállítások, Adatvédelem és biztonság, Fájlok és mappák: ott engedélyezd a Zeylunak."
+                             : why->second == "missing" ? "Ez a mappa most nincs meg."
+                                                        : "Most nem nyitható meg.";
+    [rows addObject:[self listRow:help.empty() ? NSColor.systemGreenColor : NSColor.systemOrangeColor name:names[i] state:U(path.stringByAbbreviatingWithTildeInPath) help:help buttons:@[ way, off ]]];
+  }
+  if (all.empty()) {
+    NSStackView* none = hstack(@[ label(S(places::kNoFolders), 12, NSFontWeightRegular, NSColor.systemOrangeColor, kHomeWidth - 24) ], 0);
+    setMargins(none, NSEdgeInsetsMake(9, 12, 9, 12));
+    [rows addObject:none];
+  }
+  NSStackView* more = hstack(@[ spacer(), button(S(places::kAdd), @"plus", self, @selector(placeAdd)) ], 0);
+  setMargins(more, NSEdgeInsetsMake(8, 12, 8, 12));
+  [rows addObject:more];
+  [_places setRows:rows];
+}
+
+- (void)keepPlaces:(const std::vector<places::Place>&)all {
+  [NSUserDefaults.standardUserDefaults setObject:S(places::text(all)) forKey:kAgentPlaces]; // (the agent sees it: what is on its way elsewhere stops now)
+  [self refreshAgent];
+}
+
+- (void)placeWay:(NSPopUpButton*)sender {
+  std::vector<places::Place> all = agentPlaces();
+  for (places::Place& p : all)
+    if (places::same(p.path, U(sender.identifier))) places::setWay(p, int(sender.indexOfSelectedItem));
+  [self keepPlaces:all];
+}
+
+- (void)placeOff:(NSButton*)sender {
+  std::vector<places::Place> all = agentPlaces();
+  const std::string path = U(sender.identifier);
+  all.erase(std::remove_if(all.begin(), all.end(), [&](const places::Place& p) { return places::same(p.path, path); }), all.end());
+  _placeWhy.erase(path);
+  [self keepPlaces:all];
+}
+
+- (void)placeAdd {
+  NSOpenPanel* p = [NSOpenPanel openPanel];
+  p.canChooseDirectories = YES;
+  p.canChooseFiles = NO;
+  p.allowsMultipleSelection = YES;
+  p.canCreateDirectories = YES;
+  p.prompt = @"Hozzáadás";
+  p.message = @"Melyik mappát érhetik el az eszközeid? Minden, ami benne van, elérhető lesz nekik.";
+  __weak SSWin* weak = self;
+  [p beginSheetModalForWindow:_window
+            completionHandler:^(NSModalResponse r) {
+              NSMutableArray<NSString*>* paths = [NSMutableArray array];
+              for (NSURL* u in p.URLs)
+                if (u.path.length) [paths addObject:u.path];
+              if (r == NSModalResponseOK) dispatch_async(dispatch_get_main_queue(), ^{ [weak addPlaces:paths]; }); // (once that sheet is gone)
+            }];
+}
+
+/** One after the other: what an owner should think of before giving one is asked first. */
+- (void)addPlaces:(NSArray<NSString*>*)paths {
+  if (!paths.count) return;
+  NSString* path = paths[0];
+  NSArray<NSString*>* rest = [paths subarrayWithRange:NSMakeRange(1, paths.count - 1)];
+  __weak SSWin* weak = self;
+  void (^add)(void) = ^{
+    SSWin* win = weak;
+    if (!win) return;
+    std::vector<places::Place> all = agentPlaces();
+    const std::string why = places::add(all, places::Place{U(path.precomposedStringWithCanonicalMapping), U([NSFileManager.defaultManager displayNameAtPath:path])});
+    if (why.empty()) {
+      [win keepPlaces:all];
+      [win lookIntoPlaces];
+      [win addPlaces:rest];
+    } else {
+      [win ask:@"Ezt a mappát nem adtuk hozzá" text:S(why) ok:@"Rendben" cancel:nil danger:NO action:^{ [weak addPlaces:rest]; }];
+    }
+  };
+  const std::string risk = places::risk(U(path), U(NSHomeDirectory()));
+  if (risk.empty()) return add();
+  [self ask:[NSString stringWithFormat:@"Biztosan ezt a mappát adod meg? %@", [NSFileManager.defaultManager displayNameAtPath:path]] text:S(risk) ok:@"Hozzáadás" cancel:@"Mégse" danger:YES
+         action:add
+      otherwise:^{ [weak addPlaces:rest]; }];
+}
+
+/** Whether each can be opened (macOS may ask its user now), and then shown. */
+- (void)lookIntoPlaces {
+  __weak SSWin* weak = self;
+  const std::vector<places::Place> all = agentPlaces();
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ // (it waits there for the answer)
+    std::map<std::string, std::string> found;
+    for (const places::Place& p : all)
+      if (const std::string why = macTryFolder(p.path); !why.empty()) found[p.path] = why;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SSWin* win = weak;
+      if (!win || win->_placeWhy == found) return;
+      win->_placeWhy = found;
+      [win placeRows];
+      [win fitWindow:NO];
+    });
+  });
+}
+
+- (void)viewSwitched {
+  [NSUserDefaults.standardUserDefaults setBool:_viewSwitch.state == NSControlStateValueOn forKey:kAgentView]; // (the agent sees it: the picture ends now)
+  [self refreshAgent];
+}
+
+- (void)filesSwitched {
+  const bool on = _filesSwitch.state == NSControlStateValueOn;
+  [NSUserDefaults.standardUserDefaults setBool:on forKey:kAgentFiles]; // (… what is on its way stops now)
+  [self refreshAgent];
+  if (on) [self lookIntoPlaces];
 }
 
 /** Always-on access was never on here: turning it on then lets the account's own devices in at once. (Where it was on
@@ -3096,6 +3312,7 @@ static std::optional<home::Device> deviceOf(NSView* sender) {
 
 - (void)refreshAgent {
   if (!gAccount.isObject()) return;
+  if (!_placeWhy.empty()) [self lookIntoPlaces]; // (allowed in System Settings meanwhile, perhaps)
   [self agentRows];
   [self fitWindow:NO];
 }
@@ -3483,9 +3700,11 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   [_spatialButton setAccessibilityLabel:@"Térhang fejhallgatóhoz"];
   NSButton* more = iconButton(@"plus.rectangle.on.rectangle", self, @selector(newWindow));
   more.toolTip = @"Új ablak – még egy szoba nézése (⌘N)";
-  NSButton* leave = button(@"Kapcsolat bontása", nil, self, @selector(stopToHome));
+  NSButton* leave = button(@"Kapcsolat bontása", nil, self, @selector(leavePressed));
   leave.hasDestructiveAction = YES;
   leave.toolTip = @"Csak a te nézésed ér véget: a megosztás és a többi néző marad";
+  _filesButton = iconButton(@"folder", self, @selector(showFiles:));
+  _filesButton.hidden = YES;
   _panelButton = iconButton(@"switch.2", self, @selector(togglePanel:));
   _panelButton.toolTip = @"Kezelőpult: melyik gépet irányítod, mi van bekapcsolva (K)";
   [_panelButton setAccessibilityLabel:@"Kezelőpult"];
@@ -3520,7 +3739,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _screenButton = button(@"1/2", @"display", self, @selector(nextScreen));
   _screenButton.hidden = YES;
   [_screenButton setAccessibilityLabel:@"A gép másik képernyője"];
-  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _screenButton, _mouseButton, _panelButton, chatBox, more, _spatialButton, _muteButton, _volume, _fullWords, full, leave ], 10);
+  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _screenButton, _mouseButton, _filesButton, _panelButton, chatBox, more, _spatialButton, _muteButton, _volume, _fullWords, full, leave ], 10);
   // a narrow picture (a panel beside it): the less needed ones step aside first. What can be done there – driving on, the
   // whole screen, leaving – stays by name as long as anything else can go: on a small screen (1024) with the panel open, too.
   [row setVisibilityPriority:600 forView:_viewInfo];
@@ -3530,6 +3749,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   [row setVisibilityPriority:700 forView:_volume];
   [row setVisibilityPriority:750 forView:_fullWords];
   // At minimum width with a panel open, keep the mouse and leave buttons reachable (the control panel has the control one).
+  [row setVisibilityPriority:905 forView:_filesButton]; // (in the control panel and in the menu, too)
   [row setVisibilityPriority:910 forView:_viewDot];
   [row setVisibilityPriority:920 forView:full];
   [row setVisibilityPriority:930 forView:_muteButton];
@@ -3640,6 +3860,11 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   in.mouseMissing = gaming && _mouseUnavailable;
   in.pad = _pads ? _pads->connected() > 0 : MacPadReader::any();
   in.remotePads = _viewPads;
+  if (!_filesHost.empty()) {
+    const bool on = _filesThere["files"].b(false);
+    in.files = !_filesThere.isObject() ? "offline" : on && !_filesThere["places"].size() ? "none" : on ? "on" : _filesThere["why"].str("offline");
+    in.filesText = in.files == "on" ? _filesNow : filewords::noFiles(in.files);
+  }
   in.guest = _guest;
   in.guestUntil = _guestUntil;
   in.user = gAccount.isObject() ? gAccount["user"].str("") : "";
@@ -3664,6 +3889,10 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _screenButton.hidden = !_inRoom || _viewControl != "granted" || _viewScreens < 2;
   _screenButton.title = [NSString stringWithFormat:@"%d/%d", _viewScreen + 1, _viewScreens];
   _screenButton.toolTip = [NSString stringWithFormat:@"A gép %d. képernyőjét látod. Kattints a következőhöz.", _viewScreen + 1];
+  _filesButton.hidden = v.files.id.empty();
+  _filesButton.contentTintColor = in.files == "on" && _filesRunning ? NSColor.controlAccentColor : nil;
+  _filesButton.toolTip = S("Fájlok a két gép között" + (in.filesText.empty() ? "" : ": " + in.filesText) + " (⌘J)");
+  _filesButton.accessibilityLabel = _filesButton.toolTip;
   // (in full screen a game's picture may go straight to the display: nothing is laid over it there)
   _frame.hidden = !_capturing || (_viewKind == "gaming" && _screen.on());
   if (_panel.switches() != _noteAt) {
@@ -3713,8 +3942,9 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 /** The panel's buttons – and the bar's. */
 - (void)panelAction:(const std::string&)what {
   if (what == "close") return [self setPanelOpen:false];
-  if (what == "leave") return [self stopToHome];
+  if (what == "leave") return [self leavePressed];
   if (what == "quit") return [NSApp terminate:nil];
+  if (what == "files") return [self showFiles:nil];
   if (what == "back") return [self stopCapture:panel::Stop::Button];
   if (!_engine) return;
   if (what == "start") {
@@ -3793,7 +4023,79 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   if (_current == _viewer) [self setPanelOpen:!_panelOpen];
 }
 
+/* ---- files between this Mac and the computer that is watched */
+
+/** The „Fájlok” window of this connection: one, wherever it is opened from. */
+- (void)showFiles:(id)sender {
+  if (_filesHost.empty() || !gExchange) return;
+  if (!_files) {
+    NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+    NSString* here = [ud stringForKey:kFilesHere];
+    BOOL folder = NO;
+    if (!here.length || ![NSFileManager.defaultManager fileExistsAtPath:here isDirectory:&folder] || !folder)
+      here = S(macUsualFolders().front().path);
+    const std::string name = _filesThere["name"].str("");
+    _files = [[SSFilesWindow alloc] initWithHost:_filesHost name:name.empty() ? [self remoteKnown:"name"] : name own:macComputerName() home:here ask:[](const Json& r) { if (gExchange) gExchange->ask(r); }];
+    _files.pasteboard = NSPasteboard.generalPasteboard;
+    _files.onFolder = ^(NSString* path) { [ud setObject:path forKey:kFilesHere]; };
+    __weak SSWin* weak = self;
+    _files.onClosed = ^{
+      if (SSWin* win = weak) win->_files = nil;
+    };
+  }
+  [_files show];
+}
+
+/** What the app's exchange tells: every window hears it, and takes what is about its own connection. */
+- (void)filesTold {
+  const Json e = gFilesTold;
+  [self filesEvent:e];
+}
+
+- (void)filesEvent:(const Json&)e {
+  if (_filesHost.empty()) return;
+  const std::string& what = e["what"].str();
+  const bool ours = e["host"].str("") == _filesHost;
+  if (what == "there" && ours) {
+    _filesThere = e;
+    [self updatePanel];
+  } else if (what == "transfers") {
+    int running = 0;
+    const std::string now = filepanel::Panel::summaryOf(e, _filesHost, &running);
+    if (running != _filesRunning || now != _filesNow) {
+      _filesRunning = running;
+      _filesNow = now;
+      [self updatePanel];
+    }
+  } else if (what == "ask" && ours && _filesAsked.insert(e["id"].str("")).second && !_files) {
+    // its window was closed meanwhile: the question comes up in it – but not while this Mac's mouse and keyboard are there
+    if (_capturing) [self note:@"Egy fájlátvitel a válaszodra vár" sub:@"A Fájlok ablakban válaszolhatsz: ⌘J." icon:@"folder.badge.questionmark" color:NSColor.systemOrangeColor];
+    else return [self showFiles:nil]; // (it asks for everything that was told by itself)
+  }
+  [_files event:e];
+}
+
+- (int)filesRunning {
+  return _filesRunning;
+}
+
+/** Files are still on their way: nothing is lost by leaving, but they stop. Asked first. */
+- (void)leaving:(NSString*)title ok:(NSString*)ok action:(void (^)(void))action otherwise:(void (^)(void))otherwise {
+  if (!_filesRunning) return action();
+  [self ask:title text:S(filewords::leaving(_filesRunning)) ok:ok cancel:@"Mégse" danger:NO action:action otherwise:otherwise];
+}
+
+- (void)leavePressed {
+  __weak SSWin* weak = self;
+  const int session = _session;
+  [self leaving:@"Bontod a kapcsolatot?" ok:@"Bontás" action:^{
+    SSWin* win = weak;
+    if (win && win->_session == session) [win stopToHome];
+  } otherwise:nil];
+}
+
 - (BOOL)validateMenuItem:(NSMenuItem*)item {
+  if (item.action == @selector(showFiles:)) return _current == _viewer && !_filesHost.empty();
   if (item.action != @selector(togglePanel:)) return YES;
   item.state = _panelOpen ? NSControlStateValueOn : NSControlStateValueOff;
   return _current == _viewer;
@@ -4077,6 +4379,13 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _player.reset();
   _audioOut.reset();
   _picture = false;
+  [_files close]; // (what is on its way waits for the next connection)
+  _files = nil;
+  _filesHost.clear();
+  _filesThere = Json();
+  _filesNow.clear();
+  _filesRunning = 0;
+  _filesAsked.clear();
   [self refreshArrow];
 }
 
@@ -4202,6 +4511,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     if (![name isKindOfClass:NSString.class]) return std::nullopt;
     return U(name);
   };
+  cfg.exchange = appExchange(); // (files, in a control session)
   _player.reset(new MacPlayer(_video.layer));
   _audioOut.reset(new MacAudioOut());
   _audioOut->setVolume(_muted ? 0.0f : float(_volume.doubleValue / 100));
@@ -4698,6 +5008,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     const std::string why = e["why"].str("");
     _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Zeylu fut rajta)"
                  : why == "disabled"             ? @"Ez a gép most csak nézhető: a tulajdonosa kikapcsolta rajta az irányítást"
+                 : why == "view"                 ? @"A gép tulajdonosa most nem engedi a képernyő nézését, így irányítani sem lehet"
                  : why == "permission"           ? @"A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Zeylunak, addig nem lehet vezérelni"
                  : why == "locked"               ? @"A gép képernyője zárolva: amíg fel nem oldják, senki nem vezérelheti"
                  : why == "timeout"              ? @"Az irányítási kérés lejárt. Próbáld újra."
@@ -4708,6 +5019,11 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     if (_viewControl != "granted") [self stopCapture:panel::Stop::Taken]; // (the note before it: the log says why)
     [self updateControl];
     [self tick];
+  } else if (type == "files-with" && _current == _viewer) {
+    if (_filesHost == e["host"].str("")) return;
+    _filesHost = e["host"].str("");
+    if (gExchange) gExchange->ask(Json::object().set("do", "state")); // (what was going on with it before)
+    [self updatePanel];
   } else if (type == "screens" && _current == _viewer) {
     _viewScreens = int(e["screens"].num(1));
     _viewScreen = int(e["screen"].num(0));
@@ -5255,8 +5571,12 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 /* ---- window */
 
 - (BOOL)windowShouldClose:(NSWindow*)w {
-  if (_current != _host) return YES;
   __weak NSWindow* win = w;
+  if (_filesRunning) {
+    [self leaving:@"Bezárod?" ok:@"Bezárás" action:^{ [win close]; } otherwise:nil];
+    return NO;
+  }
+  if (_current != _host) return YES;
   __weak SSWin* weak = self;
   [self ask:@"Bezárod?" text:kKeptText ok:@"Bezárás" cancel:@"Mégse" danger:NO action:^{
     SSWin* s = weak;
@@ -5664,9 +5984,16 @@ static void showOwnName() {
     _keepRooms = true;
     return NSTerminateNow;
   }
-  SSWin* sharing = nil;
-  for (SSWin* w in _windows)
+  SSWin *sharing = nil, *copying = nil;
+  for (SSWin* w in _windows) {
     if ([w sharing]) sharing = w;
+    if ([w filesRunning]) copying = w;
+  }
+  if (!sharing && copying) {
+    [copying.window makeKeyAndOrderFront:nil];
+    [copying leaving:@"Kilépsz?" ok:@"Kilépés" action:^{ [NSApp replyToApplicationShouldTerminate:YES]; } otherwise:^{ [NSApp replyToApplicationShouldTerminate:NO]; }];
+    return NSTerminateLater;
+  }
   if (!sharing) return NSTerminateNow;
   [sharing.window makeKeyAndOrderFront:nil];
   [sharing ask:@"Kilépsz?" text:kKeptText ok:@"Kilépés" cancel:@"Mégse" danger:NO
@@ -5681,6 +6008,7 @@ static void showOwnName() {
     [peer removeObserver:self forKeyPath:@"activationPolicy" context:&menuBarObservation];
   if (_menuBarItem) [NSStatusBar.systemStatusBar removeStatusItem:_menuBarItem];
   for (SSWin* w in [_windows copy]) [w goAway:_keepRooms];
+  gExchange.reset(); // (what is on its way is written down; it goes on in the next connection)
 }
 
 - (void)makeMenu {
@@ -5720,6 +6048,7 @@ static void showOwnName() {
   [bar addItem:viewItem];
   NSMenu* view = [[NSMenu alloc] initWithTitle:@"Nézet"];
   [view addItemWithTitle:@"Kezelőpult" action:@selector(togglePanel:) keyEquivalent:@"k"]; // (the window in front's)
+  [view addItemWithTitle:@"Fájlok a két gép között" action:@selector(showFiles:) keyEquivalent:@"j"];
   [view addItemWithTitle:@"Teljes képernyő" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask =
       NSEventModifierFlagCommand | NSEventModifierFlagControl;
   viewItem.submenu = view;
@@ -6133,6 +6462,7 @@ static Json tcpTo(int port) {
 // It is always shown in the menu bar, with how it stands.
 
 static std::mutex gAgentPairedMu;
+static const NSInteger kFilesTag = 700; // (the menu's lines about files that are on their way)
 
 @interface SSAgent : NSObject <NSApplicationDelegate, NSMenuDelegate>
 - (instancetype)initSmoke:(NSArray<NSString*>*)args;
@@ -6166,6 +6496,9 @@ static std::mutex gAgentPairedMu;
   std::string _pairId; // … and the request it is about
   NSAlert* _controlAlert; // the question about control, the same way
   std::string _controlId, _controlPrompt;
+  std::shared_ptr<Exchange> _exchange; // files, for the devices that come in: in the folders the owner chose, while that is on
+  Json _moving;                        // what they do with them now (exchange.h: host)
+  std::string _smokeFiles;             // (CI: the folder that may be used)
 }
 
 - (instancetype)initSmoke:(NSArray<NSString*>*)args {
@@ -6178,6 +6511,7 @@ static std::mutex gAgentPairedMu;
     _token = U([t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
     _log = fopen(args[5].fileSystemRepresentation, "w");
     _smokePaired = std::make_shared<std::map<std::string, std::string>>();
+    if (args.count > 6) _smokeFiles = U(args[6]); // … [a folder for files]
   }
   _state = @"Indul…";
   return self;
@@ -6244,8 +6578,30 @@ static std::mutex gAgentPairedMu;
   _tokenTimer = [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(checkToken) userInfo:nil repeats:YES];
   // who comes in and what they may do: set in the app's profile, or in the menu here – and in force at once
   if (!_smoke)
-    for (NSString* key in @[ kOwnDevices, kAgentControl, kUnattended, kAgentPaired ]) [NSUserDefaults.standardUserDefaults addObserver:self forKeyPath:key options:0 context:nil];
+    for (NSString* key in @[ kOwnDevices, kAgentView, kAgentControl, kAgentFiles, kAgentPlaces, kUnattended, kAgentPaired ]) [NSUserDefaults.standardUserDefaults addObserver:self forKeyPath:key options:0 context:nil];
+  if (!_smoke || !_smokeFiles.empty()) {
+    __weak SSAgent* weak = self;
+    _exchange = makeExchange(false, ^(const Json& e) { [weak filesEvent:e]; });
+    [self tellPlaces];
+  }
   [self start];
+}
+
+/** Which folders, and which direction – in force at once, for what is on its way, too. */
+- (void)tellPlaces {
+  if (_exchange) _exchange->policy(_smoke ? places::policy(true, {places::Place{_smokeFiles, "Próba"}}) : places::policy(agentFilesOn(), agentPlaces()));
+}
+
+- (void)filesEvent:(const Json&)e {
+  if (e["what"].str("") != "host") return;
+  const bool was = _moving["list"].size() > 0;
+  _moving = e;
+  if (was != (_moving["list"].size() > 0)) [self log:std::string("FILES ") + (was ? "end" : "begin")];
+  if (_connected) [self setState:[self online]];
+}
+
+- (void)stopFiles:(NSMenuItem*)item {
+  if (_exchange) _exchange->stop(U(item.representedObject));
 }
 
 - (void)observeValueForKeyPath:(NSString*)key ofObject:(id)object change:(NSDictionary*)change context:(void*)context {
@@ -6256,8 +6612,11 @@ static std::mutex gAgentPairedMu;
 /** What the owner allows now. Whoever is here with what was taken back goes at once. */
 - (void)settingsChanged {
   if (!_engine) return;
+  [self tellPlaces];
   _engine->setUnattended([self unattended]);
+  _engine->setViewingAllowed(agentViewOn());
   _engine->setControlAllowed(agentControlOn());
+  if (_connected) [self setState:[self online]];
   _engine->setOwnDevices(ownDevicesComeIn());
   _engine->pairedChanged();
 }
@@ -6274,9 +6633,15 @@ static std::mutex gAgentPairedMu;
   _stateItem.title = s;
 }
 
-- (NSString*)online {
+- (NSString*)online { // (files go on whatever else there is: said beside it)
+  return _moving["list"].size() ? [[self onlineAs] stringByAppendingString:@" · fájlmásolás folyik"] : [self onlineAs];
+}
+
+- (NSString*)onlineAs {
   if (_host && _host->info().ended) return @"A képernyőrögzítés leállt";
   if (_locked) return @"Elérhető, a képernyő zárolva";
+  if (_watching == 1 && !_smoke && !agentViewOn()) return [NSString stringWithFormat:@"Elérhető – %@ kapcsolódott, a képernyőt nem látja", nameOf(_viewers.items().front())];
+  if (_watching > 0 && !_smoke && !agentViewOn()) return [NSString stringWithFormat:@"Elérhető – %d eszköz kapcsolódott, a képernyőt nem látják", _watching];
   if (!_controller.empty()) return [NSString stringWithFormat:@"%@ irányítja ezt a Macet", _controllerName ?: @"Egy eszköz"];
   if (_watching == 1) return [NSString stringWithFormat:@"Elérhető – most %@ nézi", nameOf(_viewers.items().front())];
   if (_watching > 0) return [NSString stringWithFormat:@"Elérhető – most %d eszköz nézi", _watching];
@@ -6295,6 +6660,24 @@ static NSString* nameOf(const Json& viewer) {
   _unattendedItem.state = [self unattended] ? NSControlStateValueOn : NSControlStateValueOff;
   _takeBackItem.hidden = _controller.empty();
   _dismissItem.hidden = _watching == 0;
+  // what is copied now, each with a way to stop it
+  for (NSMenuItem* old in [menu.itemArray copy])
+    if (old.action == @selector(stopFiles:) || old.tag == kFilesTag) [menu removeItem:old];
+  NSInteger at = [menu indexOfItem:_dismissItem] + 1;
+  size_t shown = 0;
+  for (Json h : _moving["list"].items()) {
+    if (shown++ >= 5) break;
+    h.set("path", U(S(h["path"].str("")).stringByAbbreviatingWithTildeInPath));
+    NSMenuItem* what = [[NSMenuItem alloc] initWithTitle:S(filewords::hostRoute(h) + "  (" + filewords::hostLine(h) + ")") action:nil keyEquivalent:@""];
+    what.enabled = NO;
+    what.tag = kFilesTag;
+    [menu insertItem:what atIndex:at++];
+    NSMenuItem* stop = [[NSMenuItem alloc] initWithTitle:@"Átvitel leállítása" action:@selector(stopFiles:) keyEquivalent:@""];
+    stop.target = self;
+    stop.representedObject = S(h["id"].str(""));
+    stop.indentationLevel = 1;
+    [menu insertItem:stop atIndex:at++];
+  }
   int waiting = 0;
   if (home::canApprove(_account))
     for (const home::Device& d : home::devices(_account)) waiting += !d.approved;
@@ -6359,7 +6742,9 @@ static NSString* nameOf(const Json& viewer) {
   // who comes in: the devices the owner paired – and the account's approved ones, if the owner chose so; whether they
   // control this Mac or only watch it; whether they do that without a question each time (the default, as on Windows)
   cfg.ownDevices = !_smoke && ownDevicesComeIn();
+  cfg.viewingAllowed = _smoke || agentViewOn();
   cfg.controlAllowed = _smoke || agentControlOn();
+  cfg.exchange = _exchange;
   cfg.unattendedControl = _smoke || [self unattended];
   cfg.textInput = true;
   // the devices the owner paired from the menu (the engine's thread asks)
@@ -6819,14 +7204,17 @@ static int loginItemCommand(NSString* what) {
   return 0;
 }
 
-int main(int argc, const char* argv[]) {
+#ifndef SS_MAIN // (the app's own tests have a main of theirs)
+#define SS_MAIN main
+#endif
+int SS_MAIN(int argc, const char* argv[]) {
   @autoreleasepool {
     netInit();
     NSArray<NSString*>* args = NSProcessInfo.processInfo.arguments;
     if (args.count == 6 && [args[1] isEqualToString:@"--ui-chat"]) return uiChat(args);
     if (args.count == 4 && [args[1] isEqualToString:@"--ui-restore"]) return uiRestore(args);
     if (args.count == 2 && [args[1] isEqualToString:@"--agent"]) return runAgent(nil);
-    if (args.count == 6 && [args[1] isEqualToString:@"--smoke-agent"]) return runAgent(args);
+    if ((args.count == 6 || args.count == 7) && [args[1] isEqualToString:@"--smoke-agent"]) return runAgent(args);
     if (args.count == 3 && [args[1] isEqualToString:@"--login-item"]) return loginItemCommand(args[2]);
     if (args.count == 6 && ([args[1] isEqualToString:@"--smoke-host"] || [args[1] isEqualToString:@"--smoke-view"])) return smoke(args);
     if (args.count == 3 && [args[1] isEqualToString:@"--smoke-capture"]) { // CI: remote control's raw reading starts and stops
