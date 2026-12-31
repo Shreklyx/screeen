@@ -3812,13 +3812,14 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _screenButton.hidden = YES;
   [_screenButton setAccessibilityLabel:@"A gép másik képernyője"];
   NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _screenButton, _mouseButton, _panelButton, chatBox, more, _spatialButton, _muteButton, _volume, _fullWords, full, leave ], 10);
-  // a narrow picture (a panel beside it): the less needed ones step aside first
+  // a narrow picture (a panel beside it): the less needed ones step aside first. What can be done there – driving on, the
+  // whole screen, leaving – stays by name as long as anything else can go: on a small screen (1024) with the panel open, too.
   [row setVisibilityPriority:600 forView:_viewInfo];
-  [row setVisibilityPriority:620 forView:more]; // (in the menu too, ⌘N)
-  [row setVisibilityPriority:650 forView:_fullWords];
+  [row setVisibilityPriority:620 forView:more];           // (in the menu too, ⌘N)
+  [row setVisibilityPriority:640 forView:_spatialButton]; // (H)
+  [row setVisibilityPriority:650 forView:_viewTitle];     // (the window's name says it as well)
   [row setVisibilityPriority:700 forView:_volume];
-  [row setVisibilityPriority:750 forView:_spatialButton];
-  [row setVisibilityPriority:900 forView:_viewTitle];
+  [row setVisibilityPriority:750 forView:_fullWords];
   // At minimum width with a panel open, keep the mouse and leave buttons reachable (the control panel has the control one).
   [row setVisibilityPriority:910 forView:_viewDot];
   [row setVisibilityPriority:920 forView:full];

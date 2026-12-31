@@ -25,7 +25,7 @@ A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két val
 - **A szövegkurzor sötét háttéren is látszik.** A Windows a szövegkurzort és az átméretező nyilakat úgy rajzolja, hogy a háttér színét fordítja meg. Ezt eddig feketének vettük, ezért sötét oldalon eltűntek.
 - **Pontosan oda kattint, ahová mutatsz.** Eddig a kép közepe felé egy képponttal elcsúszhatott a kattintás, a jobb és az alsó szél utolsó képpontja pedig néha nem volt elérhető. Most a Mac-app, a Windows-app és a weboldal is ugyanazt a képpontot küldi, amelyik a mutató alatt van.
 - **A kattintás helye a gombbal együtt érkezik.** Ha a távoli gép egerét közben valaki megmozdította, a kattintásod akkor is oda megy, ahol te állsz.
-- **Szándékos visszatérés név szerint.** A Mac-app sávjában a kör alakú gomb mellett ki van írva: „Teljes képernyő”, illetve „Vissza ablakba”.
+- **Szándékos visszatérés név szerint.** A Mac-app sávjában a kör alakú gomb mellett ki van írva: „Teljes képernyő”, illetve „Vissza ablakba”. Szűk helyen előbb a térhang, a szoba neve és a csúszka áll félre: 1024 képpont széles képernyőn, nyitott kezelőpulttal is név szerint látszik az „Irányítás folytatása”, a „Teljes képernyő” és a „Kapcsolat bontása”.
 - **Visszajönnek a gombok.** Ha a Mac-app ablaka egyszer keskeny volt, a sávból kiesett gombok a szélesítés után sem tértek vissza. Most visszatérnek.
 - **Kihúzott billentyűzet.** Ha irányítás közben elveszik a Mac billentyűzete, az app elengedi a távoli gépet, és megjelennek a gombok, így egérrel is vissza lehet lépni. Ehhez nem kell külön engedély.
 - **Csak nézéskor semmi nem megy át.** Kattintás, húzás, görgetés, billentyű: egyik sem. A próba minden eseményt megszámol, és a várt szám nulla.
@@ -41,7 +41,8 @@ A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két val
 | Két program közti próbák és a böngészős próbák Chrome-ban | Sikeres | mind hibátlan, a teljes kör 244 másodperc |
 | Régi (2.2.152) és új változat együtt | Sikeres | 12 párosításból 12, UDP-n, közvetítőn és TCP-n, a régi és az új szerverrel is |
 | A Windows-app fordítása | Sikeres | hibátlanul lefordul |
-| A Windows mutatójának rajzolása és az egy mutató próbája Windowson | Nem futott | a próba kész, először a GitHub Windows-gépén fut le |
+| A Windows mutatójának rajzolása és az egy mutató próbája Windowson | Sikeres | a GitHub virtuális Windows-gépén: 16 rajzolási ellenőrzés, és irányításkor a kép fölött nem látszik a saját nyíl. Valódi kijelzőn még nem volt |
+| A Mac-app sávja kis képernyőn (1024 × 768) | Sikeres | 105 ellenőrzés, a kis képernyőt a próba játssza; a hibát a GitHub Mac-gépe mutatta meg |
 | Mac → Windows nézés, távoli asztal és játék két valódi gép között | Nem futott | ehhez be kell kapcsolni a Windows-gépet |
 | Húsz be- és kilépés valódi kijelzőn, egérrel és trackpaddel | Nem futott | elfoglalná a képernyődet, ezért csak veled egyeztetve indul |
 | Valóban kihúzott billentyűzet | Nem futott | ugyanazért |

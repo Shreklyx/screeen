@@ -771,7 +771,11 @@ int main(int argc, char** argv) {
       [win.window layoutIfNeeded];
       return named(controls, @"Teljes képernyő") != nil;
     };
-    const bool narrow = wide(1000), again = wide(1180), after = wide(1180);
+    // (1024: as wide as a small screen – no window is wider there. The volume can still be set)
+    const bool small = wide(1024) && named(controls, @"Irányítás folytatása") && named(controls, @"Kapcsolat bontása") && view(@"volume").window;
+    const bool narrow = wide(860), again = wide(1024), after = wide(1024);
+    if (!small || narrow || !again || !after) printf("      (small %d, narrow %d, again %d, after %d: the picture is %.0f wide, the bar %.0f)\n", small, narrow, again, after, view(@"video").bounds.size.width, controls.bounds.size.width);
+    check(small, "a small screen, the panel open: all three are still there by name");
     check(!narrow && again && after && named(controls, @"Kapcsolat bontása"), "a narrow window's bar has less in it, a wide one's all of it again");
     [named(controls, @"Teljes képernyő") performClick:nil];
     check(fullScreens == 2, "… and the name is the button as well");

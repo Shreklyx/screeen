@@ -422,8 +422,8 @@ jobs:
           build/control_panel_test.exe
           build/sound_state_test.exe
           build/pointer_test.exe
-          # (only here can it run at all: until it was seen to pass, it warns and does not keep the apps back)
-          build/windows/pointer_draw_test.exe || echo "::warning::The pointer in the shared picture: the GPU draws it differently from what common/pointer.h says"
+          # (it can only run here: the GPU's drawing of the pointer against what common/pointer.h says)
+          build/windows/pointer_draw_test.exe
           build/shown_pace_test.exe
           build/opus_test.exe
           # (both mostly wait: side by side, and with nothing else going on)
@@ -561,7 +561,7 @@ jobs:
           code=$(grep '^CODE' watch-host.log | awk '{print $2}' | tr -d '\r')
           build/windows/ScreenShare.exe --ui-watch http://127.0.0.1:8093 "$code" "$(cygpath -w "$PWD/ui-shots")" || { cat ui-shots/ui-watch.txt; exit 1; }
           cat ui-shots/ui-watch.txt
-          if grep -q 'WRONG' ui-shots/ui-watch.txt; then echo "::warning::Our own arrow over the picture that is driven: not gone, or not back at once"; fi
+          if grep -q 'WRONG' ui-shots/ui-watch.txt; then echo "::error::Our own arrow over the picture that is driven: not gone, or not back at once"; exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -845,7 +845,7 @@ jobs:
         run: |
           for t in capture_devices capture_stop picture_click agent; do build-arm64/mac/mac_${t}_test || exit 1; done
           # (new on this machine: until it was seen to pass, it warns and does not keep the apps back)
-          perl -e 'alarm 90; exec @ARGV' build-arm64/mac/mac_full_screen_test > full-screen.log 2>&1 || { tail -40 full-screen.log; echo "::warning::Full screen and back"; }
+          perl -e 'alarm 90; exec @ARGV' build-arm64/mac/mac_full_screen_test > full-screen.log 2>&1 || { grep -v '^ok' full-screen.log | tail -40; echo "::warning::Full screen and back: $(grep '^FAIL' full-screen.log | head -3 | tr '\n' ' ')"; }
           grep -c '^ok' full-screen.log || true
           mkdir -p mac-shots
           build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
