@@ -61,6 +61,8 @@
 #include "update_feed.h"
 #include "view_mode.h"
 #include "views_mac.h"
+#include "clip_mac.h"
+#include "clip_words.h"
 #include "files_window.h"
 #include "inject_mac.h"
 #include "layout_mac.h"
@@ -590,10 +592,12 @@ static bool swapAfterQuit(NSString* fresh) {
 
 /** Shown over the picture, for reading only: the clicks go to the picture under it. */
 @interface SSPassThrough : NSView
+@property(nonatomic, weak) NSView* pressed; // … but for this one of its views, while it shows
 @end
 @implementation SSPassThrough
 - (NSView*)hitTest:(NSPoint)p {
-  return nil;
+  NSView* hit = self.pressed && !self.pressed.hiddenOrHasHiddenAncestor ? [super hitTest:p] : nil;
+  return [hit isDescendantOf:self.pressed] ? hit : nil;
 }
 @end
 
@@ -943,7 +947,7 @@ static void setText(NSTextField* l, const std::string& text) {
   if (!(self = [super initWithFrame:NSZeroRect])) return nil;
   static const std::map<std::string, NSString*> symbols = {
       {"remote", @"desktopcomputer"}, {"mouse", @"computermouse.fill"}, {"keyboard", @"keyboard.fill"}, {"pad", @"gamecontroller.fill"},
-      {"control", @"checkmark.shield.fill"}, {"files", @"folder.fill"}, {"picture", @"photo.fill"}, {"sound", @"speaker.wave.2.fill"}, {"access", @"person.crop.circle.fill"}};
+      {"control", @"checkmark.shield.fill"}, {"files", @"folder.fill"}, {"clip", @"doc.on.clipboard.fill"}, {"picture", @"photo.fill"}, {"sound", @"speaker.wave.2.fill"}, {"access", @"person.crop.circle.fill"}};
   auto it = symbols.find(which);
   self.translatesAutoresizingMaskIntoConstraints = NO;
   _icon = [NSImageView imageViewWithImage:symbol(it == symbols.end() ? @"circle.fill" : it->second, 13)];
@@ -982,6 +986,42 @@ static void setText(NSTextField* l, const std::string& text) {
 }
 @end
 
+/** A switch of this Mac's own, and a few words under its name. */
+@interface SSPanelSwitch : NSView
+@property(nonatomic, readonly) NSSwitch* toggle;
+- (void)show:(const panel::Option&)o;
+@end
+
+@implementation SSPanelSwitch {
+  NSTextField *_title, *_detail;
+}
+- (instancetype)init {
+  if (!(self = [super initWithFrame:NSZeroRect])) return nil;
+  self.translatesAutoresizingMaskIntoConstraints = NO;
+  const CGFloat wide = kPanelWidth - 24 - 24 - 50;
+  _title = label(@"", 12.5, NSFontWeightSemibold, NSColor.labelColor, wide);
+  _detail = label(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor, wide);
+  _toggle = makeSwitch(YES);
+  [_toggle setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+  for (NSView* v in @[ _title, _detail, _toggle ]) [self addSubview:v];
+  [NSLayoutConstraint activateConstraints:@[
+    [_title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12], [_title.topAnchor constraintEqualToAnchor:self.topAnchor constant:8],
+    [_title.trailingAnchor constraintLessThanOrEqualToAnchor:_toggle.leadingAnchor constant:-8],
+    [_detail.leadingAnchor constraintEqualToAnchor:_title.leadingAnchor], [_detail.topAnchor constraintEqualToAnchor:_title.bottomAnchor constant:2],
+    [_detail.trailingAnchor constraintLessThanOrEqualToAnchor:_toggle.leadingAnchor constant:-8], [_detail.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-8],
+    [_toggle.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12], [_toggle.centerYAnchor constraintEqualToAnchor:self.centerYAnchor]
+  ]];
+  return self;
+}
+- (void)show:(const panel::Option&)o {
+  setText(_title, o.label);
+  setText(_detail, o.detail);
+  _toggle.state = o.on ? NSControlStateValueOn : NSControlStateValueOff;
+  _toggle.accessibilityLabel = S(o.label);
+  _toggle.toolTip = S(o.detail);
+}
+@end
+
 /** Its scroll bar lies over the content, always: macOS' "always show" one (with a mouse) would take its width from the text. */
 @interface SSThinScroll : NSScrollView
 @end
@@ -994,7 +1034,7 @@ static void setText(NSTextField* l, const std::string& text) {
 /** Which computer is driven, what is on, the switch back, the log – and the ways out. Its words and its log come
  *  from common/control_panel.h, the same as on Windows. */
 @interface SSControlPanel : NSView
-@property(nonatomic, copy) void (^onAction)(NSString* what); // back, start, ask, cancel, pair, give-up, files – close, leave, quit
+@property(nonatomic, copy) void (^onAction)(NSString* what); // back, start, ask, cancel, pair, give-up, files, take, paste-plain, clip, shortcuts – close, leave, quit
 - (void)show:(const panel::View&)v log:(const panel::Panel&)p;
 @end
 
@@ -1002,10 +1042,11 @@ static void setText(NSTextField* l, const std::string& text) {
   NSView* _card;
   NSImageView* _cardIcon;
   NSTextField *_title, *_sub, *_last, *_log;
-  SSGroup* _group;
-  std::vector<std::string> _ids;
+  SSGroup *_group, *_options;
+  std::vector<std::string> _ids, _optionIds;
   std::map<std::string, SSPanelRow*> _rows;
-  NSButton *_main, *_second, *_files;
+  std::map<std::string, SSPanelSwitch*> _switches;
+  NSButton *_main, *_second, *_files, *_take, *_plain;
   std::string _mainId, _secondId;
   int _revision;
 }
@@ -1048,15 +1089,18 @@ static void setText(NSTextField* l, const std::string& text) {
   _main.controlSize = NSControlSizeLarge;
   _second = button(@"", nil, self, @selector(second));
   _files = button(@"", @"folder", self, @selector(files));
-  _files.imageHugsTitle = YES;
+  _take = button(@"", @"square.and.arrow.down", self, @selector(take));
+  _plain = button(@"", @"doc.plaintext", self, @selector(plain));
+  for (NSButton* b in @[ _files, _take, _plain ]) b.imageHugsTitle = YES;
   _group = [SSGroup new];
+  _options = [SSGroup new];
   NSTextField* logHead = label(@"Napló", 12, NSFontWeightSemibold, NSColor.secondaryLabelColor);
   _log = label(@"", 11.5, NSFontWeightRegular, NSColor.labelColor, wide - 8);
-  NSStackView* all = vstack(@[ _card, _main, _second, _files, _group, logHead, _log ], 10);
+  NSStackView* all = vstack(@[ _card, _main, _second, _take, _plain, _files, _group, _options, logHead, _log ], 10);
   all.alignment = NSLayoutAttributeLeading;
   all.detachesHiddenViews = YES;
   [all setCustomSpacing:4 afterView:logHead];
-  for (NSView* v in @[ _card, _main, _second, _files, _group ]) stretch(v, all);
+  for (NSView* v in @[ _card, _main, _second, _take, _plain, _files, _group, _options ]) stretch(v, all);
   NSView* page = [SSFlipped new];
   page.translatesAutoresizingMaskIntoConstraints = NO;
   [page addSubview:all];
@@ -1103,6 +1147,9 @@ static void setText(NSTextField* l, const std::string& text) {
 - (void)main { [self tell:_mainId]; }
 - (void)second { [self tell:_secondId]; }
 - (void)files { [self tell:"files"]; }
+- (void)take { [self tell:"take"]; }
+- (void)plain { [self tell:"paste-plain"]; }
+- (void)switched:(NSSwitch*)sender { [self tell:U(sender.identifier)]; }
 
 - (void)show:(const panel::View&)v log:(const panel::Panel&)p {
   const bool remote = v.tone == panel::Tone::Remote;
@@ -1141,6 +1188,31 @@ static void setText(NSTextField* l, const std::string& text) {
   _second.title = S(v.second.label);
   _files.hidden = v.files.id.empty();
   _files.title = S(v.files.label);
+  _take.hidden = _plain.hidden = YES;
+  for (const panel::Action& a : v.clip) {
+    NSButton* b = a.id == "take" ? _take : _plain;
+    b.title = S(a.label);
+    b.hidden = NO;
+  }
+  ids.clear();
+  for (const panel::Option& o : v.options) ids.push_back(o.id);
+  if (ids != _optionIds) {
+    _optionIds = ids;
+    NSMutableArray<NSView*>* rows = [NSMutableArray array];
+    for (const std::string& id : ids) {
+      SSPanelSwitch* __strong& s = _switches[id];
+      if (!s) {
+        s = [SSPanelSwitch new];
+        s.toggle.identifier = S(id);
+        s.toggle.target = self;
+        s.toggle.action = @selector(switched:);
+      }
+      [rows addObject:s];
+    }
+    [_options setRows:rows];
+  }
+  _options.hidden = ids.empty();
+  for (const panel::Option& o : v.options) [_switches[o.id] show:o];
 
   if (_revision == p.revision()) return;
   _revision = p.revision();
@@ -1310,6 +1382,7 @@ static void introduce(EngineConfig& cfg, bool device) {
 static NSString* const kOwnDevices = @"ownDevices";     // the account's approved devices come in without pairing (nothing kept: they do not)
 static NSString* const kAgentView = @"agentView";       // … may see its screen and hear its sound (nothing kept: on)
 static NSString* const kAgentControl = @"agentControl"; // … and may control it; off: they only watch (nothing kept: on)
+static NSString* const kAgentClip = @"agentClipboard";  // … have one clipboard with it while they control it (nothing kept: on)
 static NSString* const kAgentFiles = @"agentFiles";     // … copy files, in the folders below (nothing kept: off)
 static NSString* const kAgentPlaces = @"agentPlaces";   // those folders and their direction (places::text; nothing kept: the usual three)
 static NSString* const kAgentPaired = @"agentPaired";   // the devices paired with this Mac: {key: name}
@@ -1322,6 +1395,7 @@ static bool settingOn(NSString* key, bool otherwise) {
 static bool ownDevicesComeIn() { return settingOn(kOwnDevices, false); }
 static bool agentViewOn() { return settingOn(kAgentView, true); }
 static bool agentControlOn() { return settingOn(kAgentControl, true); }
+static bool agentClipOn() { return settingOn(kAgentClip, true); }
 static bool agentFilesOn() { return settingOn(kAgentFiles, false); }
 
 /** The folders of this Mac that those devices may use – only once the owner has switched that on, too. */
@@ -1330,7 +1404,12 @@ static std::vector<places::Place> agentPlaces() {
   return macUsualFolders();
 }
 
-/* ---- files between this Mac and the account's other computers: one exchange for the app, windows and sessions come and go ---- */
+/* ---- files and one clipboard between this Mac and the account's other computers: one exchange for the app, windows and
+   sessions come and go ---- */
+
+static NSString* const kClipUse = @"clipShared";      // this Mac's clipboard is that of the computer it controls, too (nothing kept: on)
+static NSString* const kShortcuts = @"ownShortcuts";  // ⌘ goes to a Windows computer as Ctrl (nothing kept: on)
+static NSString* const kClipSet = @"SSClipSet";       // one of these two has changed
 
 static NSString* const kFilesHere = @"filesHere";   // the folder of this Mac that a „Fájlok” window showed last
 static NSString* const kFilesTold = @"SSFilesTold"; // gFilesTold is something new
@@ -1338,7 +1417,7 @@ static Json gFilesTold;
 static std::shared_ptr<Exchange> gExchange;
 
 /** asks: this Mac's user may copy from here, too (the agent only does what its owner's devices ask for). */
-static std::shared_ptr<Exchange> makeExchange(bool asks, void (^tell)(const Json& e)) {
+static std::shared_ptr<Exchange> makeExchange(bool asks, clip::Setup clipboard, void (^tell)(const Json& e)) {
   files::Setup s;
   s.notes = U(macFilesNotes());
   s.os = "mac";
@@ -1348,16 +1427,18 @@ static std::shared_ptr<Exchange> makeExchange(bool asks, void (^tell)(const Json
   return std::make_shared<Exchange>(s, [told](const Json& e) {
     const std::string text = e.dump(); // (told on a thread of its own)
     dispatch_async(dispatch_get_main_queue(), ^{ told(Json::parse(text)); });
-  });
+  }, std::move(clipboard));
 }
 
 /** The app's own, from its first control session on until it ends. */
 static const std::shared_ptr<Exchange>& appExchange() {
-  if (!gExchange)
-    gExchange = makeExchange(true, ^(const Json& e) {
+  if (!gExchange) {
+    gExchange = makeExchange(true, macClipboard(NSPasteboard.generalPasteboard), ^(const Json& e) {
       gFilesTold = e;
       [NSNotificationCenter.defaultCenter postNotificationName:kFilesTold object:nil];
     });
+    gExchange->ask(Json::object().set("do", "clip").set("use", settingOn(kClipUse, true)));
+  }
   return gExchange;
 }
 
@@ -1566,7 +1647,7 @@ static bool screenRecordingAllowed() { return CGPreflightScreenCaptureAccess(); 
 /** Accessibility: what controlling this Mac will need (remote control on the Mac is not ready yet). */
 static bool accessibilityAllowed() { return AXIsProcessTrusted(); }
 
-static void openPrivacyPane(NSString* which) { // "ScreenCapture" | "Accessibility"
+static void openPrivacyPane(NSString* which) { // "ScreenCapture" | "Accessibility" | "Pasteboard"
   [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?Privacy_" stringByAppendingString:which]]];
 }
 
@@ -1765,8 +1846,8 @@ static void setOpensFull(const std::string& id, bool on) {
   NSTextField *_devicesTitle, *_devicesNote;
   bool _fullAtPicture; // this computer opens over the whole screen: once, when its picture is here
   SSGroup* _agentGroup; // always available: the login item, who comes in and what they may do, the permissions it needs
-  NSSwitch *_ownSwitch, *_viewSwitch, *_controlSwitch, *_filesSwitch;
-  NSView *_ownRow, *_viewRow, *_controlRow, *_filesRow;
+  NSSwitch *_ownSwitch, *_viewSwitch, *_controlSwitch, *_clipSwitch, *_filesSwitch;
+  NSView *_ownRow, *_viewRow, *_controlRow, *_clipRow, *_filesRow;
   NSTextField* _alwaysNote;
   SSGroup* _places;     // the folders those devices may use
   NSTextField *_placesTitle, *_placesNote;
@@ -1829,6 +1910,8 @@ static void setOpensFull(const std::string& id, bool on) {
   NSView* _note;  // after each switch, for a few seconds: which computer is driven now
   NSImageView* _noteIcon;
   NSTextField *_noteTitle, *_noteSub;
+  NSButton* _noteButton;    // (what can be done about it, if anything:
+  std::string _noteDoes;    // … panelAction)
   NSTimer* _noteTimer;
   int _noteAt; // (the switch it was about)
   int _unread;
@@ -1898,6 +1981,9 @@ static void setOpensFull(const std::string& id, bool on) {
   std::set<std::string> _filesAsked; // the transfers whose question came up here already
   SSFilesWindow* _files;
   NSButton* _filesButton;
+  // … and one clipboard with it, while it is driven from here
+  clipwords::State _clip;
+  std::string _viewOs; // what it runs: "windows", "mac"; "": not known (yet)
 }
 
 - (instancetype)initFrom:(SSWin*)from watch:(BOOL)watch {
@@ -2336,6 +2422,7 @@ static void setOpensFull(const std::string& id, bool on) {
   [self qualityChanged];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountChanged) name:kAccountChanged object:nil];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(filesTold) name:kFilesTold object:nil];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(clipSet) name:kClipSet object:nil];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displaysChanged) name:NSApplicationDidChangeScreenParametersNotification object:nil];
   resumeAccount([self server]);
   [self accountChanged];
@@ -2669,19 +2756,23 @@ static void setOpensFull(const std::string& id, bool on) {
   _ownSwitch = makeSwitch(NO);
   _viewSwitch = makeSwitch(YES);
   _controlSwitch = makeSwitch(YES);
+  _clipSwitch = makeSwitch(YES);
   _filesSwitch = makeSwitch(NO);
-  for (NSSwitch* s in @[ _ownSwitch, _viewSwitch, _controlSwitch, _filesSwitch ]) s.target = self;
+  for (NSSwitch* s in @[ _ownSwitch, _viewSwitch, _controlSwitch, _clipSwitch, _filesSwitch ]) s.target = self;
   _ownSwitch.action = @selector(ownSwitched);
   _viewSwitch.action = @selector(viewSwitched);
   _controlSwitch.action = @selector(controlSwitched);
+  _clipSwitch.action = @selector(clipSwitched);
   _filesSwitch.action = @selector(filesSwitched);
   _ownRow = formRow(@"Saját eszközeim párosítás nélkül", @"amelyeket a fiókodban jóváhagytál", _ownSwitch);
   _viewRow = formRow(S(places::kView), S(places::kViewHint), _viewSwitch);
   _controlRow = formRow(S(places::kControl), S(places::kControlHint), _controlSwitch);
+  _clipRow = formRow(S(places::kClip), S(places::kClipHint), _clipSwitch);
   _filesRow = formRow(S(places::kFiles), S(places::kFilesHint), _filesSwitch);
   _ownSwitch.accessibilityLabel = @"Saját eszközeim párosítás nélkül";
   _viewSwitch.accessibilityLabel = S(places::kView);
   _controlSwitch.accessibilityLabel = S(places::kControl);
+  _clipSwitch.accessibilityLabel = S(places::kClip);
   _filesSwitch.accessibilityLabel = S(places::kFiles);
   _alwaysNote = note(@"");
   _placesTitle = title(S(places::kFolders));
@@ -3092,13 +3183,18 @@ static std::optional<home::Device> deviceOf(NSView* sender) {
   _viewSwitch.state = view ? NSControlStateValueOn : NSControlStateValueOff;
   _controlSwitch.state = view && agentControlOn() ? NSControlStateValueOn : NSControlStateValueOff;
   _controlSwitch.enabled = view; // (nobody drives what they cannot see)
+  const bool control = view && agentControlOn(), clipboard = control && agentClipOn();
+  _clipSwitch.state = clipboard ? NSControlStateValueOn : NSControlStateValueOff;
+  _clipSwitch.enabled = control; // (it is shared with whoever drives it)
   _filesSwitch.state = agentFilesOn() ? NSControlStateValueOn : NSControlStateValueOff;
   NSMutableArray<NSView*>* rows = [NSMutableArray arrayWithObject:formRow(@"Bejelentkezéskor indul", gAgentRenewing ? @"újraindul ezzel a verzióval…" : loginItemText(state), toggle)];
-  if (on) [rows addObjectsFromArray:@[ _ownRow, _viewRow, _controlRow, _filesRow ]];
+  if (on) [rows addObjectsFromArray:@[ _ownRow, _viewRow, _controlRow, _clipRow, _filesRow ]];
   [rows addObjectsFromArray:@[
     formRow(@"Képernyőfelvétel", screen ? @"engedélyezve" : @"nincs engedély: enélkül nincs kép", screenControl),
     formRow(@"Kisegítő hozzáférés", ax ? @"engedélyezve" : @"nincs engedély: enélkül nem irányítható", axControl),
   ]];
+  if (const ClipAccess read = macClipAccess(NSPasteboard.generalPasteboard); on && clipboard && read != ClipAccess::Yes)
+    [rows addObject:formRow(@"Beillesztés más appokból", @"nincs engedély: amit itt másolsz, nem megy át", button(read == ClipAccess::New ? @"Engedélyezés…" : @"Beállítások…", nil, self, @selector(agentClipAccess)))];
   [_agentGroup setRows:rows];
   // (off: what it will be like, turned on – the first time the account's own devices come in with it: agentToggle)
   const bool comeIn = on || ![self firstTimeOn] ? own : true;
@@ -3236,6 +3332,18 @@ static std::optional<home::Device> deviceOf(NSView* sender) {
 
 - (void)viewSwitched {
   [NSUserDefaults.standardUserDefaults setBool:_viewSwitch.state == NSControlStateValueOn forKey:kAgentView]; // (the agent sees it: the picture ends now)
+  [self refreshAgent];
+}
+
+- (void)clipSwitched {
+  [NSUserDefaults.standardUserDefaults setBool:_clipSwitch.state == NSControlStateValueOn forKey:kAgentClip]; // (the agent sees it: from now on, or no longer)
+  [self refreshAgent];
+}
+
+/** macOS lets what other apps copied be read only as its user says – and asks only once an app has tried. */
+- (void)agentClipAccess {
+  if (macClipAccess(NSPasteboard.generalPasteboard) == ClipAccess::New) macClipLook(NSPasteboard.generalPasteboard);
+  if (macClipAccess(NSPasteboard.generalPasteboard) != ClipAccess::Yes) openPrivacyPane(@"Pasteboard");
   [self refreshAgent];
 }
 
@@ -3801,11 +3909,16 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     [l setContentCompressionResistancePriority:400 forOrientation:NSLayoutConstraintOrientationHorizontal];
   NSStackView* noteText = vstack(@[ _noteTitle, _noteSub ], 2);
   noteText.alignment = NSLayoutAttributeLeading;
-  NSStackView* noteRow = hstack(@[ _noteIcon, noteText ], 12);
+  _noteButton = button(@"", nil, self, @selector(notePressed));
+  _noteButton.hidden = YES;
+  NSStackView* noteRow = hstack(@[ _noteIcon, noteText, _noteButton ], 12);
+  noteRow.detachesHiddenViews = YES;
   noteRow.edgeInsets = NSEdgeInsetsMake(0, 16, 0, 20);
   [noteRow.heightAnchor constraintEqualToAnchor:noteText.heightAnchor constant:20].active = YES;
   NSView* note = glassCapsule(noteRow, 18);
-  _note = [SSPassThrough new]; // (to read only: the clicks are the picture's)
+  SSPassThrough* read = [SSPassThrough new]; // (to read only: the clicks are the picture's – but for its button)
+  read.pressed = _noteButton;
+  _note = read;
   _note.translatesAutoresizingMaskIntoConstraints = NO;
   [_note addSubview:note];
   pin(note, _note);
@@ -3865,6 +3978,15 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     in.files = !_filesThere.isObject() ? "offline" : on && !_filesThere["places"].size() ? "none" : on ? "on" : _filesThere["why"].str("offline");
     in.filesText = in.files == "on" ? _filesNow : filewords::noFiles(in.files);
   }
+  in.os = "mac";
+  in.remoteOs = _viewOs;
+  in.shortcuts = settingOn(kShortcuts, true);
+  if (!_filesHost.empty() && _viewKind == "remote") {
+    in.clip = _clip.state();
+    in.clipText = _clip.text();
+    in.clipTake = _clip.takeText();
+    in.clipUse = settingOn(kClipUse, true);
+  }
   in.guest = _guest;
   in.guestUntil = _guestUntil;
   in.user = gAccount.isObject() ? gAccount["user"].str("") : "";
@@ -3912,20 +4034,34 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 }
 
 - (void)note:(NSString*)title sub:(NSString*)sub icon:(NSString*)icon color:(NSColor*)color {
+  [self note:title sub:sub icon:icon color:color seconds:6 does:"" label:@""];
+}
+
+/** does: what its button is for (panelAction; "": it has none). */
+- (void)note:(NSString*)title sub:(NSString*)sub icon:(NSString*)icon color:(NSColor*)color seconds:(double)seconds does:(const std::string&)does label:(NSString*)words {
+  _noteDoes = does;
+  _noteButton.title = words;
+  _noteButton.hidden = does.empty();
   _noteIcon.image = symbol(icon, 19, NSFontWeightSemibold);
   _noteIcon.contentTintColor = color;
   _noteTitle.stringValue = title;
   _noteTitle.textColor = color;
   _noteSub.stringValue = sub;
-  _noteSub.preferredMaxLayoutWidth = std::clamp<CGFloat>(_video.bounds.size.width - 110, 120, 440);
+  _noteSub.preferredMaxLayoutWidth = std::clamp<CGFloat>(_video.bounds.size.width - 110 - (does.empty() ? 0 : 130), 120, 440);
   _note.hidden = NO;
   animateAlpha(_note, 1, 0.15);
   [_noteTimer invalidate];
   __weak SSWin* weak = self;
-  _noteTimer = [NSTimer scheduledTimerWithTimeInterval:6 repeats:NO block:^(NSTimer*) { [weak hideNote]; }];
+  _noteTimer = [NSTimer scheduledTimerWithTimeInterval:seconds repeats:NO block:^(NSTimer*) { [weak hideNote]; }];
   NSAccessibilityPostNotificationWithUserInfo(_window, NSAccessibilityAnnouncementRequestedNotification,
                                               @{NSAccessibilityAnnouncementKey : [NSString stringWithFormat:@"%@. %@", _noteTitle.stringValue, _noteSub.stringValue],
                                                 NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh)});
+}
+
+- (void)notePressed {
+  const std::string what = _noteDoes;
+  [self hideNote];
+  if (!what.empty()) [self panelAction:what];
 }
 
 - (void)hideNote {
@@ -3945,6 +4081,14 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   if (what == "leave") return [self leavePressed];
   if (what == "quit") return [NSApp terminate:nil];
   if (what == "files") return [self showFiles:nil];
+  if (what == "take") return [self takeCopied];
+  if (what == "access") return openPrivacyPane(@"Pasteboard");
+  if (what == "clip" || what == "shortcuts") {
+    NSString* key = what == "clip" ? kClipUse : kShortcuts;
+    [NSUserDefaults.standardUserDefaults setBool:!settingOn(key, true) forKey:key];
+    if (gExchange) gExchange->ask(Json::object().set("do", "clip").set("use", settingOn(kClipUse, true)));
+    return [NSNotificationCenter.defaultCenter postNotificationName:kClipSet object:nil];
+  }
   if (what == "back") return [self stopCapture:panel::Stop::Button];
   if (!_engine) return;
   if (what == "start") {
@@ -3957,6 +4101,8 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     _engine->requestControl(false);
   } else if (what == "pair") {
     [self pair];
+  } else if (what == "paste-plain") {
+    _engine->paste(true);
   }
 }
 
@@ -4052,12 +4198,26 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   [self filesEvent:e];
 }
 
+/** What the computer on the other side is called ("": not known). */
+- (std::string)otherName {
+  const std::string name = _filesThere["name"].str("");
+  return name.empty() ? [self remoteKnown:"name"] : name;
+}
+
 - (void)filesEvent:(const Json&)e {
   if (_filesHost.empty()) return;
   const std::string& what = e["what"].str();
   const bool ours = e["host"].str("") == _filesHost;
+  if (e["type"].str("") == "clip") {
+    if (ours) [self clipTold:e];
+    return;
+  }
   if (what == "there" && ours) {
     _filesThere = e;
+    _clip.name([self otherName]);
+    [self updatePanel];
+  } else if (what == "refused" && (e["ask"].str("") == "clip" || e["ask"].str("") == "take") && !_files) {
+    if (_current == _viewer) [self clipNote:_clip.refused(e["no"].str(""), e["ask"].str("") == "clip")];
     [self updatePanel];
   } else if (what == "transfers") {
     int running = 0;
@@ -4077,6 +4237,59 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 
 - (int)filesRunning {
   return _filesRunning;
+}
+
+/* ---- one clipboard for the two: its words are common/clip_words.h's */
+
+/** What was copied or pasted, or why it was not: the panel keeps it, and it is said over the picture for a moment. */
+- (void)clipTold:(const Json&)e {
+  const std::string now = panel::clockText(int64_t(NSDate.date.timeIntervalSince1970 * 1000));
+  [self clipNote:_clip.on(e, now.substr(0, 5))];
+  [self updatePanel];
+}
+
+- (void)clipNote:(const clipwords::Note&)n {
+  if (n.title.empty()) return;
+  _panel.tell(n.title, n.sub, n.wrong ? panel::Tone::Warn : panel::Tone::Off, int64_t(NSDate.date.timeIntervalSince1970 * 1000));
+  [self note:S(n.title) sub:S(n.sub) icon:n.wrong ? @"exclamationmark.triangle.fill" : @"doc.on.clipboard.fill" color:n.wrong ? NSColor.systemYellowColor : NSColor.labelColor
+     seconds:n.wrong || !n.action.empty() ? 8 : 3 does:n.action label:S(clipwords::label(n.action))];
+}
+
+/** This Mac's own switches: in force at once, in every window. */
+- (void)clipSet {
+  _clip.use(settingOn(kClipUse, true));
+  if (_engine && _current == _viewer) _engine->setOwnShortcuts(settingOn(kShortcuts, true));
+  [self updatePanel];
+}
+
+/** The files that were copied on the other computer: into a folder that is chosen now. */
+- (void)takeCopied {
+  const Json files = _clip.take();
+  if (!files.isObject() || !gExchange) return;
+  NSOpenPanel* p = [NSOpenPanel openPanel];
+  p.canChooseDirectories = YES;
+  p.canChooseFiles = NO;
+  p.canCreateDirectories = YES;
+  p.prompt = @"Mentés ide";
+  p.message = S(clipwords::what(files) + ". Melyik mappába mentsük?");
+  NSString* here = [NSUserDefaults.standardUserDefaults stringForKey:kFilesHere];
+  p.directoryURL = [NSURL fileURLWithPath:here.length ? here : S(macUsualFolders().front().path)];
+  __weak SSWin* weak = self;
+  const std::string host = _filesHost;
+  [p beginSheetModalForWindow:_window
+            completionHandler:^(NSModalResponse r) {
+              NSString* path = p.URL.path;
+              if (r == NSModalResponseOK && path.length) dispatch_async(dispatch_get_main_queue(), ^{ [weak save:files from:host to:path]; }); // (once that sheet is gone)
+            }];
+}
+
+- (void)save:(Json)files from:(std::string)host to:(NSString*)path {
+  if (!gExchange || _filesHost != host) return;
+  for (const Json& g : files["files"].items())
+    if (g.size() == 3)
+      gExchange->ask(Json::object().set("do", "get").set("ask", "take").set("host", host).set("place", g.items()[0]).set("way", g.items()[1]).set("names", g.items()[2]).set("to", U(path)));
+  [self clipNote:_clip.saving(files, U([NSFileManager.defaultManager displayNameAtPath:path]))];
+  [self updatePanel];
 }
 
 /** Files are still on their way: nothing is lost by leaving, but they stop. Asked first. */
@@ -4386,6 +4599,8 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _filesNow.clear();
   _filesRunning = 0;
   _filesAsked.clear();
+  _clip = clipwords::State();
+  _viewOs.clear();
   [self refreshArrow];
 }
 
@@ -4511,7 +4726,8 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     if (![name isKindOfClass:NSString.class]) return std::nullopt;
     return U(name);
   };
-  cfg.exchange = appExchange(); // (files, in a control session)
+  cfg.exchange = appExchange(); // (files and one clipboard, in a control session)
+  cfg.ownShortcuts = settingOn(kShortcuts, true);
   _player.reset(new MacPlayer(_video.layer));
   _audioOut.reset(new MacAudioOut());
   _audioOut->setVolume(_muted ? 0.0f : float(_volume.doubleValue / 100));
@@ -5004,6 +5220,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
       _viewPads = int(e["pads"].num(0));
       _viewScreens = int(e["screens"].num(1));
       _viewScreen = int(e["screen"].num(0));
+      _viewOs = e["os"].str("");
     }
     const std::string why = e["why"].str("");
     _controlNote = why == "unsupported"          ? @"Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Zeylu fut rajta)"
@@ -5022,8 +5239,12 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   } else if (type == "files-with" && _current == _viewer) {
     if (_filesHost == e["host"].str("")) return;
     _filesHost = e["host"].str("");
+    _clip.begin("mac", [self otherName]);
+    _clip.use(settingOn(kClipUse, true));
     if (gExchange) gExchange->ask(Json::object().set("do", "state")); // (what was going on with it before)
     [self updatePanel];
+  } else if (type == "paste" && _current == _viewer) {
+    [self clipTold:e];
   } else if (type == "screens" && _current == _viewer) {
     _viewScreens = int(e["screens"].num(1));
     _viewScreen = int(e["screen"].num(0));
@@ -5387,6 +5608,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     _pointerHeld = true;
   }
   if (_screen.on()) [self tuckBar];
+  engine->setDriving(true);
   [self tellPlaceNow];
   [self refreshArrow];
   NSLog(@"CAPTURE raw=%s keyboard-access=%s", got.c_str(), MacInputCapture::keyboardAccess().c_str());
@@ -5420,6 +5642,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   input::Event none; // nothing held any more: the computer lets go of every key and button
   none.type = input::kState;
   [self sendRemote:none];
+  if (_engine) _engine->setDriving(false); // (what is copied here from now on stays here)
   [self tick];
 }
 
@@ -6496,8 +6719,10 @@ static const NSInteger kFilesTag = 700; // (the menu's lines about files that ar
   std::string _pairId; // … and the request it is about
   NSAlert* _controlAlert; // the question about control, the same way
   std::string _controlId, _controlPrompt;
-  std::shared_ptr<Exchange> _exchange; // files, for the devices that come in: in the folders the owner chose, while that is on
+  std::shared_ptr<Exchange> _exchange; // files, for the devices that come in: in the folders the owner chose, while that is on – and the clipboard
   Json _moving;                        // what they do with them now (exchange.h: host)
+  NSString* _clipWith;                 // whose clipboard is this Mac's now; nil: nobody's
+  NSMenuItem *_clipItem, *_clipOff;
   std::string _smokeFiles;             // (CI: the folder that may be used)
 }
 
@@ -6536,6 +6761,12 @@ static const NSInteger kFilesTag = 700; // (the menu's lines about files that ar
   _dismissItem = [menu addItemWithTitle:@"Kapcsolat bontása" action:@selector(dismiss) keyEquivalent:@""];
   _dismissItem.target = self;
   _dismissItem.hidden = YES;
+  _clipItem = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+  _clipItem.enabled = NO;
+  _clipOff = [menu addItemWithTitle:S(clipwords::kStopSharing) action:@selector(stopClipboard) keyEquivalent:@""];
+  _clipOff.target = self;
+  _clipOff.indentationLevel = 1;
+  _clipItem.hidden = _clipOff.hidden = YES;
   _waitingItem = [menu addItemWithTitle:@"" action:@selector(openApp) keyEquivalent:@""];
   _waitingItem.target = self;
   _waitingItem.hidden = YES;
@@ -6578,26 +6809,38 @@ static const NSInteger kFilesTag = 700; // (the menu's lines about files that ar
   _tokenTimer = [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(checkToken) userInfo:nil repeats:YES];
   // who comes in and what they may do: set in the app's profile, or in the menu here – and in force at once
   if (!_smoke)
-    for (NSString* key in @[ kOwnDevices, kAgentView, kAgentControl, kAgentFiles, kAgentPlaces, kUnattended, kAgentPaired ]) [NSUserDefaults.standardUserDefaults addObserver:self forKeyPath:key options:0 context:nil];
+    for (NSString* key in @[ kOwnDevices, kAgentView, kAgentControl, kAgentClip, kAgentFiles, kAgentPlaces, kUnattended, kAgentPaired ]) [NSUserDefaults.standardUserDefaults addObserver:self forKeyPath:key options:0 context:nil];
   if (!_smoke || !_smokeFiles.empty()) {
     __weak SSAgent* weak = self;
-    _exchange = makeExchange(false, ^(const Json& e) { [weak filesEvent:e]; });
+    _exchange = makeExchange(false, macClipboard(_smoke ? nil : NSPasteboard.generalPasteboard), ^(const Json& e) { [weak filesEvent:e]; });
     [self tellPlaces];
   }
   [self start];
 }
 
-/** Which folders, and which direction – in force at once, for what is on its way, too. */
+/** Which folders, and which direction; whether the clipboard is shared – in force at once, for what is on its way, too. */
 - (void)tellPlaces {
-  if (_exchange) _exchange->policy(_smoke ? places::policy(true, {places::Place{_smokeFiles, "Próba"}}) : places::policy(agentFilesOn(), agentPlaces()));
+  if (!_exchange) return;
+  Json policy = _smoke ? places::policy(true, {places::Place{_smokeFiles, "Próba"}}) : places::policy(agentFilesOn(), agentPlaces());
+  _exchange->policy(policy.set("clipboard", _smoke || agentClipOn()));
 }
 
 - (void)filesEvent:(const Json&)e {
+  if (e["type"].str("") == "clip") {
+    if (e["what"].str("") != "with") return;
+    _clipWith = e["on"].b(false) ? S(e["name"].str("")) : nil;
+    return [self log:_clipWith ? "CLIPBOARD with " + U(_clipWith) : std::string("CLIPBOARD own")];
+  }
   if (e["what"].str("") != "host") return;
   const bool was = _moving["list"].size() > 0;
   _moving = e;
   if (was != (_moving["list"].size() > 0)) [self log:std::string("FILES ") + (was ? "end" : "begin")];
   if (_connected) [self setState:[self online]];
+}
+
+- (void)stopClipboard {
+  [NSUserDefaults.standardUserDefaults setBool:NO forKey:kAgentClip]; // (in force at once; the profile's switch shows it)
+  [self settingsChanged];
 }
 
 - (void)stopFiles:(NSMenuItem*)item {
@@ -6660,6 +6903,8 @@ static NSString* nameOf(const Json& viewer) {
   _unattendedItem.state = [self unattended] ? NSControlStateValueOn : NSControlStateValueOff;
   _takeBackItem.hidden = _controller.empty();
   _dismissItem.hidden = _watching == 0;
+  _clipItem.hidden = _clipOff.hidden = !_clipWith;
+  _clipItem.title = S(clipwords::sharedWith(U(_clipWith)));
   // what is copied now, each with a way to stop it
   for (NSMenuItem* old in [menu.itemArray copy])
     if (old.action == @selector(stopFiles:) || old.tag == kFilesTag) [menu removeItem:old];

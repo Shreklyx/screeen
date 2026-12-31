@@ -229,6 +229,74 @@ int main() {
   p.update(in, at + 95000);
   CHECK(p.log().size() == entries + 2 && p.log()[0].text == "A fájlátvitelt kikapcsolták" && p.log()[0].detail == in.filesText);
 
+  // one clipboard: only while this one drives the other, by both sides' switches; what stands against it, what can be done
+  auto has = [](const View& v, const std::string& id) {
+    for (const Action& a : v.clip) if (a.id == id) return true;
+    return false;
+  };
+  auto option = [](const View& v, const std::string& id) {
+    for (const Option& o : v.options) if (o.id == id) return o;
+    return Option{};
+  };
+  CHECK(row(p.view(), "clip").id.empty() && p.view().clip.empty() && p.view().options.empty());
+  in.kind = "remote";
+  in.control = "off";
+  in.capturing = false;
+  in.clip = "control";
+  in.clipText = "Közös lesz, amikor te irányítod a másik gépet";
+  in.os = "mac";
+  in.remoteOs = "windows";
+  p.update(in, at + 96000);
+  size_t lines = p.log().size();
+  CHECK(row(p.view(), "clip").state == "Külön" && row(p.view(), "clip").detail == in.clipText && p.view().clip.empty() && p.view().options.empty());
+  in.control = "granted";
+  in.clip = "on";
+  in.clipText = "Onnan ide: szöveg, 12 karakter (14:32)";
+  p.update(in, at + 97000);
+  CHECK(row(p.view(), "clip").state == "Közös" && row(p.view(), "clip").tone == Tone::On && row(p.view(), "clip").detail == in.clipText);
+  CHECK(p.log().size() == lines + 2 && p.log()[0].text == "Közös a két gép vágólapja" && p.log()[1].text == "Megkaptad az irányítást");
+  CHECK(p.view().clip.empty() && option(p.view(), "clip").on && option(p.view(), "shortcuts").label == "⌘ helyett Ctrl megy át");
+  in.capturing = true;
+  in.clipTake = "3 fájl mentése ide…";
+  in.shortcuts = false;
+  in.clipText = "Ott másoltad: 3 fájl, 2,1 MB"; // (what was copied is told apart from this)
+  p.update(in, at + 98000);
+  lines = p.log().size();
+  CHECK(has(p.view(), "paste-plain") && has(p.view(), "take") && p.view().clip[0].label == in.clipTake && !option(p.view(), "shortcuts").on);
+  p.tell("Másolva innen: ANNA-PC", "3 fájl, 2,1 MB", Tone::Remote, at + 98500);
+  CHECK(p.log().size() == lines + 1 && p.log()[0].text == "Másolva innen: ANNA-PC" && p.log()[0].at == at + 98500);
+  in.os = "windows";
+  in.remoteOs = "mac";
+  CHECK(option(p.describe(in, at), "shortcuts").label == "Ctrl helyett ⌘ megy át");
+  in.remoteOs = "windows"; // (the same keys on both, or it is not known what the other one is)
+  CHECK(option(p.describe(in, at), "shortcuts").id.empty());
+  in.remoteOs.clear();
+  CHECK(option(p.describe(in, at), "shortcuts").id.empty());
+  in.clip = "own";
+  in.clipUse = false;
+  in.clipText = "Ezen a gépen kikapcsoltad";
+  p.update(in, at + 99000);
+  CHECK(p.log().size() == lines + 2 && p.log()[0].text == "Kikapcsoltad a közös vágólapot" && row(p.view(), "clip").state == "Külön" && p.view().clip.empty());
+  CHECK(!option(p.view(), "clip").on && !option(p.view(), "clip").id.empty()); // (the way back on)
+  { // … and on again, until the other computer has answered: the switch stays where it is
+    auto wait = in;
+    wait.clip = "wait", wait.clipUse = true;
+    auto q = p;
+    const size_t before = q.log().size();
+    q.update(wait, at + 99500);
+    CHECK(row(q.view(), "clip").state == "Külön" && option(q.view(), "clip").on && q.log().size() == before);
+  }
+  in.clip = "on";
+  in.clipUse = true;
+  p.update(in, at + 100000);
+  in.clip = "off";
+  in.clipText = "A másik gép gazdája kapcsolhatja be";
+  p.update(in, at + 101000);
+  CHECK(p.log().size() == lines + 4 && p.log()[0].text == "A közös vágólapot kikapcsolták" && p.log()[0].detail == in.clipText && option(p.view(), "clip").id.empty());
+  in.kind = "gaming"; // (no shortcuts are translated in a game)
+  in.remoteOs = "mac";
+  CHECK(option(p.describe(in, at), "shortcuts").id.empty());
+
   // a watching room: nothing about control, no buttons for it
   const int before = p.revision();
   p.clear();

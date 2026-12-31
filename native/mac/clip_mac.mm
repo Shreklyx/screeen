@@ -173,9 +173,11 @@ Bytes macPng(const Bytes& picture) {
 
 std::shared_ptr<clip::Board> macBoard(NSPasteboard* of) { return std::make_shared<MacBoard>(of); }
 
-clip::Setup macClipboard() {
+void macClipLook(NSPasteboard* of) { (void)[of stringForType:NSPasteboardTypeString]; }
+
+clip::Setup macClipboard(NSPasteboard* of) {
   clip::Setup s;
-  s.board = macBoard(NSPasteboard.generalPasteboard);
+  s.board = macBoard(of ?: [NSPasteboard pasteboardWithUniqueName]);
   s.onBoard = [](std::function<void()> fn) {
     auto kept = std::make_shared<std::function<void()>>(std::move(fn));
     dispatch_async(dispatch_get_main_queue(), ^{ (*kept)(); });

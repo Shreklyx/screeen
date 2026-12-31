@@ -63,6 +63,10 @@ inline std::string What(const Json& e) {
 /** What the note's button says. */
 inline std::string label(const std::string& action) { return action == "take" ? "Mentés ide…" : action == "files" ? "Fájlok…" : action == "access" ? "Beállítások…" : ""; }
 
+/* what its owner sees at the computer that is controlled */
+inline std::string sharedWith(const std::string& name) { return "Közös a vágólap vele: " + (name.empty() ? "egy eszköz" : name); }
+inline constexpr const char* kStopSharing = "Közös vágólap kikapcsolása";
+
 /** What is known of the clipboard of one connection, from what the exchange ({type: clip}, exchange.h) and the engine
  *  ({type: paste}, engine.h) tell. */
 class State {
@@ -84,12 +88,12 @@ class State {
     if (e["type"].str("") == "paste") return paste(e);
     if (kind == "there") {
       on_ = e["on"].b(false), why_ = e["why"].str(""), known_ = true;
-      if (!on_) take_ = Json(), last_.clear();
+      if (!on_) take_ = saved_ = Json(), last_.clear();
     } else if (kind == "here") {
       last_ = "Itt másoltad: " + what(e) + ". Nyisd meg ott a célmappát, és illeszd be";
     } else if (kind == "went") {
       if (e.has("no")) return {};
-      fresh_ = "Innen: " + own() + " · " + what(e), take_ = Json();
+      fresh_ = "Innen: " + own() + " · " + what(e), take_ = saved_ = Json();
       last_ = "Innen oda: " + what(e) + " (" + clock + ")";
     } else if (kind == "came") {
       return came(e, clock);
@@ -101,20 +105,34 @@ class State {
     return {};
   }
 
-  /** For the panel (panel::Input): "on", or why not: "off" its owner, "none" its app is older, "own" switched off here; "": nothing
-   *  is known of it (nobody controls it yet). */
-  std::string state() const { return !known_ ? "" : !use_ ? "own" : on_ ? "on" : why_ == "control" ? "" : why_ == "none" ? "none" : "off"; }
+  /** For the panel (panel::Input): "on", or why not: "off" its owner, "none" its app is older, "control" we do not control it
+   *  now, "own" switched off here, "wait" on again here, and the other one has not answered yet; "": nothing is known of it. */
+  std::string state() const {
+    if (!known_) return "";
+    return !use_ ? "own" : on_ ? "on" : why_ == "control" || why_ == "none" ? why_ : why_ == "yours" ? "wait" : "off";
+  }
   std::string text() const {
     const std::string s = state();
     if (s == "own") return "Ezen a gépen kikapcsoltad";
+    if (s == "wait") return "Egyeztetés a másik géppel…";
     if (s == "none") return "A másik gépen frissíteni kell hozzá a Zeylut";
     if (s == "off") return "A másik gép gazdája kapcsolhatja be";
+    if (s == "control") return "Közös lesz, amikor te irányítod a másik gépet";
     return s == "on" ? last_.empty() ? "Amit az egyik gépen másolsz, a másikon beillesztheted" : last_ : "";
   }
   /** The files that were copied there and can be saved here ({files, count, …} of what came): null – none. */
   const Json& take() const { return take_; }
   std::string takeText() const { return take_.isObject() ? items(take_["count"].num(0), take_["folders"].num(0)) + " mentése ide…" : ""; }
-  void taken() { take_ = Json(); }
+  /** `files` (take(), when the folder was asked for) are being saved into it now. */
+  Note saving(const Json& files, const std::string& folder) {
+    if (take_.isObject() && take_.dump() == files.dump()) saved_ = take_, take_ = Json(); // (something newer may have been copied there meanwhile)
+    return {"Mentés ide: " + folder, what(files) + ", innen: " + that() + ". Követheted a Fájlok ablakban" + here_.files + ".", "files", false};
+  }
+  /** Files that were pasted there (put), or saved here, and not even the beginning of it was made. */
+  Note refused(const std::string& no, bool put) {
+    if (!put && !take_.isObject()) take_ = saved_; // (it can be tried again)
+    return {"A másolás nem indult el", filewords::refused(no, put), "files", true};
+  }
 
  private:
   std::string that() const { return there_.empty() ? "a másik gép" : there_; }
@@ -124,7 +142,7 @@ class State {
     const std::string kind = e["kind"].str(""), why = e["why"].str("");
     if (kind == "broken") return {"A másolás félbeszakadt", "Megszakadt a kapcsolat a másik géppel. Másold ki ott újra.", "", true};
     if (!e["kept"].b(false)) return {}; // (something newer was copied here)
-    take_ = Json();
+    take_ = saved_ = Json();
     if (kind == "other") {
       if (why == "closed") return {"A másik Mac nem adja át, amit ott másolnak", "Ott engedélyezhető a Zeylunak: Rendszerbeállítások, Adatvédelem és biztonság, Beillesztés más appokból.", "", true};
       if (why == "big") return {"Ez túl nagy a közös vágólapnak", "Legfeljebb 64 MB mehet át. Mentsd ott fájlba, és hozd át a Fájlok ablakban" + here_.files + ".", "files", true};
@@ -139,7 +157,7 @@ class State {
     }
     const double count = e["count"].num(0), outside = e["outside"].num(0);
     if (count < 1) return {"Ezt nem hozhatod át", "A másik gép gazdája nem engedélyezte azt a mappát.", "files", true};
-    take_ = e, last_ = "Ott másoltad: " + what(e);
+    take_ = e, saved_ = Json(), last_ = "Ott másoltad: " + what(e);
     std::string sub = what(e) + ". ";
     if (outside > 0) sub += "További " + filewords::count(uint64_t(outside)) + " nem hozható át: nincs engedélyezett mappában. ";
     const bool big = std::strtod(e["bytes"].str("0").c_str(), nullptr) > kByItself;
@@ -187,6 +205,7 @@ class State {
                                  : Note{"Ezen a gépen most foglalt a vágólap", "Egy másik alkalmazás éppen használja. Próbáld újra.", "", true};
     if (why == "closed") return {over, "A közös vágólapot közben kikapcsolták a másik gépen.", "", true};
     if (why == "big") return {"Ez túl nagy a közös vágólapnak", "Legfeljebb 64 MB mehet át. Mentsd fájlba, és másold át a Fájlok ablakban" + here_.files + ".", "files", true};
+    if (why == "other") return {"Ezt csak itt illesztheted be", "Olyasmit másoltál, amit csak ennek a gépnek az alkalmazásai értenek.", "", true};
     if (why == "notext") return {"Nincs szöveg a vágólapon", "Sima szövegként csak szöveget lehet beilleszteni.", "", true};
     if (why == "board") return {"A másik gépen most foglalt a vágólap", "Egy ottani alkalmazás éppen használja. Próbáld újra.", "", true};
     if (why == "rules") return {"Ezt a másik gép nem veszi át", "Hibás a tartalma, vagy túl nagy a kép.", "", true};
@@ -199,7 +218,7 @@ class State {
   Here here_ = here("");
   std::string there_, why_, last_, fresh_; // (fresh: what the next paste will bring there, not told yet)
   bool on_ = false, known_ = false, use_ = true;
-  Json take_;
+  Json take_, saved_; // (saved: on its way into a folder here)
 };
 
 }  // namespace ss::clipwords

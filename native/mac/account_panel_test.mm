@@ -48,7 +48,24 @@
 - (void)refreshAgent;
 @end
 
+/** Driving the other computer as startCapture and stopCapture: do – without reading this Mac's devices. */
+@implementation SSWin (Driven)
+- (void)driveIt {
+  [self setValue:@YES forKey:@"capturing"];
+  _engine->setDriving(true);
+  [self updatePanel];
+}
+- (void)press:(const std::vector<int>&)keys { // (down in this order, up in the other)
+  input::Event e;
+  e.type = input::kKey, e.b = 1;
+  for (const int k : keys) e.a = k, [self sendRemote:e];
+  e.b = 0;
+  for (auto k = keys.rbegin(); k != keys.rend(); ++k) e.a = *k, [self sendRemote:e];
+}
+@end
+
 static NSString* folder = nil;
+static NSURL* opened = nil; // (what the app would have shown its user elsewhere: in System Settings)
 
 static void draw(NSView* v, NSString* name);
 
@@ -114,6 +131,14 @@ static int times(NSView* v, NSString* text) { // (in how many labels it can be r
   int n = [v isKindOfClass:NSTextField.class] && [((NSTextField*)v).stringValue containsString:text] ? 1 : 0;
   for (NSView* s in v.subviews) n += times(s, text);
   return n;
+}
+
+static NSSwitch* switched(NSView* v, NSString* label) { // (a switch, by what it says to whoever cannot see it)
+  if (v.hiddenOrHasHiddenAncestor) return nil;
+  if ([v isKindOfClass:NSSwitch.class] && [v.accessibilityLabel isEqualToString:label]) return (NSSwitch*)v;
+  for (NSView* s in v.subviews)
+    if (NSSwitch* one = switched(s, label)) return one;
+  return nil;
 }
 
 static NSButton* described(NSView* v, NSString* label) { // (a button, by how what it says to whoever cannot see it begins)
@@ -451,6 +476,85 @@ static void live(const std::string& server, const std::string& room) {
   draw(files.window.contentView, @"elo-3b-fajlok");
   seen = win.window.contentView;
 
+  // one clipboard for the two, while the other computer is driven from here (this Mac's is the test's own, that one's made up)
+  auto board = StandInPasteboard.generalPasteboard;
+  auto there = [](NSString* json) { // (what its user does there)
+    const int f = open([@(getenv("SS_DIR")) stringByAppendingPathComponent:@"pc.in"].fileSystemRepresentation, O_WRONLY | O_NONBLOCK);
+    NSData* line = [[json stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    check(f >= 0 && write(f, line.bytes, line.length) == ssize_t(line.length), "(told to the other computer)");
+    if (f >= 0) close(f);
+  };
+  auto realPath = [](NSString* path) { return @(realpath(path.fileSystemRepresentation, nullptr) ?: ""); };
+  auto pastes = [] { return int([logOf(@"pc.log") componentsSeparatedByString:@"\nPASTED "].count) - 1; };
+  auto pasted = [&](NSString* text) { return [[logOf(@"pc.log") componentsSeparatedByString:@"\nPASTED "].lastObject containsString:text]; };
+  auto copyHere = [&](NSString* text) {
+    [board clearContents];
+    [board setString:text forType:NSPasteboardTypeString];
+  };
+  NSView *panelView = view(@"panelView"), *note = view(@"note");
+  const std::vector<int> paste = {227, 25}; // (⌘V)
+  copyHere(@"ezt még előtte másoltam ide");
+  check(wait(10, ^{ return within(panelView, @"Közös") && within(panelView, @"Amit az egyik gépen másolsz"); }), "one clipboard for the two: the panel says so");
+  check(pastes() == 0 && copied().length, "(nothing has gone there by itself)");
+  [win driveIt];
+  [win press:paste];
+  check(wait(10, ^{ return pastes() == 1; }) && pasted(@"ezt még előtte másoltam ide"), "driven: ⌘V there pastes what was copied here before");
+  check(wait(5, ^{ return within(note, @"Beillesztve ide: Irodai gép") && within(note, @"Innen: ez a Mac"); }), "… said where from and where to");
+  check([logOf(@"pc.log") containsString:@"\"key\":224"] && ![logOf(@"pc.log") containsString:@"\"key\":227"], "… it got its own Ctrl for our ⌘");
+  there(@"{\"board\":{\"text\":\"ott másoltam: ékezet és 😀\"}}");
+  check(wait(10, ^{ return [copied() isEqualToString:@"ott másoltam: ékezet és 😀"]; }) && within(note, @"Másolva innen: Irodai gép"), "copied there: it is on this Mac's clipboard");
+  [win press:paste];
+  check(wait(10, ^{ return pastes() == 2; }) && pasted(@"ott másoltam"), "… and is still theirs, too: pasted there it is the same");
+
+  // files copied there: into a folder chosen here – and by themselves, for ⌘V in the Finder, once this Mac is driven again
+  NSString *photos = [shared stringByAppendingPathComponent:@"Nyári képek.zip"], *desk = S(standInUsual()[1].path);
+  there([NSString stringWithFormat:@"{\"board\":{\"files\":[\"%@\"]}}", realPath(photos)]);
+  check(wait(10, ^{ return named(note, @"Mentés ide…") != nil; }) && named(panelView, @"1 fájl mentése ide…"), "a file copied there: it can be saved here");
+  standInChosen = desk;
+  [named(note, @"Mentés ide…") performClick:nil];
+  check(wait(20, ^{ return [[fm contentsAtPath:[desk stringByAppendingPathComponent:@"Nyári képek.zip"]] isEqualToData:big]; }), "… into the folder that is chosen, byte for byte");
+  [win stopCapture:panel::Stop::Button];
+  __block NSURL* fetched = nil;
+  check(wait(20, ^{
+          fetched = [board readObjectsForClasses:@[ NSURL.class ] options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}].firstObject;
+          return (bool)fetched;
+        }) && [fetched.lastPathComponent.precomposedStringWithCanonicalMapping isEqualToString:@"Nyári képek.zip"] && [[fm contentsAtPath:fetched.path] isEqualToData:big] && [fetched.path containsString:standInNotes()],
+        "back at this Mac: the file itself is on its clipboard, too");
+  check(wait(5, ^{ return within(note, @"Itt is beillesztheted (⌘V)"); }), "… and it is said");
+
+  // files copied here: ⌘V there copies them into the folder that is in front
+  NSString* letter = [mine stringByAppendingPathComponent:@"levél.txt"];
+  [board clearContents];
+  [board writeObjects:@[ [NSURL fileURLWithPath:letter] ]];
+  [win driveIt];
+  [win press:paste];
+  check(wait(10, ^{ return within(note, @"Nyiss meg ott egy mappát"); }) && pastes() == 2, "no folder is open there: nothing is pasted, and it says what to do");
+  [fm createDirectoryAtPath:[shared stringByAppendingPathComponent:@"Ide"] withIntermediateDirectories:YES attributes:nil error:nil];
+  there([NSString stringWithFormat:@"{\"front\":\"%@\"}", realPath([shared stringByAppendingPathComponent:@"Ide"])]);
+  runFor(0.3);
+  [win press:paste];
+  check(wait(20, ^{ return [[NSString stringWithContentsOfFile:[shared stringByAppendingPathComponent:@"Ide/levél.txt"] encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"tőlem, neked\n"]; }), "a folder in front there: the file is in it");
+  check(within(note, @"Másolás ide: Irodai gép, Ide") && pastes() == 2, "… said where to; its apps get no paste of their own");
+
+  // kept apart: with this Mac's switch, and by the other computer's owner
+  [switched(panelView, @"Közös vágólap") performClick:nil];
+  copyHere(@"ez itt marad");
+  there(@"{\"board\":{\"text\":\"ez ott marad\"}}");
+  [win press:paste];
+  check(wait(10, ^{ return pastes() == 3; }) && pasted(@"ez ott marad") && [copied() isEqualToString:@"ez itt marad"] && within(panelView, @"Ezen a gépen kikapcsoltad"), "switched off here: each has its own, and a paste there is that computer's");
+  [switched(panelView, @"Közös vágólap") performClick:nil];
+  check(wait(5, ^{ return [win panelInput].clip == "on"; }), "on again: the two agree on it once more");
+  copyHere(@"ez már átmehet");
+  [win press:paste];
+  check(wait(10, ^{ return pastes() == 4; }) && pasted(@"ez már átmehet"), "… and what is copied here can be pasted there");
+  there([NSString stringWithFormat:@"{\"policy\":{\"files\":true,\"clipboard\":false,\"places\":[{\"id\":\"k\",\"name\":\"Közös\",\"path\":\"%@\",\"read\":true,\"write\":true}]}}", realPath(shared)]);
+  check(wait(10, ^{ return within(panelView, @"A másik gép gazdája kapcsolhatja be"); }), "its owner keeps it apart: seen here at once");
+  copyHere(@"ez sem megy át");
+  [win press:paste];
+  check(wait(10, ^{ return pastes() == 5; }) && !pasted(@"ez sem megy át"), "… and nothing of this Mac's clipboard goes there");
+  [win stopCapture:panel::Stop::Button];
+  shot(win, @"elo-3c-vagolap");
+
   // the same computer only watched: the picture comes, control is not even asked for – and can be, from inside
   [named(view(@"panelView"), @"Kilépés a szobából") performClick:nil];
   check(![win valueForKey:@"files"], "out of the room: its files window goes with it");
@@ -490,6 +594,10 @@ int main(int argc, char** argv) {
     const IMP nothing = imp_implementationWithBlock(^(id, void*, void*) {});
     method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:)), nothing);
     answerQuestions();
+    method_setImplementation(class_getInstanceMethod(object_getClass(NSWorkspace.sharedWorkspace), @selector(openURL:)), imp_implementationWithBlock(^BOOL(id, NSURL* u) {
+                               opened = u;
+                               return YES;
+                             }));
     if (onServer) {
       live(argv[2], argv[3]);
       printf("%s\n", failures ? "FAILED" : "all passed");
@@ -686,6 +794,31 @@ int main(int argc, char** argv) {
     check(!agentViewOn() && agentControlOn() && !((NSSwitch*)view(@"controlSwitch")).enabled && ((NSSwitch*)view(@"controlSwitch")).state == NSControlStateValueOff, "not even to be watched: then nobody drives it either – what was chosen for that is kept");
     flip(@"viewSwitch");
     check(agentViewOn() && ((NSSwitch*)view(@"controlSwitch")).enabled && ((NSSwitch*)view(@"controlSwitch")).state == NSControlStateValueOn, "… and is there again with it");
+
+    // one clipboard with whoever controls this Mac: on from the beginning, off with a switch of its own
+    NSSwitch* clipboard = (NSSwitch*)view(@"clipSwitch");
+    check(agentClipOn() && clipboard.enabled && clipboard.state == NSControlStateValueOn && within(view(@"agentGroup"), S(places::kClip)) && within(view(@"agentGroup"), S(places::kClipHint)), "the clipboard: shared with whoever controls this Mac");
+    flip(@"controlSwitch");
+    check(!clipboard.enabled && clipboard.state == NSControlStateValueOff && agentClipOn(), "nobody controls it: no clipboard either – what was chosen for that is kept");
+    flip(@"controlSwitch");
+    flip(@"clipSwitch");
+    check(!agentClipOn() && clipboard.enabled && clipboard.state == NSControlStateValueOff && agentControlOn(), "controlled, but its clipboard stays its own");
+    flip(@"clipSwitch");
+    check(agentClipOn() && !within(view(@"agentGroup"), @"Beillesztés más appokból"), "… and shared again; what macOS already allows is not in the way");
+    standInClip = ClipAccess::New;
+    [win refreshAgent];
+    NSButton* allow = named(view(@"agentGroup"), @"Engedélyezés…");
+    check(allow && within(view(@"agentGroup"), @"amit itt másolsz, nem megy át"), "macOS has not let the app read what is copied: said, with what is missing because of it");
+    [scroller.contentView scrollToPoint:NSMakePoint(0, NSMaxY([view(@"agentGroup") convertRect:view(@"agentGroup").bounds toView:scroller.documentView]) - NSHeight(scroller.contentView.bounds) + 40)];
+    [scroller reflectScrolledClipView:scroller.contentView];
+    shot(win, @"mac-29b-vagolap-engedelye");
+    [allow performClick:nil];
+    check(standInLooks == 1 && [opened.absoluteString hasSuffix:@"Privacy_Pasteboard"] && named(view(@"agentGroup"), @"Beállítások…"), "… pressed: looked once, so that macOS has the app in its list, and that list is opened");
+    [named(view(@"agentGroup"), @"Beállítások…") performClick:nil];
+    check(standInLooks == 1, "… once: afterwards it only opens the list");
+    standInClip = ClipAccess::Yes;
+    [win refreshAgent];
+    check(!within(view(@"agentGroup"), @"Beillesztés más appokból"), "allowed there: nothing more is said of it");
 
     // files: off until the owner turns them on; then which folders, and which way
     auto places = [&] { return view(@"places"); };
@@ -885,6 +1018,78 @@ int main(int argc, char** argv) {
     check(!window(), "… once: it is not opened again and again for the same one");
     files("{\"what\":\"transfers\",\"list\":[]}");
     check([win filesRunning] == 0 && within(view(@"panelView"), @"Másolhatsz"), "nothing on its way any more");
+    [win updatePanel];
+
+    // one clipboard for the two
+    settingsHere = true;
+    auto clip = [&](const std::string& json) { [win filesEvent:Json::parse(json).set("type", "clip")]; };
+    auto copiedThere = [&](const char* rest) { clip(std::string("{\"what\":\"came\",\"host\":\"PC\",\"kept\":true,") + rest + "}"); };
+    NSView* note = view(@"note");
+    NSView* says_ = view(@"panelView");
+    check(!within(says_, @"Vágólap"), "nothing is known of the other computer's clipboard: nothing is said");
+    clip("{\"what\":\"there\",\"host\":\"MASIK\",\"on\":true}");
+    check(!within(says_, @"Vágólap"), "… what another computer allows is not this one's");
+    clip("{\"what\":\"there\",\"host\":\"PC\",\"on\":false,\"why\":\"off\"}");
+    check(within(says_, @"Vágólap") && within(says_, @"Külön") && within(says_, @"A másik gép gazdája kapcsolhatja be"), "its owner keeps it apart: said so, with who can change it");
+    clip("{\"what\":\"there\",\"host\":\"PC\",\"on\":true}");
+    check(within(says_, @"Közös") && within(says_, @"Amit az egyik gépen másolsz, a másikon beillesztheted"), "shared: what it is good for");
+    copiedThere("\"kind\":\"text\",\"lines\":1,\"signs\":12");
+    check(within(note, @"Másolva innen: Irodai gép") && within(note, @"Szöveg, 12 karakter. Itt is beillesztheted (⌘V).") && within(says_, @"Onnan ide: szöveg, 12 karakter") && ((NSView*)view(@"noteButton")).hidden,
+          "something copied there: said over the picture and in the panel; there is nothing to press");
+    auto takes = [&](NSView* v) { // (what gets a click in the middle of v)
+      [win.window layoutIfNeeded];
+      return [note hitTest:[note.superview convertPoint:NSMakePoint(NSMidX(v.bounds), NSMidY(v.bounds)) fromView:v]];
+    };
+    check(!takes(note) && !takes(view(@"noteTitle")), "… its clicks are the picture's");
+    copiedThere("\"kind\":\"files\",\"count\":3,\"folders\":0,\"bytes\":\"2100000\",\"outside\":0,\"files\":[[\"a\",[\"Nyár\"],[\"egy.jpg\",\"kettő.jpg\",\"három.jpg\"]]]");
+    NSButton* save = (NSButton*)view(@"noteButton");
+    check(!save.hidden && [save.title isEqualToString:@"Mentés ide…"] && within(note, @"3 fájl, 2,1 MB") && takes(save) == save && !takes(view(@"noteTitle")), "files copied there: they can be saved here with one press, which only this button takes");
+    check(named(says_, @"3 fájl mentése ide…") != nil, "… and from the panel, after the note is gone");
+    [win.window layoutIfNeeded];
+    shot(win, @"mac-31-vagolap");
+    [save performClick:nil];
+    check(StandInOpenPanel.last && [StandInOpenPanel.last.message containsString:@"3 fájl, 2,1 MB"] && !StandInOpenPanel.last.canChooseFiles, "which folder: asked then");
+    runFor(0.1);
+    check(named(says_, @"3 fájl mentése ide…") != nil, "… Mégse: they can still be saved");
+    standInChosen = S(standInUsual()[1].path);
+    gFilesTold = Json();
+    [named(says_, @"3 fájl mentése ide…") performClick:nil];
+    check(wait(5, ^{ return within(note, @"Mentés ide: Asztal"); }) && !named(says_, @"3 fájl mentése ide…") && [((NSButton*)view(@"noteButton")).title isEqualToString:@"Fájlok…"], "a folder chosen: said where they go, with the way to follow them");
+    check(wait(5, ^{ return gFilesTold["what"].str("") == "refused"; }), "(that computer is not really there)");
+    [win filesEvent:gFilesTold];
+    check(within(note, @"A másolás nem indult el") && within(note, @"Most nincs kapcsolat ezzel a géppel.") && named(says_, @"3 fájl mentése ide…"), "… it could not even begin: that is said over the picture, too, and it can be tried again");
+    tell("{\"type\":\"paste\",\"state\":\"no\",\"why\":\"closed-here\"}");
+    opened = nil;
+    check(within(note, @"A macOS nem adta át, amit itt másoltál") && [((NSButton*)view(@"noteButton")).title isEqualToString:@"Beállítások…"], "a paste that macOS did not let us make: why, and what helps");
+    [(NSButton*)view(@"noteButton") performClick:nil];
+    check([opened.absoluteString hasSuffix:@"Privacy_Pasteboard"], "… its button opens just that list");
+    NSSwitch* shared = (NSSwitch*)switched(says_, @"Közös vágólap");
+    check(shared && shared.state == NSControlStateValueOn && !switched(says_, @"⌘ helyett Ctrl megy át"), "a switch of this Mac's own for it; none about keys while the other system is not known");
+    [shared performClick:nil];
+    check(!settingOn(kClipUse, true) && within(says_, @"Ezen a gépen kikapcsoltad") && switched(says_, @"Közös vágólap").state == NSControlStateValueOff && within(says_, @"Kikapcsoltad a közös vágólapot"), "… off: in force at once, and written down when");
+    [switched(says_, @"Közös vágólap") performClick:nil];
+    check(settingOn(kClipUse, true) && within(says_, @"Ott másoltad: 3 fájl, 2,1 MB"), "… and on again, with what was copied last");
+    tell("{\"type\":\"control\",\"state\":\"granted\",\"pads\":0,\"os\":\"mac\"}");
+    check(!switched(says_, @"⌘ helyett Ctrl megy át"), "another Mac: ⌘ is ⌘ there");
+    tell("{\"type\":\"control\",\"state\":\"granted\",\"pads\":0,\"os\":\"windows\"}");
+    NSSwitch* keys = switched(says_, @"⌘ helyett Ctrl megy át");
+    check(keys && keys.state == NSControlStateValueOn, "a Windows computer: its own shortcuts for ours, to be switched off");
+    [keys performClick:nil];
+    check(!settingOn(kShortcuts, true) && switched(says_, @"⌘ helyett Ctrl megy át").state == NSControlStateValueOff, "… and it can be");
+    check(!named(says_, @"Beillesztés sima szövegként"), "pasting there: only while it is driven –");
+    [win setValue:@YES forKey:@"capturing"];
+    [win updatePanel];
+    check(named(says_, @"Beillesztés sima szövegként") != nil, "… then without its looks, too");
+    [win.window layoutIfNeeded];
+    shot(win, @"mac-32-vagolap-kapcsoloi");
+    [win setValue:@NO forKey:@"capturing"];
+    tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"gaming\"}");
+    tell("{\"type\":\"control\",\"state\":\"granted\",\"pads\":0,\"os\":\"windows\"}");
+    check(!within(says_, @"Vágólap") && !switched(says_, @"Közös vágólap"), "a game: its keys are the game's, there is no clipboard");
+    tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"remote\"}");
+    tell("{\"type\":\"control\",\"state\":\"granted\",\"pads\":0}");
+    settingsHere = false;
+    [NSUserDefaults.standardUserDefaults removeVolatileDomainForName:NSArgumentDomain];
     [win updatePanel];
 
     // a double click beside the picture is not for this window while the other computer is driven

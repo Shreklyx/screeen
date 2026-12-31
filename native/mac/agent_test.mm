@@ -274,7 +274,7 @@ static void live(NSString* srv) {
   run(@"app.log", app, @[ @"--register", @"anna:jelszo-12345" ]);
   keepSignIn();
   check(loadPassword(@"account-token").length > 20, "(the app is signed in, its sign-in kept)");
-  cli(@"list.log", [app arrayByAddingObjectsFromArray:@[ @"--seconds", @"70" ]]);
+  cli(@"list.log", [app arrayByAddingObjectsFromArray:@[ @"--seconds", @"90" ]]);
 
   // the keychain is locked as the agent starts
   [NSData.data writeToFile:locked atomically:YES];
@@ -393,6 +393,50 @@ static void live(NSString* srv) {
   [v terminate];
   [phoneAsks.fileHandleForWriting closeFile];
   check(says(@"Elérhető: a fiókod"), "(it leaves)");
+
+  // one clipboard with whoever controls this Mac (the test's own one here, a made-up one there), on until it is turned off
+  auto board = StandInPasteboard.generalPasteboard;
+  auto copyHere = [&](NSString* text) {
+    [board clearContents];
+    [board setString:text forType:NSPasteboardTypeString];
+  };
+  theAppSets(@[ @"write", own, @"agentFiles", @"-bool", @"true" ]);
+  copyHere(@"ez még a kapcsolat előttről van");
+  NSPipe* phoneDoes = [NSPipe pipe];
+  auto does = [&](NSString* json) { [phoneDoes.fileHandleForWriting writeData:[[json stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]]; };
+  v = cli(@"clip.log", [watch arrayByAddingObjectsFromArray:@[ @"--files", @"clip-notes", @"--clip", @"--control", @"200", @"--keep-control", @"--seconds", @"45" ]], phoneDoes);
+  auto fromHere = [&](NSString* text) { return told(@"clip.log", text); };
+  check(says(@"Anna telefonja irányítja") && log(@"CLIPBOARD with Anna telefonja") && [[agent menu] containsString:@"Közös a vágólap vele: Anna telefonja|Közös vágólap kikapcsolása"], "the phone controls this Mac: they have one clipboard, the menu says with whom, and can end it");
+  __block long presses = -1;
+  wait(10, ^{ // (what --control presses is over)
+    const long now = [agent pressed];
+    const bool still = now == presses && now > 200;
+    presses = now;
+    runFor(0.3);
+    return still;
+  });
+  does(@"{\"drive\":true}");
+  copyHere(@"a Macen másolva: őű 😀");
+  check(fromHere(@"\"text\":\"a Macen másolva: őű 😀\"") && ![logOf(@"clip.log") containsString:@"kapcsolat előttről"], "copied here: it is on the phone's clipboard, too; what was copied before it came is not");
+  presses = [agent pressed];
+  does(@"{\"board\":{\"text\":\"a telefonon másolva\"}}");
+  does(@"{\"keys\":\"+227 +25 -25 -227\"}");
+  check(wait(8, ^{ return [copied() isEqualToString:@"a telefonon másolva"] && [agent pressed] >= presses + 4; }), "copied on the phone, pasted here: this Mac's clipboard has it before the keys are pressed");
+  [board clearContents];
+  [board writeObjects:@[ [NSURL fileURLWithPath:[given stringByAppendingPathComponent:@"kicsi.txt"]], [NSURL fileURLWithPath:[standInFolder() stringByAppendingPathComponent:@"titok.txt"]] ]];
+  check(fromHere(@"\"kicsi.txt\"") && fromHere(@"\"outside\":1") && ![logOf(@"clip.log") containsString:@"titok.txt"], "files copied here: the one in a folder that is allowed can be taken there – of the other one only that there is one");
+  check([agent choose:@"Közös vágólap kikapcsolása"] && told(@"clip.log", @"\"why\":\"off\"") && !agentClipOn() && wait(5, ^{ return ![[agent menu] containsString:@"Közös a vágólap"]; }), "ended from the menu: over at once, the phone hears it, and it stays off");
+  copyHere(@"ez már csak a Macé");
+  runFor(1.2);
+  check(![logOf(@"clip.log") containsString:@"ez már csak a Macé"] && says(@"Anna telefonja irányítja"), "… what is copied here from then on stays here; the phone still controls");
+  theAppSets(@[ @"write", own, @"agentClipboard", @"-bool", @"true" ]);
+  check(wait(8, ^{ return [[agent menu] containsString:@"Közös a vágólap vele"]; }), "turned on in the app: shared again, without coming in once more");
+  copyHere(@"ez megint mindkettőé");
+  check(fromHere(@"ez megint mindkettőé"), "… so what is copied goes there again");
+  [v terminate];
+  [phoneDoes.fileHandleForWriting closeFile];
+  check(says(@"Elérhető: a fiókod") && ![[agent menu] containsString:@"Közös a vágólap"], "it leaves: this Mac's clipboard is its own");
+  theAppSets(@[ @"write", own, @"agentFiles", @"-bool", @"false" ]);
 
   // taken back while it controls
   v = view(@"again.log", @[ @"--control", @"200", @"--keep-control" ], 30);

@@ -1,7 +1,8 @@
 // One clipboard for two computers (core/clip.h): both ends' Exchange with clipboards made up here – the test never looks at
 // the real one –, and between them a line that can be held up, or cut. What is copied last counts; nothing goes back to where
 // it came from, nothing old takes the place of something newer, however late it comes; a paste goes when its content is there,
-// or not at all. Files are only told, by the owner's folders. What a hostile end says does no harm.
+// or not at all. Files are only told, by the owner's folders. What a hostile end says does no harm. And all that is told on the
+// way can be said in words (common/clip_words.h), with nothing missing from them.
 // clip_test <part>: only that part; clip_test order <rounds> <seed>: more of them.
 #include <algorithm>
 #include <atomic>
@@ -21,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "clip_words.h"
 #include "clock.h"
 #include "exchange.h"
 #include "paper.h"
@@ -32,7 +34,9 @@ namespace fs = std::filesystem;
 namespace {
 
 int checks = 0, failures = 0;
+std::mutex checking; // (what is told is looked at where it is told)
 void check(bool ok, const std::string& what, int line) {
+  std::lock_guard<std::mutex> lock(checking);
   ++checks;
   if (ok) return;
   ++failures;
@@ -90,6 +94,14 @@ struct Paste { // what became of one
   std::string why, there; // (there: what was on the other one's clipboard at that moment)
 };
 
+/** A sentence with a hole in it: something that is told is not in the event. */
+bool holes(const std::string& s) {
+  for (const char* bad : {"  ", " ,", " .", " ·  ", ": ,", ", ,", " 0 elem", " 0 fájl", " 0 karakter", " 0 × "})
+    if (s.find(bad) != std::string::npos) return true;
+  return !s.empty() && (s[0] == ' ' || s[0] == ',' || s[0] == '.' || s.back() == ' ' || s.back() == ':' || s.back() == ',');
+}
+std::atomic<bool> hostileNow{false};
+
 /** One computer: its app's exchange, its clipboard, its main thread. */
 struct Computer {
   std::shared_ptr<Paper> paper = std::make_shared<Paper>();
@@ -97,7 +109,9 @@ struct Computer {
   std::unique_ptr<Exchange> x;
   std::mutex m;
   std::vector<Json> events;
+  clipwords::State words; // what its user is told of all that
   explicit Computer(const std::string& os, const std::string& notes = "", double hiddenMs = 90000) {
+    words.begin(os, os == "mac" ? "PC" : "Mac");
     desk.start(false);
     files::Setup s;
     s.os = os, s.name = os == "mac" ? "Mac" : "PC", s.notes = notes;
@@ -108,6 +122,9 @@ struct Computer {
     x.reset(new Exchange(s, [this](const Json& e) {
       std::lock_guard<std::mutex> lock(m);
       events.push_back(e);
+      if (e["type"].str("") != "clip" || e["what"].str("") == "with" || hostileNow) return;
+      const clipwords::Note n = words.on(e, "14:32");
+      for (const std::string& s : {n.title, n.sub, words.text(), words.takeText()}) CHECK(!holes(s), "a mondatból hiányzik valami: „" + s + "” " + e.dump());
     }, c));
   }
   ~Computer() {
@@ -120,6 +137,10 @@ struct Computer {
     for (const Json& e : events)
       if (e["type"].str("") == type && e["what"].str("") == what) v.push_back(e);
     return v;
+  }
+  std::string state() { // (as its panel has it)
+    std::lock_guard<std::mutex> lock(m);
+    return words.state();
   }
   Json last(const std::string& what) {
     const auto v = said(what);
@@ -247,6 +268,10 @@ struct Session {
     std::lock_guard<std::mutex> lock(m);
     return way[side].talk;
   }
+  uint64_t data(int side) {
+    std::lock_guard<std::mutex> lock(m);
+    return way[side].data;
+  }
   void say(int side, const Json& j) { // (as anybody could who does not keep to the rules)
     const std::string s = j.dump();
     raw(side, Bulk::Talk, Bytes(s.begin(), s.end()));
@@ -329,10 +354,18 @@ void asks() {
   const Paste no = s.paste();
   CHECK(!no.go && no.why == "closed-here", "not allowed at all: no paste of something else instead (" + no.why + ")");
   CHECK(pc.paper->words() == "titkos-e, nem tudni", "… and nothing changes there");
+  mac.paper->shut = false;
+  Content own;
+  own.other = true;
+  mac.paper->copy(own);
+  const Paste odd = s.paste();
+  CHECK(!odd.go && odd.why == "other", "what only this computer's apps understand: the older one there is not pasted in its place (" + odd.why + ")");
+  mac.paper->copy(Content());
+  CHECK(s.paste().go, "nothing at all on it: a paste is that computer's own business");
   // the controlled one is a Mac that does not let its app look
   Computer mac2("mac");
   mac2.paper->asks = true;
-  mac.paper->shut = false;
+  mac.paper->copy("más");
   Session t(mac, mac2, "gep-2");
   t.drive();
   mac2.paper->copy("ott");
@@ -626,13 +659,33 @@ void rights() {
   s.settle();
   mac.paper->copy("enyém");
   CHECK(s.paste().go && pc.paper->words() == "már nem", "switched off here: a paste is only a paste there");
+  CHECK(mac.last("there")["why"].str("") == "yours" && mac.state() != "on" && !pc.last("with")["on"].b(true), "… the other computer knows, too: its owner is not told any more that it is one");
+  const int before2 = pc.paper->looked();
+  const uint64_t quiet = s.talk(1), still = s.data(1);
   pc.paper->copy("tiéd");
   rest(40);
-  CHECK(mac.paper->words() == "enyém", "… and nothing comes");
+  CHECK(mac.paper->words() == "enyém" && pc.paper->looked() == before2 && s.talk(1) == quiet && s.data(1) == still, "… and what is copied there is not even looked at");
   mac.x->ask(Json::object().set("do", "clip").set("use", true));
   s.settle();
+  CHECK(mac.last("there")["on"].b(false) && pc.last("with")["on"].b(false), "on again: told, and answered");
+  CHECK(until([&] { return pc.paper->words() == "enyém"; }), "… it begins as it does when a computer is driven: with what is here");
   mac.paper->copy("megint közös");
-  CHECK(s.paste().go && pc.paper->words() == "megint közös", "on again");
+  CHECK(s.paste().go && pc.paper->words() == "megint közös", "… and goes on like that");
+  pc.paper->copy("onnan is");
+  CHECK(until([&] { return mac.paper->words() == "onnan is"; }), "… both ways");
+  { // one that is opened while it is off, and hears of it before it is driven
+    mac.x->ask(Json::object().set("do", "clip").set("use", false));
+    Computer other("windows");
+    Session t(mac, other, "gep-5");
+    t.drive();
+    const int looked = other.paper->looked();
+    other.paper->copy("az övé");
+    rest(40);
+    CHECK(other.paper->looked() == looked && mac.paper->words() == "onnan is" && t.paste().go, "a computer that is reached while it is off: the same");
+    t.cut();
+    mac.x->ask(Json::object().set("do", "clip").set("use", true));
+    s.settle();
+  }
   // no clipboard at all at the other end (its app knows none)
   Computer old("windows");
   old.x.reset(new Exchange(files::Setup(), [](const Json&) {}));
@@ -839,6 +892,26 @@ void fetched() {
     s.settle();
     CHECK(mac.said("made", "files").empty() && mac.said("fetched").empty(), "a big file: only told, never fetched unasked");
 
+    // switched off on the way, here or there: they do not appear on the clipboard any more, and nothing of them stays
+    for (const bool here : {true, false}) {
+      s.drive();
+      s.hold(1, true, true);
+      CHECK(copyThere({shared / fs::u8path("nyár.jpg")}), "copied there once more");
+      s.drive(false);
+      until([&] { return !mac.said("made", "files").empty(); });
+      auto turn = [&](bool on) {
+        if (here) mac.x->ask(Json::object().set("do", "clip").set("use", on));
+        else pc.x->policy(Json::object().set("places", places).set("clipboard", on).set("files", true));
+        s.settle();
+      };
+      turn(false);
+      CHECK(until([&] { return !mac.said("fetched").empty(); }) && mac.last("fetched")["no"].str("") == "closed", std::string(here ? "switched off here" : "switched off there") + ": they do not come");
+      s.hold(1, false, true);
+      rest(40);
+      CHECK(mac.paper->there().files.empty() && until([&] { return folders() == 2; }), "… and nothing of them is left");
+      turn(true);
+    }
+
     // the connection ends on the way
     s.drive();
     s.hold(1, true, true);
@@ -865,6 +938,10 @@ void fetched() {
 }
 
 void hostile() {
+  struct Names { // (with anything in them, until all of it is over)
+    Names() { hostileNow = true; }
+    ~Names() { hostileNow = false; }
+  } names;
   Computer mac("mac"), pc("windows");
   mac.paper->copy("innen");
   pc.paper->copy("onnan");

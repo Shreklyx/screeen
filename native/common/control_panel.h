@@ -43,20 +43,33 @@ struct Input {
   int remotePads = 0;          // the virtual controllers of the other one (0: ours does not reach it)
   std::string files;           // files between the two: on, or why not (off, control, old, offline); empty: nothing of the kind
   std::string filesText;       // … what is on its way now ("2 átvitel, 34%"), or what stands against it, in words
+  std::string clip;            // one clipboard for the two: on, or why not (clip_words.h, State::state); empty: nothing of the kind
+  std::string clipText;        // … what was copied last and where, or what stands against it, in words
+  std::string clipTake;        // files that were copied there and can be saved here: what the button for it says
+  std::string os, remoteOs;    // this computer and the other one: "mac", "windows"; empty: not known
+  bool clipUse = true, shortcuts = true; // this computer's own switches (View::options)
   std::string user;            // the account we came in with
   bool guest = false;          // … or with a temporary invitation,
   double guestUntil = 0;       // which lasts until then (ms since 1970; 0: as long as the sharing does)
 };
 
 struct Row {
-  std::string id; // remote, mouse, keyboard, pad, control, files, picture, sound, access
+  std::string id; // remote, mouse, keyboard, pad, control, files, clip, picture, sound, access
   std::string title, state, detail;
   Tone tone = Tone::Off;
 };
 
-/** A button: what it does (back, start, ask, cancel, pair, give-up, files) and what it says. Empty id: no button. */
+/** A button: what it does (back, start, ask, cancel, pair, give-up, files, take, paste-plain) and what it says. Empty id: no
+ *  button. */
 struct Action {
   std::string id, label;
+};
+
+/** A switch of this computer's own (clip, shortcuts): what is pressed there is told as an action, too. */
+struct Option {
+  std::string id, label, detail;
+  bool on = true;
+  bool operator==(const Option& o) const { return id == o.id && label == o.label && detail == o.detail && on == o.on; }
 };
 
 struct View {
@@ -66,6 +79,8 @@ struct View {
   std::vector<Row> rows;
   Action main, second;
   Action files; // the window with both computers' files
+  std::vector<Action> clip; // what can be done with what was copied
+  std::vector<Option> options;
 };
 
 struct Entry {
@@ -128,6 +143,8 @@ class Panel {
   void stopping(Stop why) { why_ = why; }
   /** We are about to give control back ourselves (the button): the other computer did not take it. */
   void givingUp() { gaveUp_ = true; }
+  /** Something for the log that is not in Input: what was copied where. */
+  void tell(const std::string& text, const std::string& detail, Tone tone, int64_t at) { add(at, text, detail, tone); }
 
   /** What the app knows now. What changed since the last time goes into the log. */
   void update(const Input& now, int64_t at) {
@@ -198,6 +215,16 @@ class Panel {
                                                      : Row{"files", "Fájlok", "Nem érhető el", in.filesText, Tone::Off});
         v.files = {"files", "Fájlok…"};
       }
+      if (!in.clip.empty()) {
+        const bool on = in.clip == "on";
+        v.rows.push_back(Row{"clip", "Vágólap", on ? "Közös" : "Külön", in.clipText, on ? Tone::On : Tone::Off});
+        if (on && !in.clipTake.empty()) v.clip.push_back({"take", in.clipTake});
+        if (on && in.capturing) v.clip.push_back({"paste-plain", "Beillesztés sima szövegként"}); // (it goes where the other one's cursor is)
+        if (on || in.clip == "own" || in.clip == "wait") v.options.push_back({"clip", "Közös vágólap", "Amit jelszóként másolsz, csak akkor megy át, amikor beilleszted.", in.clipUse});
+      }
+      if (granted && in.kind == "remote" && !in.os.empty() && !in.remoteOs.empty() && in.os != in.remoteOs)
+        v.options.push_back(in.os == "mac" ? Option{"shortcuts", "⌘ helyett Ctrl megy át", "⌘C, ⌘V, ⌘Z: ott Ctrl + C, V, Z. A jobb oldali ⌘ mindig a Windows billentyű.", in.shortcuts}
+                                           : Option{"shortcuts", "Ctrl helyett ⌘ megy át", "Ctrl + C, V, Z: ott ⌘C, ⌘V, ⌘Z. A jobb oldali Ctrl mindig Control.", in.shortcuts});
     }
     const std::string quicker = !slow_ || !in.picture || !in.window ? "" // (while it is driven, F is the other computer's)
                                 : in.capturing ? " · teljes képernyőn gyorsabb lehet" : " · teljes képernyőn (F) gyorsabb lehet";
@@ -305,6 +332,11 @@ class Panel {
     if (now.files != was.files && now.files != "offline" && was.files != "offline" && !was.files.empty()) {
       if (now.files == "on") add(at, "Másolhatsz fájlokat a két gép között", "", Tone::On);
       else if (was.files == "on") add(at, "A fájlátvitelt kikapcsolták", now.filesText, Tone::Warn);
+    }
+    if (now.clip != was.clip) { // (with control it comes and goes: the end of that is told already)
+      if (now.clip == "on") add(at, "Közös a két gép vágólapja", "", Tone::On);
+      else if (was.clip == "on" && now.clip == "own") add(at, "Kikapcsoltad a közös vágólapot", "", Tone::Off);
+      else if (was.clip == "on" && now.clip == "off") add(at, "A közös vágólapot kikapcsolták", now.clipText, Tone::Warn);
     }
     if (now.muted != was.muted) add(at, now.muted ? "Hang ki" : "Hang be", "", now.muted ? Tone::Off : Tone::On);
     if (controlKind(now.kind)) {

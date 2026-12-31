@@ -13,11 +13,14 @@ namespace ss {
  *  Beillesztés más appokból). New: it has never read any, and is not in that list yet. What a paste asks for is not subject
  *  to it, macOS says. */
 enum class ClipAccess { Yes, New, Ask, No };
-ClipAccess macClipAccess(NSPasteboard* of = NSPasteboard.generalPasteboard);
+ClipAccess macClipAccess(NSPasteboard* of);
+/** Looks at it once, and keeps nothing: macOS asks its user, and lists the app there from then on. */
+void macClipLook(NSPasteboard* of);
 
 /** This Mac's clipboard; only used on the main thread. (Tests: a pasteboard of their own.) */
 std::shared_ptr<clip::Board> macBoard(NSPasteboard* of);
-clip::Setup macClipboard();
+/** nil: one that no other app sees (a trial of the app leaves this Mac's alone). */
+clip::Setup macClipboard(NSPasteboard* of);
 
 /** The picture in the form the other system takes it (PNG); empty: it is none, or too big. */
 Bytes macPng(const Bytes& picture);

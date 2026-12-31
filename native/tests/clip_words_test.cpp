@@ -1,6 +1,7 @@
 // What the apps say of the shared clipboard (common/clip_words.h), held to test/fixtures/clip-words.json – as the page's words
 // are (test/clip-words.test.js). A case: this device, the other computer's name, and what is told one after the other; of the
-// last one the note, and then what the control panel says.
+// last one the note, and then what the control panel says. (Two are not told but done here: "saving" – the button for the files
+// that were copied there, and the folder chosen for them –, "refused" – not even the beginning of a transfer was made.)
 // clip_words_test print: the fixture as it would be with today's words (to be read before it is kept).
 #include <cstdio>
 #include <cstring>
@@ -32,7 +33,12 @@ int main(int argc, char** argv) {
     s.begin(c["os"].str("mac"), c["there"].str(""));
     if (c["use"].isBool()) s.use(c["use"].b());
     clipwords::Note note;
-    for (const Json& e : c["told"].items()) note = s.on(e, "14:32");
+    Json files;
+    for (const Json& e : c["told"].items()) {
+      const std::string type = e["type"].str("");
+      if (type == "asked") files = s.take();
+      else note = type == "saving" ? s.saving(files, e["folder"].str("")) : type == "refused" ? s.refused(e["no"].str(""), e["put"].b(false)) : s.on(e, "14:32");
+    }
     const Json now = noteOf(note), panel = Json::array().push(s.state()).push(s.text()).push(s.takeText());
     ++cases;
     if (print) {

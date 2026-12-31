@@ -102,6 +102,9 @@ inline std::string why(const std::string& w, bool put) {
   return "Nem sikerült (" + w + ").";
 }
 
+/** Why a transfer was not even begun. */
+inline std::string refused(const std::string& no, bool put) { return no == "offline" ? noFiles("") : why(no, put); }
+
 /** "nyaralas.zip", "Képek és még 2 elem" */
 inline std::string title(const std::string& name, uint64_t more) {
   const std::string n = name.empty() ? "Fájlok" : name;

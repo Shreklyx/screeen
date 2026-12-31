@@ -86,7 +86,7 @@ struct Clip::Link {
   // … of the one that is controlled
   uint32_t got = 0, last = 0;      // the last of its contents that is done with; that came
   uint32_t waits = 0, waitsFor = 0; // its paste, for which content
-  bool waitsPlain = false;
+  bool waitsPlain = false, apart = false; // (apart: that one's user has switched it off there)
   // what is coming in records
   uint32_t coming = 0;
   size_t total = 0;
@@ -181,7 +181,7 @@ Clip::Link* Clip::link(int channel) {
 }
 
 bool Clip::usable(const Link& l) const { return desk_ && use_ && l.on; }
-bool Clip::shared(const Link& l) const { return desk_ && share_ && l.wire.channel == driver_; }
+bool Clip::shared(const Link& l) const { return desk_ && share_ && !l.apart && l.wire.channel == driver_; }
 
 Json Clip::of(const Link& l, const char* what) const { return Json::object().set("type", "clip").set("what", what).set(l.keeper ? "device" : "host", l.peer); }
 
@@ -194,8 +194,9 @@ void Clip::note(const Link& l) {
 
 void Clip::opened(Wire& wire, bool keeper, const std::string& peer, const std::string& name) {
   links_[wire.channel].reset(new Link(wire, keeper, peer, name));
-  if (keeper) tellThere(wire.channel);
-  else note(*links_[wire.channel]);
+  if (keeper) return tellThere(wire.channel);
+  if (!use_) wire.talk(clip("use").set("on", false));
+  note(*links_[wire.channel]);
 }
 
 void Clip::closed(int channel) {
@@ -256,12 +257,12 @@ void Clip::tellThere(int channel) {
   if (!l) return;
   loop_.cancel(timer_);
   timer_ = 0;
-  if (desk_ && share_ && link(driver_)) timer_ = loop_.setTimer(setup_.tickMs, [this] { tick(); }, true);
+  if (const Link* now = link(driver_); now && shared(*now)) timer_ = loop_.setTimer(setup_.tickMs, [this] { tick(); }, true);
   const bool on = shared(*l);
   if (l->waits && !on) l->wire.talk(clip("ready").set("p", std::exchange(l->waits, 0)).set("no", "closed"));
   if (!on) l->in = Bytes(), l->coming = 0;
   tell_(of(*l, "with").set("name", l->name).set("on", on));
-  if (!on) return l->wire.talk(clip("there").set("on", false).set("why", !desk_ ? "none" : !share_ ? "off" : "control"));
+  if (!on) return l->wire.talk(clip("there").set("on", false).set("why", !desk_ ? "none" : !share_ ? "off" : l->apart ? "yours" : "control"));
   atBoard([this, channel](Desk& d) -> Then {
     d.known = d.seen = d.board->number();
     return [this, channel, own = d.own] {
@@ -272,7 +273,8 @@ void Clip::tellThere(int channel) {
 }
 
 void Clip::tick() {
-  if (ticking_ || !share_ || driver_ < 0) return;
+  const Link* l = link(driver_);
+  if (ticking_ || !l || !shared(*l)) return;
   ticking_ = true;
   atBoard([this, channel = driver_](Desk& d) -> Then {
     const Then done = [this] { ticking_ = false; };
@@ -536,6 +538,10 @@ void Clip::said(int channel, const Json& m) {
   }
   if (what == "coming") return coming(*l, n, whole(m["base"]));
   if (l->keeper) {
+    if (what == "use") {
+      l->apart = !m["on"].b(true);
+      return tellThere(channel);
+    }
     if (what == "paste") {
       if (!p) return;
       if (!shared(*l)) return l->wire.talk(clip("ready").set("p", p).set("no", "closed"));
@@ -576,6 +582,7 @@ void Clip::said(int channel, const Json& m) {
     }
     note(*l);
     if (!l->on && l->paste) over(*l, false, "closed");
+    if (l->why == "off" && fetch_ && fetch_->host == l->peer) fetched("closed"); // (given back, or only another window's: it goes on)
     tell_(of(*l, "there").set("on", l->on).set("why", l->why));
     if (l->on && l->driving) driving(channel, true);
   } else if (what == "have" || what == "no") {
@@ -584,7 +591,7 @@ void Clip::said(int channel, const Json& m) {
     if (p && p == l->paste) over(*l, !m.has("no"), m["no"].str(""));
   } else if (what == "into") {
     if (!p || p != l->paste) return;
-    Json e = of(*l, "into").set("count", l->files.size()).set("name", m["name"].str(""));
+    Json e = of(*l, "into").set("kind", "files").set("count", l->files.size()).set("name", m["name"].str(""));
     if (m.has("no")) e.set("no", m["no"].str(""));
     else {
       files::Where to;
@@ -631,11 +638,15 @@ void Clip::answer(Link& l) {
 void Clip::use(bool on) {
   if (on == use_) return;
   use_ = on;
-  for (const auto& l : links_) {
-    if (l.second->keeper) continue;
-    note(*l.second);
-    if (!on && l.second->paste) over(*l.second, true);
-    if (on && l.second->driving) driving(l.first, true);
+  for (const auto& one : links_) {
+    Link& l = *one.second;
+    if (l.keeper) continue;
+    l.wire.talk(clip("use").set("on", on));
+    l.on = false, l.why = "yours"; // (until it answers)
+    note(l);
+    if (l.paste) over(l, true);
+    if (!on && fetch_ && fetch_->host == l.peer) fetched("closed");
+    tell_(of(l, "there").set("on", false).set("why", l.why));
   }
 }
 
@@ -677,10 +688,11 @@ void Clip::look(Link& l, bool pressed, Seen then) {
 void Clip::taken(Link& l, uint64_t number, uint32_t base, std::shared_ptr<Content> c, bool pressed, const Seen& then) {
   if (!usable(l)) return then(l, Look::Nothing);
   if (!c->files.empty()) return l.files = c->files, then(l, Look::Files);
+  if (c->closed) return then(l, Look::Closed);
   if (c->hidden && !pressed) return then(l, Look::Hidden);
   setup_.board->fit(*c);
   if (!trim(*c)) return then(l, Look::Big);
-  if (!c->size()) return then(l, Look::Nothing);
+  if (!c->size()) return then(l, c->other ? Look::Other : Look::Nothing);
   l.sent = ++n_, l.sentNumber = number, l.went = about(*c);
   note(l);
   Json h = clip("set").set("n", l.sent).set("base", base);
@@ -740,6 +752,7 @@ void Clip::pasteSlowly(int channel, uint32_t p, bool plain) {
     switch (what) {
       case Look::Closed: return over(l, false, "closed-here");
       case Look::Big: return over(l, false, "big");
+      case Look::Other: return over(l, false, "other"); // (what is there is older than that)
       case Look::Files: return l.wire.talk(clip("into").set("p", p).set("count", l.files.size()));
       default: break;
     }

@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "clip_mac.h"
 #include "files_window.h"
 #include "host_mac.h"
 #include "inject_mac.h"
@@ -70,6 +71,16 @@ static NSString* standInKeychain() {
 static NSString* copied() { return [StandInPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] ?: @""; }
 
 #define NSPasteboard StandInPasteboard
+
+static ss::ClipAccess standInClip = ss::ClipAccess::Yes; // (Beillesztés más appokból)
+static int standInLooks = 0;
+static ss::ClipAccess standInClipAccess(id) { return standInClip; }
+static void standInClipLook(id) { // (the user said: ask me)
+  standInLooks++;
+  if (standInClip == ss::ClipAccess::New) standInClip = ss::ClipAccess::Ask;
+}
+#define macClipAccess standInClipAccess
+#define macClipLook standInClipLook
 
 /* ---- the menu bar: an item that is on no screen */
 
@@ -199,6 +210,32 @@ static std::string standInTry(const std::string& path) {
 #define macFilesNotes standInNotes
 #define macUsualFolders standInUsual
 #define macTryFolder standInTry
+
+/* ---- the question for a folder: answered at once, with this one (nil: Mégse) */
+
+static NSString* standInChosen = nil;
+
+@interface StandInOpenPanel : NSObject
+@property BOOL canChooseDirectories, canChooseFiles, canCreateDirectories, allowsMultipleSelection;
+@property(copy) NSString *prompt, *message;
+@property(copy) NSURL* directoryURL;
+@property(readonly) NSURL* URL;
+@property(readonly) NSArray<NSURL*>* URLs;
+@property(class) StandInOpenPanel* last;
+@end
+@implementation StandInOpenPanel
+static StandInOpenPanel* lastPanel = nil;
++ (StandInOpenPanel*)last { return lastPanel; }
++ (void)setLast:(StandInOpenPanel*)p { lastPanel = p; }
++ (instancetype)openPanel { return lastPanel = [self new]; }
+- (void)beginSheetModalForWindow:(NSWindow*)window completionHandler:(void (^)(NSModalResponse))done {
+  if (standInChosen) _URL = [NSURL fileURLWithPath:standInChosen isDirectory:YES];
+  _URLs = _URL ? @[ _URL ] : @[];
+  dispatch_async(dispatch_get_main_queue(), ^{ done(self->_URL ? NSModalResponseOK : NSModalResponseCancel); });
+}
+@end
+
+#define NSOpenPanel StandInOpenPanel
 
 /* ---- how long a question about control waits for its answer: the app's own time, or the test's */
 

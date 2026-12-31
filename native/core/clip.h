@@ -15,7 +15,8 @@
 // What they say (JSON in Talk; contents that are bigger than an answer: records in Data):
 //
 //   the controlled  {clip: there, on, why, n}       why: off (its owner's switch), control (this device does not drive it now)
-//                                                   none (its app cannot); n: how much was copied there by its own apps so far
+//                                                   none (its app cannot), yours (use, below); n: how much was copied there by
+//                                                   its own apps so far
 //   both            {clip: set, n, base, text, html, rtf, hidden, …}     n: the sender's own count
 //                       to the controlled: base – the last of its own that the sender's clipboard had seen (there is a newer
 //                       one: no)
@@ -25,7 +26,9 @@
 //                       in all (4), the bytes of: the length of the message above (4), itself with parts: [[name, bytes]…]
 //                       in place of its contents, the contents one after the other
 //   the controlled  {clip: have, n}  it is on the clipboard   {clip: no, n, why}  not: newer, closed, board, rules
-//   the other one   {clip: get, p}                  what is there now, whoever copied it
+//   the other one   {clip: use, on}                 its own switch: while that is off, nothing is looked at there, either
+//                                                   (→ there, once more. Until that comes, each has its own)
+//                   {clip: get, p}                  what is there now, whoever copied it
 //                   {clip: paste, p, n, plain}      → {clip: ready, p}, or with no: closed, notext
 //                   {clip: into, p, count}          → {clip: into, p, place, way, name}, or with no: front (no folder is open in
 //                                                   front), outside (not one its owner allows; name), denied, off
@@ -115,7 +118,7 @@ class Clip {
   static bool mine(const Bytes& record) { return !record.empty() && record[0] == 5; }
 
   /* the controlled computer's */
-  void share(bool on);                  // its owner's switch
+  void share(bool on);                  // its owner's switch (the other one has its own: Link::apart)
   void controls(int channel, bool yes); // this device has the keyboard and the mouse now
 
   /* the other one's */
@@ -137,8 +140,9 @@ class Clip {
   struct Quick;
   struct Fetch;
   /** What is on this computer's clipboard, for the other one: what that one has (or something older), what is on its way
-   *  there, something new – which goes now –, or not: nothing of use, a password while no paste was pressed, files … */
-  enum class Look { Same, Going, New, Nothing, Hidden, Files, Big, Closed };
+   *  there, something new – which goes now –, or not: nothing at all, a password while no paste was pressed, files, what
+   *  only this computer's apps understand … */
+  enum class Look { Same, Going, New, Nothing, Hidden, Files, Other, Big, Closed };
   using Then = std::function<void()>;
   using Seen = std::function<void(Link&, Look)>;
   Link* link(int channel);

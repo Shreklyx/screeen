@@ -210,7 +210,7 @@ class Panel {
       onAnswer(e);
     } else if (what == "made" || what == "refused") {
       if (!mine_.erase(e["ask"].num(-1))) return;
-      if (what == "refused") say(filewords::why(e["no"].str(""), true));
+      if (what == "refused") say(filewords::refused(e["no"].str(""), true));
       else last_ = e["id"].str("");
     } else if (what == "transfers") {
       onTransfers(e);

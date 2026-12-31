@@ -181,6 +181,7 @@ if(SS_TESTS)
     target_link_libraries(${t} PRIVATE sscore)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
+  target_include_directories(clip_test PRIVATE common) # (what is said of all that)
   if(WIN32)
     # … and Windows' timers: an app with its window minimized keeps them while somebody watches
     add_executable(win_timers_test tests/win_timers_test.cpp)

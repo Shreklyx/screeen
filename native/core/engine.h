@@ -201,8 +201,9 @@ struct EngineCallbacks {
    *   paste {state: slow|made|no, why}                     viewer: a paste into the other computer: its content is still on its
    *                                                        way (it takes long); it was made now; or it is not made –
    *                                                        why: closed (it is not allowed any more), closed-here (this
-   *                                                        system does not let us read our clipboard), big, notext (paste
-   *                                                        with plain), board, rules, keys (something else was pressed
+   *                                                        system does not let us read our clipboard), big, other (only
+   *                                                        this computer's apps understand it), notext (paste with
+   *                                                        plain), board, rules, keys (something else was pressed
    *                                                        meanwhile), late, off (there is no clipboard for the two)
    *   typed {pieces}                                       viewer: so many pieces of our text (kText) are there now
    *   screens {screens, screen}                            viewer in control: that changed (chooseScreen)
