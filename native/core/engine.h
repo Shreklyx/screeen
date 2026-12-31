@@ -79,8 +79,13 @@ struct EngineConfig {
   // both, control sessions: the app's files (exchange.h) – one for all its engines. Between two devices that have proven
   // their keys the engine opens a channel for them beside the picture; a guest, a watching room: never. The sharer's
   // devices may do what its policy says – with unattendedControl false only after the owner's yes to control in this
-  // connection. Empty: the app has none.
+  // connection. Empty: the app has none. With a clipboard in it (clip::Setup), a remote desktop's two computers have one:
+  // the sharer's while a device controls it and its policy says so, the viewer's while the app says that what is pressed
+  // goes there (setDriving).
   std::shared_ptr<Exchange> exchange;
+  // viewer: the other system's shortcuts are translated (common/key_gate.h: from a Mac, Cmd+C is Ctrl+C on Windows). Not in
+  // a gaming session: there a key is its place on the keyboard.
+  bool ownShortcuts = true;
   // sharer: this is the computer's always-available sharing (its owner's other devices see it: "computers")
   bool alwaysOn = false;
   // viewer, control sessions: the computer we connect to – its device public key (base64), from pairing.
@@ -185,14 +190,20 @@ struct EngineCallbacks {
    *   control-closed {id, prompt}                          sharer: … and that question is over without an answer: withdrawn,
    *                                                        asked anew, or its viewer is gone
    *   control {id, on, why, n, name, device}               sharer: who controls it now (on) or no longer
-   *   control {state: asked|granted|denied|off, why, pads, text, screens, screen}
+   *   control {state: asked|granted|denied|off, why, pads, text, screens, screen, os}
    *                                                        viewer: whether our input reaches the sharer (why
    *                                                        "unsupported": that computer cannot be controlled;
    *                                                        "disabled": its owner lets it only be watched;
    *                                                        "permission": its owner has not allowed it there yet;
    *                                                        "view": its owner does not let it be seen);
    *                                                        granted: whether it takes text as text (kText), how many
-   *                                                        screens it has, and which one we see
+   *                                                        screens it has, which one we see, and its system
+   *   paste {state: slow|done|no, why}                     viewer: a paste into the other computer that did not go at once:
+   *                                                        its content is still on its way; it was made; or it is not made –
+   *                                                        why: closed (it is not allowed any more), closed-here (this
+   *                                                        system does not let us read our clipboard), big, notext (paste
+   *                                                        with plain), board, rules, keys (something else was pressed
+   *                                                        meanwhile), late, off (there is no clipboard for the two)
    *   typed {pieces}                                       viewer: so many pieces of our text (kText) are there now
    *   screens {screens, screen}                            viewer in control: that changed (chooseScreen)
    *   control-locked {locked}                              sharer: setControlLocked took effect (why "locked" above)
@@ -321,6 +332,14 @@ class Engine {
   void requestControl(bool want);
   /** Viewer: input events for the sharer's computer – any thread; nothing is sent without control. */
   void sendInput(const input::Event* events, size_t n);
+  /** Viewer: the app's window has the keyboard and the mouse for the other computer now, or no longer. Only then is this
+   *  computer's clipboard looked at for it. */
+  void setDriving(bool on);
+  /** Viewer in control: pastes there what is on this computer's clipboard, or on that one's when that is newer (a button of
+   *  the app's; plain: only the text of it). */
+  void paste(bool plain);
+  /** Viewer: see EngineConfig::ownShortcuts. */
+  void setOwnShortcuts(bool on);
 
   /** Both: the name shown with our chat messages ("" = the server's: Megosztó / Néző N). */
   void setName(const std::string& name);

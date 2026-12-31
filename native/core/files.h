@@ -59,6 +59,7 @@ class Wire {
     std::function<void(int channel, Bulk::Stream stream, Bytes record)> write;
     std::function<void(int channel, size_t below)> askRoom; // … → room(), when less than this waits to go
     std::function<void(int channel, size_t bytes)> release; // a Data record is done with
+    std::function<void(int channel, uint32_t p, bool go, const std::string& why)> pasted; // (clip.h: a paste may go there now, or not)
   };
   Wire(Loop& loop, Out out, int channel) : channel(channel), loop_(loop), out_(std::move(out)) {}
   Wire(const Wire&) = delete;
@@ -166,6 +167,17 @@ struct Policy {
   static Policy from(const Json& j);
 };
 
+/** Where something of this computer is, as the owner's folders go (place empty: in none of them). */
+struct Where {
+  std::string place;
+  Way way; // (its folder's)
+  std::string name;
+  bool folder = false;
+  uint64_t size = 0;
+};
+/** The names from `top` on, of a path in it or below; false: it is somewhere else. Only by what they are called. */
+bool below(const std::string& path, const std::string& top, Way& way);
+
 class Keeper {
  public:
   Keeper(Loop& loop, Tell tell, Setup setup);
@@ -181,6 +193,10 @@ class Keeper {
   /** The owner ends this one here, now. */
   void stop(const std::string& id);
   void tellApp();
+  /** A file or a folder that this device may have (somebody copied it here); … a folder that it may put files into, as the
+   *  way in it: why not, else "" (off, control, outside, denied, …). Nothing outside the owner's folders is even opened. */
+  Where readable(int channel, const std::string& path) const;
+  const char* writable(int channel, const std::string& path, Where& at) const;
 
  private:
   struct Job;
@@ -189,6 +205,7 @@ class Keeper {
   Json hello(const Caller& c) const;
   const Place* place(const std::string& id) const;
   disk::Dir folder(const Json& place, const Json& way, Right right, const char*& no) const;
+  const char* find(int channel, const std::string& path, Right right, disk::Dir& there, Where& at) const;
   void question(Caller& c, const Json& m);
   void transfer(Caller& c, const Json& m);
   void begin(Caller& c, uint32_t x, const Json& m);

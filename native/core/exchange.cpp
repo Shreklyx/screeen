@@ -6,7 +6,21 @@ namespace ss {
 
 using files::Wire;
 
-Exchange::Exchange(files::Setup setup, files::Tell tell) : setup_(std::move(setup)), tell_(std::move(tell)) {
+Exchange::Exchange(files::Setup setup, files::Tell tell, clip::Setup clip) : setup_(std::move(setup)), tell_(std::move(tell)) {
+  clip::Clip::Rest rest;
+  rest.readable = [this](int c, const std::string& path) { return keeper_->readable(c, path); };
+  rest.writable = [this](int c, const std::string& path, files::Where& at) { return keeper_->writable(c, path, at); };
+  rest.put = [this](const std::string& host, const std::vector<std::string>& from, const files::Where& to) {
+    Json all = Json::array();
+    for (const std::string& path : from) all.push(path);
+    asker_->ask(Json::object().set("do", "put").set("ask", "clip").set("host", host).set("from", all).set("place", to.place).set("way", files::wayOf(to.way)));
+  };
+  rest.pasted = [this](int c, uint32_t p, bool go, const std::string& why) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = ports_.find(c);
+    if (it != ports_.end() && it->second.pasted) it->second.pasted(c, p, go, why);
+  };
+  clip_.reset(new clip::Clip(loop_, tell_, std::move(clip), std::move(rest)));
   loop_.start(false);
   loop_.post([this] {
     keeper_.reset(new files::Keeper(loop_, tell_, setup_));
@@ -20,6 +34,7 @@ Exchange::~Exchange() {
     ports_.clear();
   }
   loop_.post([this] {
+    clip_.reset();
     asker_.reset();
     keeper_.reset();
     channels_.clear();
@@ -29,13 +44,17 @@ Exchange::~Exchange() {
 
 void Exchange::ask(const Json& request) {
   loop_.post([this, request] {
+    if (request["do"].str("") == "clip") return clip_->ask(request);
     asker_->ask(request);
-    if (request["do"].str("") == "state") keeper_->tellApp();
+    if (request["do"].str("") == "state") keeper_->tellApp(), clip_->ask(Json::object());
   });
 }
 
 void Exchange::policy(const Json& p) {
-  loop_.post([this, p] { keeper_->policy(files::Policy::from(p)); });
+  loop_.post([this, p] {
+    keeper_->policy(files::Policy::from(p));
+    clip_->share(p["clipboard"].b(false));
+  });
 }
 
 void Exchange::stop(const std::string& id) {
@@ -64,11 +83,13 @@ int Exchange::open(Wire::Out port, bool keeper, const std::string& peer, const s
     c.keeper = keeper;
     c.wire.reset(new Wire(loop_, out, channel));
     c.wire->take = [this, channel, keeper](const Bytes& record) {
-      if (keeper) keeper_->came(channel, record);
+      if (clip::Clip::mine(record)) clip_->came(channel, record);
+      else if (keeper) keeper_->came(channel, record);
       else asker_->came(channel, record);
     };
     if (keeper) keeper_->opened(*c.wire, peer, name, allowed);
     else asker_->opened(*c.wire, peer);
+    clip_->opened(*c.wire, keeper, peer, name);
   });
   return channel;
 }
@@ -84,7 +105,8 @@ void Exchange::record(int channel, Bulk::Stream stream, Bytes record) {
     if (stream == Bulk::Data) return it->second.wire->came(std::move(record));
     const Json m = Json::parse(std::string(record.begin(), record.end()));
     if (!m.isObject()) return;
-    if (it->second.keeper) keeper_->said(channel, m);
+    if (m.has("clip")) clip_->said(channel, m);
+    else if (it->second.keeper) keeper_->said(channel, m);
     else asker_->said(channel, m);
   });
 }
@@ -105,10 +127,25 @@ void Exchange::close(int channel) {
     auto it = channels_.find(channel);
     if (it == channels_.end()) return;
     it->second.wire->takeRest();
+    clip_->closed(channel);
     if (it->second.keeper) keeper_->closed(channel);
     else asker_->closed(channel);
     channels_.erase(it);
   });
+}
+
+void Exchange::controls(int channel, bool yes) {
+  loop_.post([=] { clip_->controls(channel, yes); });
+}
+
+void Exchange::driving(int channel, bool yes) {
+  loop_.post([=] { clip_->driving(channel, yes); });
+}
+
+void Exchange::paste(int channel, uint32_t p, bool plain) { clip_->paste(channel, p, plain); }
+
+void Exchange::pasteOver(int channel, uint32_t p) {
+  loop_.post([=] { clip_->pasteOver(channel, p); });
 }
 
 void Exchange::tooOld(const std::string& host) {

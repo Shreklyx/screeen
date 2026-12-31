@@ -35,7 +35,7 @@ class Cli:
     """One run of ss-cli: its lines as they come, what it is asked on its standard input."""
 
     def __init__(self, *args):
-        self.lines, self.asks, self.new = [], 0, threading.Condition()
+        self.lines, self.at, self.asks, self.new = [], [], 0, threading.Condition()
         self.p = subprocess.Popen([str(CLI), *map(str, args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8')
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
@@ -44,6 +44,7 @@ class Cli:
         for l in self.p.stdout:
             with self.new:
                 self.lines.append(l.rstrip('\n'))
+                self.at.append(time.time())
                 self.new.notify_all()
 
     def line(self, begin, seconds=15):
@@ -429,8 +430,9 @@ def app(dir, program):
                 agent.kill()
 
 
-def main():
-    dir = pathlib.Path(tempfile.mkdtemp(prefix='zeylu-files-')).resolve()
+def session(parts_of, prefix):
+    """The server, and the parts beside it, side by side: how many of them were wrong."""
+    dir = pathlib.Path(tempfile.mkdtemp(prefix=prefix)).resolve()
     server = os.environ.get('SCREEEN_SERVER_BINARY')
     env = {**os.environ, 'PORT': str(PORT), 'HOST_PASSWORD': 'ci', 'DIRECT_PORT': str(UDP), 'DATA_DIR': str(dir / 'data'), 'HOST': '127.0.0.1'}
     log = open(dir / 'server.log', 'w')
@@ -442,16 +444,7 @@ def main():
                 break
             except OSError:
                 time.sleep(0.1)
-        parts = {
-            'direct': lambda: way(dir, 'közvetlen', ['--no-relay'], 'lan'),
-            'relay': lambda: way(dir, 'szerveren át', ['--relay'], 'relay'),
-            'tcp': lambda: way(dir, 'websocket', ['--tcp'], 'tcp'),
-            'killed': lambda: killed(dir),
-            'rights': lambda: rights(dir),
-            'strangers': lambda: strangers(dir),
-        }
-        if program := os.environ.get('APP'):
-            parts = {'app': lambda: app(dir, program)}
+        parts = parts_of(dir)
 
         def run(name, fn):
             try:
@@ -476,5 +469,18 @@ def main():
     return 1 if bad else 0
 
 
+def parts_of(dir):
+    if program := os.environ.get('APP'):
+        return {'app': lambda: app(dir, program)}
+    return {
+        'direct': lambda: way(dir, 'közvetlen', ['--no-relay'], 'lan'),
+        'relay': lambda: way(dir, 'szerveren át', ['--relay'], 'relay'),
+        'tcp': lambda: way(dir, 'websocket', ['--tcp'], 'tcp'),
+        'killed': lambda: killed(dir),
+        'rights': lambda: rights(dir),
+        'strangers': lambda: strangers(dir),
+    }
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(session(parts_of, 'zeylu-files-'))

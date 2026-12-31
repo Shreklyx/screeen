@@ -342,6 +342,7 @@ class Pair {
     }
   }
   void event(int side, const Json& e) {
+    if (e["type"].str("") != "files") return; // (the clipboard's: clip_test)
     std::lock_guard<std::mutex> lock(m_);
     events_[side].push_back(e);
   }

@@ -32,6 +32,10 @@
 //   both: [--files NOTES (files beside a control session: exchange.h. Asked on the standard input, a JSON a line – {"policy": …}
 //          at the computer they are on, a request at the one that controls –, told as FILES lines; NOTES: a folder for what
 //          outlives this run)] [--disk-mbps N (as if the disk took no more)]
+//         [--clip (with --files: a clipboard of its own, made up – never the real one. On the standard input: {"board": {"text",
+//          "html", "hidden", "picture": bytes, "files": [paths]}} its computer's apps copy that; {"front": folder}; {"asks": true}
+//          its system would ask before it is read; and at the one that controls: {"keys": "+224 +25 -25 -224"}, {"drive": true},
+//          {"paste": "plain"}. Told: BOARD {…} what came onto it, PASTED {…} what is on it when a paste is pressed)]
 //         [--chacha] (ChaCha20-Poly1305 first, as a browser – else AEGIS-128L between two apps)
 //         [--aead NAME (measuring: this cipher alone: aegis-128l, aes-128-gcm, chacha20-poly1305)]
 //         [--no-relay (straight to the other end only)] [--relay] [--turn] [--tcp] (that way only)
@@ -72,6 +76,9 @@
 #include "clock.h"
 #include "engine.h"
 #include "exchange.h"
+#include "file_hash.h"
+#include "key_gate.h"
+#include "paper.h"
 #include "flac_sender.h"
 #include "opus_audio.h"
 #include "card_codec.h"
@@ -218,6 +225,53 @@ static void line(const std::string& s) {
   std::fflush(stdout);
 }
 
+static std::shared_ptr<Paper> paper; // --clip
+static std::mutex engineMu;
+static Engine* engineNow = nullptr; // (for what is pressed on the standard input)
+
+static Json described(const clip::Content& c) {
+  Json j = clip::about(c);
+  for (const auto& f : {std::make_pair("text", &c.text), std::make_pair("html", &c.html), std::make_pair("rtf", &c.rtf)})
+    if (!f.second->empty()) j.set(f.first, *f.second);
+  if (c.hidden) j.set("hidden", true);
+  if (c.sign) j.set("sign", true);
+  if (!c.picture.empty()) {
+    FileHash h;
+    h.update(c.picture.data(), c.picture.size());
+    j.set("sha", FileHash::hex(h.digest()));
+  }
+  return j;
+}
+
+/** … of --clip's lines (see above); false: it is something else. */
+static bool clipLine(const Json& j) {
+  if (!paper) return false;
+  if (j.has("board")) {
+    const Json& b = j["board"];
+    clip::Content c;
+    c.text = b["text"].str(""), c.html = b["html"].str(""), c.hidden = b["hidden"].b(false);
+    if (b["picture"].isNumber()) c.picture = madeUpPng(size_t(b["picture"].num()), 1920, 1080, uint32_t(b["salt"].num(1)));
+    for (const Json& f : b["files"].items()) c.files.push_back(f.str(""));
+    line("COPIED " + described(c).dump());
+    paper->copy(std::move(c));
+    return true;
+  }
+  if (j.has("front")) return paper->open(j["front"].str("")), true;
+  if (j.has("asks")) return paper->asks = j["asks"].b(), true;
+  std::lock_guard<std::mutex> lock(engineMu);
+  if (!engineNow) return j.has("keys") || j.has("drive") || j.has("paste");
+  if (j.has("drive")) return engineNow->setDriving(j["drive"].b()), true;
+  if (j.has("paste")) return engineNow->paste(j["paste"].str("") == "plain"), true;
+  if (!j.has("keys")) return false;
+  std::istringstream in(j["keys"].str(""));
+  for (std::string one; in >> one;) {
+    input::Event e;
+    e.type = input::kKey, e.a = std::atoi(one.c_str() + 1), e.b = one[0] == '+';
+    engineNow->sendInput(&e, 1);
+  }
+  return true;
+}
+
 /** --files NOTES (see above). */
 static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
   if (!flag(argc, argv, "--files")) return nullptr;
@@ -226,7 +280,16 @@ static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
   s.os = arg(argc, argv, "--os", "linux");
   s.name = arg(argc, argv, "--device-name", "ss-cli");
   if (const int most = std::atoi(arg(argc, argv, "--disk-mbps", "0").c_str())) s.writing = [most](size_t n) { sleepExactly(double(n) / most / 1000); };
-  auto exchange = std::make_shared<Exchange>(s, [](const Json& e) { line("FILES " + e.dump()); });
+  clip::Setup clipboard;
+  if (flag(argc, argv, "--clip")) {
+    static Loop desk; // (its app's main thread)
+    desk.start(false);
+    paper = std::make_shared<Paper>();
+    paper->wrote = [](const clip::Content& c) { line("BOARD " + described(c).dump()); };
+    clipboard.board = paper;
+    clipboard.onBoard = [](std::function<void()> fn) { desk.post(std::move(fn)); };
+  }
+  auto exchange = std::make_shared<Exchange>(s, [](const Json& e) { line((e["type"].str("") == "clip" ? "CLIP " : "FILES ") + e.dump()); }, clipboard);
   std::thread([to = std::weak_ptr<Exchange>(exchange)] {
     std::string rest;
     char b[4096];
@@ -240,6 +303,7 @@ static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
         const Json j = Json::parse(rest.substr(0, at));
         const auto x = to.lock();
         if (!x) return;
+        if (clipLine(j)) continue;
         if (j.has("policy")) x->policy(j["policy"]);
         else if (j.has("stop")) x->stop(j["stop"].str(""));
         else if (j.isObject()) x->ask(j);
@@ -319,6 +383,8 @@ static void accountArgs(int argc, char** argv, EngineConfig& cfg) {
   if (colon != std::string::npos) {
     cfg.computerName = computer.substr(0, colon);
     cfg.computerOs = computer.substr(colon + 1);
+  } else if (cfg.accountToken.empty()) {
+    cfg.computerOs = arg(argc, argv, "--os"); // (what the one that controls it is told)
   }
 }
 /** An event as the log shows it: a sign-in's token is not written out. */
@@ -551,6 +617,7 @@ static int host(int argc, char** argv) {
   const bool logInput = flag(argc, argv, "--log-input");
   if (!flag(argc, argv, "--no-input")) cb.input = [&](const input::Event& e) {
     applied.on(e);
+    if (paper && e.type == input::kKey && e.b && !e.repeat && (e.a == input::kKeyV || e.a == input::kKeyInsert)) line("PASTED " + described(paper->there()).dump());
     if (logInput) {
       Json j = Json::object();
       switch (e.type) {
@@ -1143,6 +1210,10 @@ static int view(int argc, char** argv) {
       for (int i : {1, 2}) { e[i].type = input::kButton; e[i].a = input::kLeft; e[i].b = i == 1; }
       engine.sendInput(e, 3);
     });
+  {
+    std::lock_guard<std::mutex> lock(engineMu);
+    engineNow = &engine;
+  }
   engine.join(arg(argc, argv, "--code"));
   double start = nowMs();
   if (clicker) engine.requestControl(true);
@@ -1221,6 +1292,10 @@ static int view(int argc, char** argv) {
     }
   }
   while (nowMs() - start < seconds * 1000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  {
+    std::lock_guard<std::mutex> lock(engineMu);
+    engineNow = nullptr;
+  }
   if (player) player->detach();
   speaking = false;
   if (speaker.joinable()) speaker.join();

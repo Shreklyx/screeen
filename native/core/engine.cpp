@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "clock.h"
+#include "../common/key_gate.h"
 #include "exchange.h"
 #include "sound_json.h"
 
@@ -470,6 +471,13 @@ struct Engine::Impl {
   input::Sender inputTx;
   input::Held held;
   int heldTimer = 0;
+  // what is pressed here goes there through this (key_gate.h)
+  input::KeyGate gate{{[this](const input::Event* e, size_t n) { sendInputNow(e, n); }, [this](uint32_t p, bool plain) { askPaste(p, plain); },
+                       [this](uint32_t p, const char* why) { pasteOver(p, why); }, [this](uint32_t) { tellPaste("slow"); }}};
+  int gateTimer = 0;
+  bool drives = false;     // the app: the keyboard and the mouse are for the other computer now
+  bool pasteSlow = false;  // (a paste took so long that it was told)
+  std::string hostOs;      // the other computer's system (control's "os")
   int askTimer = 0; // the viewer asks again until the sharer answers (a control packet can be lost or come early)
   int answerTimer = 0; // the sharer has acknowledged the request and is asking the owner
   unsigned requestNumber = 0;
@@ -1392,6 +1400,7 @@ struct Engine::Impl {
     inputProcUs.clear();
     inputRefused = 0;
     controlReply(v, true);
+    tellControls(id);
     loop.cancel(inputTimer);
     inputTimer = loop.setTimer(50, [this] { inputRx.tick(nowMs(), inputSink()); }, true);
     emit(who(v, "control").set("on", true));
@@ -1473,6 +1482,7 @@ struct Engine::Impl {
     repeater.stop();
     armRepeat();
     controller.clear();
+    tellControls(id);
     loop.cancel(inputTimer);
     inputTimer = 0;
     if (tell && viewers.count(id)) controlReply(viewers.at(id), false, why);
@@ -1490,8 +1500,75 @@ struct Engine::Impl {
     Json e = Json::object();
     e.set("type", "control").set("state", state);
     if (!why.empty()) e.set("why", why);
-    if (state == "granted") e.set("pads", hostPads).set("text", hostText).set("screens", hostScreens).set("screen", hostScreen); // (pads 0: game controllers do not go there – the app says so)
+    if (state == "granted") e.set("pads", hostPads).set("text", hostText).set("screens", hostScreens).set("screen", hostScreen).set("os", hostOs); // (pads 0: game controllers do not go there – the app says so)
     emit(e);
+    setGate();
+    tellDriving();
+  }
+
+  /* ---- what is pressed here, and one clipboard for the two (key_gate.h, clip.h) */
+  bool oneClipboard() const { return viewKind == SessionType::RemoteDesktop && passages.count("host") != 0; }
+  void setGate() {
+    if (controlState != "granted") gate.reset();
+    gate.set(kDeviceOs, hostOs, cfg.ownShortcuts && viewKind == SessionType::RemoteDesktop, controlState == "granted" && oneClipboard());
+    armGate();
+  }
+  void armGate() {
+    loop.cancel(gateTimer);
+    const double ms = gate.wait(nowMs());
+    gateTimer = ms < 0 ? 0 : loop.setTimer(ms, [this] {
+      gate.tick(nowMs());
+      armGate();
+    });
+  }
+  void pressed(const input::Event* e, size_t n) {
+    if (controlState != "granted") return sendInputNow(e, n);
+    gate.on(e, n, nowMs());
+    armGate();
+  }
+  void tellPaste(const char* state, const std::string& why = "") {
+    pasteSlow = !std::strcmp(state, "slow");
+    Json e = Json::object().set("type", "paste").set("state", state);
+    if (!why.empty()) e.set("why", why);
+    emit(e);
+  }
+  void askPaste(uint32_t p, bool plain) {
+    auto h = passages.find("host");
+    if (h != passages.end()) return cfg.exchange->paste(h->second.channel, p, plain);
+    loop.post([this, p] { pasteMay(p, true, ""); }); // (gone just now)
+  }
+  void pasteMay(uint32_t p, bool go, const std::string& why) {
+    if (!gate.waitsFor(p)) return;
+    const bool slow = pasteSlow;
+    pasteSlow = false;
+    gate.pasted(p, go, nowMs());
+    armGate();
+    if (!go && why != "again") tellPaste("no", why); // (files: they are copied, the exchange tells of it)
+    else if (slow) tellPaste("done");
+  }
+  void pasteOver(uint32_t p, const char* why) {
+    auto h = passages.find("host");
+    if (h != passages.end()) cfg.exchange->pasteOver(h->second.channel, p);
+    if (*why) tellPaste("no", why);
+    else pasteSlow = false;
+  }
+  void paste(bool plain) {
+    if (controlState != "granted") return;
+    if (!gate.paste(plain, nowMs())) tellPaste("no", "off");
+    armGate();
+  }
+  void tellDriving() {
+    auto h = passages.find("host");
+    if (h == passages.end()) return;
+    const bool now = drives && controlState == "granted" && oneClipboard();
+    if (now == h->second.driven) return;
+    h->second.driven = now;
+    cfg.exchange->driving(h->second.channel, now);
+  }
+  // sharer: this one has the keyboard and the mouse now, or no longer
+  void tellControls(const std::string& id) {
+    auto p = passages.find(id);
+    if (p != passages.end()) cfg.exchange->controls(p->second.channel, controller == id && cfg.sessionType == SessionType::RemoteDesktop);
   }
 
   void stopAsking() {
@@ -1527,6 +1604,7 @@ struct Engine::Impl {
   void requestControl(bool want) {
     wantControl = want;
     if (!want) {
+      gate.reset();
       if (controlState == "granted" && held.any()) { // let go of what we hold, there first
         held.clear();
         sendHeld();
@@ -1612,6 +1690,7 @@ struct Engine::Impl {
       // what we hold, every kStateEveryMs: the sharer lets go of what we no longer hold (and knows we are here)
       hostPads = std::clamp(int(c["pads"].num(0)), 0, input::kMaxPads); // (its virtual game controllers: none – none sent)
       hostText = c["text"].b(false);
+      hostOs = c["os"].str("");
       padsDropped = 0;
       heldTimer = loop.setTimer(input::kStateEveryMs, [this] { sendHeld(); }, true);
       setControlState("granted");
@@ -1655,6 +1734,7 @@ struct Engine::Impl {
   struct Passage {
     int channel = 0;
     uint64_t written = 0; // (into both of its streams, the records' lengths and all)
+    bool driven = false;  // (viewer: the exchange was told that what is pressed goes there)
   };
   std::map<std::string, Passage> passages; // by the other end's id here
   int passageTimer = 0;
@@ -1680,7 +1760,13 @@ struct Engine::Impl {
     port.release = [this, id](int channel, size_t n) {
       loop.post([this, id, channel, n] { if (passage(id, channel)) ep->releaseBulk(id, n); });
     };
+    port.pasted = [this, id](int channel, uint32_t p, bool go, const std::string& why) {
+      loop.post([this, id, channel, p, go, why] { if (passage(id, channel)) pasteMay(p, go, why); });
+    };
     passages[id].channel = cfg.exchange->open(std::move(port), keeper, peer, name, allowed);
+    if (keeper) return tellControls(id);
+    setGate();
+    tellDriving();
   }
 
   void closePassage(const std::string& id) {
@@ -1690,6 +1776,7 @@ struct Engine::Impl {
     passages.erase(p);
     cfg.exchange->close(channel);
     if (ep) ep->closeBulk(id);
+    if (mode != "host") setGate();
   }
 
   void passageEvents(DirectEndpoint::Events& ev) {
@@ -2764,6 +2851,7 @@ struct Engine::Impl {
     loop.cancel(heldTimer);
     heldTimer = 0;
     stopAsking();
+    gate.reset();
     held.clear();
     inputTx.reset();
     if (controlState == "granted") setControlState(wantControl ? "asked" : "off");
@@ -3037,7 +3125,28 @@ void Engine::sendInput(const input::Event* events, size_t n) {
   if (!events || !n) return;
   Impl* impl = impl_.get();
   std::vector<input::Event> copy(events, events + std::min(n, size_t(input::kMaxEvents)));
-  impl->loop.post([impl, copy = std::move(copy)] { impl->sendInputNow(copy.data(), copy.size()); });
+  impl->loop.post([impl, copy = std::move(copy)] { impl->pressed(copy.data(), copy.size()); });
+}
+
+void Engine::setDriving(bool on) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, on] {
+    impl->drives = on;
+    impl->tellDriving();
+  });
+}
+
+void Engine::paste(bool plain) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, plain] { impl->paste(plain); });
+}
+
+void Engine::setOwnShortcuts(bool on) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, on] {
+    impl->cfg.ownShortcuts = on;
+    impl->setGate();
+  });
 }
 
 int Engine::audioWanted() const { return impl_->audioMask.load(); }

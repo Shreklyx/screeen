@@ -256,6 +256,29 @@ disk::Dir step(disk::Dir from, const Way& way, disk::Error& e) {
   return e == disk::Error::None ? from : disk::Dir();
 }
 
+bool below(const std::string& path, const std::string& top, Way& way) {
+  constexpr bool windows = names::here() == names::System::Windows;
+  auto cut = [&](const std::string& s) {
+    Way all;
+    std::string one;
+    for (const char c : s + "/") {
+      if (c != '/' && !(windows && c == '\\')) {
+        one += c;
+      } else if (!one.empty()) {
+        all.push_back(std::move(one));
+        one.clear();
+      }
+    }
+    return all;
+  };
+  const Way p = cut(path), t = cut(top);
+  if (path.empty() || top.empty() || p.size() < t.size()) return false;
+  for (size_t i = 0; i < t.size(); i++)
+    if (windows ? names::lowered(p[i]) != names::lowered(t[i]) : p[i] != t[i]) return false;
+  way.assign(p.begin() + long(t.size()), p.end());
+  return true;
+}
+
 Search::Search(disk::Dir top, const std::string& text, bool hidden) : top_(std::move(top)), text_(names::folded(text)), hidden_(hidden) { next_.push_back({}); }
 
 bool Search::step(double ms, const std::function<void(const Way&, const disk::Entry&)>& found) {

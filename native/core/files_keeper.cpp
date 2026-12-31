@@ -109,6 +109,52 @@ disk::Dir Keeper::folder(const Json& where, const Json& way, Right right, const 
   return e == disk::Error::None ? d : disk::Dir();
 }
 
+const char* Keeper::find(int channel, const std::string& path, Right right, disk::Dir& there, Where& at) const {
+  const auto c = callers_.find(channel);
+  if (c == callers_.end() || !c->second->allowed) return "control";
+  if (!policy_.files) return "off";
+  const char* no = "outside";
+  for (const Place& p : policy_.places) {
+    Way way;
+    disk::Error e;
+    disk::Dir d = disk::Dir::open(p.path, e); // (the owner's own; what it is called there may be told in two ways: a drive's letter, its server)
+    if (!d || (!below(path, p.path, way) && !below(path, d.path(), way)) || way.size() > kMostWay) continue;
+    if (!at.place.empty() && way.size() >= at.way.size()) continue; // (the nearest one)
+    if (!(right == Right::Read ? p.read : p.write)) {
+      if (at.place.empty()) no = "denied";
+      continue;
+    }
+    d = files::step(d, way, e); // (no link on the way: disk.h)
+    if (!d) {
+      if (at.place.empty()) no = disk::word(e);
+      continue;
+    }
+    at.place = p.id, at.way = std::move(way), at.name = at.way.empty() ? p.name : at.way.back();
+    there = std::move(d);
+  }
+  return at.place.empty() ? no : "";
+}
+
+Where Keeper::readable(int channel, const std::string& path) const {
+  std::string in, name;
+  Where at;
+  disk::Dir d;
+  disk::Entry e;
+  if (!disk::split(path, in, name) || *find(channel, in, Right::Read, d, at)) return Where();
+  if (d.look(name, e) != disk::Error::None || (e.kind != disk::Kind::File && e.kind != disk::Kind::Folder)) return Where();
+  at.name = name, at.folder = e.kind == disk::Kind::Folder, at.size = at.folder ? 0 : e.size;
+  return at;
+}
+
+const char* Keeper::writable(int channel, const std::string& path, Where& at) const {
+  disk::Dir d;
+  const char* no = find(channel, path, Right::Write, d, at);
+  std::string in;
+  if (*no) disk::split(path, in, at.name); // (what is not one: only what it is called)
+  at.folder = true;
+  return no;
+}
+
 Json Keeper::hello(const Caller& c) const {
   Json places = Json::array();
   const bool yes = policy_.files && c.allowed;
