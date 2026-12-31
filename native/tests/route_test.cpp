@@ -623,6 +623,7 @@ struct Frames {
   std::condition_variable cv;
   std::string paths[2];
   uint32_t next = 0;               // the frame that has to come now
+  double firstAt = 0;              // (when the first one was there)
   bool inOrder = true;             // … and every one did, whole
   std::set<uint32_t> asked;        // the packets asked for again
   int keyframes = 0, udp = 0, tcp = 0;
@@ -643,7 +644,9 @@ struct Frames {
       ve.state = [this](const std::string&, const Json& i) { path(1, i); };
       he.keyframe = [this](const std::string&) {
         std::lock_guard<std::mutex> l(mu);
-        if (next > 0) keyframes++; // (the first one is asked for as soon as there is a connection)
+        // (the first one is asked for as soon as there is a connection, and again until it is there: that question may
+        // still be on its way when it is)
+        if (next > 0 && nowMs() - firstAt > 100) keyframes++;
       };
       he.report = [this](const std::string&, const Json& r) {
         std::lock_guard<std::mutex> l(mu);
@@ -652,6 +655,7 @@ struct Frames {
       ve.media = [this](const MediaMeta& m, const uint8_t* d, size_t n) {
         std::lock_guard<std::mutex> l(mu);
         inOrder = inOrder && m.id == next && n == size(m.id) && std::all_of(d, d + n, [&](uint8_t b) { return b == uint8_t(m.id); });
+        if (!next) firstAt = nowMs();
         next = m.id + 1;
         cv.notify_all();
       };
