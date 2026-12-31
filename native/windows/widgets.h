@@ -49,6 +49,8 @@ struct Stage {
   bool paintingAbout = false;
 
   Stage();
+  enum class Second {};
+  explicit Stage(Second) {} // another window's: drawn on only while On holds it
   virtual ~Stage();
   Stage(const Stage&) = delete;
   Stage& operator=(const Stage&) = delete;
@@ -67,8 +69,16 @@ struct Stage {
   /** A question is over the screen: only it answers. */
   virtual bool asking() const = 0;
 };
-/** The one there is (an app has one). */
+/** The one that is drawn on: the app's main window's … */
 extern Stage* stage;
+/** … or, while this lives, another window's. (Only round the drawing of it: what else runs meanwhile draws its own.) */
+struct On {
+  explicit On(Stage& s) : was(stage) { stage = &s; }
+  ~On() { stage = was; }
+  On(const On&) = delete;
+  On& operator=(const On&) = delete;
+  Stage* const was;
+};
 
 Canvas& C();
 Anims& A();
@@ -117,6 +127,14 @@ float note(const std::wstring& s, float x, float y, float w, float size, const C
 float errorText(const std::wstring& s, const char* animKey, float x, float y, float w);
 /** A heading over a group; returns where the group starts. */
 float heading(const std::wstring& s, float x, float y, float w);
+
+/** A menu, as the app opens it: a line (no id, no words), an entry, or one with more under it. */
+struct MenuItem {
+  int id = 0;
+  std::wstring text;
+  bool checked = false, enabled = true;
+  std::vector<MenuItem> sub{};
+};
 
 /** A button in a list's row. */
 struct RowButton {

@@ -8,6 +8,7 @@
 #include <filesystem>
 
 #include "clock.h"
+#include "stand_in.h"
 #include "use.h"
 
 using namespace ss;

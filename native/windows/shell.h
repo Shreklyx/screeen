@@ -125,14 +125,6 @@ Color nameColor(const std::string& from);
 /** How a viewer is reached, in words ("lan": "helyi hálózat"). */
 std::wstring pathName(const std::string& path);
 
-/** A menu, as the app opens it: a line (no id, no words), an entry, or one with more under it. */
-struct MenuItem {
-  int id = 0;
-  std::wstring text;
-  bool checked = false, enabled = true;
-  std::vector<MenuItem> sub;
-};
-
 enum class Typed { Number, Text, Secret };
 /** A text box in a question. */
 struct Box {

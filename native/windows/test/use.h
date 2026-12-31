@@ -1,4 +1,5 @@
 // What the tests of the Windows app's screens share: what is checked, how a picture is looked over, the mouse and the keys.
+// (`Window`: what stands in for the app's – stand_in.h for the main one, files_test.cpp's own.)
 #pragma once
 
 #include <algorithm>
@@ -7,7 +8,8 @@
 #include <string>
 #include <vector>
 
-#include "stand_in.h"
+#include "text.h"
+#include "widgets.h"
 
 namespace ss::ui {
 
@@ -31,7 +33,8 @@ inline bool over(const Rect& a, const Rect& b) { return a.x < b.right() - 0.5f &
 
 /** What is wrong with the picture just drawn: as tall as it was measured, every place to click and to type on it, none over
  *  another, every text whole. */
-inline std::string wrongWith(TestShell& t, const std::vector<std::wstring>& mayCut) {
+template <typename Window>
+std::string wrongWith(Window& t, const std::vector<std::wstring>& mayCut) {
   std::string out;
   if (std::fabs(t.drawn - t.contentHeight) > 0.01f) out += " measured " + std::to_string(t.contentHeight) + ", drawn " + std::to_string(t.drawn);
   std::vector<Hit> places = t.hits;
@@ -49,7 +52,8 @@ inline std::string wrongWith(TestShell& t, const std::vector<std::wstring>& mayC
   return out;
 }
 
-inline void look(TestShell& t, const std::string& name, const std::vector<std::wstring>& mayCut = {}) {
+template <typename Window>
+void look(Window& t, const std::string& name, const std::vector<std::wstring>& mayCut = {}) {
   t.draw(2);
   if (!pictures.empty()) t.canvas.save(pictures + "/" + name + ".png");
   const std::string wrong = wrongWith(t, mayCut);
@@ -62,7 +66,8 @@ inline void look(TestShell& t, const std::string& name, const std::vector<std::w
 /* ---- using it */
 
 /** Presses what has these words on it (the nth place that does), as the mouse would. */
-inline bool press(TestShell& t, const std::wstring& words, size_t nth = 0) {
+template <typename Window>
+bool press(Window& t, const std::wstring& words, size_t nth = 0) {
   t.draw();
   size_t n = 0;
   for (const auto& [text, r] : t.canvas.said()) {
@@ -73,7 +78,8 @@ inline bool press(TestShell& t, const std::wstring& words, size_t nth = 0) {
   return false;
 }
 /** … what has no words, by what it says when the mouse rests on it. */
-inline bool pressIcon(TestShell& t, const std::wstring& says, size_t nth = 0) {
+template <typename Window>
+bool pressIcon(Window& t, const std::wstring& says, size_t nth = 0) {
   t.draw();
   size_t n = 0;
   for (const auto& [id, text] : t.tips) {
@@ -84,12 +90,14 @@ inline bool pressIcon(TestShell& t, const std::wstring& says, size_t nth = 0) {
   return false;
 }
 /** Whether this can be read there now. */
-inline bool reads(TestShell& t, const std::wstring& words) {
+template <typename Window>
+bool reads(Window& t, const std::wstring& words) {
   t.draw();
   return std::any_of(t.canvas.said().begin(), t.canvas.said().end(), [&](const auto& s) { return s.first.find(words) != std::wstring::npos; });
 }
 /** Types into a box – one that is on the screen. */
-inline void type(TestShell& t, int id, const std::wstring& text) {
+template <typename Window>
+void type(Window& t, int id, const std::wstring& text) {
   if (!t.boxShown(id)) check(false, "the box " + std::to_string(id) + " is on the screen");
   t.typed[id] = text;
 }

@@ -198,6 +198,39 @@ void Canvas::icon(Icon i, float cx, float cy, float size, const Color& c, float 
       strokeCircle(X(12), Y(8), 3.9f * s, c, width);
       arc(X(12), Y(21), 7.4f * s, 180, 180, c, width);
       break;
+    case Icon::Folder:
+      poly({{3, 18.5f}, {3, 6}, {4, 5}, {9, 5}, {11, 7.5f}, {20, 7.5f}, {21, 8.5f}, {21, 18.5f}, {20, 19.5f}, {4, 19.5f}}, false, true);
+      break;
+    case Icon::NewFolder: // … with a plus where its corner was
+      poly({{13, 19.5f}, {4, 19.5f}, {3, 18.5f}, {3, 6}, {4, 5}, {9, 5}, {11, 7.5f}, {20, 7.5f}, {21, 8.5f}, {21, 12}}, false, false);
+      L(18.5f, 15, 18.5f, 22);
+      L(15, 18.5f, 22, 18.5f);
+      break;
+    case Icon::File: // a sheet with its corner folded
+      poly({{14, 3}, {6.5f, 3}, {5.5f, 4}, {5.5f, 20}, {6.5f, 21}, {17.5f, 21}, {18.5f, 20}, {18.5f, 7.5f}}, false, true);
+      poly({{14, 3}, {14, 7.5f}, {18.5f, 7.5f}}, false, false);
+      break;
+    case Icon::Drive:
+      box(3, 7, 18, 10, 2.4f, false);
+      L(3.6f, 12.5f, 20.4f, 12.5f);
+      fillCircle(X(17.4f), Y(14.8f), 0.9f * s, c);
+      break;
+    case Icon::Up:
+      L(12, 5, 12, 19.5f);
+      poly({{6, 11}, {12, 5}, {18, 11}}, false, false);
+      break;
+    case Icon::ToLeft:
+      L(5, 12, 19.5f, 12);
+      poly({{11, 6}, {5, 12}, {11, 18}}, false, false);
+      break;
+    case Icon::ToRight:
+      L(4.5f, 12, 19, 12);
+      poly({{13, 6}, {19, 12}, {13, 18}}, false, false);
+      break;
+    case Icon::Search:
+      strokeCircle(X(10.5f), Y(10.5f), 6.2f * s, c, width);
+      L(15.2f, 15.2f, 20, 20);
+      break;
   }
 }
 

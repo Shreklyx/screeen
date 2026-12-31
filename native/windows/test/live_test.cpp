@@ -17,6 +17,7 @@
 #include "crypto.h"
 #include "engine.h"
 #include "net.h"
+#include "stand_in.h"
 #include "use.h"
 #include "websocket.h"
 
