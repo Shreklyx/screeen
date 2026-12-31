@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "sound_state.h"
+
 namespace ss::panel {
 
 /** How a line looks: grey (not in use), green (this computer, or it works), the other computer's colour, orange. */
@@ -28,7 +30,8 @@ struct Input {
   double delayMs = -1;         // from the other screen to this one (below 0: not known),
   double wayMs = 0;            // of it the network
   bool window = false;         // the picture is in a window, not over the whole screen
-  bool sound = false, muted = false;
+  sound::Told sound;           // the other computer's sound on its way to us (sound::tell)
+  bool muted = false;          // our own button, or our volume at zero
   bool unpaired = false;       // the other computer lets in only paired devices, and this one is not –
   bool waiting = false;        // … but a yes in the account would do: this device still waits for it
   std::string control = "off"; // off, asked, granted, denied
@@ -133,6 +136,7 @@ class Panel {
       compare(was_, now, at);
     }
     watchDelay(now, at);
+    watchSound(now, at);
     was_ = now;
     why_ = Stop::None;
     view_ = describe(now, at);
@@ -143,6 +147,8 @@ class Panel {
   const std::deque<Entry>& log() const { return log_; }
   /** Another number whenever the log changed (it is drawn again only then). */
   int revision() const { return revision_; }
+  /** What keeps the sound from being heard, in a few words, once it has lasted (empty: nothing does). */
+  const std::string& soundTrouble() const { return noSound_.text; }
   /** How many times our mouse and keyboard changed computers, and the last one in words, for the note over the picture. */
   int switches() const { return switches_; }
   const std::string& switchText() const { return switchText_; }
@@ -186,9 +192,8 @@ class Panel {
     const std::string quicker = !slow_ || !in.picture || !in.window ? "" // (while it is driven, F is the other computer's)
                                 : in.capturing ? " · teljes képernyőn gyorsabb lehet" : " · teljes képernyőn (F) gyorsabb lehet";
     v.rows.push_back(Row{"picture", "Kép", in.picture ? "Látszik" : "Nincs kép", in.pictureText + quicker, in.picture ? Tone::On : Tone::Off});
-    v.rows.push_back(in.muted   ? Row{"sound", "Hang", "Némítva", "", Tone::Off}
-                     : in.sound ? Row{"sound", "Hang", "Bekapcsolva", "", Tone::On}
-                                : Row{"sound", "Hang", "Nincs hang", "", Tone::Off});
+    v.rows.push_back(Row{"sound", "Hang", in.sound.text, in.sound.detail,
+                         in.sound.state == sound::State::Playing ? Tone::On : in.sound.wrong() ? Tone::Warn : Tone::Off});
     v.rows.push_back(accessRow(in, at));
 
     if (!control || (in.capturing && in.kind == "gaming")) return v; // (a game holds the pointer: the keys give it back)
@@ -243,6 +248,22 @@ class Panel {
     }
   }
 
+  /** A sound that should be there and is not: why, once it has been so for a moment, and when it is heard again. That
+   *  nothing plays on the other computer is no news. */
+  void watchSound(const Input& now, int64_t at) {
+    if (!now.sound.wrong()) {
+      noSoundSince_ = 0;
+      if (!noSound_.wrong() || now.sound.state != sound::State::Playing) return;
+      noSound_ = {};
+      add(at, "Szól a hang", "", Tone::On);
+      return;
+    }
+    if (!noSoundSince_) noSoundSince_ = at;
+    if (at - noSoundSince_ < 1500 || now.sound == noSound_) return;
+    noSound_ = now.sound;
+    add(at, "Nem szól a hang", now.sound.detail, Tone::Warn);
+  }
+
   void compare(const Input& was, const Input& now, int64_t at) {
     if (now.picture != was.picture) {
       if (now.picture) add(at, "Megjött a kép", "", Tone::On);
@@ -286,6 +307,8 @@ class Panel {
   bool gaveUp_ = false, first_ = true;
   bool slow_ = false;      // late in a window (see watchDelay),
   int64_t slowSince_ = 0;  // since then (0: it is not)
+  sound::Told noSound_;      // what is wrong with the sound, as the log has it (see watchSound)
+  int64_t noSoundSince_ = 0; // since then (0: nothing is)
 };
 
 }  // namespace ss::panel

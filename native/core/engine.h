@@ -14,6 +14,7 @@
 #include <optional>
 #include "../common/input.h"
 #include "../common/pixel_tiles.h"
+#include "../common/sound_state.h"
 #include <string>
 
 #include "channel.h"
@@ -131,6 +132,11 @@ struct EngineCallbacks {
    *   join-error   {code: notfound|full|rate|…}            joining failed (it is tried again; not with account,
    *                                                         owner or invite: those are final)
    *   view-stats   {fps, kbps, rtt, lat, path, loss, encoder}
+   *   view-link    {up}                                    connected to the sharer, or not any more: from here on its
+   *                                                         picture and its sound can be expected
+   *   sound        {state: off|starting|failed|listening|silent|on, step, code, elsewhere}  what the sharer says of its
+   *                                                         sound (setSound there; common/sound_state.h) – state "": it
+   *                                                         does not say, or there is no connection
    *   closed       {reason}                                the room is over
    *   the room's chat (both sides; viewers' list entries have their names too):
    *   name         {name}                                  the name the room knows us by
@@ -287,6 +293,9 @@ class Engine {
   /** Sharer: what this computer still waits for at its owner – "capture" (the picture is not allowed), "input" (nobody
    *  can control it) or "" –: its owner's other devices see it in "computers". */
   void setNeeds(const std::string& needs);
+  /** Sharer: what this computer's sound does right now (common/sound_state.h). The viewers are told, so that where nothing
+   *  is heard it can be said why. No names of outputs go there. */
+  void setSound(const sound::Source& source);
   /** Sharer: how many screens this computer has, and which of them is shared (from 0): the viewer that controls it may
    *  ask for another one (EngineCallbacks::screen). */
   void setScreens(int count, int current);

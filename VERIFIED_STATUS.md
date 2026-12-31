@@ -19,25 +19,33 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a páro
 
 A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
-## A Windows gép hangja a nézőnél (a 2.2.152 utáni kiadás, 2026. december 30. éjjel)
+## A Windows gép hangja a nézőnél (a 2.2.152 utáni kiadás, 2026. december 30–31.)
 
 - **Az ok.** A Windows-app 1970 óta számolt idővel bélyegezte a hangcsomagokat. A nézők hangpuffere december 2. óta minden ekkora időt eldobott. A csomag megérkezett, a számláló is mutatta, lejátszva mégsem lett. Így volt ez a Mac-appban, a Windows-appban és a weboldalon is.
 - **A javítás mindkét oldalon külön is elég.** Az új néző a régi Windows-megosztót is lejátssza. Az új Windows-megosztó olyan időt küld, amelyet a régi nézők is elfogadnak.
 - **Egy második hiba is kijavítva.** Ha a néző gépe egy másodpercnél tovább nem kért hangot (nem volt hangkimenete, elakadt, vagy a böngésző kattintásra várt), a puffer szinte végtelen számolásba kezdett. Az appban ugyanaz a szál viszi a képet is, ezért az is megállhatott.
 - **A Windows-megosztó hangja.** Követi az alapértelmezett kimenetet, akkor is, ha megosztás közben váltasz vagy kihúzod. Észreveszi, ha a hang egy másik kimeneten szól, és kiírja, melyiken. Elakadás után magától újraindul. Ha valami nem sikerül, megmondja, melyik lépés és mit tehetsz.
+- **A Mac hangkimenete.** Ha hiányzik, foglalt, elakad vagy kihúzod, az app újrapróbálja, és megmondja, mi a baj. A 48 kHz-es hang egy 96 kHz-es kimeneten is jól szól.
+- **A Hang sor azt mondja, ami igazolható.** Lejátszás aktív, Néma forrás, Megosztó kikapcsolta, Nincs bejövő hang, Helyileg némítva vagy Lejátszási hiba. Ha nem szól, az utolsó biztosan működő lépést is kiírja. Ugyanez van a Mac-appban, a Windows-appban és a weboldalon. A csomagok száma önmagában már nem számít lejátszásnak.
+- **A megosztó elmondja a nézőknek, mi van a hangjával.** Régi változattal is működik: ott az látszik, hogy ezt a másik oldal nem tudja megmondani.
 - **Amíg nem frissítesz,** a telepített app és az élő weboldal ugyanúgy néma marad a Windows-gép hangjára.
 
 | Ellenőrzés | Állapot | Eredmény |
 | --- | --- | --- |
-| A Windows-app hangkódja egy eljátszott Windowson (helyi szimuláció, nem valódi Windows) | Sikeres | 136 ellenőrzés: minden mintavétel, csatornaszám és bitmélység, foglalt, hiányzó, elakadt és kihúzott kimenet, a megosztónál és a nézőnél is |
+| A Windows-app hangkódja egy eljátszott Windowson (helyi szimuláció, nem valódi Windows) | Sikeres | minden mintavétel, csatornaszám és bitmélység, foglalt, hiányzó, elakadt és kihúzott kimenet, a megosztónál és a nézőnél is |
+| A Mac-app hangkimenete eljátszott kimenetekkel (helyi szimuláció) | Sikeres | 93 ellenőrzés: 48 kHz 96 kHz-es kimeneten, kihúzás, foglalt és elakadt kimenet |
 | Hang két program között, a régi Windows-app idejével | Sikeres | FLAC 48 és 96 kHz-es kimeneten, Opus: a bal hang bal oldalt, a jobb jobb oldalt szól |
+| A megosztó hangállapota a nézőnél, két program között | Sikeres | minden változás a maga sorrendjében, a később belépő is megkapja |
 | Ugyanez Chrome-ban, a hangszórók előtt mérve | Sikeres | a javítás előtti lejátszó ugyanitt teljesen néma |
-| Weboldal és szerver tesztjei | Sikeres | 235-ből 234 sikerült, 1 kimaradt |
+| A weboldal hangja offline, mintáról mintára (`audio_fixture.py`, külön számolva) | Sikeres | 44,1, 48, 96 és 192 kHz-en minden minta azonos, egy elveszett csomag után is |
+| Weboldal és szerver tesztjei | Sikeres | 269-ből 268 sikerült, 1 kimaradt |
 | Ugyanezek a C++ szerverrel | Sikeres | 60-ból 60 |
-| Natív tesztek a Macen | Sikeres | 41-ből 41 |
-| Két program közti próbák és a böngészős próbák Chrome-ban | Sikeres | mind hibátlan, a teljes kör 215 másodperc |
+| Natív tesztek a Macen | Sikeres | 45-ből 45 |
+| Két program közti próbák és a böngészős próbák Chrome-ban | Sikeres | a telefonos próba egyszer elbukott öt egyszerre futó böngésző mellett, magában háromból háromszor sikerült |
+| Régi (2.2.152) és új változat együtt | Sikeres | 12 párosításból 12, UDP-n, közvetítőn és TCP-n, a régi és az új szerverrel is |
 | A Windows-app fordítása | Sikeres | hibátlanul lefordul |
 | Valódi Windows-gép hangja egy valódi Macen | Nem futott | ehhez be kell kapcsolni a Windows-gépet |
+| Bal és jobb próbahang a Windows kiválasztott kimenetén | Nem futott | ugyanazért |
 | Hallható hang egy valódi hangszórón | Nem futott | csak a lejátszónak átadott hang volt mérve |
 
 ## Irányítás asztali böngészőből (a 2.2.152 utáni kiadás, 2026. december 30. éjjel)

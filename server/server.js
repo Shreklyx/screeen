@@ -30,6 +30,7 @@ const STATIC_FILES = {
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/direct-audio.js': ['direct-audio.js', 'text/javascript; charset=utf-8'], // direct mode: audio playback worklet
   '/direct-web.js': ['direct-web.js', 'text/javascript; charset=utf-8'], // direct mode in the browser (WebSocket)
+  '/sound-state.js': ['sound-state.js', 'text/javascript; charset=utf-8'], // where the sound is on its way, in words
   '/capture-audio.js': ['capture-audio.js', 'text/javascript; charset=utf-8'], // sharing sound without MediaStreamTrackProcessor
   '/room-key.js': ['room-key.js', 'text/javascript; charset=utf-8'], // the room's own key in the link (end to end)
   '/remote-control.js': ['remote-control.js', 'text/javascript; charset=utf-8'], // remote control: device key, pairing, input

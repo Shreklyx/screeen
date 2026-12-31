@@ -43,8 +43,11 @@ struct Failure {
 //             gone        it went away while in use
 //             stalled     it runs, and gives (or takes) nothing
 //             decode      what comes cannot be made into sound
+//             version     that system is too old to hand its sound over
+//             picture     the sound comes with the picture, and that did not start
 //             unshared    (a browser that shares) what was chosen there came without sound
-//             browser     (… ) it cannot send any
+//             browser     (… ) it cannot send any, or cannot play any
+//             click       (a browser that watches) it starts no sound before a click on the page
 
 /** Windows' own number, as its documentation writes it. */
 inline std::string hexCode(uint32_t code) {
@@ -55,7 +58,9 @@ inline std::string hexCode(uint32_t code) {
 
 /** The sharer's side. */
 struct Source {
-  enum class State { Unknown, Off, Starting, Failed, Silent, On };
+  // (Listening: it is taken, and the system hands nothing over – whether it does so only while something plays, not every
+  // system says. It is no fault that could be named, and no silence that was heard.)
+  enum class State { Unknown, Off, Starting, Failed, Listening, Silent, On };
   State state = State::Unknown; // (Unknown: an older Zeylu, which does not say)
   Failure why;                  // (Failed)
   bool elsewhere = false;       // (Silent) another output of that computer plays something: this one is not heard by us
@@ -79,6 +84,7 @@ inline const char* nameOf(Source::State s) {
     case Source::State::Off: return "off";
     case Source::State::Starting: return "starting";
     case Source::State::Failed: return "failed";
+    case Source::State::Listening: return "listening";
     case Source::State::Silent: return "silent";
     case Source::State::On: return "on";
     case Source::State::Unknown: break;
@@ -86,7 +92,7 @@ inline const char* nameOf(Source::State s) {
   return "";
 }
 inline Source::State stateOf(const std::string& name) {
-  for (Source::State s : {Source::State::Off, Source::State::Starting, Source::State::Failed, Source::State::Silent, Source::State::On})
+  for (Source::State s : {Source::State::Off, Source::State::Starting, Source::State::Failed, Source::State::Listening, Source::State::Silent, Source::State::On})
     if (name == nameOf(s)) return s;
   return Source::State::Unknown;
 }
@@ -110,6 +116,36 @@ class Peak {
   }
   float now_ = 0, before_ = 0;
   double since_ = 0;
+};
+
+/** A sharer whose system hands its sound over in blocks (a Mac): what can be said of it from those blocks alone. */
+class Blocks {
+ public:
+  /** It is being opened (again): nothing of what was counts any more. */
+  void open(double now) {
+    *this = Blocks();
+    openedAt_ = now;
+  }
+  /** A block came: its loudest sample. */
+  void took(float peak, double now) {
+    blockAt_ = now;
+    why_ = {};
+    if (peak >= kAudible) audibleAt_ = now;
+  }
+  /** One came that cannot be sent on. */
+  void refused(Failure why, double now) {
+    blockAt_ = now;
+    why_ = std::move(why);
+  }
+  Source at(double now) const {
+    if (blockAt_ <= 0 || now - blockAt_ > kLateMs) return Source::of(blockAt_ <= 0 && now - openedAt_ <= kSettleMs ? Source::State::Starting : Source::State::Listening);
+    if (why_) return Source::failed(why_);
+    return Source::of(audibleAt_ > 0 && now - audibleAt_ <= kQuietMs ? Source::State::On : Source::State::Silent);
+  }
+
+ private:
+  double openedAt_ = 0, blockAt_ = 0, audibleAt_ = 0;
+  Failure why_;
 };
 
 /** What this computer counted of the sound on its own side (AudioRing::flow). */
@@ -144,11 +180,16 @@ struct Here {
 
 enum class State { Waiting, Muted, Failed, Off, Missing, Silent, Playing };
 
+constexpr const char* kSoon = "Most indul."; // (nothing is wrong yet)
+
 /** What is said: the state in two or three words, and a sentence about it (may be empty). */
 struct Told {
   State state = State::Waiting;
   std::string text, detail;
   bool operator==(const Told& o) const { return state == o.state && text == o.text && detail == o.detail; }
+  bool operator!=(const Told& o) const { return !(*this == o); }
+  /** Something does not work: nobody hears a sound that should be there. */
+  bool wrong() const { return state == State::Failed || (state == State::Missing && detail != kSoon); }
 };
 
 /** The state's own name (for logs and results). */
@@ -183,6 +224,8 @@ inline std::string sourceText(const Failure& f, bool here) {
   if (s == "permission") return withCode(at + " a rendszer nem engedi a hang rögzítését.", f);
   if (s == "gone") return withCode(at + " eltűnt a hangkimenet. Az app újra keresi.", f);
   if (s == "stalled") return withCode(at + " elakadt a hang rögzítése. Az app újraindítja.", f);
+  if (s == "version") return at + " a rendszer még nem tudja átadni a hangját. Ehhez macOS 13 vagy újabb kell.";
+  if (s == "picture") return at + " a képernyő megosztása sem indult el, ezért hang sincs.";
   if (s == "unshared") return at + " hang nélkül indult a megosztás. A „Forrás váltása” gombbal adható hozzá.";
   if (s == "browser") return at + " a böngésző nem tud hangot küldeni. Friss Chrome-ból vagy az asztali alkalmazásból lesz hang.";
   return withCode(at + " nem indult el a hang rögzítése. Az app újra próbálja.", f);
@@ -198,6 +241,8 @@ inline std::string outputText(const Failure& f) {
   if (s == "stalled") return withCode("A hangkimenet elindult, de nem kér hangot. Az app újraindítja.", f);
   if (s == "gone") return withCode("Eltűnt a hangkimenet. Az app a következőt keresi.", f);
   if (s == "decode") return "Megérkezik a hang, de nem bontható ki. Frissítsd mindkét gépen a Zeylut.";
+  if (s == "click") return "A böngésző kattintásra vár, mielőtt hangot adna. Válaszd a „Hang bekapcsolása” gombot.";
+  if (s == "browser") return "Ez a böngésző nem tudja lejátszani a hangot. Nyisd meg friss Chrome-ban, Edge-ben vagy az asztali alkalmazásban.";
   return withCode("Nem indult el a hangkimenet. Az app újra próbálja.", f);
 }
 
@@ -220,7 +265,7 @@ inline Told tell(const Here& h, double now) {
       return {State::Silent, "Néma forrás", h.source.elsewhere ? "A másik gépen egy másik kimeneten szól a hang, nem az alapértelmezetten." : "A másik gépen most nem szól semmi."};
     if (within(f.heardAt, kQuietMs))
       return {State::Playing, "Lejátszás aktív", h.output.muted ? "Ennek a gépnek a saját hangereje viszont le van némítva." : ""};
-    if (now - h.since <= kSettleMs) return {State::Missing, "Nincs bejövő hang", "Most indul."};
+    if (now - h.since <= kSettleMs) return {State::Missing, "Nincs bejövő hang", kSoon};
     return {State::Failed, "Lejátszási hiba", "Megérkezik a hang, de túl késve ahhoz, hogy szóljon."};
   }
   if (comes) return {State::Failed, "Lejátszási hiba", outputText({"decode", ""})};
@@ -229,8 +274,9 @@ inline Told tell(const Here& h, double now) {
   if (source == Source::State::Failed) return {State::Missing, missing, sourceText(h.source.why, false)};
   if (source == Source::State::Silent)
     return {State::Silent, "Néma forrás", h.source.elsewhere ? "A másik gépen egy másik kimeneten szól a hang, nem az alapértelmezetten." : "A másik gépen most nem szól semmi."};
-  if (source == Source::State::Starting || now - h.since <= kSettleMs) return {State::Missing, missing, "Most indul."};
+  if (source == Source::State::Starting || now - h.since <= kSettleMs) return {State::Missing, missing, kSoon};
   if (source == Source::State::On) return {State::Missing, missing, "A másik gép rögzíti és küldi a hangot, de ide nem ér el."};
+  if (source == Source::State::Listening) return {State::Missing, missing, "A másik gépen fut a hang rögzítése, de a rendszer most nem ad át hangot. Lehet, hogy ott nem szól semmi."};
   if (f.received) return {State::Missing, missing, "Eddig megérkezett, most nem küld semmit a másik gép."};
   return {State::Missing, missing, "A kapcsolat él, de a másik gép nem küld hangot. Az okát a rajta lévő Zeylu nem mondja meg."};
 }
@@ -246,6 +292,7 @@ inline std::string ownText(const Source& s, const std::string& layout, const std
         return "a hang most itt szól: „" + other + "”, a megosztás viszont ezt hallja: „" + output + "”. Állítsd a kettőt ugyanarra.";
       return "hang: most nem szól semmi" + (output.empty() ? "" : " („" + output + "”)");
     case Source::State::On: return "hang: " + layout;
+    case Source::State::Listening: return "a hang rögzítése fut, de a rendszer most nem ad át hangot (lehet, hogy nem szól semmi)";
     case Source::State::Starting:
     case Source::State::Unknown: break;
   }

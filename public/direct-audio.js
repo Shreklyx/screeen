@@ -53,6 +53,8 @@ class DirectAudio extends AudioWorkletProcessor {
     this.start = 0; // the first one there was
     this.kept = 0; // what was played is kept a little: from here on
     this.missing = this.skipped = this.reportFrames = 0; // samples that never came, frames played past
+    this.ranDry = 0; // how many times the speakers wanted more than there was
+    this.loudest = 0; // … and the loudest sample they got since the last report (before the volume)
     this.behind = 0; // packets far too late in a row
     this.grid = null; // where the last packet begins, and how long it is (see onGrid)
     this.gridFrames = 0;
@@ -294,15 +296,23 @@ class DirectAudio extends AudioWorkletProcessor {
   process(_inputs, outputs) {
     const out = outputs[0];
     const n = out[0].length;
-    if (this.read == null) return true;
-    if (n > this.got[0].length) this.got = this.ring.map(() => new Float32Array(n));
-    const have = this.take(n);
-    if (have) this.mix(out, n);
-    if ((this.reportFrames += n) >= this.rate) {
+    if (this.read != null) {
+      if (n > this.got[0].length) this.got = this.ring.map(() => new Float32Array(n));
+      const before = this.dry;
+      const have = this.take(n);
+      if (this.dry && !before) this.ranDry++;
+      if (have) {
+        this.mix(out, n);
+        for (const plane of out) for (let i = 0; i < n; i++) this.loudest = Math.max(this.loudest, Math.abs(plane[i]));
+      }
+    }
+    // (four times a second: that they come says the speakers go on asking)
+    if ((this.reportFrames += n) >= this.rate / 4) {
       this.reportFrames = 0;
       const usual = this.onTime(); // (the wait: from a packet's coming – one that is not late – to its being heard)
-      const wait = usual === Infinity ? 0 : ((this.clock - this.read - usual) * 1000) / this.rate;
-      this.port.postMessage({ missing: this.missing, skipped: this.skipped, wait });
+      const wait = usual === Infinity || this.read == null ? 0 : ((this.clock - this.read - usual) * 1000) / this.rate;
+      this.port.postMessage({ missing: this.missing, skipped: this.skipped, wait, dry: this.ranDry, out: this.loudest });
+      this.loudest = 0;
     }
     return true;
   }

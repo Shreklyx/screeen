@@ -151,6 +151,10 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
   std::unique_ptr<FlacSender> flac; // the sound: lossless (FLAC, our own encoder)
   std::unique_ptr<OpusSender> opus; // … and/or Opus for gaming sessions' viewers (common/opus_audio.h)
   bool flacOn = false, opusOn = false; // (made only while a viewer takes it; started afresh when it was not)
+  // what can be said of it (audioQueue)
+  static constexpr int64_t kSoundLookMs = 500;
+  sound::Blocks blocks;
+  dispatch_source_t soundTimer = nil;
   mutable std::mutex mu;
   Info info;
 
@@ -166,9 +170,44 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     fn(info);
   }
 
+  /** What this Mac's sound does, for its own window and for the viewers (on audioQueue; the owner may release the engine
+   *  after stop()). */
+  void saySound(const sound::Source& now) {
+    if (!running) return;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      if (info.sound == now) return;
+      info.sound = now;
+    }
+    engine.setSound(now);
+  }
+  void tellSound(const sound::Source& now) {
+    auto self = shared_from_this();
+    dispatch_async(audioQueue, ^{ self->saySound(now); });
+  }
+
+  /** The stream that is being opened now carries the sound: from here on its blocks say how it does (audioQueue). Whether
+   *  ScreenCaptureKit hands any over while nothing plays, Apple does not say: without one the sound is only „listening”. */
+  void watchSound() {
+    unwatchSound();
+    blocks.open(sound::nowMs());
+    std::weak_ptr<Impl> self = shared_from_this();
+    soundTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, audioQueue);
+    dispatch_source_set_timer(soundTimer, DISPATCH_TIME_NOW, uint64_t(kSoundLookMs) * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(soundTimer, ^{
+      if (auto me = self.lock()) me->saySound(me->blocks.at(sound::nowMs()));
+    });
+    dispatch_resume(soundTimer);
+  }
+  void unwatchSound() {
+    if (soundTimer) dispatch_source_cancel(soundTimer);
+    soundTimer = nil;
+  }
+
   void start(const Options& o) {
     opts = o;
     if (!running) return; // a pending retry cannot restart a stopped capture
+    tellSound(sound::Source::of(o.audio ? sound::Source::State::Starting : sound::Source::State::Off));
     auto self = shared_from_this();
     const int mine = ++opening;
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
@@ -178,7 +217,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
                                                    if (!content && self->terminalError(error)) return;
                                                    if (!content && self->restarts > 0) // (starting again: a locked screen has none yet)
                                                      return dispatch_async(self->videoQueue, ^{ self->retry(); });
-                                                   if (!content) return self->fail("no-screen-access");
+                                                   if (!content) return self->failStart("no-screen-access");
                                                    // on the video queue, as stop() is
                                                    dispatch_async(self->videoQueue, ^{
                                                      if (self->running && mine == self->opening) self->open(content);
@@ -188,6 +227,17 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
 
   void fail(const std::string& why) {
     setInfo([&](Info& i) { i.error = why; });
+  }
+  /** The capture itself did not start: then there is no sound either (it comes with the picture). */
+  void failStart(const std::string& why) {
+    fail(why);
+    if (!opts.audio) return;
+    auto self = shared_from_this();
+    const sound::Source none = sound::Source::failed({why == "no-screen-access" ? "permission" : "picture", ""});
+    dispatch_async(audioQueue, ^{
+      self->unwatchSound();
+      self->saySound(none);
+    });
   }
 
   struct FrameContext { double capture, pts; bool again = false; };
@@ -276,7 +326,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     SCDisplay* display = nil;
     for (SCDisplay* d in content.displays)
       if (d.displayID == wanted) display = d;
-    if (!display) return restarts > 0 ? retry() : fail("display-not-found"); // (asleep, being reconnected: it comes back)
+    if (!display) return restarts > 0 ? retry() : failStart("display-not-found"); // (asleep, being reconnected: it comes back)
     auto [srcW, srcH] = pixelSize(display.displayID);
     double scale = 1;
     if (opts.maxWidth > 0 && opts.maxHeight > 0) {
@@ -285,19 +335,19 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       scale = std::max({1.0, srcW / mw, srcH / mh});
     }
     int w = std::max(2, int(srcW / scale) & ~1), h = std::max(2, int(srcH / scale) & ~1);
-    if (uint64_t(w) * h * 4 > 64u * 1024 * 1024) return fail(opts.lossless ? "lossless-frame-too-large" : "hevc-frame-too-large");
+    if (uint64_t(w) * h * 4 > 64u * 1024 * 1024) return failStart(opts.lossless ? "lossless-frame-too-large" : "hevc-frame-too-large");
     if (opts.lossless) {
       // (the lossless picture: SDR only, no encoder to open – each frame is read back as it is)
       setInfo([&](Info& i) { i.hardware = false; i.encoder = encoderName(); });
     } else {
       if (opts.hdr) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-        if (@available(macOS 15.0, *)) {} else return fail("HDR requires macOS 15 or newer");
+        if (@available(macOS 15.0, *)) {} else return failStart("HDR requires macOS 15 or newer");
 #else
-        return fail("HDR requires macOS 15 SDK");
+        return failStart("HDR requires macOS 15 SDK");
 #endif
       }
-      if (!openEncoder(w,h)) return fail("hevc-hardware-encoder-unavailable");
+      if (!openEncoder(w,h)) return failStart("hevc-hardware-encoder-unavailable");
       setInfo([&](Info& i) { i.hardware = true; i.encoder = encoderName(); });
     }
     SCStreamConfiguration* cfg = [SCStreamConfiguration new];
@@ -321,6 +371,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     // go on with (fewer: while the encoder works the capture would have none, and leave the screen's next picture out)
     cfg.queueDepth = 5;
     bool audio = false;
+    sound::Failure noSound{"version", ""};
     if (@available(macOS 13.0, *)) {
       if (opts.audio) {
         // ScreenCaptureKit gives 48 kHz stereo whatever the output is set to (before, an output at another rate –
@@ -337,14 +388,20 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
     stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
     NSError* err = nil;
-    if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:captureQueue error:&err]) return fail("capture-failed");
+    if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:captureQueue error:&err]) return failStart("capture-failed");
     if (audio) {
       if (@available(macOS 13.0, *)) audio = [stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audioQueue error:&err];
+      if (!audio) noSound = {"open", std::to_string(err.code)};
+    }
+    dispatch_sync(audioQueue, ^{
       if (audio) {
         flac.reset(new FlacSender(captureChannels, captureRate));
         opus.reset(new OpusSender(captureChannels, 120, opus_audio::kDefaultKbps, captureRate));
+        watchSound();
+      } else if (opts.audio) {
+        saySound(sound::Source::failed(noSound));
       }
-    }
+    });
     setInfo([&](Info& i) {
       i.width = w;
       i.height = h;
@@ -358,7 +415,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     [stream startCaptureWithCompletionHandler:^(NSError* error) {
       if (!error || !self->running || self->terminalError(error)) return;
       if (self->restarts > 0) return dispatch_async(self->videoQueue, ^{ self->retry(); });
-      self->fail("capture-failed");
+      self->failStart("capture-failed");
     }];
     pacer.setFps(opts.fps);
     pacer.setSharpen(opts.lossless ? 0 : FramePacer::kSharpen);
@@ -544,8 +601,13 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
         char note[96];
         snprintf(note, sizeof note, "format %u/%x/%u bit/%.0f Hz", unsigned(asbd->mFormatID), unsigned(asbd->mFormatFlags), unsigned(asbd->mBitsPerChannel), asbd->mSampleRate);
         setInfo([&](Info& i) { i.audioNote = note; });
+        char code[48];
+        snprintf(code, sizeof code, "%.0f Hz, %u csatorna, %u bit", asbd->mSampleRate, unsigned(asbd->mChannelsPerFrame), unsigned(asbd->mBitsPerChannel));
+        blocks.refused({"format", code}, sound::nowMs());
+      } else {
+        blocks.refused({"format", ""}, sound::nowMs());
       }
-      return;
+      return saySound(blocks.at(sound::nowMs()));
     }
     const int channels = int(asbd->mChannelsPerFrame);
     if (int(asbd->mSampleRate) != captureRate || channels != captureChannels) {
@@ -558,18 +620,27 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     CMItemCount count = CMSampleBufferGetNumSamples(sample);
     if (count < 1 || count > captureRate || CMBlockBufferGetDataLength(block) != size_t(count) * channels * sizeof(float)) {
       setInfo([](Info& i) { i.audioNote = "Nem támogatott PCM elrendezés."; });
-      return;
+      blocks.refused({"format", std::to_string(int64_t(count)) + "/" + std::to_string(CMBlockBufferGetDataLength(block))}, sound::nowMs());
+      return saySound(blocks.at(sound::nowMs()));
     }
     raw.resize(size_t(count) * channels);
     if (raw.empty() || CMBlockBufferCopyDataBytes(block, 0, raw.size() * sizeof(float), raw.data()) != noErr) return;
     size_t frames = raw.size() / size_t(channels);
+    float peak = 0; // (a level to look at: no sound is kept)
+    for (const float v : raw) peak = std::max(peak, std::abs(v));
+    blocks.took(peak, sound::nowMs());
+    saySound(blocks.at(sound::nowMs()));
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
     if (!CMTIME_IS_NUMERIC(pts)) return;
     double sourceTs = CMTimeGetSeconds(pts) * 1e6;
     if (nextSourceTs < 0 || std::abs(sourceTs - nextSourceTs) > 1e6 / captureRate) {
       // Timestamp discontinuity. Redundancy must never place a previous
       // block into a gap with an invented timestamp.
-      if (!pending.empty()) setInfo([&](Info& i) { i.audioNote = "Megszakadt a rögzítés, kihagyott minták: " + std::to_string(pending.size()); });
+      const size_t lost = pending.size() / size_t(channels);
+      if (lost) setInfo([&](Info& i) {
+        i.audioMissing += lost;
+        i.audioNote = "Megszakadt a rögzítés, kihagyott minták: " + std::to_string(i.audioMissing);
+      });
       pending.clear();
       flac.reset(new FlacSender(channels, captureRate));
       opus.reset(new OpusSender(channels, 120, opus_audio::kDefaultKbps, captureRate));
@@ -617,12 +688,15 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     streaming = false;
     work.set(false);
     auto self = shared_from_this();
+    const sound::Source over = permission ? sound::Source::failed({"permission", ""}) : sound::Source::of(sound::Source::State::Off);
     dispatch_async(videoQueue, ^{
       if (self->disposed) return;
       self->engine.setLive(false);
+      if (self->opts.audio) self->engine.setSound(over);
       self->stream = nil;
       self->discardVideo();
       dispatch_sync(self->audioQueue, ^{
+        self->unwatchSound();
         self->flac.reset();
         self->opus.reset();
         self->pending.clear();
@@ -633,6 +707,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
         i.error = permission ? "permission" : "capture-stopped";
         i.audioLayout.clear();
         i.audioNote.clear();
+        if (self->opts.audio) i.sound = over;
       });
     });
     return true;
@@ -671,6 +746,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     output = nil;
     discardVideo();
     dispatch_sync(audioQueue, ^{ // (the sound's encoder is used there)
+      unwatchSound();
       flac.reset();
       pending.clear();
       nextSourceTs = pendingTs = -1;
@@ -700,7 +776,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
       stream = nil;
       discardVideo();
     });
-    dispatch_sync(audioQueue, ^{});
+    dispatch_sync(audioQueue, ^{ unwatchSound(); });
   }
 };
 

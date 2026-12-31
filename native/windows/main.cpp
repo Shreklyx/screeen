@@ -73,9 +73,11 @@
 #include "room_code.h"
 #include "service.h"
 #include "shell.h"
+#include "sound_json.h"
 #include "text.h"
 #include "ui.h"
 #include "update.h"
+#include "view_proof.h"
 #include "widgets.h"
 #include "ws_bench.h"
 
@@ -188,6 +190,8 @@ struct App : ss::ui::Shell {
   LONG_PTR savedStyle = 0;
   std::wstring overlayText, viewInfo;
   Json viewStats;
+  double soundSince = 0;     // connected to the sharer since then (sound::nowMs; 0: not),
+  sound::Source soundFrom;   // … and what it says of its sound
 
   // watching: the control panel (Kezelőpult), left of the picture – its words and its log: common/control_panel.h
   panel::Panel panelState;
@@ -1597,8 +1601,15 @@ panel::Input panelInput() {
   in.delayMs = g.pictureDelay;
   in.wayMs = g.pictureWay;
   in.window = !g.fullscreen;
-  in.sound = g.audioOut && !g.audioOut->status().empty();
-  in.muted = g.muted || g.volume <= 0;
+  sound::Here heard;
+  heard.since = g.soundSince;
+  heard.muted = in.muted = g.muted || g.volume <= 0;
+  heard.source = g.soundFrom;
+  if (g.audioOut) {
+    heard.flow = g.audioOut->flow();
+    heard.output = g.audioOut->output();
+  }
+  in.sound = sound::tell(heard, sound::nowMs());
   in.unpaired = g.unpaired;
   in.waiting = g.unpaired && home::waitsForYes(g.account, roomcode::only(g.watchRoom));
   in.control = g.viewControl;
@@ -1775,6 +1786,8 @@ void App::endSession() {
   guestUntil = 0;
   pictureText.clear();
   pictureDelay = -1;
+  soundSince = 0;
+  soundFrom = {};
   panelState.clear();
   noteSwitch = 0;
   panelScroll = panelScrollTarget = 0;
@@ -2222,6 +2235,12 @@ void viewingEvent(const Json& e) {
     }
   } else if (type == "view-stats") {
     g.viewStats = e;
+  } else if (type == "view-link") {
+    g.soundSince = e["up"].b(false) ? sound::nowMs() : 0;
+    updatePanel();
+  } else if (type == "sound") {
+    g.soundFrom = sound::sourceFrom(e);
+    updatePanel();
   } else if (type == "paired") {
     const std::string name = e["name"].str("Számítógép");
     g.put(Keep::Computers, e["pub"].str(), name);
@@ -2389,6 +2408,7 @@ void tick() {
     } else {
       s = "Várakozás a képre…";
     }
+    if (const std::string& trouble = g.panelState.soundTrouble(); !trouble.empty()) s += " · " + trouble + (g.panelOpen ? "" : " (K: miért)");
     // which computer is driven, first; how, and what else is on, is in the control panel
     if (g.capturing) s = "A távoli gépet irányítod · vissza: bal Ctrl + bal Alt · " + s;
     else if (g.viewControl == "granted" && g.picture) s = "Irányítás: kattints a képre · " + s;
@@ -4432,6 +4452,17 @@ int smoke(int argc, wchar_t** argv) {
     VideoPlayer player(wnd);
     AudioPlayer audio;
     std::atomic<int> frames{0}, sounds{0};
+    std::mutex told; // what the engine says, on its own thread
+    sound::Here heard;
+    SoundWatch watch;
+    cb.event = [&, said = cb.event](const Json& e) {
+      {
+        std::lock_guard<std::mutex> l(told);
+        if (e["type"].str() == "view-link") heard.since = e["up"].b(false) ? sound::nowMs() : 0;
+        if (e["type"].str() == "sound") heard.source = sound::sourceFrom(e);
+      }
+      said(e);
+    };
     cb.media = [&](const MediaMeta& m, const uint8_t* d, size_t n) {
       if (m.stream == 0) {
         frames++;
@@ -4453,7 +4484,13 @@ int smoke(int argc, wchar_t** argv) {
       Sleep(100);
       st = player.stats();
       best = std::max(best, st.fps);
+      std::lock_guard<std::mutex> l(told);
+      heard.flow = audio.flow();
+      heard.output = audio.output();
+      watch.look(heard, sound::nowMs());
     }
+    // all of the run, not its best second; and whether the sound was heard, not only received
+    result.set("pace", toJson(player.pace())).set("sound", watch.result());
     result.set("received", frames.load()).set("audioPackets", sounds.load()).set("shownFps", best).set("width", st.width).set("height", st.height);
     result.set("hardwareDecode", st.hardware).set("latencyMs", st.latencyMs);
     DestroyWindow(wnd);

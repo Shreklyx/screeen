@@ -37,7 +37,7 @@ def main():
                         numberOfInputs: 0, outputChannelCount: [channels], processorOptions: {channels, rate},
                       });
                       node.connect(ctx.destination);
-                      const a = { rate, channels, node, wasm };
+                      const a = { rate, channels, node, wasm, flow: soundFlow() };
                       let flac = 0, raw = 0, packets = 0;
                       DIRECT.send = (meta, data) => {
                         if (meta.sub & 4) {
@@ -57,7 +57,9 @@ def main():
                       }
                       const data = new AudioData({ format: 'f32-planar', sampleRate: rate,
                         numberOfChannels: channels, numberOfFrames: frames, timestamp: 0, data: original });
-                      encodeDirectAudio({wasm}, data);
+                      const pipe = { wasm, blocks: ScreenShareSound.blocks(performance.now()) };
+                      encodeDirectAudio(pipe, data);
+                      if (pipe.blocks.at(performance.now()).state !== 'on') throw Error('its sound is not said to be on');
                       data.close();
                       // (the packets reach the sound's thread first: without it now and then the last ones came too late)
                       await new Promise((r) => setTimeout(r, 60));
@@ -68,6 +70,8 @@ def main():
                           if (!Object.is(original[c*frames+i],out[lead+i])) throw Error('sample mismatch '+[rate,c,i,original[c*frames+i],out[lead+i]]);
                         }
                       }
+                      // (what is counted on the way: nine packets of ten came, none was refused)
+                      if (a.flow.decoded !== 540 || a.flow.refused || !a.flow.audibleAt) throw Error('bad counts '+JSON.stringify(a.flow));
                       if (packets !== 10 || (rate === 48000 && flac !== 5) || (rate !== 48000 && raw !== 10)) throw Error('bad packet counts');
                       results.push({rate, packets, flac, raw});
                     }

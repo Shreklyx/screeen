@@ -4,6 +4,18 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
+## 2026-12-31 — where the sound stops, said on both sides (Claude Code)
+
+- **The sharer tells its viewers** what its sound does: control message `{"sound": {"state": "off|starting|failed|listening|silent|on", "step", "code", "elsewhere"}}`, at the connection, at every change and every 2 s (`Engine::setSound`, event `sound`). A viewer from before ignores it; of a sharer from before the viewer says that it cannot tell. The name of an output is never sent. New event `view-link {up}`: connected to the sharer or not.
+- **One set of words** for both apps and the page: `native/common/sound_state.h` and `public/sound-state.js`, held together by `test/fixtures/sound-words.json`. `tell()` decides from what is known on the way – what the sharer says, packets that came, refused, decoded, asked for by the output, heard there. "Lejátszás aktív" needs an audible sample handed to a running output at a volume above zero; a count of packets is not enough. Where the cause is not known, the last step that surely worked is said.
+- **The Mac's own output** (`native/mac/audio_out_mac.mm`): opened again after a failure, a change of the default output or 2 s without a request; `mac_audio_out_test` runs it on pretended outputs (`outputs`, `faults`).
+- **The Mac sharer** says why no sound comes (permission, picture, format with its numbers). ScreenCaptureKit is not known to give blocks while nothing plays: without any the state is `listening`, not `silent`.
+- **Pace of the whole run:** `native/common/shown_pace.h` (median, p95, p99, longest, stalls over 250 ms) for both players; `--smoke-view` writes `pace` and `sound`, on the Mac also `displayed` (pictures the display confirmed). The older fields stayed: `native.yml` reads them.
+- **`native.yml`:** run 156 published nothing because the core job hit its 20 minutes while ffmpeg was downloading (236 s). Limit 40 minutes, ffmpeg comes during the build with a limit of its own. This takes effect with the next push.
+- **Trap:** `test/browser/audio_fixture.py` was in no list and had broken unseen; it is in `web.yml` now and also checks the page's counters.
+- **Tried here (Mac, Apple M4):** `npm test` 269: 268 passed, 1 skipped. C++ server 60/60. CTest 45/45 (new: `sound_state_test`, `shown_pace_test`, `mac_audio_outputs_test`, `mac_audio_faults_test`). All session scripts (`audio_session.sh` now 12). Chrome 159: account, own_native 6, home 13, to_native 2, pixel, control_native 15, sharing 4, sound_native 7, audio_fixture, phone 31 (once failed beside five browsers, alone 3 of 3). Released 2.2.152 and this one together: 12 of 12 pairs (UDP, relay, TCP; both servers). Windows x64 cross build only.
+- **Not tried:** a real Windows computer, real outputs, headphones unplugged for real, a sound heard by a person; the left/right tone on the output chosen in Windows.
+
 ## 2026-12-30 (night) — a Windows computer's sound, unheard since December 2 (Claude Code)
 
 - **Cause.** The Windows sharer stamped its sound packets in µs since 1970 (since cf8f638, 1.8e15 by now). `AudioRing` and `public/direct-audio.js` refused every time above 1e15 since 1fb05f0 (Opus since ec740bd). Packets came, were counted, had the right format and checksums – and were thrown away. A Mac's clock counts from its start, so its sound played. No test had a sharer with a Windows clock, or measured what is handed to the output.
@@ -15,7 +27,7 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 - **Heard, not only received:** `ss-cli host --tone --clock-1970` is a sharer with the old Windows clock; `ss-cli view --play RATE` plays through the apps' own buffer and measures both tones there (`audio_session.sh`, scene 5); `test/browser/sound_native.py` does it in Chromium, where the sound leaves the page. `--player FILE` runs it with another version of the player: with the one before this change it fails.
 - **Trap:** every `evaluate` or `expect` of Playwright counts as a gesture of the page's user. A page whose sound has to wait for a click must not be looked at before.
 - **Tried here:** `npm test` 235: 234 passed, 1 skipped; C++ server 60/60; CTest 41/41 (new: `windows_sound_sharer_test`, `windows_sound_viewer_test`, 136 checks); all session scripts (`audio_session.sh` now 9 checks) and all browser scripts with Chrome 159; the same again from a clean copy of the commit. Windows x64 cross build without a warning.
-- **Not tried:** a real Windows computer, real speakers. The sharer's state does not reach the viewers yet (next).
+- **Not tried:** a real Windows computer, real speakers. The sharer's state reaches the viewers since 2026-12-31 (above).
 
 ## 2026-12-30 (evening) — text as text, the computer's other screen, a phone as its mouse and keyboard (Claude Code)
 

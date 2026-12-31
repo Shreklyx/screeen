@@ -226,8 +226,11 @@ void HostPipeline::start(const Options& options) {
     Engine* engine = &impl_->engine;
     impl_->audio.reset(new AudioCapture([engine](int pair, int channels, const uint8_t* d, size_t n, double ts) { engine->sendAudio(pair, channels, d, n, ts); },
                                         [engine](const uint8_t* d, size_t n, double ts) { engine->sendOpus(d, n, ts); },
-                                        [engine] { return engine->audioWanted(); }));
+                                        [engine] { return engine->audioWanted(); }, 256,
+                                        [engine](const sound::Source& s) { engine->setSound(s); }));
     impl_->audio->start();
+  } else {
+    impl_->engine.setSound(sound::Source::of(sound::Source::State::Off));
   }
 }
 

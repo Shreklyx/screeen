@@ -1,7 +1,5 @@
 #include "player_mac.h"
 
-#import <AudioToolbox/AudioToolbox.h>
-#import <CoreMotion/CoreMotion.h>
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <AppKit/AppKit.h>
@@ -22,7 +20,6 @@
 #include "pixel_lossless.h"
 
 #include "at_work.h"
-#include "audio_ring.h"
 #include <cstring>
 #include "clock.h"
 
@@ -122,6 +119,7 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
   double lastTimedCapture = -1;
   int frames = 0;
   double statsAt = 0;
+  ShownPace pace;
 
   ~Impl() {
     closeDecoder();
@@ -248,6 +246,7 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
         // is applied in stats(). This is drawable presentation, not panel response.
         const double elapsed = nowMs() + 1000 * (d.presentedTime - CACurrentMediaTime()) - capture;
         std::lock_guard<std::mutex> l(self->mu);
+        ++self->stats.displayed;
         self->presented[self->presentationIndex] = elapsed;
         self->presentationIndex = (self->presentationIndex + 1) % self->presented.size();
         self->presentationCount = std::min(self->presentationCount + 1, self->presented.size());
@@ -399,6 +398,7 @@ struct MacPlayer::Impl : std::enable_shared_from_this<MacPlayer::Impl> {
     if (seen) seen(image, capture);
     double now = nowMs();
     std::lock_guard<std::mutex> l(mu);
+    pace.shown(now);
     ++frames;
     stats.width = int(CVPixelBufferGetWidth(image));
     stats.height = int(CVPixelBufferGetHeight(image));
@@ -469,6 +469,11 @@ void MacPlayer::push(const uint8_t* data, size_t n, bool key, double captureMs) 
   if(ask&&needKeyframe)needKeyframe(); // (outside the lock: the engine may call back)
 }
 
+ShownPace::Summary MacPlayer::pace() const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  return impl_->pace.summary(nowMs());
+}
+
 MacPlayer::Stats MacPlayer::stats() const {
   Stats st;
   std::vector<double> samples;
@@ -489,102 +494,6 @@ MacPlayer::Stats MacPlayer::stats() const {
   st.rejected = impl_->rejected.load();
   st.metal = impl_->metal != nil;
   return st;
-}
-
-/* ------------------------------------------------ sound */
-
-struct MacAudioOut::Impl {
-  AudioRing ring;
-  AudioUnit unit = nullptr;
-  int channels = 2, rate = 48000;
-
-  static OSStatus render(void* ref, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32, UInt32 frames, AudioBufferList* io) {
-    auto* self = static_cast<Impl*>(ref);
-    self->ring.pull(static_cast<float*>(io->mBuffers[0].mData), self->channels, int(frames), self->rate);
-    return noErr;
-  }
-
-  bool open() {
-    AudioComponentDescription d = {kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput, kAudioUnitManufacturer_Apple, 0, 0};
-    AudioComponent comp = AudioComponentFindNext(nullptr, &d);
-    if (!comp || AudioComponentInstanceNew(comp, &unit) != noErr) return false;
-    // the device's channel count (2 for most; 6 / 8 for surround outputs)
-    AudioStreamBasicDescription dev = {};
-    UInt32 size = sizeof dev;
-    if (AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &dev, &size) != noErr ||
-        dev.mChannelsPerFrame < 1 || dev.mSampleRate < 8000 || dev.mSampleRate > 192000 || std::trunc(dev.mSampleRate) != dev.mSampleRate) return false;
-    channels = int(std::min<UInt32>(8, dev.mChannelsPerFrame));
-    rate = int(dev.mSampleRate);
-    AudioStreamBasicDescription fmt = {};
-    fmt.mSampleRate = rate;
-    fmt.mFormatID = kAudioFormatLinearPCM;
-    fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-    fmt.mChannelsPerFrame = UInt32(channels);
-    fmt.mBitsPerChannel = 32;
-    fmt.mBytesPerFrame = fmt.mBytesPerPacket = UInt32(4 * channels);
-    fmt.mFramesPerPacket = 1;
-    if (AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt) != noErr) return false;
-    AURenderCallbackStruct cb = {render, this};
-    AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
-    // a small device buffer: ~1.3 ms (the sound buffer waits one of these and a packet: ~4 ms)
-    UInt32 frames = 64;
-    AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &frames, sizeof frames);
-    return AudioUnitInitialize(unit) == noErr && AudioOutputUnitStart(unit) == noErr;
-  }
-
-  // head tracking (AirPods Pro / Max / 3rd generation, macOS 14+): where the head looks turns the speakers
-  // the other way, so they stay put. Re-centred slowly: where the head rests is ahead again, as AirPods do.
-  id motion = nil; // CMHeadphoneMotionManager
-  std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
-
-  void track(bool on) {
-    if (@available(macOS 14.0, *)) {
-      CMHeadphoneMotionManager* m = motion;
-      if (!on) {
-        if (m.deviceMotionActive) [m stopDeviceMotionUpdates];
-        ring.setYaw(0);
-        return;
-      }
-      if (!m) {
-        m = [CMHeadphoneMotionManager new];
-        motion = m;
-      }
-      if (!m.deviceMotionAvailable || m.deviceMotionActive) return;
-      AudioRing* r = &ring;
-      auto still = alive;
-      __block double ref = NAN;
-      [m startDeviceMotionUpdatesToQueue:NSOperationQueue.mainQueue
-                             withHandler:^(CMDeviceMotion* dm, NSError*) {
-                               if (!dm || !*still) return;
-                               double yaw = dm.attitude.yaw; // (to the left is positive)
-                               if (std::isnan(ref)) ref = yaw;
-                               double turned = std::remainder(yaw - ref, 2 * M_PI);
-                               ref += turned * 0.002; // (~8 s at its rate)
-                               r->setYaw(float(-turned));
-                             }];
-    }
-  }
-
-  ~Impl() {
-    *alive = false;
-    track(false);
-    if (unit) {
-      AudioOutputUnitStop(unit);
-      AudioUnitUninitialize(unit);
-      AudioComponentInstanceDispose(unit);
-    }
-  }
-};
-
-MacAudioOut::MacAudioOut() : impl_(new Impl) { impl_->open(); }
-MacAudioOut::~MacAudioOut() = default;
-void MacAudioOut::push(int sub, const uint8_t* data, size_t n, double tsUs) { impl_->ring.push(sub, data, n, tsUs); }
-std::string MacAudioOut::status() const { return impl_->ring.status(); }
-void MacAudioOut::setVolume(float v) { impl_->ring.setVolume(v); }
-
-void MacAudioOut::setSpatial(bool on) {
-  impl_->ring.setSpatial(on);
-  impl_->track(on);
 }
 
 }  // namespace ss

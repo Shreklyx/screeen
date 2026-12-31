@@ -57,7 +57,10 @@
 #include "view_mode.h"
 #include "inject_mac.h"
 #include "layout_mac.h"
+#include "audio_out_mac.h"
 #include "player_mac.h"
+#include "sound_json.h"
+#include "view_proof.h"
 #include "ws_bench.h"
 
 #ifndef SS_VERSION
@@ -2078,6 +2081,8 @@ static void setOpensFull(const std::string& id, bool on) {
   bool _live, _picture, _stats, _muted, _barHidden;
   std::string _roomLink, _statusKind, _hostedCode;
   Json _viewStats;
+  double _soundSince;       // connected to the sharer since then (sound::nowMs; 0: not),
+  sound::Source _soundFrom; // … and what it says of its sound
   std::string _pictureText; // the picture in numbers, for the panel
   double _pictureDelay, _pictureWay; // ms from the other screen to this one (below 0: not known), and of it the network
   NSTimer *_tickTimer, *_barTimer;
@@ -3887,8 +3892,15 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   in.delayMs = _pictureDelay;
   in.wayMs = _pictureWay;
   in.window = !_screen.on();
-  in.sound = _audioOut && !_audioOut->status().empty();
-  in.muted = _muted || _volume.doubleValue <= 0;
+  sound::Here heard;
+  heard.since = _soundSince;
+  heard.muted = in.muted = _muted || _volume.doubleValue <= 0;
+  heard.source = _soundFrom;
+  if (_audioOut) {
+    heard.flow = _audioOut->flow();
+    heard.output = _audioOut->output();
+  }
+  in.sound = sound::tell(heard, sound::nowMs());
   in.unpaired = _unpaired;
   in.waiting = _unpaired && home::waitsForYes(gAccount, codeOnly(_watchRoom));
   in.control = _viewControl;
@@ -4301,6 +4313,8 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _panel.clear();
   _pictureText.clear();
   _pictureDelay = -1;
+  _soundSince = 0;
+  _soundFrom = {};
   _noteAt = 0;
   [self hideNote];
   _viewKind = "screen";
@@ -4762,6 +4776,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _muted = m;
   if (_audioOut) _audioOut->setVolume(m ? 0.0f : float(_volume.doubleValue / 100));
   _muteButton.image = symbol(m ? @"speaker.slash.fill" : @"speaker.wave.2.fill", 15);
+  [self updatePanel];
 }
 
 /* ---- engine events (main thread) */
@@ -4997,6 +5012,12 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     [self updatePanel];
   } else if (type == "view-stats") {
     _viewStats = e;
+  } else if (type == "view-link") {
+    _soundSince = e["up"].b(false) ? sound::nowMs() : 0;
+    [self updatePanel];
+  } else if (type == "sound") {
+    _soundFrom = sound::sourceFrom(e);
+    [self updatePanel];
   } else if (type == "chat-history") {
     [[self chat] history:e["list"]];
     if (!e["supported"].b(true)) [[self chat] note:@"A szerver még nem tud chatet – frissíteni kell (sudo bash deploy/install.sh)." lasting:YES];
@@ -5053,9 +5074,9 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     } else {
       s = "A kép indul…";
     }
-    if (!i.audioNote.empty()) s += " · " + i.audioNote;
     if (i.dropped) s += " · kihagyott kép: " + std::to_string(i.dropped);
-    s += i.audioLayout.empty() ? " · hang nélkül" : " · hang: " + i.audioLayout;
+    if (i.audioMissing) s += " · kihagyott hangminta: " + std::to_string(i.audioMissing);
+    s += " · " + sound::ownText(i.sound, i.audioLayout, "", "");
     NSString* text = S(s);
     if (![text isEqualToString:_info.stringValue]) {
       _info.stringValue = text;
@@ -5094,6 +5115,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     } else {
       s = "Várakozás a képre…";
     }
+    if (const std::string& trouble = _panel.soundTrouble(); !trouble.empty()) s += " · " + trouble + (_panelOpen ? "" : " (K: miért)");
     if (st.dropped) s += " · kihagyott kép: " + std::to_string(st.dropped);
     if (st.rejected) s += " · elutasított kép: " + std::to_string(st.rejected);
     // which computer is driven, first; how the mouse and the keyboard are read is in the control panel
@@ -6118,6 +6140,7 @@ static int smoke(NSArray<NSString*>* args) {
     MacHost::Info i = host.info();
     result.set("encoder", i.encoder).set("width", i.width).set("height", i.height).set("fps", i.fps).set("error", i.error).set("audio", i.audioLayout);
     result.set("audioBuffers", i.audioBuffers).set("audioPackets", i.audioPackets).set("audioNote", i.audioNote);
+    result.set("sound", sound::nameOf(i.sound.state)).set("audioError", i.sound.why ? sound::sourceText(i.sound.why, true) : "");
     host.stop();
     hostPtr = nullptr;
   } else {
@@ -6131,6 +6154,9 @@ static int smoke(NSArray<NSString*>* args) {
       std::atomic<int> frames{0}, sounds{0};
       double best = 0;
       MacPlayer::Stats st;
+      std::mutex mu; // what the engine told, on its own thread
+      sound::Here heard;
+      SoundWatch watch;
     };
     std::vector<std::unique_ptr<Viewer>> viewers;
     for (int k = 0; k < n; k++) {
@@ -6148,6 +6174,14 @@ static int smoke(NSArray<NSString*>* args) {
           vp->audio->push(m.sub, d, len, m.ts);
         }
       };
+      each.event = [vp, said = cb.event](const Json& e) {
+        {
+          std::lock_guard<std::mutex> l(vp->mu);
+          if (e["type"].str() == "view-link") vp->heard.since = e["up"].b(false) ? sound::nowMs() : 0;
+          if (e["type"].str() == "sound") vp->heard.source = sound::sourceFrom(e);
+        }
+        if (said) said(e);
+      };
       v->engine.reset(new Engine(cfg, each));
       Engine* engine = v->engine.get();
       v->player->clockOffset = [engine] { return engine->clockOffset(); };
@@ -6160,19 +6194,29 @@ static int smoke(NSArray<NSString*>* args) {
       for (auto& v : viewers) {
         v->st = v->player->stats();
         v->best = std::max(v->best, v->st.fps);
+        std::lock_guard<std::mutex> l(v->mu);
+        v->heard.flow = v->audio->flow();
+        v->heard.output = v->audio->output();
+        v->watch.look(v->heard, sound::nowMs());
       }
     }
+    std::vector<ShownPace::Summary> paces;
+    for (auto& v : viewers) paces.push_back(v->player->pace());
     for (auto& v : viewers) v->player->detach();
     const Viewer& f = *viewers[0];
     result.set("received", f.frames.load()).set("audioPackets", f.sounds.load()).set("shownFps", f.best).set("width", f.st.width).set("height", f.st.height).set("latencyMs", f.st.latencyMs);
     result.set("metal", f.st.metal).set("latency95Ms", f.st.latency95Ms).set("latency99Ms", f.st.latency99Ms)
           .set("dropped", double(f.st.dropped)).set("rejected", double(f.st.rejected));
+    // all of the run, not its best second; and whether the sound was heard, not only received
+    result.set("displayed", double(f.st.displayed)).set("pace", toJson(paces[0])).set("sound", f.watch.result());
     if (n > 1) {
       Json each = Json::array();
       int fewest = INT_MAX;
       double slowest = 1e9;
-      for (auto& v : viewers) {
-        each.push(Json::object().set("received", v->frames.load()).set("shownFps", v->best).set("latencyMs", v->st.latencyMs));
+      for (size_t k = 0; k < viewers.size(); k++) {
+        const auto& v = viewers[k];
+        each.push(Json::object().set("received", v->frames.load()).set("shownFps", v->best).set("latencyMs", v->st.latencyMs)
+                      .set("pace", toJson(paces[k])).set("sound", v->watch.result()["state"]));
         fewest = std::min(fewest, v->frames.load());
         slowest = std::min(slowest, v->best);
       }

@@ -1,4 +1,5 @@
-"""Test a Chromium host against the production C++ session engine and SLP1 decoder.
+"""Test a Chromium host against the production C++ session engine and SLP1 decoder: the picture pixel by pixel, the sound
+on its way – and what the page says of that, which is what the apps' viewers are told.
 
 The server is of the older kind: it has a sharing password and does not require accounts. The gate asks for that
 password once, for the new account – sharing then uses it without asking again.
@@ -22,6 +23,32 @@ from urllib.request import urlopen
 
 from playwright.sync_api import expect, sync_playwright
 from pixel_session import ROOT, TRACK, WIDTH, HEIGHT, create_account, port
+
+
+# the shared tab's sound: a tone that can be switched off (the page hears it as it hears a shared tab)
+SOUND = """
+(() => {
+  const picture = navigator.mediaDevices.getDisplayMedia;
+  navigator.mediaDevices.getDisplayMedia = async () => {
+    const stream = await picture();
+    const ctx = new AudioContext({ sampleRate: 48000 });
+    const tone = new OscillatorNode(ctx, { frequency: 440 });
+    window.toneLevel = new GainNode(ctx, { gain: 0.25 });
+    const out = ctx.createMediaStreamDestination();
+    tone.connect(window.toneLevel).connect(out);
+    tone.start();
+    await ctx.resume();
+    stream.addTrack(out.stream.getAudioTracks()[0]);
+    return stream;
+  };
+})();
+"""
+
+
+def said(output):
+    """What a native viewer was told of the sharer's sound, in order."""
+    events = [json.loads(line[6:]) for line in output.splitlines() if line.startswith('EVENT {')]
+    return [(e.get('state', ''), e.get('step', '')) for e in events if e['type'] == 'sound']
 
 
 def main():
@@ -48,6 +75,7 @@ def main():
                 browser = pw.chromium.launch(executable_path=os.environ.get('CHROMIUM') or shutil.which('chromium'))
                 page = browser.new_page()
                 page.add_init_script(TRACK)
+                page.add_init_script(SOUND)
                 page.goto(url)
                 create_account(page, 'anna')
                 expect(page.locator('#askTitle')).to_have_text('Ehhez a szerverhez még jelszó kell', timeout=10000)
@@ -61,9 +89,9 @@ def main():
                 expect(page.locator('#roomLink')).to_have_value(re.compile('^' + re.escape(url) + '/#'), timeout=10000)
                 expect(page.locator('#ask')).to_be_hidden()
                 room = page.locator('#roomLink').input_value().split('#')[1]
-                proc = subprocess.run([args.cli.resolve(), 'view', '--server', url, '--code', room,
-                                       '--seconds', '6', '--tcp'], check=True, capture_output=True,
-                                      text=True, timeout=15)
+                view = lambda seconds: subprocess.run([args.cli.resolve(), 'view', '--server', url, '--code', room, '--seconds', str(seconds), '--tcp'],
+                                                      check=True, capture_output=True, text=True, timeout=15)
+                proc = view(6)
                 line = next(s for s in proc.stdout.splitlines() if s.startswith('RESULT '))
                 result = json.loads(line[7:])
                 print(f'Chromium {browser.version} → C++ decoder', line)
@@ -71,6 +99,16 @@ def main():
                 assert result['pixelErrors'] == 0
                 assert result['firstPixelSha256'] == hashlib.sha256(expected).hexdigest()
                 assert result['aead'] == 'chacha20-poly1305'
+                assert result['audio'] > 1000, result
+                assert ('on', '') in said(proc.stdout) and said(proc.stdout)[-1] == ('', ''), said(proc.stdout)  # ('': the viewer left)
+                print('ok - the page\'s picture whole, its sound comes, and it says that it is on')
+                page.evaluate("() => { window.toneLevel.gain.value = 0; }")
+                quiet = said(view(6).stdout)
+                assert quiet[-2] == ('silent', ''), quiet
+                page.evaluate("() => { host.audio.stop(); setHostTracks({ video: host.video, audio: null }); }")
+                without = said(view(3).stdout)
+                assert ('failed', 'unshared') in without and ('on', '') not in without, without
+                print('ok - nothing plays there, or it is shared without its sound: said so')
                 browser.close()
         finally:
             node.terminate()

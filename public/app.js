@@ -117,6 +117,7 @@ const ACCOUNT = window.ScreenShareAccount; // the gate, the account and its comp
 
 // remote control from the browser: paired devices only (remote-control.js – the apps' protocol)
 const REMOTE = window.ScreenShareRemote;
+const SOUND = window.ScreenShareSound; // where the sound is on its way, in words (sound-state.js)
 const CONTROL_KINDS = new Set(['remote', 'gaming']);
 const wasmCrypto = async () => (await window.ScreenShareWasm.load()).crypto;
 const b64 = (bytes) => btoa(String.fromCharCode(...bytes));
@@ -1047,8 +1048,9 @@ function updateCaptureInfo() {
     el.textContent = 'Ez a böngésző nem tud hangot küldeni: a nézők hang nélkül kapják a képet. Hanghoz oszd meg friss Chrome-ból, Edge-ből vagy az asztali alkalmazásból.';
     el.className = 'hint warn';
   } else if (host.audio) {
+    const quiet = { silent: ' Most nem szól semmi.', listening: ' A böngésző most nem ad át hangot. Lehet, hogy nem szól semmi.' };
     el.textContent = direct.audio?.error || (direct.audio?.flac
-      ? `Hang: ${direct.audio.flac.rate} Hz, ${direct.audio.flac.channels} csatorna (böngészős rögzítés).`
+      ? `Hang: ${direct.audio.flac.rate} Hz, ${direct.audio.flac.channels} csatorna (böngészős rögzítés).${quiet[ownSound().state] || ''}`
       : 'Hangforrás csatlakoztatva.');
     el.className = direct.audio?.error ? 'hint warn' : 'hint ok';
   } else if (!settings.audio) {
@@ -1424,6 +1426,7 @@ function onHostDirectEvent(name, id, info) {
       DIRECT.bitrate(direct.kbps * 1000);
       updateDirectPipelines();
       direct.forceKey = true;
+      tellSound(v);
     } else if (info.state === 'failed') {
       directFailed(v, info.diag && !info.diag.server && !info.diag.turn && !info.diag.tcp ? 'udp-blocked' : 'udp');
     } else if (info.state === 'lost' || info.state === 'closed') {
@@ -1437,6 +1440,7 @@ function onHostDirectEvent(name, id, info) {
       v.directRetries = 0;
       v.directWhy = null;
     }
+    tellSound(v);
     adaptDirectBitrate();
   }
 }
@@ -1841,14 +1845,16 @@ async function readAudio(track, onData, onError) {
 function startDirectAudio(track) {
   stopDirectAudio();
   if (!track || track.readyState !== 'live') return;
-  const pipe = { track, stop: null, stopped: false, wasm: null, flac: null };
+  const pipe = { track, stop: null, stopped: false, wasm: null, flac: null, blocks: SOUND.blocks(performance.now()) };
   direct.audio = pipe;
   const fail = (err) => {
     if (pipe.stopped || direct.audio !== pipe) return;
     pipe.stopped = true;
     pipe.stop?.();
     pipe.error = `A veszteségmentes hang nem küldhető: ${err.message}`;
+    pipe.fault = err.sound || { step: 'start', code: err.name };
     updateCaptureInfo();
+    tellSound();
   };
   const onData = (data) => {
     try {
@@ -1864,6 +1870,32 @@ function startDirectAudio(track) {
   })().catch(fail);
 }
 
+/** What this computer's sound does, as far as this page can know. */
+function ownSound() {
+  const say = (state, step, code) => SOUND.sourceFrom({ state, step, code });
+  if (!settings.audio) return say('off');
+  if (host.audioRequest && host.audioRequest === host.captureRequest) return say('starting');
+  if (!host.audio) return say('failed', host.audioDenied ? 'permission' : 'unshared');
+  if (!direct.canEncodeAudio) return say('failed', 'browser');
+  const pipe = direct.audio;
+  if (pipe?.fault) return say('failed', pipe.fault.step, pipe.fault.code);
+  return pipe ? pipe.blocks.at(performance.now()) : say('starting');
+}
+
+/** … for the viewers, so that where nothing is heard it can be said why: all of them when it changed, else one of them –
+ *  every other second, a message that got lost is not sent again. (With their reports: in the background a page has no
+ *  timers to speak of.) */
+function tellSound(v) {
+  const msg = { sound: SOUND.toMessage(ownSound()) };
+  const changed = JSON.stringify(msg) !== direct.saidSound;
+  direct.saidSound = JSON.stringify(msg);
+  const now = performance.now();
+  for (const to of changed || !v ? directViewers() : [v]) {
+    if (!changed && now - (to.direct.soundAt ?? -Infinity) < 2000) continue;
+    if (DIRECT.tell(to.id, msg)) to.direct.soundAt = now;
+  }
+}
+
 function stopDirectAudio() {
   const pipe = direct.audio;
   if (!pipe) return;
@@ -1875,7 +1907,8 @@ function stopDirectAudio() {
 function encodeDirectAudio(pipe, data) {
   if (!supportedAudioRate(data.sampleRate) || data.numberOfChannels < 1 || data.numberOfChannels > 8 ||
       !['f32', 'f32-planar', 's16', 's16-planar', 'u8', 'u8-planar'].includes(data.format)) {
-    throw new Error(`Nem támogatott forrás: ${data.format}, ${data.sampleRate} Hz, ${data.numberOfChannels} csatorna.`);
+    const what = `${data.format}, ${data.sampleRate} Hz, ${data.numberOfChannels} csatorna`;
+    throw Object.assign(new Error(`Nem támogatott forrás: ${what}.`), { sound: { step: 'format', code: what } });
   }
   encodeLossless(pipe, data, data.numberOfChannels);
 }
@@ -1895,10 +1928,15 @@ function encodeLossless(pipe, data, channels) {
   const inter = new Uint32Array(frames * channels);
   const plane = new Float32Array(frames);
   const bits = new Uint32Array(plane.buffer);
+  let peak = 0;
   for (let c = 0; c < channels; c++) {
     data.copyTo(plane, { planeIndex: c, format: 'f32-planar' });
-    for (let i = 0; i < frames; i++) inter[i * channels + c] = bits[i];
+    for (let i = 0; i < frames; i++) {
+      inter[i * channels + c] = bits[i];
+      peak = Math.max(peak, Math.abs(plane[i])); // (a level to look at: no sound is kept)
+    }
   }
+  pipe.blocks.took(peak, performance.now());
   if (!f.pending.length) f.ts = data.timestamp;
   const all = new Uint32Array(f.pending.length + inter.length);
   all.set(f.pending);
@@ -2638,6 +2676,7 @@ function initViewerUi() {
   $('#chatPop').addEventListener('click', () => toggleChat(true));
   // open from the start on a wide screen (unless closed last time); below the picture on a narrow one
   toggleChat(store.get('ss-chat-open', null) ?? window.matchMedia('(min-width: 1100px)').matches, false);
+  $('#soundInfo').addEventListener('click', () => toast(`${$('#soundInfo').textContent}. ${$('#soundInfo').title}`, 'warn', 9000));
   $('#btnUnmute').addEventListener('click', () => {
     viewer.muted = false;
     if (viewer.volume === 0) viewer.volume = 1;
@@ -2687,6 +2726,11 @@ function onViewerDirectSession(msg) {
     frames: 0,
     fpsAt: performance.now(),
     drawn: false,
+    // the sound (soundTold): connected since then, what the sharer says of its own, what was counted here, wrong since then
+    since: 0,
+    source: SOUND.sourceFrom(null),
+    flow: soundFlow(),
+    noSoundSince: 0,
     offset: null,
     rtt: null,
     path: null,
@@ -2784,6 +2828,7 @@ function closeDirectView() {
   d.latest?.close();
   d.latest = null;
   closeDirectAudio(d);
+  $('#soundInfo').hidden = true;
   DIRECT?.remove('host');
 }
 
@@ -2792,6 +2837,7 @@ function onViewerDirectEvent(name, id, info) {
   if (!d || id !== 'host' || !info) return;
   if (name === 'state') {
     Object.assign(d, { state: info.state, path: info.path, rtt: info.rtt ?? d.rtt, aead: info.aead ?? d.aead });
+    if (info.state === 'connected') d.since ||= performance.now();
     if (info.state === 'connected' && viewer.control.want) askControl();
     syncControlUi();
     if (info.state === 'failed') {
@@ -2806,6 +2852,9 @@ function onViewerDirectEvent(name, id, info) {
         sendToHost({ type: 'recall' });
       }
     }
+  } else if (name === 'control' && info.sound) {
+    d.source = SOUND.sourceFrom(info.sound);
+    showSound(d);
   } else if (name === 'control') {
     onControlAnswer(info);
   } else if (name === 'clock') {
@@ -3342,6 +3391,9 @@ function drawDirectFrame(d, frame) {
 
 /* ---- the viewer's sound: lossless (FLAC – our decoder, WebAssembly) ---- */
 
+/** What came of the sound and how far it got, from the first packet to what the output was given (SOUND.tell). */
+const soundFlow = () => ({ received: 0, refused: 0, decoded: 0, dry: 0, receivedAt: 0, decodedAt: 0, askedAt: 0, audibleAt: 0, heardAt: 0 });
+
 async function openDirectAudio(d, channels, rate) {
   closeDirectAudio(d);
   // at the sound's own rate: the browser converts it to the speakers' (before, speakers at any other – 44.1 kHz
@@ -3367,12 +3419,15 @@ async function openDirectAudio(d, channels, rate) {
   const gain = ctx.createGain();
   gain.channelInterpretation = 'discrete';
   node.connect(gain).connect(ctx.destination);
-  d.audio = { ctx, node, gain, channels, rate, out, wasm, missing: 0, skipped: 0, wait: 0 };
+  d.audio = { ctx, node, gain, channels, rate, out, wasm, flow: d.flow, missing: 0, skipped: 0, wait: 0 };
   node.port.addEventListener('message', ({ data }) => {
     if (d.audio?.ctx !== ctx || !('missing' in data)) return;
     d.audio.missing = data.missing;
     d.audio.skipped = data.skipped;
     d.audio.wait = data.wait;
+    d.flow.dry = data.dry;
+    d.flow.askedAt = performance.now();
+    if (data.out * gain.gain.value >= SOUND.AUDIBLE) d.flow.heardAt = d.flow.askedAt;
   });
   node.port.start();
   sendSpatial(d.audio);
@@ -3399,19 +3454,25 @@ function syncDirectVolume() {
  *  one – planes to the player (it places them by their time: what it has already is the same). */
 function playLossless(a, pair, meta, data) {
   if (!a.wasm || data.length < 2) return;
+  const flow = a.flow;
   const header=data[0]|data[1]<<8,len=header&0x3fff;
-  if(!len||len>data.length-2)return;
+  if(!len||len>data.length-2){flow.refused++;return;}
   const play=(packet,raw,previous)=>{
     let pcm,ch,frames;
     const pc = Math.min(2, a.channels - pair * 2);
     if(raw){
       ch = pc;
-      if(ch<1||!packet.length||packet.length%(ch*4)||packet.length/(ch*4)>512)return;
+      if(ch<1||!packet.length||packet.length%(ch*4)||packet.length/(ch*4)>512){flow.refused++;return;}
       frames=packet.length/(ch*4);pcm=new Float32Array(frames*ch);
       const v=new DataView(packet.buffer,packet.byteOffset,packet.byteLength);
       const words = new Uint32Array(pcm.buffer);
       for (let i = 0; i < words.length; ++i) words[i] = v.getUint32(i * 4, true);
-    }else{const decoded=a.wasm.flac.decode(packet);if(!decoded || a.rate !== 48000 || decoded.channels !== pc)return;pcm=decoded.pcm;ch=decoded.channels;frames=pcm.length/ch;}
+    }else{const decoded=a.wasm.flac.decode(packet);if(!decoded || a.rate !== 48000 || decoded.channels !== pc){flow.refused++;return;}pcm=decoded.pcm;ch=decoded.channels;frames=pcm.length/ch;}
+    if (!previous) {
+      flow.decoded += frames;
+      flow.decodedAt = performance.now();
+      if (pcm.some((x) => Math.abs(x) >= SOUND.AUDIBLE)) flow.audibleAt = flow.decodedAt;
+    }
     const words = new Uint32Array(pcm.buffer, pcm.byteOffset, pcm.length);
     const planes = Array.from({ length: ch }, (_, c) => {
       const out = new Uint32Array(frames);
@@ -3442,10 +3503,11 @@ async function playDirectAudio(d, meta, data) {
     d.audioOpening = true;
     try {
       a = await openDirectAudio(d, channels, rate);
-      d.audioError = '';
+      d.audioError = d.audioFault = '';
     } catch (err) {
       if (!d.audioError || d.audioErrorKey !== key) toast(err.message, 'warn', 6000);
       d.audioError = err.message;
+      d.audioFault = err.name;
       d.audioErrorKey = key;
       d.audioRetry = performance.now() + 5000;
       return;
@@ -3462,8 +3524,33 @@ function onDirectMedia(meta, data) {
     // (another of the computer's screens was asked for: its picture begins with a whole one)
     if (viewer.control.awaited && (meta.key || d.profile === SLP1_PROFILE)) { viewer.control.awaited = false; d.screenFrom = Math.round(meta.ts); }
     decodeDirectVideo(d, meta, data);
-  } else if (meta.stream === 1 && (meta.sub & 8) && (meta.sub >> 4) >= 1 && (meta.sub >> 4) <= 8 && (meta.sub & 3) < Math.ceil((meta.sub >> 4) / 2)) playDirectAudio(d, meta, data);
-  else rejectViewProfile();
+  } else if (meta.stream === 1 && (meta.sub & 8) && (meta.sub >> 4) >= 1 && (meta.sub >> 4) <= 8 && (meta.sub & 3) < Math.ceil((meta.sub >> 4) / 2)) {
+    d.flow.received++;
+    d.flow.receivedAt = performance.now();
+    playDirectAudio(d, meta, data);
+  } else rejectViewProfile();
+}
+
+/** What the viewer is told of the sound right now: heard, or which step of its way it does not get past. */
+function soundTold(d) {
+  const ctx = d.audio?.ctx;
+  const step = !canDirect.audio ? 'browser' : d.audioError ? 'open' : !ctx || ctx.state === 'running' ? '' : ctx.state === 'closed' ? 'gone' : 'click';
+  return SOUND.tell({
+    since: d.since, muted: viewer.muted || viewer.volume <= 0, source: d.source, flow: d.flow,
+    output: { step, code: step === 'open' ? d.audioFault : '' },
+  }, performance.now());
+}
+
+/** … next to the picture's numbers once it has been wrong for a moment (a click says why). */
+function showSound(d) {
+  const told = soundTold(d);
+  if (!SOUND.wrong(told)) d.noSoundSince = 0;
+  else d.noSoundSince ||= performance.now();
+  const el = $('#soundInfo');
+  el.hidden = !(d.noSoundSince && performance.now() - d.noSoundSince >= 1500 && $('#btnUnmute').hidden); // (that button says it itself)
+  if (!el.hidden && el.textContent !== told.text) el.textContent = told.text;
+  el.title = told.detail;
+  return told;
 }
 
 function onDirectEvent(name, id, info) {
@@ -3499,6 +3586,7 @@ function directStatsTick() {
   const res = d.drawn ? `${d.srcW}×${d.srcH}` : '–'; // (the picture's own size – drawn at most at the screen's)
   if (viewer.tick++ % 2 === 0 && lat != null) sendToHost({ type: 'stats', lat: Math.round(lat), fps: Math.round(fps), loss: r?.loss ?? 0, measured: true });
   $('#viewerInfo').textContent = d.drawn ? `${res} · ${Math.round(fps)} FPS${lat != null ? ` · ${Math.round(lat)} ms` : ''}` : '';
+  const sound = showSound(d);
   if ($('#stats').hidden) return;
   const a = d.audio;
   const own = 'saját C++ kód (WebAssembly)';
@@ -3516,7 +3604,8 @@ function directStatsTick() {
     ['Kirajzoláskor kihagyott képek', String(d.drawDrops || 0), Boolean(d.drawDrops)],
     ['Dekódoláskor kihagyott képek', String(d.decodeDrops || 0), Boolean(d.decodeDrops)],
     ['Kapcsolat', PATH_LABEL[d.path] || '–'],
-    ['Hang', !canDirect.audio ? 'ez a böngésző nem tudja lejátszani' : a ? `FLAC / PCM · ${a.rate} Hz · ${a.channels} csatorna · várakozás: ${Math.round(a.wait)} ms · hiányzó minta: ${a.missing} · átugrott keret: ${a.skipped}` : d.audioError || 'nincs', !canDirect.audio || Boolean(d.audioError)],
+    ['Hang', [sound.text, sound.detail].filter(Boolean).join(': '), SOUND.wrong(sound)],
+    ['Hangcsomagok', a ? `FLAC / PCM · ${a.rate} Hz · ${a.channels} csatorna · várakozás: ${Math.round(a.wait)} ms · hiányzó minta: ${a.missing} · átugrott keret: ${a.skipped} · kifogyott: ${d.flow.dry}` : `${d.flow.received} jött${d.audioError ? ` · ${d.audioError}` : ''}`, Boolean(d.audioError)],
   ]);
 }
 

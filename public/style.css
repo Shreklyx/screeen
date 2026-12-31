@@ -287,6 +287,7 @@ input[type="password"] {
   backdrop-filter: blur(6px);
 }
 .badge:empty { display: none; }
+.badge-warn { cursor: pointer; color: #ffd9a0; border-color: rgba(255, 176, 64, 0.55); font-family: inherit; }
 .badge-live { background: var(--accent); border-color: var(--accent); color: #fff; letter-spacing: 0.06em; }
 .badge-live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #fff; animation: pulse 1.6s infinite; }
 .badge-live.off { background: #3a3a48; border-color: #3a3a48; }

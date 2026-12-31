@@ -5,6 +5,8 @@
 #include <memory>
 #include <string>
 
+#include "shown_pace.h"
+
 #ifdef __OBJC__
 @class CALayer;
 #else
@@ -20,6 +22,7 @@ class MacPlayer {
     double fps = 0;
     double latencyMs = -1, latency95Ms = -1, latency99Ms = -1; // capture to Metal drawable presentation
     uint64_t dropped = 0, rejected = 0;
+    uint64_t displayed = 0; // the display itself said of so many pictures that they were on it (Metal; none in a hidden window)
     bool hardware = false; // SLP1 decode runs on the CPU
     bool metal = false; // drawn with Metal (its shader compiled), not handed to Core Animation
   };
@@ -32,27 +35,13 @@ class MacPlayer {
   /** No more calls to clockOffset / needKeyframe after this returns (before the engine goes). */
   void detach();
   Stats stats() const;
+  /** Every picture handed to the screen so far, not only the last second's (up to now: one that stands counts too). */
+  ShownPace::Summary pace() const;
 
  private:
   friend struct MacPlayerTest;
   struct Impl;
   std::shared_ptr<Impl> impl_;
-};
-
-class MacAudioOut {
- public:
-  MacAudioOut();
-  ~MacAudioOut();
-  void push(int sub, const uint8_t* data, size_t n, double tsUs);
-  std::string status() const;
-  void setVolume(float v);
-  /** Spatial sound for headphones (common/spatial.h) – with AirPods (macOS 14+) it follows the head:
-   *  the speakers stay where they are while the head turns. */
-  void setSpatial(bool on);
-
- private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace ss

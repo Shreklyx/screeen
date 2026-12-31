@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "clock.h"
+#include "sound_json.h"
 
 namespace ss {
 
@@ -448,6 +449,9 @@ struct Engine::Impl {
   int screens = 1, screenNow = 0;            // this computer's screens, and which one is shared (setScreens)
   int screenAsked = -1;                      // the one the app was asked to change to, not done yet
   double screenAskedAt = 0;
+  sound::Source ownSound;  // sharer: what this computer's sound does (setSound; Unknown: the app did not say)
+  sound::Source hostSound; // viewer: what the sharer said of its own
+  bool linked = false;     // … and whether we are connected to it (view-link)
 
   /* ---- remote control (viewer) */
   bool wantControl = false;
@@ -1251,6 +1255,24 @@ struct Engine::Impl {
     if (ep) ep->sendControl(v.id, reply);
   }
 
+  /** What this computer's sound does, to one that watches: when it comes, when that changes, and now and then (a control
+   *  message that gets lost is not sent again). A viewer from before this takes no notice of it. */
+  void tellSound(const Viewer& v) {
+    if (ep && v.direct && v.state == "connected" && ownSound.state != sound::Source::State::Unknown)
+      ep->sendControl(v.id, Json::object().set("sound", sound::toJson(ownSound)));
+  }
+  void setSound(const sound::Source& s) {
+    if (s == ownSound) return;
+    ownSound = s;
+    for (const auto& kv : viewers) tellSound(kv.second);
+  }
+  /** Viewer: what the sharer says of its sound (nothing: a new connection, which has not said it yet). */
+  void onHostSound(const sound::Source& s) {
+    if (s == hostSound) return;
+    hostSound = s;
+    emit(sound::toJson(s).set("type", "sound"));
+  }
+
   /** Which of this computer's screens is shared, to the viewer that controls it. */
   void tellScreens() {
     if (ep && cb.screen && !controller.empty()) ep->sendControl(controller, Json::object().set("screens", screens).set("screen", screenNow));
@@ -1518,6 +1540,7 @@ struct Engine::Impl {
   }
 
   void onViewControl(const Json& c) {
+    if (c["sound"].isObject()) return onHostSound(sound::sourceFrom(c["sound"]));
     if (c["typed"].isNumber()) return emit(Json::object().set("type", "typed").set("pieces", c["typed"].num()));
     if (c["screens"].isNumber()) {
       const int before = hostScreen;
@@ -1999,6 +2022,7 @@ struct Engine::Impl {
       updateStreaming();
       // (a new way while the old one still worked: nothing is lost, the picture just goes on)
       if (!moved || info["gap"].b(false)) encoderKeyframe();
+      if (!moved) tellSound(v);
     } else if (state == "failed") {
       const Json& d = info["diag"];
       bool nothing = d.isObject() && !d["server"].b() && !d["turn"].b() && !d["tcp"].b();
@@ -2138,6 +2162,7 @@ struct Engine::Impl {
         data.set("type", "stats").set("session", v.session).set("hw", cfg.hardware).set("encoder", Json(cfg.encoderName)).set("codec", codecOf(v.profile));
         data.set("encodeMs", std::isnan(encodeMs) ? Json() : Json(encodeMs));
         send(Json::object().set("t", "signal").set("to", v.id).set("data", data));
+        tellSound(v);
       }
     }
     emitViewers();
@@ -2538,6 +2563,10 @@ struct Engine::Impl {
     const std::string& state = info["state"].str();
     const bool wasConnected = view->state == "connected";
     view->state = state;
+    if (state == "connected" && !linked) {
+      linked = true;
+      emit(Json::object().set("type", "view-link").set("up", true));
+    }
     if (state == "connected" && !wasConnected && wantControl) askControl();
     view->path = info["path"].str("");
     view->aead = info["aead"].str(view->aead);
@@ -2603,6 +2632,11 @@ struct Engine::Impl {
     held.clear();
     inputTx.reset();
     if (controlState == "granted") setControlState(wantControl ? "asked" : "off");
+    onHostSound({});
+    if (linked) {
+      linked = false;
+      emit(Json::object().set("type", "view-link").set("up", false));
+    }
     if (!view) return;
     view.reset();
     if (ep && ep->role() == DirectEndpoint::Role::Viewer) ep->removePeer("host");
@@ -2831,6 +2865,11 @@ void Engine::pairedChanged() {
 void Engine::setNeeds(const std::string& needs) {
   Impl* impl = impl_.get();
   impl->loop.post([impl, needs] { impl->setNeeds(needs); });
+}
+
+void Engine::setSound(const sound::Source& source) {
+  Impl* impl = impl_.get();
+  impl->loop.post([impl, source] { impl->setSound(source); });
 }
 
 void Engine::setScreens(int count, int current) {

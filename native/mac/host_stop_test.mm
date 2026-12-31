@@ -1,5 +1,5 @@
 // Exercise the actual capture timer and delegate with synthetic frames: what becomes of them when the capture stops,
-// and which one goes to the encoder, when, and with what time.
+// and which one goes to the encoder, when, and with what time. And what is said of the sound: with synthetic blocks of it.
 // This test target compiles the implementation here to see its private state.
 // It never requests screen recording or connects to a server.
 #include "host_mac.mm"
@@ -179,6 +179,120 @@ struct MacHostStopTest {
     for (auto p : {first, three[0], three[1], three[2], page, other}) CFRelease(p);
     return ok;
   }
+
+  /** A block of sound as ScreenCaptureKit hands it over: 20 ms, one channel after the other. */
+  static CMSampleBufferRef block(double at, float level, int rate = 48000, int channels = 2, int bits = 32, size_t bytes = 0) {
+    AudioStreamBasicDescription f = {};
+    f.mSampleRate = rate;
+    f.mFormatID = kAudioFormatLinearPCM;
+    f.mFormatFlags = (bits == 32 ? kAudioFormatFlagIsFloat : kAudioFormatFlagIsSignedInteger) | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
+    f.mChannelsPerFrame = UInt32(channels);
+    f.mBitsPerChannel = UInt32(bits);
+    f.mBytesPerFrame = f.mBytesPerPacket = UInt32(bits / 8);
+    f.mFramesPerPacket = 1;
+    CMAudioFormatDescriptionRef about = nullptr;
+    if (CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &f, 0, nullptr, 0, nullptr, nullptr, &about) != noErr) return nullptr;
+    const CMItemCount frames = rate / 50;
+    const size_t n = bytes ? bytes : size_t(frames) * size_t(channels) * size_t(bits / 8);
+    CMBlockBufferRef data = nullptr;
+    CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, n, kCFAllocatorDefault, nullptr, 0, n, kCMBlockBufferAssureMemoryNowFlag, &data);
+    std::vector<float> v(n / 4 + 1);
+    for (size_t i = 0; i < v.size(); i++) v[i] = i % 2 ? level : -level;
+    CMBlockBufferReplaceDataBytes(v.data(), data, 0, n);
+    CMSampleBufferRef out = nullptr;
+    CMAudioSampleBufferCreateReadyWithPacketDescriptions(kCFAllocatorDefault, data, about, frames, CMTimeMakeWithSeconds(at / 1000, 1000000), nullptr, &out);
+    CFRelease(about);
+    CFRelease(data);
+    return out;
+  }
+
+  /** What this Mac says of its sound, from the capture's start to its end. */
+  static bool sound() {
+    bool ok = true;
+    using State = sound::Source::State;
+    Engine engine(EngineConfig{}, EngineCallbacks{});
+    auto s = std::make_shared<Watched>(engine);
+    auto now = [&] {
+      __block MacHost::Info out;
+      dispatch_sync(s->audioQueue, ^{
+        std::lock_guard<std::mutex> l(s->mu);
+        out = s->info;
+      });
+      return out;
+    };
+    auto until = [&](double ms, State wanted) {
+      const double end = nowMs() + ms;
+      while (nowMs() < end && now().sound.state != wanted) usleep(10000);
+      return now().sound.state == wanted;
+    };
+    double at = 5000; // (the capture's own clock)
+    // `ms` of sound, in real time
+    auto play = [&](double ms, float level) {
+      for (const double end = nowMs() + ms; nowMs() < end; at += 20, usleep(18000)) {
+        CMSampleBufferRef b = block(at, level);
+        dispatch_sync(s->audioQueue, ^{ s->onAudio(b); });
+        CFRelease(b);
+      }
+    };
+    auto one = [&](CMSampleBufferRef b) {
+      dispatch_sync(s->audioQueue, ^{ s->onAudio(b); });
+      CFRelease(b);
+    };
+    s->running = true;
+    s->opts.audio = true;
+    s->tellSound(sound::Source::of(State::Starting));
+    EXPECT(now().sound.state == State::Starting);
+    dispatch_sync(s->audioQueue, ^{
+      s->flac.reset(new FlacSender(2, 48000));
+      s->opus.reset(new OpusSender(2, 120, opus_audio::kDefaultKbps, 48000));
+      s->watchSound();
+    });
+    // it runs, and the system hands nothing over: not called silent, and no fault
+    EXPECT(now().sound.state == State::Starting && until(3500, State::Listening));
+    play(100, 0);
+    EXPECT(now().sound.state == State::Silent);
+    play(60, 0.25f);
+    EXPECT(now().sound.state == State::On && now().audioMissing == 0);
+    at += 100; // (a hole: what waited for its packet is lost, and counted)
+    play(60, 0.25f);
+    EXPECT(now().sound.state == State::On && now().audioMissing <= 60);
+    one(block(at, 0.25f, 48000, 2, 16)); // (whole numbers: we have none of that kind)
+    EXPECT((now().sound == sound::Source::failed({"format", "48000 Hz, 2 csatorna, 16 bit"})) && !now().audioNote.empty());
+    one(block(at, 0.25f, 48000, 2, 32, 960 * 4)); // (one channel is missing)
+    EXPECT((now().sound == sound::Source::failed({"format", "960/3840"})));
+    play(60, 0.25f);
+    EXPECT(now().sound.state == State::On);
+    one(block(at += 40, 0.25f, 44100, 1)); // (another format goes on as it is)
+    EXPECT(now().sound.state == State::On && now().audioLayout == "44100 Hz, 1 csatorna");
+    EXPECT(until(3500, State::Listening)); // (nothing more comes)
+    // opened again: from the beginning
+    dispatch_sync(s->audioQueue, ^{ s->watchSound(); });
+    EXPECT(until(1000, State::Starting));
+    // the picture did not start: neither does the sound
+    s->failStart("hevc-hardware-encoder-unavailable");
+    EXPECT((now().sound == sound::Source::failed({"picture", ""})));
+    s->failStart("no-screen-access");
+    EXPECT((now().sound == sound::Source::failed({"permission", ""})));
+    s->stop();
+    s->tellSound(sound::Source::of(State::On)); // (the engine may be gone by now)
+    EXPECT(now().sound.state == State::Failed && !s->soundTimer);
+
+    // stopped by the system, or in its menu
+    for (NSInteger reason : {SCStreamErrorUserStopped, SCStreamErrorUserDeclined}) {
+      auto h = std::make_shared<Watched>(engine);
+      h->running = true;
+      h->opts.audio = true;
+      dispatch_sync(h->audioQueue, ^{ h->watchSound(); });
+      h->onStopped([NSError errorWithDomain:@"test" code:reason userInfo:nil]);
+      dispatch_sync(h->videoQueue, ^{});
+      const sound::Source said = h->info.sound;
+      EXPECT(reason == SCStreamErrorUserDeclined ? said == sound::Source::failed({"permission", ""}) : said.state == State::Off);
+      EXPECT(!h->soundTimer);
+      h->stop();
+    }
+    if (ok) std::printf("the sharing Mac's sound: every state said as it is\n");
+    return ok;
+  }
 #undef EXPECT
 };
 }  // namespace ss
@@ -191,6 +305,7 @@ int main() {
           std::printf("FAILED: the stop, lossless %d, reason %ld\n", lossless, long(reason));
           return 1;
         }
-    return ss::MacHostStopTest::pace() ? 0 : 1;
+    const bool sound = ss::MacHostStopTest::sound();
+    return ss::MacHostStopTest::pace() && sound ? 0 : 1;
   }
 }

@@ -9,6 +9,8 @@
 #include <functional>
 #include <memory>
 
+#include "shown_pace.h"
+
 namespace ss {
 
 class VideoPlayer {
@@ -42,6 +44,8 @@ class VideoPlayer {
   /** Forgets the stream (a new connection starts with a keyframe). */
   void reset();
   Stats stats() const;
+  /** Every picture handed to the screen so far, not only the last second's (up to now: one that stands counts too). */
+  ShownPace::Summary pace() const;
   /** A picture is on the screen (the window can be shown). */
   bool hasPicture() const;
 

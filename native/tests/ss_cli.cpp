@@ -17,6 +17,8 @@
 //         [--kbps N (sets the raw fixture size for transport benchmarks)] [--relay] [--tcp] [--permanent] [--access PASSWORD (to enter)]
 //         [--tone (a 440/660 Hz stereo tone as the sound: lossless FLAC, and/or Opus to the viewers whose session has it)]
 //         [--clock-1970 (the tone's time is the one since 1970, as every Windows app up to 2.2.155 told it)]
+//         [--sound LIST (what the sharer says of its sound: "starting,3=failed:busy:0x8889000A,5=silent:elsewhere,7=on" –
+//          from the start, then from so many seconds on; without it: on with --tone, else nothing, as an older app)]
 //         [--audio auto|opus|flac (Opus: auto – gaming sessions; opus – any H.265 session)] [--opus-kbps N]
 //         [--bars (1280×720 colour bars instead of the noise fixture: what a window can be checked by)]
 //         [--card RUN (every picture painted anew: the test card, testcard.h; its target counts the clicks)] [--size WxH]
@@ -622,7 +624,27 @@ static int host(int argc, char** argv) {
   bool paused = false, live = false, dismissed = false;
   std::signal(SIGINT, onStopSignal);
   std::signal(SIGTERM, onStopSignal);
+  std::vector<std::pair<double, sound::Source>> sounds; // --sound: when, what
+  {
+    std::stringstream list(arg(argc, argv, "--sound", toneOn ? "on" : ""));
+    for (std::string one; std::getline(list, one, ',');) {
+      const size_t eq = one.find('=');
+      std::vector<std::string> part;
+      std::stringstream words(eq == std::string::npos ? one : one.substr(eq + 1));
+      for (std::string w; std::getline(words, w, ':');) part.push_back(w);
+      if (part.empty()) continue;
+      sound::Source s = sound::Source::of(sound::stateOf(part[0]));
+      if (s.state == sound::Source::State::Failed && part.size() > 1) s.why = {part[1], part.size() > 2 ? part[2] : ""};
+      s.elsewhere = s.state == sound::Source::State::Silent && part.size() > 1 && part[1] == "elsewhere";
+      sounds.emplace_back(eq == std::string::npos ? 0 : std::stod(one.substr(0, eq)), s);
+    }
+  }
+  size_t soundSaid = 0;
   while (nowMs() - start < seconds * 1000 && !gStop) {
+    for (; soundSaid < sounds.size() && nowMs() - start >= sounds[soundSaid].first * 1000; ++soundSaid) {
+      engine.setSound(sounds[soundSaid].second);
+      line(std::string("SOUND ") + sound::nameOf(sounds[soundSaid].second.state));
+    }
     if (pairDelay > 0) {
       std::lock_guard<std::mutex> l(pairMu);
       while (!pairAnswers.empty() && nowMs() >= pairAnswers.front().first) {

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "sound_state.h"
 
 namespace ss {
 
@@ -40,6 +41,8 @@ class MacHost {
     std::string audioLayout;
     int audioBuffers = 0, audioPackets = 0; // what ScreenCaptureKit gave / what went out
     std::string audioNote;                  // why sound did not go (diagnostics)
+    uint64_t audioMissing = 0;              // samples (of one channel) lost where the capture had a gap
+    sound::Source sound;                    // what the viewers are told of it (Engine::setSound)
   };
 
   explicit MacHost(Engine& engine);

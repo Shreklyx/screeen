@@ -89,5 +89,18 @@ for k in "flac $o1 FLAC" "flac96 $o2 FLAC, a 96 kHz output" "opus $o3 Opus"; do
 done
 wait $h
 
+# 6. what the sharing computer says of its sound arrives, and in its order: a viewer that is there hears each change, one that
+# comes later the last word; to the viewer it is what it knows of that side – and nothing at all from an older sharer
+"$cli" host --server $srv --password ci --hevc $h265 --sound "starting,3=failed:busy:0x8889000A,5=silent:elsewhere,6.5=off" --seconds 11 > "$dir/s-host.log" &
+h=$!; c=$(code_of "$dir/s-host.log")
+"$cli" view --server $srv --code "$c" --seconds 8 --hevc > "$dir/s-view.log" &
+v1=$!
+sleep 6.5; "$cli" view --server $srv --code "$c" --seconds 3 --hevc > "$dir/s-late.log"; wait $v1
+said() { grep '"type":"sound"' "$1" | sed 's/^EVENT //' | node -e "console.log(require('fs').readFileSync(0,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).map((e)=>[e.state,e.step,e.code,e.elsewhere&&'elsewhere'].filter(Boolean).join(':')).filter(Boolean).join(' '))"; } # (at the end: "", no connection)
+[ "$(said "$dir/s-view.log")" = "starting failed:busy:0x8889000A silent:elsewhere off" ] && ok "what the sharer says of its sound: every change, in its order" || bad "sound states: $(said "$dir/s-view.log")"
+[ "$(said "$dir/s-late.log")" = "off" ] && ok "… and one that comes later hears the last word" || bad "sound states, late: $(said "$dir/s-late.log")"
+[ "$(said "$dir/w-opus.log")" = "on" ] && ok "… and that it is on, where there is sound" || bad "sound states, with sound: $(said "$dir/w-opus.log")"
+wait $h
+
 [ $fail = 0 ] && echo "audio sessions: all passed" || echo "audio sessions: FAILED"
 exit $fail

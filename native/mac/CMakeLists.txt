@@ -36,7 +36,7 @@ if(SS_TEST_BUILD)
 endif()
 
 add_executable(ScreenShareMac MACOSX_BUNDLE
-  main_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm ws_mac.mm ../common/pixel_lossless.cpp sign_local.sh
+  main_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm audio_out_mac.mm ws_mac.mm ../common/pixel_lossless.cpp sign_local.sh
   ${SS_LOGIN_ITEMS} ${SS_STARTER} MenuBarTemplate.png MenuBarTemplate@2x.png app.icns ${SS_STRINGS})
 # the icon (icon.png is the same picture at 1024 px), its one-coloured form for the menu bar, and the name shown
 set_source_files_properties(MenuBarTemplate.png MenuBarTemplate@2x.png app.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
@@ -69,7 +69,7 @@ set_target_properties(ScreenShareMac PROPERTIES
   MACOSX_BUNDLE_SHORT_VERSION_STRING ${SS_VERSION})
 target_include_directories(ScreenShareMac PRIVATE . ../common)
 target_compile_definitions(ScreenShareMac PRIVATE SS_VERSION="${SS_VERSION}" SS_BUILD="${SS_BUILD}")
-set_source_files_properties(main_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm ws_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+set_source_files_properties(main_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm audio_out_mac.mm ws_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_compile_options(ScreenShareMac PRIVATE -Wall -Wno-missing-field-initializers)
 set(SS_MAC_FRAMEWORKS
   "-framework CoreGraphics" "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
@@ -104,6 +104,17 @@ if(SS_TESTS)
   target_link_libraries(mac_qr_read_test PRIVATE "-framework Foundation" "-framework CoreGraphics" "-framework CoreImage")
   add_test(NAME mac_qr_read_test COMMAND mac_qr_read_test)
 
+  # the viewer's sound on a pretended Mac: every kind of output, and what is said (and done) when one does not work – in real
+  # time, nothing is played
+  add_executable(mac_audio_out_test audio_out_test.mm)
+  set_source_files_properties(audio_out_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+  target_compile_options(mac_audio_out_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers -Wno-unguarded-availability-new)
+  target_link_libraries(mac_audio_out_test PRIVATE ssaudio "-framework Foundation" "-framework CoreMotion" "-framework AudioToolbox" "-framework CoreAudio")
+  foreach(part outputs faults)
+    add_test(NAME mac_audio_${part}_test COMMAND mac_audio_out_test ${part})
+    set_tests_properties(mac_audio_${part}_test PROPERTIES RESOURCE_LOCK realtime)
+  endforeach()
+
   # the Windows app's own screens, drawn and pressed here (a local simulation: its Windows part is a stand-in) – and on a real
   # server (tests/windows_screens_session.sh)
   set_source_files_properties(../windows/test/canvas_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
@@ -121,7 +132,7 @@ if(SS_TESTS)
   # question about a device that wants to be paired, the account gate and the control panel, the picture over the whole
   # screen and back (none shows a window)
   foreach(t picture_click agent account_panel full_screen)
-    add_executable(mac_${t}_test ${t}_test.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm ws_mac.mm
+    add_executable(mac_${t}_test ${t}_test.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm audio_out_mac.mm ws_mac.mm
       ../common/pixel_lossless.cpp)
     set_source_files_properties(${t}_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     target_include_directories(mac_${t}_test PRIVATE . ../common)

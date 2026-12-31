@@ -358,7 +358,7 @@
             // ignore
           }
           break;
-        case T.CTRL: // remote control's answers (JSON, small): only the sharer's to a viewer
+        case T.CTRL: // remote control's answers, what the sharer's sound does (JSON, small): only the sharer's to a viewer
           if (this.role === 'viewer' && body.length <= 512) {
             try {
               const c = JSON.parse(new TextDecoder().decode(body));
@@ -612,6 +612,14 @@
       },
       sendControl: (msg) => {
         const peer = ep?.role === 'viewer' ? ep.peers.get('host') : null;
+        const body = new TextEncoder().encode(JSON.stringify(msg));
+        if (!peer || peer.state !== 'connected' || body.length > 512) return false;
+        peer.send(T.CTRL, body);
+        return true;
+      },
+      /** The sharer to one of its viewers (JSON, 512 bytes at most; one that got lost is not sent again). */
+      tell: (id, msg) => {
+        const peer = ep?.role === 'host' ? ep.peers.get(String(id)) : null;
         const body = new TextEncoder().encode(JSON.stringify(msg));
         if (!peer || peer.state !== 'connected' || body.length > 512) return false;
         peer.send(T.CTRL, body);

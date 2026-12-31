@@ -153,6 +153,7 @@ struct VideoPlayer::Impl {
   std::vector<double> lat;
   int shown = 0;
   double statsAt = 0;
+  ShownPace pace; // (statsMu)
 
   /* ---- setup */
 
@@ -544,6 +545,10 @@ struct VideoPlayer::Impl {
     double off = owner->clockOffset ? owner->clockOffset() : NAN;
     if (capture > 0 && !std::isnan(off)) lat.push_back(now + off - capture);
     shown++;
+    {
+      std::lock_guard<std::mutex> l(statsMu);
+      pace.shown(now);
+    }
     if (now - statsAt >= 1000) {
       std::lock_guard<std::mutex> l(statsMu);
       stats.width = int(showW);
@@ -684,6 +689,11 @@ bool VideoPlayer::hasPicture() const { return impl_->pictured; }
 VideoPlayer::Stats VideoPlayer::stats() const {
   std::lock_guard<std::mutex> l(impl_->statsMu);
   return impl_->stats;
+}
+
+ShownPace::Summary VideoPlayer::pace() const {
+  std::lock_guard<std::mutex> l(impl_->statsMu);
+  return impl_->pace.summary(nowMs());
 }
 
 }  // namespace ss

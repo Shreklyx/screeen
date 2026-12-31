@@ -57,11 +57,13 @@ int main() {
   p.update(in, day + 1); // nothing changed: nothing logged
   CHECK(p.log().size() == 1 && p.revision() == drawn);
 
-  in.picture = in.sound = true;
+  const ss::sound::Told plays{ss::sound::State::Playing, "Lejátszás aktív", ""}, muted{ss::sound::State::Muted, "Helyileg némítva", "A hang közben megérkezik."};
+  in.picture = true;
+  in.sound = plays;
   in.pictureText = "1920×1080 · 60 FPS";
   p.update(in, day + 1000);
   CHECK(p.view().main.id == "ask" && row(p.view(), "picture").detail == "1920×1080 · 60 FPS");
-  CHECK(row(p.view(), "sound").state == "Bekapcsolva" && row(p.view(), "control").state == "Nincs");
+  CHECK(row(p.view(), "sound").state == "Lejátszás aktív" && row(p.view(), "sound").tone == Tone::On && row(p.view(), "control").state == "Nincs");
   in.pictureText = "1920×1080 · 59 FPS"; // (numbers move all the time: no log lines for them)
   p.update(in, day + 2000);
   CHECK(p.log().size() == 2 && p.log()[0].text == "Megjött a kép");
@@ -142,14 +144,41 @@ int main() {
 
   // the sound, the chosen mouse, the controller
   in.muted = true;
+  in.sound = muted;
   p.update(in, at + 5000);
-  CHECK(p.log()[0].text == "Hang ki" && row(p.view(), "sound").state == "Némítva");
+  CHECK(p.log()[0].text == "Hang ki" && row(p.view(), "sound").state == "Helyileg némítva" && row(p.view(), "sound").tone == Tone::Off);
+  CHECK(row(p.view(), "sound").detail == "A hang közben megérkezik.");
   in.muted = false;
+  in.sound = plays;
   in.mouseMissing = true;
   in.pad = false;
   p.update(in, at + 6000);
   CHECK(p.log()[0].text == "A kiválasztott egér nem érhető el" && p.log()[1].text == "Kontroller lekapcsolódott" && p.log()[2].text == "Hang be");
   CHECK(row(p.view(), "mouse").tone == Tone::Warn && row(p.view(), "pad").state == "Nincs csatlakoztatva");
+
+  // no sound: why, at once in its line – in the log once it has lasted, once for each reason, and the end of it
+  {
+    using ss::sound::State;
+    const ss::sound::Told soon{State::Missing, "Nincs bejövő hang", ss::sound::kSoon}, quiet{State::Silent, "Néma forrás", "A másik gépen most nem szól semmi."},
+        broken{State::Failed, "Lejátszási hiba", "Ennek a gépnek most nincs hangkimenete. Csatlakoztass vagy válassz egyet."},
+        lost{State::Missing, "Nincs bejövő hang", "A másik gép rögzíti és küldi a hangot, de ide nem ér el."};
+    const int before = int(p.log().size());
+    int64_t t = at + 7000;
+    auto say = [&](const ss::sound::Told& now, int64_t after) {
+      in.sound = now;
+      p.update(in, t += after);
+      return int(p.log().size()) - before;
+    };
+    CHECK(say(soon, 1000) == 0 && row(p.view(), "sound").tone == Tone::Off && say(soon, 9000) == 0);
+    CHECK(say(quiet, 1000) == 0 && row(p.view(), "sound").tone == Tone::Off && say(quiet, 60000) == 0 && say(plays, 1000) == 0);
+    CHECK(say(broken, 1000) == 0 && row(p.view(), "sound").tone == Tone::Warn && row(p.view(), "sound").detail == broken.detail);
+    CHECK(say(plays, 1000) == 0); // (a moment: no line for it)
+    CHECK(say(broken, 1000) == 0 && say(broken, 1000) == 0 && say(broken, 1000) == 1 && say(broken, 60000) == 1);
+    CHECK(p.log()[0].text == "Nem szól a hang" && p.log()[0].detail == broken.detail && p.log()[0].tone == Tone::Warn && p.soundTrouble() == broken.text);
+    CHECK(say(lost, 1000) == 2 && p.log()[0].detail == lost.detail);
+    CHECK(say(muted, 1000) == 2 && say(lost, 1000) == 2 && say(lost, 5000) == 2); // (known already)
+    CHECK(say(quiet, 1000) == 2 && say(plays, 1000) == 3 && p.log()[0].text == "Szól a hang" && say(plays, 1000) == 3 && p.soundTrouble().empty());
+  }
 
   // late in a window, and not on the way: the whole screen may be quicker – said after some seconds, and until it is
   // clearly better (the numbers move all the time)

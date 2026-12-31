@@ -3,9 +3,13 @@
 The real native sharer (ss-cli: the apps' C++ engine) sends a tone – 440 Hz on the left, 660 Hz on the right – with the
 time a Windows computer tells: since 1970. A Chromium page opens its invitation without a click, so the browser keeps the
 sound off at first; packets go on coming meanwhile. One click, and what goes to the speakers is measured there: the left
-tone on the left, the right one on the right, neither across. The picture goes on all along.
+tone on the left, the right one on the right, neither across. The picture goes on all along. And what the page says of
+the sound is what happens to it: heard, muted here, waiting for the click – and where nothing comes, the sharer's own
+reason for it (public/sound-state.js).
 
-Usage: python test/browser/sound_native.py /absolute/path/to/ss-cli [--player FILE]
+Usage: python test/browser/sound_native.py /absolute/path/to/ss-cli [--part heard|reasons] [--player FILE]
+(no part named: both at the same time, each with its own server and browser – macOS 27 closes an app that has shown no
+window for half a minute, and a headless browser is one.)
 --player: another version of the page's player (public/direct-audio.js), to see this check fail with it.
 Chromium is started muted (Playwright's default): nothing is heard in the room, only measured in the page.
 """
@@ -16,6 +20,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.request import urlopen
@@ -60,11 +65,83 @@ MEASURE = """async () => {
 }"""
 
 
+TOLD = "() => (({ state, text, detail }) => [state, text, detail])(soundTold(viewer.direct))"
+
+
+def told(page, state, detail='', wait=0):
+    """What the page says of the sound (within `wait` seconds)."""
+    end = time.time() + wait
+    while True:
+        got = page.evaluate(TOLD)
+        if got[0] == state and got[2].startswith(detail):
+            return got
+        assert time.time() < end, (got, 'expected', state, detail)
+        time.sleep(0.1)
+
+
+def heard(page, browser, ok):
+    """A tone: kept off by the browser, heard after a click, muted here, heard again."""
+    # the picture is there, the sound waits for a click – with everything that comes in the meantime. (Every look
+    # Playwright takes at the page counts as its user's gesture: so none until the sound was opened and kept off.)
+    page.wait_for_timeout(5000)
+    expect(page.locator('#directCanvas')).to_have_attribute('width', '640', timeout=5000)
+    expect(page.locator('#btnUnmute')).to_be_visible(timeout=1000)
+    assert page.evaluate("() => viewer.direct.audio.ctx.state") == 'suspended', 'the browser should have kept the sound off'
+    told(page, 'failed', 'A böngésző kattintásra vár')
+    expect(page.locator('#soundInfo')).to_be_hidden()  # (the button says it)
+    ok('opened from a link: the picture goes, the sound waits for a click')
+    page.locator('#btnUnmute').click()
+    page.wait_for_timeout(700)
+    got = page.evaluate(MEASURE)
+    print(f'Chromium {browser.version}:', got, flush=True)
+    volume = got.get('volume') or 1
+    assert got['state'] == 'running' and abs(got['left'] / volume - 0.5) < 0.02 and abs(got['right'] / volume - 0.3) < 0.02 and got['across'] < 0.01, got
+    assert told(page, 'playing')[1] == 'Lejátszás aktív'
+    ok('after the click: the left tone on the left, the right one on the right')
+    # muted on this side and back again: the same
+    page.evaluate("() => { viewer.muted = true; syncDirectVolume(); }")
+    page.wait_for_timeout(200)
+    quiet = page.evaluate(MEASURE)
+    told(page, 'muted', 'A hang közben megérkezik.')
+    page.evaluate("() => { viewer.muted = false; syncDirectVolume(); }")
+    page.wait_for_timeout(200)
+    again = page.evaluate(MEASURE)
+    assert quiet['left'] == quiet['right'] == 0, quiet
+    assert abs(again['left'] / volume - 0.5) < 0.02 and abs(again['right'] / volume - 0.3) < 0.02, again
+    told(page, 'playing')
+    ok('muted here: silence; back again: heard')
+
+
+def reasons(page, browser, ok):
+    """Nothing comes: why, as the sharer says it. (Its own list: REASONS.)"""
+    expect(page.locator('#directCanvas')).to_have_attribute('width', '640', timeout=10000)
+    told(page, 'missing', 'A másik gépen egy másik program csak magának foglalta le a hangkimenetet. Zárd be azt a programot (0x8889000A).', 5)
+    info = page.locator('#soundInfo')
+    expect(info).to_have_text('Nincs bejövő hang', timeout=4000)
+    info.click()
+    expect(page.locator('#toast')).to_contain_text('csak magának foglalta le')
+    ok('the sharer cannot take its sound: said next to the picture, and why')
+    told(page, 'silent', 'A másik gépen egy másik kimeneten szól a hang', 9)
+    expect(info).to_be_hidden(timeout=3000)
+    ok('it plays on another output there: said so, and that is no fault')
+    told(page, 'off', 'A másik gépen kapcsolható vissza', 9)
+    ok('switched off there: said so')
+    told(page, 'missing', 'A másik gép rögzíti és küldi a hangot, de ide nem ér el.', 9)
+    ok('it says it sends, and nothing comes: said so')
+
+
+REASONS = '0=failed:busy:0x8889000A,9=silent:elsewhere,12=off,15=on'
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('cli', type=Path)
+    parser.add_argument('--part', choices=['heard', 'reasons'])
     parser.add_argument('--player', type=Path)
     args = parser.parse_args()
+    if not args.part:
+        parts = [subprocess.Popen([sys.executable, __file__, *sys.argv[1:], '--part', part]) for part in ('heard', 'reasons')]
+        sys.exit(max(p.wait() for p in parts))
     http = port(socket.SOCK_STREAM)
     url = f'http://127.0.0.1:{http}'
     ok = lambda what: print('ok -', what, flush=True)
@@ -88,8 +165,9 @@ def main():
                 except OSError:
                     time.sleep(0.1)
             with open(log, 'w') as out:
-                host = subprocess.Popen([args.cli.resolve(), 'host', '--server', url, '--password', 'ci', '--card', 'sound', '--size', '640x360', '--tone',
-                                         '--clock-1970', '--seconds', '60', '--invite', '3600:5:5'], stdout=out, stderr=subprocess.STDOUT)
+                sound = ['--tone', '--clock-1970'] if args.part == 'heard' else ['--sound', REASONS]
+                host = subprocess.Popen([args.cli.resolve(), 'host', '--server', url, '--password', 'ci', '--card', 'sound', '--size', '640x360', *sound,
+                                         '--seconds', '60', '--invite', '3600:5:5'], stdout=out, stderr=subprocess.STDOUT)
             link = wait_line(log, 'INVITE').split()[0]
             with sync_playwright() as pw:
                 # (without a window Chromium lets sound start by itself: here as in everybody's browser)
@@ -97,30 +175,7 @@ def main():
                                              args=['--autoplay-policy=document-user-activation-required'])
                 page = browser.new_page()
                 page.goto(f'{url}/#{link}')
-                # the picture is there, the sound waits for a click – with everything that comes in the meantime. (Every look
-                # Playwright takes at the page counts as its user's gesture: so none until the sound was opened and kept off.)
-                page.wait_for_timeout(5000)
-                expect(page.locator('#directCanvas')).to_have_attribute('width', '640', timeout=5000)
-                expect(page.locator('#btnUnmute')).to_be_visible(timeout=1000)
-                assert page.evaluate("() => viewer.direct.audio.ctx.state") == 'suspended', 'the browser should have kept the sound off'
-                ok('opened from a link: the picture goes, the sound waits for a click')
-                page.locator('#btnUnmute').click()
-                page.wait_for_timeout(700)
-                got = page.evaluate(MEASURE)
-                print(f'Chromium {browser.version}:', got, flush=True)
-                volume = got.get('volume') or 1
-                assert got['state'] == 'running' and abs(got['left'] / volume - 0.5) < 0.02 and abs(got['right'] / volume - 0.3) < 0.02 and got['across'] < 0.01, got
-                ok('after the click: the left tone on the left, the right one on the right')
-                # muted on this side and back again: the same
-                page.evaluate("() => { viewer.muted = true; syncDirectVolume(); }")
-                page.wait_for_timeout(200)
-                quiet = page.evaluate(MEASURE)
-                page.evaluate("() => { viewer.muted = false; syncDirectVolume(); }")
-                page.wait_for_timeout(200)
-                again = page.evaluate(MEASURE)
-                assert quiet['left'] == quiet['right'] == 0, quiet
-                assert abs(again['left'] / volume - 0.5) < 0.02 and abs(again['right'] / volume - 0.3) < 0.02, again
-                ok('muted here: silence; back again: heard')
+                (heard if args.part == 'heard' else reasons)(page, browser, ok)
                 browser.close()
         finally:
             if host:
