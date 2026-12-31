@@ -130,6 +130,7 @@ static NSImage* iconOf(const Row& r) {
 @implementation SSFileSide {
   __weak SSFilesWindow* _owner;
   bool _there, _showing;
+  bool _fresh, _waits, _slow; // (another folder whose rows are not seen yet; the old ones are still there; for a while already)
   NSTextField *_name, *_free, *_empty, *_count, *_target;
   NSButton *_up, *_refresh, *_folder, *_copy;
   NSPopUpButton* _more;
@@ -138,7 +139,7 @@ static NSImage* iconOf(const Row& r) {
   NSProgressIndicator* _busy;
   std::vector<Row> _rows;
   std::vector<std::string> _crumbs;
-  int _revision;
+  int _revision, _opened;
   CGFloat _wide; // the list, when its columns were fitted into it
 }
 
@@ -309,6 +310,13 @@ static NSUserInterfaceItemIdentifier const kName = @"name", kSize = @"size", kDa
   if (!_search.currentEditor && ![_search.stringValue isEqualToString:S(s.search)]) _search.stringValue = S(s.search);
   _search.enabled = s.gives || s.takes;
 
+  if (s.opened != _opened) { // (what is chosen goes with its folder: the next one may have something of the same name)
+    _opened = s.opened;
+    _fresh = true;
+    _showing = true;
+    [_table deselectAll:nil];
+    _showing = false;
+  }
   if (s.revision != _revision) {
     // chosen by name: the list may come again, longer or shorter, or in another order
     std::set<std::pair<filepanel::Way, std::string>> had;
@@ -318,21 +326,42 @@ static NSUserInterfaceItemIdentifier const kName = @"name", kSize = @"size", kDa
     NSMutableIndexSet* again = [NSMutableIndexSet indexSet];
     for (size_t i = 0; i < _rows.size(); i++)
       if (had.count({_rows[i].way, _rows[i].name})) [again addIndex:i];
+    NSInteger at = -1;
+    if (_fresh && !s.old) { // another folder is seen from its top – or from the one that was left by going up
+      _fresh = false;
+      at = 0;
+      for (size_t i = 0; i < _rows.size(); i++)
+        if (!s.came.empty() && _rows[i].name == s.came) again = [NSMutableIndexSet indexSetWithIndex:i], at = NSInteger(i);
+    }
     _showing = true;
     [_table reloadData];
     [_table selectRowIndexes:again byExtendingSelection:NO];
-    if (had.empty() || !again.count) [_table scrollRowToVisible:0];
+    if (at >= 0) [_table scrollRowToVisible:0];
+    if (at > 0) [_table scrollRowToVisible:at];
     _showing = false;
+  }
+  // the rows of the folder before stay until the new ones are here; when that takes long, it is seen that they are not them
+  if (s.old != _waits) {
+    _waits = s.old;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(tooSlow) object:nil];
+    if (_waits) [self performSelector:@selector(tooSlow) withObject:nil afterDelay:0.25 inModes:@[ NSRunLoopCommonModes ]];
+    else _slow = false, _table.alphaValue = 1;
   }
   for (NSTableColumn* c in _table.tableColumns) {
     const By by = c.identifier == kName ? By::Name : c.identifier == kSize ? By::Size : By::Date;
     [_table setIndicatorImage:by == s.by ? [NSImage imageNamed:s.down ? @"NSDescendingSortIndicator" : @"NSAscendingSortIndicator"] : nil inTableColumn:c];
   }
-  const bool busy = (s.loading || s.searching) && _rows.empty();
+  const bool busy = (s.loading || s.searching) && (_rows.empty() || _slow);
   put(_empty, busy ? "" : s.empty);
   if (busy) [_busy startAnimation:nil];
   else [_busy stopAnimation:nil];
   [self chosenChanged];
+}
+
+- (void)tooSlow {
+  _slow = true;
+  _table.alphaValue = 0.35;
+  [_busy startAnimation:nil];
 }
 
 - (void)chosenChanged {

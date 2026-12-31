@@ -204,10 +204,21 @@ int main(int argc, char** argv) {
     check(took() == R"({"do":"list","here":"/Users/anna"})", "Cmd+Up: the folder above");
     answered(number, R"([["Letöltések","d","0",1798664700000,false]])", R"(,"path":"/Users/anna","free":"11800000000")");
     check([now isEqualToString:@"/Users/anna"], "the folder that is open is remembered for the next time");
-    choose(near, {0});
+    check(near.selectedRowIndexes.count == 1 && [cell(near, near.selectedRow, 0) isEqualToString:@"Letöltések"], "… and the one that was left is chosen there: it goes on from it");
     key(near, NSDownArrowFunctionKey, NSEventModifierFlagCommand);
     check(took() == R"({"do":"list","here":"/Users/anna/Letöltések"})", "Cmd+Down: into it");
+    check(!near.selectedRowIndexes.count && !here.enabled && near.alphaValue == 1, "what was chosen goes with its folder, and nothing can be copied of the old rows");
+    key(near, NSCarriageReturnCharacter);
+    choose(near, {0});
+    [here performClick:nil];
+    [(id)near copy:nil];
+    check(took().empty() && !here.enabled, "… not even when one of them is pressed before the new ones are here");
+    wait(2, ^{ return (bool)(near.alphaValue < 1); });
+    check(near.alphaValue < 0.5, "when they take long, it is seen that these are not the new folder's");
+    shot(@"fajlok-2b-lassu-mappa");
     answered(number, R"([["számla.pdf","f","182000",1798699980000,false],["Nyaralás","d","0",1798664700000,false],["hiv","l","0",0,false]])", R"(,"path":"/Users/anna/Letöltések","free":"11800000000")");
+
+    check(near.alphaValue == 1 && !near.selectedRowIndexes.count, "… until they come: nothing is chosen of them by an old name");
 
     /* ---- copy and paste */
 
