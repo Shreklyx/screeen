@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "bulk.h"
 #include "bytes.h"
 #include "crypto.h"
 #include "json.h"
@@ -108,6 +109,11 @@ class DirectEndpoint {
     // both – the other side's CTRL message
     std::function<void(const std::string& id, const uint8_t* body, size_t n, double t)> input;
     std::function<void(const std::string& id, const Json& message)> control;
+    // what must arrive whole (see openBulk): one record of the other end's; there is room for more (see writeBulk); the
+    // other end does not keep to the rules – the channel is closed
+    std::function<void(const std::string& id, Bulk::Stream stream, Bytes record)> bulk;
+    std::function<void(const std::string& id)> bulkRoom;
+    std::function<void(const std::string& id)> bulkBroken;
   };
 
   DirectEndpoint(Loop& loop, Role role, std::string serverHost, std::string tcpUrl, WebSocketFactory ws, Events events);
@@ -134,6 +140,18 @@ class DirectEndpoint {
   bool sendInput(const std::string& id, const uint8_t* data, size_t n);
   /** Both: a remote control ask / answer (small JSON). */
   bool sendControl(const std::string& id, const Json& message);
+  /** Both: a way for what must arrive whole (files, the clipboard: bulk.h), behind the picture, the sound and the mouse.
+   *  Only after both ends have said that they have one (the engine's: a CTRL message) – until then nothing of the kind is
+   *  taken. It lasts as long as this connection, whichever way that goes; a new connection begins with none. */
+  bool openBulk(const std::string& id, Bulk::Limits limits = Bulk::Limits());
+  void closeBulk(const std::string& id);
+  bool writeBulk(const std::string& id, Bulk::Stream stream, Bytes record);
+  /** What was written and is not on its way yet (bytes, of both streams); bulkRoom comes once when it is less than `below`. */
+  size_t bulkWaiting(const std::string& id) const;
+  void askBulkRoom(const std::string& id, size_t below);
+  /** A Data record of n bytes is on the disk: the other end may send as much more. */
+  void releaseBulk(const std::string& id, size_t n);
+  std::optional<Bulk::Stats> bulkStats(const std::string& id) const;
   /** Host: a viewer's sound format: Opus (true) or FLAC – it gets only that kind of sound packet. */
   void setAudio(const std::string& id, bool opus);
   /** Host: one encoded frame (video) or sound packet (FLAC / Opus – see setAudio) to every connected viewer. */
@@ -211,6 +229,9 @@ class DirectEndpoint {
   void onAck(Peer& p, const uint8_t* body, size_t n, double t);
   void report(Peer& p, double t);
   void adapt(Peer& p, const Json& r, double t);
+  void pumpBulk(Peer& p, double t);
+  void pumpBulks();
+  void scheduleBulk();
   Peer* bySession(uint32_t s);
 
   Loop& loop_;
@@ -234,6 +255,9 @@ class DirectEndpoint {
   double bitrate_ = 0;
   bool draining_ = false;
   bool pumping_ = false; // (the WebSocket path: parts wait for their turn – see pumpParts)
+  int bulkTimer_ = 0;    // when a Bulk has something to do again: its timer, and for when it is (-1: none)
+  double bulkDue_ = -1;
+  uint64_t bulkTurn_ = 0;
   int tickTimer_ = 0;
   bool closed_ = false;
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true); // for callbacks from other threads

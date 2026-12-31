@@ -633,6 +633,49 @@ struct Frames {
   double ticked = 0;
   std::atomic<double> late{0};     // the longest that this computer let the loop wait beyond its time
   std::function<bool(uint32_t frame, uint16_t index)> lose; // (UDP: this packet is lost, the first time)
+  std::vector<double> took;                                 // from sending a frame to having it
+  // what must arrive whole, beside the picture (bulk.h): from the sharer, from the viewer
+  struct Whole {
+    uint32_t wrote = 0, all = 0, got = 0;
+    bool same = true, broken = false;
+  } whole[2];
+  static constexpr size_t kLittle = 512 * 1024; // (written on while less than this waits)
+  static Bytes record(int from, uint32_t n) {
+    Bytes b(100000 + (n * 7919 + size_t(from)) % 100000);
+    for (size_t i = 0; i < b.size(); i++) b[i] = uint8_t(((n * 2 + uint32_t(from)) * 2654435761u + uint32_t(i) * 40503u) >> 13);
+    return b;
+  }
+  void feed(int from) {
+    DirectEndpoint& e = from ? *viewer : *sharer;
+    const std::string id = from ? "host" : "v";
+    Whole& w = whole[from];
+    while (w.wrote < w.all && e.bulkWaiting(id) < kLittle)
+      if (!e.writeBulk(id, Bulk::Data, record(from, w.wrote++))) w.same = false;
+    if (w.wrote < w.all) e.askBulkRoom(id, kLittle);
+  }
+  void events(DirectEndpoint::Events& ev, int at) { // (at: whose they are)
+    ev.bulk = [this, at](const std::string& id, Bulk::Stream s, Bytes r) {
+      Whole& w = whole[1 - at];
+      (at ? *viewer : *sharer).releaseBulk(id, r.size());
+      std::lock_guard<std::mutex> l(mu);
+      w.same = w.same && s == Bulk::Data && r == record(1 - at, w.got);
+      w.got++;
+      cv.notify_all();
+    };
+    ev.bulkRoom = [this, at](const std::string&) { feed(at); };
+    ev.bulkBroken = [this, at](const std::string&) { whole[1 - at].broken = true; };
+  }
+  /** So many records both ways from now on, while everything else goes on. */
+  void sendWhole(uint32_t records) {
+    onLoop([&] {
+      sharer->openBulk("v");
+      viewer->openBulk("host");
+      for (int from = 0; from < 2; from++) {
+        whole[from].all += records;
+        feed(from);
+      }
+    });
+  }
 
   explicit Frames(double socketDelay, bool olderSharer = false) {
     loop.start();
@@ -657,8 +700,11 @@ struct Frames {
         inOrder = inOrder && m.id == next && n == size(m.id) && std::all_of(d, d + n, [&](uint8_t b) { return b == uint8_t(m.id); });
         if (!next) firstAt = nowMs();
         next = m.id + 1;
+        took.push_back(nowMs() - m.capture);
         cv.notify_all();
       };
+      events(he, 0);
+      events(ve, 1);
       sharer.reset(new DirectEndpoint(loop, DirectEndpoint::Role::Host, kHere, "ws://stand-in/direct", sockets->factory(0), he));
       viewer.reset(new DirectEndpoint(loop, DirectEndpoint::Role::Viewer, kHere, "ws://stand-in/direct", sockets->factory(1), ve));
       sharer->commonNumbers = olderSharer;
@@ -827,6 +873,55 @@ static Found numbersMeanwhile() {
   return found;
 }
 
+/** What must arrive whole (files: bulk.h) goes beside the picture, both ways at once, while the way changes under it: all of
+ *  it comes, once and in order – and the picture does not wait for it. */
+static void wholeBeside() {
+  Frames f(10);
+  bool ok = f.on("lan") && f.send(10);
+  const uint32_t kRecords = 400; // (100 … 200 KB each: 60 MB each way)
+  auto has = [&](uint32_t records) { return f.whole[0].got >= records && f.whole[1].got >= records; };
+  auto p95 = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0 : v[v.size() * 95 / 100];
+  };
+  auto pictures = [&](const std::string& way) {
+    std::vector<double> t;
+    std::lock_guard<std::mutex> l(f.mu);
+    t.swap(f.took);
+    check(f.inOrder && f.keyframes == 0, "files beside the picture, " + way + ": every frame in order (" + std::to_string(t.size()) + ")");
+    std::printf("     (from sending a frame to having it: p95 %s, the longest %s)\n", ms(p95(t)).c_str(), ms(t.empty() ? 0 : *std::max_element(t.begin(), t.end())).c_str());
+    return p95(t);
+  };
+  // alone, then beside the files
+  ok = ok && f.send(100);
+  const double alone = pictures("alone");
+  f.late = 0;
+  double t = nowMs();
+  f.sendWhole(kRecords);
+  f.onLoop([&] { f.toSend = 1000000; });
+  ok = ok && f.wait(60000, [&] { return has(kRecords); });
+  double took = nowMs() - t;
+  f.onLoop([&] { f.toSend = 0; });
+  std::printf("     (%d MB each way in %s, over UDP here: %.0f Mbit/s both ways together)\n", int(kRecords * 150 / 1000), ms(took).c_str(), kRecords * 0.15 * 16 / took * 1000);
+  const double beside = pictures("over UDP");
+  if (f.late < 25) check(beside - alone < 15, "… and hardly later than alone (" + ms(beside) + " instead of " + ms(alone) + ")");
+  // the way dies while files are on it (no frames meanwhile: those would really be lost)
+  f.sendWhole(kRecords);
+  ok = f.wait(30000, [&] { return has(kRecords + kRecords / 4); }) && ok;
+  t = nowMs();
+  f.open(false);
+  ok = f.on("tcp") && ok;
+  ok = f.send(100) && ok;
+  pictures("through the WebSocket");
+  const uint32_t then = std::min(f.whole[0].got, f.whole[1].got);
+  f.open(true);
+  ok = f.on("lan", 15000) && f.wait(30000, [&] { return has(2 * kRecords); }) && ok;
+  std::lock_guard<std::mutex> l(f.mu);
+  check(ok && f.whole[0].got == 2 * kRecords && f.whole[1].got == 2 * kRecords && f.whole[0].same && f.whole[1].same && !f.whole[0].broken && !f.whole[1].broken,
+        "files over UDP, the WebSocket and UDP again: all of them, once and in order (" + std::to_string(f.whole[0].got) + " and " + std::to_string(f.whole[1].got) + " of " + std::to_string(2 * kRecords) + "; " +
+            std::to_string(then) + " when the way came back)");
+}
+
 /** The server's UDP port cannot be reached at first (a firewall, the server started later); no direct way. Through the
  *  WebSocket then – and through the server's UDP port once that answers, without a new connection. */
 static void serverLate() {
@@ -865,6 +960,8 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "meanwhile") all.emplace_back(whenOnTime, numbersMeanwhile);
   if (only.empty() || only == "server") all.emplace_back(serverLate);
   for (auto& t : all) t.join();
+  // (alone: it uses the whole line, and the others measure theirs)
+  if (only.empty() || only == "whole") wholeBeside();
   std::printf(failures ? "%d FAILED\n" : "all right\n", failures.load());
   return failures ? 1 : 0;
 }

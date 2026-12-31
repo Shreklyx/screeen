@@ -26,7 +26,10 @@ configure_file(core/source.cpp.in "${CMAKE_CURRENT_BINARY_DIR}/source.cpp" @ONLY
 
 add_library(sscore STATIC
   common/pixel_tiles.cpp "${CMAKE_CURRENT_BINARY_DIR}/source.cpp" core/channel.cpp
-  core/clock.cpp core/crypto.cpp core/crypto_core.cpp core/json.cpp core/net.cpp core/ws_plain.cpp core/ws_bench.cpp core/routes.cpp core/direct.cpp core/engine.cpp)
+  core/clock.cpp core/crypto.cpp core/crypto_core.cpp core/json.cpp core/net.cpp core/ws_plain.cpp core/ws_bench.cpp core/routes.cpp core/bulk.cpp core/direct.cpp core/engine.cpp
+  # files and the clipboard: their names, their hash, the disk (each step from an open folder), what goes and how
+  core/names.cpp core/file_hash.cpp core/disk_$<IF:$<BOOL:${WIN32}>,win,posix>.cpp core/file_list.cpp core/file_move.cpp
+  core/files.cpp core/files_keeper.cpp core/files_asker.cpp)
 target_include_directories(sscore PUBLIC core)
 if(SS_TEST_BUILD)
   target_compile_definitions(sscore PUBLIC SS_TEST_BUILD)
@@ -35,7 +38,7 @@ if(WIN32)
   target_link_libraries(sscore PUBLIC ws2_32 iphlpapi bcrypt)
   target_compile_definitions(sscore PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 elseif(APPLE)
-  target_link_libraries(sscore PUBLIC "-framework Security")
+  target_link_libraries(sscore PUBLIC "-framework Security" "-framework CoreFoundation")
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(sscore PUBLIC Threads::Threads)
@@ -171,6 +174,13 @@ if(SS_TESTS)
   # the ways between the two ends: the choice alone on made-up networks, then two endpoints and a network that changes
   add_executable(route_test tests/route_test.cpp)
   target_link_libraries(route_test PRIVATE sscore)
+  # what must arrive whole (files, the clipboard): the channel on made-up networks; names, hashes and the disk; files between
+  # two ends, on real folders and a connection that is cut
+  foreach(t bulk_test disk_test files_test)
+    add_executable(${t} tests/${t}.cpp)
+    target_link_libraries(${t} PRIVATE sscore)
+    add_test(NAME ${t} COMMAND ${t})
+  endforeach()
   if(WIN32)
     # … and Windows' timers: an app with its window minimized keeps them while somebody watches
     add_executable(win_timers_test tests/win_timers_test.cpp)

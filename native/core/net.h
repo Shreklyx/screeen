@@ -54,7 +54,8 @@ class Loop {
  public:
   Loop();
   ~Loop();
-  void start();
+  /** ahead: its thread has its turn before others' (the one that hands on the picture, the sound and the mouse). */
+  void start(bool ahead = true);
   void stop();
   void post(std::function<void()> fn);
   bool onLoopThread() const { return std::this_thread::get_id() == threadId_.load(); }
@@ -78,6 +79,7 @@ class Loop {
   std::thread thread_;
   std::atomic<std::thread::id> threadId_{}; // read from any thread
   std::atomic<bool> running_{false};
+  bool ahead_ = true;
   std::mutex mu_;
   std::vector<std::function<void()>> posted_;
   std::map<int, Timer> timers_;

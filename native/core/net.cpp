@@ -183,8 +183,9 @@ Loop::Loop() = default;
 
 Loop::~Loop() { stop(); }
 
-void Loop::start() {
+void Loop::start(bool ahead) {
   if (running_) return;
+  ahead_ = ahead;
   wakeSock_.open(true);
   running_ = true;
   thread_ = std::thread([this] { run(); });
@@ -261,7 +262,7 @@ class ExactTimer {
 
 void Loop::run() {
   threadId_ = std::this_thread::get_id();
-  aheadOfOthers();
+  if (ahead_) aheadOfOthers();
 #ifdef __APPLE__
   ExactTimer exact(exactTimers);
 #endif

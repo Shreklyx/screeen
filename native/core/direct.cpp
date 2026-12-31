@@ -19,8 +19,8 @@ const uint8_t REG_ACK = 0x41;
 // (FEC: parity for a group of a frame's packets – a type of its own, which older viewers ignore)
 // PART: the WebSocket path – part 1, 2, … of a frame sent in parts (part 0 is a MEDIA packet)
 // INPUT: remote control's events, viewer → sharer (common/input.h); CTRL: remote control's asks and answers (JSON),
-// both ways. Older apps ignore both (an unknown type).
-enum T : uint8_t { PROBE = 1, PROBE_ACK = 2, MEDIA = 3, NACK = 4, PLI = 5, PING = 6, PONG = 7, REPORT = 8, BYE = 9, FEC = 10, ACK = 11, PART = 12, INPUT = 13, CTRL = 14 };
+// both ways. BULK, BULK_ACK: what must arrive whole (bulk.h), both ways. Older apps ignore all four (an unknown type).
+enum T : uint8_t { PROBE = 1, PROBE_ACK = 2, MEDIA = 3, NACK = 4, PLI = 5, PING = 6, PONG = 7, REPORT = 8, BYE = 9, FEC = 10, ACK = 11, PART = 12, INPUT = 13, CTRL = 14, BULK = 15, BULK_ACK = 16 };
 const uint8_t INDEPENDENT = 8;
 const uint8_t WHOLE = 4; // media flag: the whole frame in this one packet (the WebSocket path)
 const uint8_t PARTS = 16; // media flag (with WHOLE): one part of a frame sent in parts, in order, one after the other
@@ -34,6 +34,10 @@ constexpr size_t kPart = 64 * 1024;
 // the parts given to the socket at a time: while less than this waits in it (it doubles when the socket took
 // everything at once – a fast line – and halves when it could not)
 constexpr size_t kPartsLowMin = 128 * 1024, kPartsLowMax = 16u << 20;
+// what must arrive whole (bulk.h): its biggest piece over the WebSocket, and how many packets of it go at once (then
+// everybody else has a turn)
+constexpr size_t kBulkPiece = 16 * 1024;
+constexpr int kBulkPackets = 32;
 // the WebSocket path: how long a frame may wait beyond the path's own time on its way to the viewer (it confirms
 // each one) before the next ones are not sent – no queue builds up, a slow line drops frames instead (and the
 // encoder is asked for a keyframe and for less). A keyframe may take longer: it is big, and what comes after
@@ -779,6 +783,15 @@ struct DirectEndpoint::Peer {
   // host: what went to this viewer (sealed, on the way: headers, parity, what was sent again too), the sound's
   // part of it, and the picture's own bytes – what a byte of the picture costs on the way (see adapt)
   uint64_t wireSent = 0, wireSentAt = 0, audioWire = 0, audioWireAt = 0, videoGiven = 0, videoGivenAt = 0;
+  // what must arrive whole (bulk.h). Its bytes count in none of the numbers above: they say nothing of the picture's line
+  std::unique_ptr<Bulk> bulk;
+  double bulkAt = -1;      // when it has something to do again (-1: nothing)
+  bool bulkBehind = false; // … as soon as the picture's packets are gone
+  double mediaAt = -1e9;   // when the picture, the sound or the mouse last used the line (either way)
+  size_t bulkBelow = 0;    // bulkRoom is asked for: when less than this waits
+  bool bulkBroken = false;
+  int bulkGot = 0;         // packets since its last turn
+  std::deque<std::pair<Bulk::Stream, Bytes>> bulkIn; // the records that came, until they are handed on (see pumpBulks)
 
   uint8_t sendDir(DirectEndpoint::Role r) const { return r == DirectEndpoint::Role::Host ? 1 : 2; }
   uint8_t recvDir(DirectEndpoint::Role r) const { return r == DirectEndpoint::Role::Host ? 2 : 1; }
@@ -870,6 +883,7 @@ void DirectEndpoint::close() {
   for (auto& kv : peers_) ids.push_back(kv.first);
   for (auto& id : ids) removePeer(id);
   loop_.cancel(tickTimer_);
+  loop_.cancel(bulkTimer_);
   if (turn_) turn_->close();
   turn_.reset();
   if (socket_.valid()) loop_.unwatch(socket_.handle());
@@ -890,6 +904,7 @@ void DirectEndpoint::onReadable() {
     onMessage(buf.data(), size_t(n), from);
     if (closed_) return;
   }
+  pumpBulks();
 }
 
 void DirectEndpoint::resolveServer(uint16_t port, std::function<void(bool)> done) {
@@ -1111,6 +1126,7 @@ void DirectEndpoint::openTcp(Peer& p) {
     onLoop([this, data](Peer& q) {
       Rinfo from{"tcp:" + std::to_string(q.session), 0, true, false};
       onMessage(data->data(), data->size(), from);
+      if (!closed_) pumpBulks();
     });
   };
   ev.closed = [onLoop] {
@@ -1186,8 +1202,10 @@ void DirectEndpoint::sendTo(Peer& p, const std::string& address, uint16_t port, 
 void DirectEndpoint::send(Peer& p, uint8_t type, const uint8_t* payload, size_t n) {
   if (!p.path) return;
   p.lastSent = nowMs();
+  if (type == BULK || type == BULK_ACK) return sendTo(p, p.path->address, p.path->port, type, payload, n);
   p.wireSent += n + kHeader + kTag;
   if (type == MEDIA && n && payload[0] == 1) p.audioWire += n + kHeader + kTag;
+  if (type == MEDIA || type == INPUT) p.mediaAt = p.lastSent;
   sendTo(p, p.path->address, p.path->port, type, payload, n);
 }
 
@@ -1232,6 +1250,11 @@ void DirectEndpoint::moved(Peer& p, Routes::Change why, double t) {
   const Routes::Route* used = p.routes.used();
   if (!used) return;
   p.path = Peer::Path{used->address, used->port, used->kind(), used->rtt()};
+  if (p.bulk) {
+    p.bulk->moved();
+    p.bulkAt = t;
+    scheduleBulk();
+  }
   if (p.state != "connected") {
     loop_.cancel(p.failTimer);
     p.heardAt = t + 4000; // (the other end may still be looking for its own way)
@@ -1289,9 +1312,12 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
   // Only a viewer takes a packet bigger than the MTU: the sharer's picture over the WebSocket. Anything
   // else that big is dropped before it is decrypted (a viewer sending 64 MiB messages would otherwise
   // make the sharer authenticate each one on this thread before throwing it away).
-  if (n > kMtu && (role_ != Role::Viewer || !from.tcp || (msg[1] != MEDIA && msg[1] != PART) || n > kPart + kMediaHeader + kTag + kHeader)) return;
+  // (And what must arrive whole: over the WebSocket in bigger pieces, both ways – only where it was agreed on.)
+  const bool bulk = msg[1] == BULK || msg[1] == BULK_ACK;
+  if (n > kMtu && (bulk ? !from.tcp || n > kBulkPiece + Bulk::kHead + kTag + kHeader
+                        : role_ != Role::Viewer || !from.tcp || (msg[1] != MEDIA && msg[1] != PART) || n > kPart + kMediaHeader + kTag + kHeader)) return;
   Peer* pp = bySession(getU32(msg + 2));
-  if (!pp || !pp->recvKey) return;
+  if (!pp || !pp->recvKey || (bulk && !pp->bulk)) return;
   Peer& p = *pp;
   Bytes body;
   if (!unseal(*p.recvKey, p.recvDir(role_), msg, n, body)) return;
@@ -1309,7 +1335,8 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
     p.mediaFrom = from;
     p.owdMin[0] = p.owdMin[1] = 1e9;
   }
-  p.stats.bytes += n;
+  if (!bulk) p.stats.bytes += n;
+  if (msg[1] == MEDIA || msg[1] == PART || msg[1] == INPUT) p.mediaAt = t;
   switch (msg[1]) {
     case PROBE:
       if (body.size() >= 8) sendTo(p, from.address, from.port, PROBE_ACK, body.data(), 8);
@@ -1378,6 +1405,14 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
         Json c = Json::parse(std::string(body.begin(), body.end()));
         if (c.isObject()) ev_.control(p.id, c);
       }
+      break;
+    case BULK:
+    case BULK_ACK:
+      if (msg[1] == BULK) p.bulk->onPacket(body.data(), body.size(), t);
+      else p.bulk->onAck(body.data(), body.size(), t);
+      p.bulkAt = t;
+      // (many at once: answered on the way, so that the other end goes on evenly)
+      if (++p.bulkGot >= 8) pumpBulk(p, t);
       break;
     case BYE:
       p.path.reset();
@@ -2129,6 +2164,7 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
     p.dropping = false;
   }
   const size_t count = n > kPart ? (n + kPart - 1) / kPart : 1;
+  p.mediaAt = t;
   // the video goes in order: behind the parts still waiting (the sound does not wait for them)
   const bool queue = video && (count > 1 || !p.partsOut.empty());
   p.lastSent = t;
@@ -2173,7 +2209,7 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
  *  of it was still there. (Nothing waits longer for this: the frame's bytes would wait in the socket
  *  otherwise.) */
 void DirectEndpoint::pumpParts() {
-  bool more = false;
+  bool more = false, bulk = false;
   for (auto& kv : peers_) {
     Peer& p = *kv.second;
     if (p.partsOut.empty()) continue;
@@ -2197,7 +2233,9 @@ void DirectEndpoint::pumpParts() {
       p.partsGiven = true;
     }
     more |= !p.partsOut.empty();
+    if (p.partsOut.empty() && p.bulkBehind) p.bulkAt = 0, bulk = true;
   }
+  if (bulk) scheduleBulk();
   // the rest at the next turn (a millisecond: the timers' resolution)
   if (more && !pumping_) {
     pumping_ = true;
@@ -2265,6 +2303,7 @@ void DirectEndpoint::sendNumbered(Peer& p, uint8_t type, const Bytes& payload) {
 void DirectEndpoint::drain() {
   double t = nowMs();
   double wait = -1; // until the first viewer waiting for its turn has one (ms)
+  bool bulk = false;
   for (auto& kv : peers_) {
     Peer& p = *kv.second;
     if (!p.path || p.path->kind == "tcp") {
@@ -2312,8 +2351,11 @@ void DirectEndpoint::drain() {
     if (pending()) {
       double w = std::max(0.0, -p.tokens / rate);
       wait = wait < 0 ? w : std::min(wait, w);
+    } else if (p.bulkBehind) {
+      p.bulkAt = 0, bulk = true;
     }
   }
+  if (bulk) scheduleBulk();
   // the rest when its turn comes – a timer, not the loop spinning until then (a core at full load). Only this round's
   // share was used up: on as soon as the sockets had their turn (a timer is a millisecond on Windows, and a big
   // picture takes many rounds)
@@ -2356,6 +2398,155 @@ void DirectEndpoint::onNack(Peer& p, const uint8_t* body, size_t n) {
     }
   }
   drain();
+}
+
+/* ---- what must arrive whole (bulk.h) */
+
+bool DirectEndpoint::openBulk(const std::string& id, Bulk::Limits limits) {
+  auto it = peers_.find(id);
+  if (it == peers_.end() || closed_) return false;
+  Peer& p = *it->second;
+  if (p.bulk) return true;
+  Bulk::Events ev;
+  ev.send = [this, &p](const uint8_t* b, size_t n) { send(p, BULK, b, n); };
+  ev.ack = [this, &p](const uint8_t* b, size_t n) { send(p, BULK_ACK, b, n); };
+  // (handed on in pumpBulks: whoever gets them may close the connection)
+  ev.record = [&p](Bulk::Stream s, Bytes record) { p.bulkIn.emplace_back(s, std::move(record)); };
+  ev.broken = [&p] { p.bulkBroken = true; };
+  p.bulk.reset(new Bulk(std::move(ev), limits));
+  p.bulkBroken = false;
+  p.bulkBelow = 0;
+  return true;
+}
+
+void DirectEndpoint::closeBulk(const std::string& id) {
+  auto it = peers_.find(id);
+  if (it == peers_.end()) return;
+  Peer& p = *it->second;
+  p.bulk.reset();
+  p.bulkIn.clear();
+  p.bulkAt = -1;
+}
+
+bool DirectEndpoint::writeBulk(const std::string& id, Bulk::Stream stream, Bytes record) {
+  auto it = peers_.find(id);
+  if (it == peers_.end() || !it->second->bulk || !it->second->bulk->write(stream, std::move(record))) return false;
+  it->second->bulkAt = 0;
+  scheduleBulk();
+  return true;
+}
+
+size_t DirectEndpoint::bulkWaiting(const std::string& id) const {
+  auto it = peers_.find(id);
+  return it == peers_.end() || !it->second->bulk ? 0 : it->second->bulk->waiting();
+}
+
+void DirectEndpoint::askBulkRoom(const std::string& id, size_t below) {
+  auto it = peers_.find(id);
+  if (it == peers_.end() || !it->second->bulk) return;
+  it->second->bulkBelow = below;
+  it->second->bulkAt = 0;
+  scheduleBulk();
+}
+
+void DirectEndpoint::releaseBulk(const std::string& id, size_t n) {
+  auto it = peers_.find(id);
+  if (it == peers_.end() || !it->second->bulk) return;
+  it->second->bulk->release(n);
+  it->second->bulkAt = 0;
+  scheduleBulk();
+}
+
+std::optional<Bulk::Stats> DirectEndpoint::bulkStats(const std::string& id) const {
+  auto it = peers_.find(id);
+  if (it == peers_.end() || !it->second->bulk) return std::nullopt;
+  return it->second->bulk->stats();
+}
+
+/** Its turn: only when nothing of the picture or the sound waits here for its own (its answers go in any case). */
+void DirectEndpoint::pumpBulk(Peer& p, double t) {
+  p.bulkGot = 0;
+  p.bulkBehind = false;
+  if (!p.bulk || !p.path || p.state != "connected") {
+    p.bulkAt = -1; // (on when there is a way again: see moved)
+    return;
+  }
+  const bool tcp = p.path->kind == "tcp";
+  if (tcp && !p.tcpReady) {
+    p.bulkAt = -1;
+    return;
+  }
+  const bool behind = tcp ? !p.partsOut.empty() || p.tcp->bufferedAmount() > 4 * kBulkPiece
+                          : p.active || p.latest || !p.repairs.empty() || !p.out.empty();
+  p.bulk->setPiece(tcp ? kBulkPiece : kMtu - kHeader - kTag - Bulk::kHead);
+  p.bulk->setBusy(t - p.mediaAt < 1000);
+  double wait = p.bulk->pump(t, behind ? 0 : kBulkPackets);
+  if (behind && wait >= 0) {
+    p.bulkBehind = true;
+    wait = std::max(wait, 1.0);
+  }
+  p.bulkAt = wait < 0 ? -1 : t + wait;
+}
+
+/** Everybody's turn whose time has come; then what arrived is handed on. */
+void DirectEndpoint::pumpBulks() {
+  const double t = nowMs();
+  std::vector<std::string> told;
+  for (auto& kv : peers_) {
+    Peer& p = *kv.second;
+    if (!p.bulk) continue;
+    if (p.bulkAt >= 0 && p.bulkAt <= t) pumpBulk(p, t);
+    if (!p.bulkIn.empty() || p.bulkBroken || (p.bulkBelow && p.bulk->waiting() < p.bulkBelow)) told.push_back(kv.first);
+  }
+  for (const std::string& id : told) {
+    // (whoever is told may close the connection, or make it anew)
+    auto here = [&]() -> Peer* {
+      if (closed_) return nullptr;
+      auto it = peers_.find(id);
+      return it == peers_.end() || !it->second->bulk ? nullptr : it->second.get();
+    };
+    while (Peer* p = here()) {
+      if (p->bulkIn.empty()) break;
+      auto next = std::move(p->bulkIn.front());
+      p->bulkIn.pop_front();
+      if (ev_.bulk) ev_.bulk(id, next.first, std::move(next.second));
+    }
+    Peer* p = here();
+    if (p && p->bulkBroken) {
+      p->bulk.reset();
+      p->bulkAt = -1;
+      p->bulkBroken = false;
+      if (ev_.bulkBroken) ev_.bulkBroken(id);
+      continue;
+    }
+    if (p && p->bulkBelow && p->bulk->waiting() < p->bulkBelow) {
+      p->bulkBelow = 0;
+      if (ev_.bulkRoom) ev_.bulkRoom(id);
+    }
+  }
+  if (!closed_) scheduleBulk();
+}
+
+void DirectEndpoint::scheduleBulk() {
+  double at = -1;
+  for (auto& kv : peers_) {
+    const Peer& p = *kv.second;
+    if (p.bulk && p.bulkAt >= 0 && (at < 0 || p.bulkAt < at)) at = p.bulkAt;
+  }
+  if (at < 0 || (bulkDue_ >= 0 && bulkDue_ <= at)) return; // (it wakes up in time as it is)
+  loop_.cancel(bulkTimer_);
+  bulkTimer_ = 0;
+  bulkDue_ = at;
+  std::weak_ptr<bool> alive = alive_;
+  auto on = [this, alive, turn = ++bulkTurn_] {
+    if (alive.expired() || !*alive.lock() || turn != bulkTurn_) return;
+    bulkTimer_ = 0;
+    bulkDue_ = -1;
+    pumpBulks();
+  };
+  const double wait = at - nowMs();
+  if (wait > 0.05) bulkTimer_ = loop_.setTimer(std::max(0.2, wait), on);
+  else loop_.post(on);
 }
 
 /* ---- timers */
