@@ -19,6 +19,16 @@
 #include "engine.h"
 #include "json.h"
 #include "net.h"
+#include "websocket.h"
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 using namespace ss;
 
@@ -129,6 +139,31 @@ static void timerTest() {
   bool completed = done.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
   loop.stop();
   CHECK(completed && done.get() == 26, "repeating timer retains its counter and can cancel itself after 25 retries");
+}
+
+/** A connection closed while it is still being made, as when a viewer leaves just then: close() comes back, and nothing
+ *  stays held (the reader once waited there for itself, and the sharer's whole engine for it). */
+static void closedWhileConnectingTest() {
+  sockaddr_in at{};
+  at.sin_family = AF_INET;
+  at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t n = sizeof at;
+  auto door = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP); // (nobody answers: the system connects by itself)
+  bool there = bind(door, reinterpret_cast<sockaddr*>(&at), n) == 0 && listen(door, 128) == 0 && getsockname(door, reinterpret_cast<sockaddr*>(&at), &n) == 0;
+  CHECK(there, "a port to connect to");
+  if (!there) return;
+  auto done = std::make_shared<std::promise<void>>();
+  auto finished = done->get_future();
+  std::thread([done, url = "ws://127.0.0.1:" + std::to_string(ntohs(at.sin_port)) + "/direct"] {
+    for (int i = 0; i < 100; i++) {
+      auto ws = openPlainWebSocket(url, {});
+      std::this_thread::sleep_for(std::chrono::microseconds(i % 10 * 20)); // (at one moment of it or another)
+      ws->close();
+      ws->bufferedAmount();
+    }
+    done->set_value();
+  }).detach();
+  CHECK(finished.wait_for(std::chrono::seconds(20)) == std::future_status::ready, "a hundred connections closed while they are being made: each lets go");
 }
 
 /** Two endpoints in one loop exchange frames over loopback. `lossy`: the third packet of every frame
@@ -348,6 +383,7 @@ int main() {
   packetTests();
   roomKeyTests();
   timerTest();
+  closedWhileConnectingTest();
   endpointTest(false);
   endpointTest(true);
   endpointTest(false, false, true);

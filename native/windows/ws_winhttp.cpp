@@ -139,13 +139,15 @@ class WinHttpSocket : public std::enable_shared_from_this<WinHttpSocket> {
     if (status != 101) return finish();
     HINTERNET ws = WinHttpWebSocketCompleteUpgrade(request_, 0);
     if (!ws) return finish();
+    bool closed;
     {
       std::lock_guard<std::mutex> lock(mu_);
       ws_ = ws;
-      if (closing_ || closeRequested_) {
-        WinHttpWebSocketShutdown(ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-        return finish();
-      }
+      closed = closing_ || closeRequested_;
+    }
+    if (closed) { // (without the lock: finish() takes it itself – holding it, nobody was let go any more)
+      WinHttpWebSocketShutdown(ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+      return finish();
     }
     WinHttpCloseHandle(std::exchange(request_, nullptr));
     open_ = true;

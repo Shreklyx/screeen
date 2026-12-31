@@ -220,10 +220,12 @@ class PlainWebSocket : public WebSocket, public std::enable_shared_from_this<Pla
     int one = 1;
     if (!std::getenv("SS_NAGLE")) setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one); // (tests: SS_NAGLE=1, as a control)
     sock_ = s;
+    bool closed;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (closing_) return finish();
+      closed = closing_;
     }
+    if (closed) return finish(); // (without the lock: finish() takes it itself – holding it, nobody was let go any more)
     if (secure) {
       std::unique_ptr<TlsChannel> tls = tlsFactory_();
       if (!tls || !tls->handshake(uintptr_t(s), host)) return finish();
