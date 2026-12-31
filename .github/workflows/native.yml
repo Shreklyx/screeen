@@ -1357,9 +1357,27 @@ jobs:
           printf '{"version":"%s","windows":"ScreenShare-Setup.exe","mac":"ScreenShare-Native-Mac.zip","sha256":{"windows":"%s","mac":"%s"}}\n' \
             "$VERSION" "$(sum ScreenShare-Setup.exe)" "$(sum ScreenShare-Native-Mac.zip)" > native-latest.json
           cat latest.yml latest-mac.yml native-latest.json
+          # GitHub now and then answers with an error of its own, and a file that is replaced is gone before the new one is
+          # there (run 160: HTTP 500, and a release without installers): tried again until it is
+          again() {
+            for try in 1 2 3 4 5 6; do
+              "$@" && return 0
+              echo "::warning::try $try failed: $1 $2 $3"
+              sleep $((try * ${WAIT:-10}))
+            done
+            return 1
+          }
+          files="ScreenShare-Setup.exe ScreenShare-Native-Setup.exe ScreenShare-mac.dmg ScreenShare-Native-Mac.zip"
+          versions="latest.yml latest-mac.yml native-latest.json"
           # the files first, the version files after them: no updater sees a version before its file
-          gh release upload desktop-latest ScreenShare-Setup.exe ScreenShare-Native-Setup.exe ScreenShare-mac.dmg ScreenShare-Native-Mac.zip --clobber
-          gh release upload desktop-latest latest.yml latest-mac.yml native-latest.json --clobber
+          again gh release upload desktop-latest $files --clobber
+          again gh release upload desktop-latest $versions --clobber
+          # all of it is there, as long as here
+          there() { gh release view desktop-latest --json assets --jq '.assets[] | select(.state == "uploaded") | "\(.name) \(.size)"' > there.txt; }
+          again there
+          for f in $files $versions; do
+            grep -qxF "$f $(stat -c %s "$f")" there.txt || { cat there.txt; echo "::error::$f is not in the release as it should be"; exit 1; }
+          done
           # what only the Electron app and the (WebRTC) iPhone app used
           for old in ScreenShare-mac.zip ss-audio.exe ScreenShare-Setup.exe.blockmap ScreenShare-mac.dmg.blockmap ScreenShare-mac.zip.blockmap ScreenShare-iOS.ipa; do
             gh release delete-asset desktop-latest "$old" -y 2>/dev/null || true
@@ -1387,4 +1405,4 @@ jobs:
 
           Verzió: $VERSION · készült: ${{ github.sha }}
           NOTES
-          gh release edit desktop-latest --title "Zeylu – natív alkalmazás" --notes-file notes.md
+          again gh release edit desktop-latest --title "Zeylu – natív alkalmazás" --notes-file notes.md
