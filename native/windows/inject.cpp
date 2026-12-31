@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "../common/hid_keys.h"
+#include "../common/pointer.h"
 
 using ss::input::Event;
 
@@ -125,11 +126,10 @@ void Injector::apply(const Event& e) {
         m = monitor_;
       }
       const int mw = std::max(1L, m.right - m.left), mh = std::max(1L, m.bottom - m.top);
-      const int px = m.left + int((long long)std::clamp(e.a, 0, 65535) * (mw - 1) / 65535);
-      const int py = m.top + int((long long)std::clamp(e.b, 0, 65535) * (mh - 1) / 65535);
+      const int px = m.left + ss::pointer::fromWire(e.a, mw), py = m.top + ss::pointer::fromWire(e.b, mh);
       in.type = INPUT_MOUSE;
-      in.mi.dx = LONG((long long)(px - vx) * 65535 / (vw - 1));
-      in.mi.dy = LONG((long long)(py - vy) * 65535 / (vh - 1));
+      in.mi.dx = LONG(ss::pointer::forSendInput(px - vx, vw));
+      in.mi.dy = LONG(ss::pointer::forSendInput(py - vy, vh));
       in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
       in.mi.dwExtraInfo = kMark;
       send(&in, 1);

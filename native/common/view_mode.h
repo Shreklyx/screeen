@@ -1,6 +1,6 @@
-// How the Mac app shows another computer: over the whole screen and back, the way back to this Mac (left Control + left
-// Option), and when this Mac's own arrow is out of sight. The rules alone, without a window, so that each can be tried
-// (tests/view_mode_test.cpp); main_mac.mm does what they say.
+// How the apps show another computer: on the Mac over the whole screen and back, and the way back to this Mac (left Control +
+// left Option); on both when this computer's own arrow is out of sight. The rules alone, without a window, so that each can be
+// tried (tests/view_mode_test.cpp); mac/main_mac.mm and windows/main.cpp do what they say.
 #pragma once
 
 #include <cstdint>
@@ -66,7 +66,7 @@ class FullScreen {
   double askedAt_ = 0;
 };
 
-/** Where this Mac's pointer is, and what the window does. */
+/** Where this computer's pointer is, and what the window does. */
 struct Pointer {
   bool front = false;     // the window has the keyboard, and no question of its own over it
   bool picture = false;   // a live picture shows
@@ -75,7 +75,7 @@ struct Pointer {
   bool full = false;      // over the whole screen
   bool over = false;      // over the picture's view: not another window, nor our own controls, chat or menu
   bool onPicture = false; // … on the picture, not on the black beside it
-  bool cameBack = false;  // the way back was pressed: this Mac's arrow, before the window is back
+  bool cameBack = false;  // the way back was pressed: this computer's arrow, before the window is back
 };
 
 /** The other computer's pointer is in its picture (or a game hid it): ours must not show over it. */

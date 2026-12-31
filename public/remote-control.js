@@ -502,7 +502,20 @@
     const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
     const locked = () => doc.pointerLockElement === element;
 
-    // where on the shared picture (0…65535 each way): the canvas shows it whole, centred (object-fit: contain)
+    // Which pixel of the shared picture (`its` wide, drawn `size` wide here) is under `at`, as it goes over (0…65535): one of
+    // those that are drawn under that pixel of ours, and the first and the last one are reached at the edges (common/pointer.h).
+    // Many browsers tell whole CSS pixels only; one that tells fractions points at each pixel of a finer display.
+    let fine = false;
+    const wire = (at, size, its) => {
+      if (!(its > 1 && size > 0)) return 0;
+      const dots = fine ? root.devicePixelRatio || 1 : 1;
+      const n = size * dots;
+      const i = Math.floor(at * dots + 1e-6);
+      const px = Math.floor(its >= n ? i * (its - 1) / Math.max(n - 1, 1) + 1e-6 : (i + 0.5) * its / n);
+      return Math.ceil(Math.max(0, Math.min(its - 1, px)) * 65535 / (its - 1)); // (dragging out of it: its edge)
+    };
+
+    // where on the shared picture: the canvas shows it whole, centred (object-fit: contain)
     function absolute(ev, clamp = false) {
       const r = element.getBoundingClientRect();
       const w = element.width || r.width;
@@ -510,13 +523,13 @@
       const s = Math.min(r.width / w, r.height / h);
       const pw = w * s;
       const ph = h * s;
-      const x = (ev.clientX - r.left - (r.width - pw) / 2) / pw;
-      const y = (ev.clientY - r.top - (r.height - ph) / 2) / ph;
-      if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) {
+      const x = ev.clientX - r.left - (r.width - pw) / 2;
+      const y = ev.clientY - r.top - (r.height - ph) / 2;
+      if (!(x >= 0 && x <= pw && y >= 0 && y <= ph)) {
         if (!clamp || !Number.isFinite(x) || !Number.isFinite(y)) return null; // (beside the picture: nothing)
       }
-      const at = (v) => Math.round(Math.max(0, Math.min(1, v)) * 65535); // (dragging out of it: its edge)
-      return { type: EV.moveAbs, a: at(x), b: at(y) };
+      fine = fine || !Number.isInteger(ev.clientX) || !Number.isInteger(ev.clientY);
+      return { type: EV.moveAbs, a: wire(x, pw, w), b: wire(y, ph, h) };
     }
 
     // What each pointer holds. Taken from ev.buttons, on every one of its events: while one button is down the
@@ -606,7 +619,9 @@
     const onWheel = (ev) => {
       if (!locked() && ev.target !== element) return;
       ev.preventDefault();
-      if (!locked() && !absolute(ev)) return; // (the black bar beside the picture)
+      const at = locked() ? null : absolute(ev);
+      if (!locked() && !at) return; // (the black bar beside the picture)
+      if (mode !== 'gaming') moveTo(at, false); // (what is under the pointer turns, though it has not moved since)
       // in 1/120 of a notch, up positive (Windows' WHEEL_DELTA): a browser's pixels – 100 to a notch – or lines
       const k = ev.deltaMode === 1 ? 40 : ev.deltaMode === 2 ? 120 : 1.2;
       wheelY -= ev.deltaY * k;

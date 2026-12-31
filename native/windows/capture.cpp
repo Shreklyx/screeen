@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "clock.h"
+#include "pointer.h"
 
 namespace ss {
 
@@ -57,13 +58,16 @@ double qpcToNowMs(LONGLONG qpc) {
   return nowMs() - double(now.QuadPart - qpc) / perMs; // the engine's clock
 }
 
-/** The mouse pointer: Windows gives colour, masked-colour or monochrome shapes – all become BGRA with alpha. */
+/** The mouse pointer: where it is, and its shape in two layers (common/pointer.h). Windows does not draw it into what we get –
+ *  except a program's own one, which is in the picture already, and then it is told not to be visible. */
 struct Pointer {
   bool visible = false;
   long x = 0, y = 0;
   UINT width = 0, height = 0;
-  ComPtr<ID3D11ShaderResourceView> srv;
-  std::vector<uint8_t> shape;
+  ComPtr<ID3D11ShaderResourceView> over, turned; // (empty: nothing of that kind in it)
+  std::vector<uint8_t> bytes;
+
+  bool shown() const { return visible && (over || turned); }
 
   void update(ID3D11Device* dev, IDXGIOutputDuplication* dupl, const DXGI_OUTDUPL_FRAME_INFO& fi) {
     if (fi.LastMouseUpdateTime.QuadPart) {
@@ -72,44 +76,35 @@ struct Pointer {
       y = fi.PointerPosition.Position.y;
     }
     if (!fi.PointerShapeBufferSize) return;
-    shape.resize(fi.PointerShapeBufferSize);
+    bytes.resize(fi.PointerShapeBufferSize);
     UINT needed = 0;
     DXGI_OUTDUPL_POINTER_SHAPE_INFO si = {};
-    if (FAILED(dupl->GetFramePointerShape(UINT(shape.size()), shape.data(), &needed, &si))) return;
-    bool mono = si.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME;
-    UINT w = si.Width, h = mono ? si.Height / 2 : si.Height;
-    if (!w || !h) return;
-    std::vector<uint32_t> px(size_t(w) * h);
-    for (UINT row = 0; row < h; row++) {
-      for (UINT col = 0; col < w; col++) {
-        uint32_t c;
-        if (mono) {
-          uint8_t bit = uint8_t(0x80 >> (col % 8));
-          bool andBit = (shape[row * si.Pitch + col / 8] & bit) != 0;
-          bool xorBit = (shape[(row + h) * si.Pitch + col / 8] & bit) != 0;
-          c = andBit ? (xorBit ? 0xFF000000 : 0x00000000) : (xorBit ? 0xFFFFFFFF : 0xFF000000); // inverting pixels drawn black
-        } else {
-          std::memcpy(&c, &shape[row * si.Pitch + col * 4], 4);
-          if (si.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) c = (c >> 24) ? ((c & 0x00FFFFFF) ? (c | 0xFF000000) : 0) : (c | 0xFF000000);
-        }
-        px[size_t(row) * w + col] = c;
-      }
-    }
+    if (FAILED(dupl->GetFramePointerShape(UINT(bytes.size()), bytes.data(), &needed, &si))) return;
+    pointer::Shape shape;
+    if (!pointer::shapeFrom(pointer::Kind(si.Type), si.Width, si.Height, si.Pitch, bytes.data(), bytes.size(), shape)) return;
+    width = UINT(shape.width);
+    height = UINT(shape.height);
+    over = layer(dev, shape.over);
+    turned = layer(dev, shape.turned);
+  }
+
+ private:
+  ComPtr<ID3D11ShaderResourceView> layer(ID3D11Device* dev, const std::vector<uint32_t>& px) const {
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (px.empty()) return srv;
     D3D11_TEXTURE2D_DESC td = {};
-    td.Width = w;
-    td.Height = h;
+    td.Width = width;
+    td.Height = height;
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_IMMUTABLE;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA init = {px.data(), w * 4, 0};
+    D3D11_SUBRESOURCE_DATA init = {px.data(), width * 4, 0};
     ComPtr<ID3D11Texture2D> tex;
-    srv.Reset();
     if (SUCCEEDED(dev->CreateTexture2D(&td, &init, &tex))) dev->CreateShaderResourceView(tex.Get(), nullptr, &srv);
-    width = w;
-    height = h;
+    return srv;
   }
 };
 
@@ -248,16 +243,17 @@ void ScreenCapture::render() {
   ID3D11RenderTargetView* rtv = s.frameRtv.Get();
   const bool sameSize = s.srcW == s.outW && s.srcH == s.outH;
   if (sameSize) s.ctx->CopyResource(s.frame.Get(), s.copy.Get());
-  if (sameSize && !(s.pointer.visible && s.pointer.srv)) return;
+  if (sameSize && !s.pointer.shown()) return;
   s.ctx->OMSetRenderTargets(1, &rtv, nullptr);
   D3D11_VIEWPORT vp = {0, 0, float(s.outW), float(s.outH), 0, 1};
   s.ctx->RSSetViewports(1, &vp);
   const float full[4] = {0, 0, 1, 1};
-  if (!sameSize) s.painter.draw(s.ctx.Get(), s.copySrv.Get(), full, false);
-  if (s.pointer.visible && s.pointer.srv) {
+  if (!sameSize) s.painter.draw(s.ctx.Get(), s.copySrv.Get(), full, QuadPainter::How::Instead);
+  if (s.pointer.shown()) {
     const float r[4] = {float(s.pointer.x) / s.srcW, float(s.pointer.y) / s.srcH, float(s.pointer.x + long(s.pointer.width)) / s.srcW,
                         float(s.pointer.y + long(s.pointer.height)) / s.srcH};
-    s.painter.draw(s.ctx.Get(), s.pointer.srv.Get(), r, true);
+    if (s.pointer.over) s.painter.draw(s.ctx.Get(), s.pointer.over.Get(), r, QuadPainter::How::Over);
+    if (s.pointer.turned) s.painter.draw(s.ctx.Get(), s.pointer.turned.Get(), r, QuadPainter::How::Turn);
   }
   ID3D11RenderTargetView* none = nullptr;
   s.ctx->OMSetRenderTargets(1, &none, nullptr);

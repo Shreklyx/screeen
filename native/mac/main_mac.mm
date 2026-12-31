@@ -48,6 +48,7 @@
 #include "host_mac.h"
 #include "../common/control_panel.h"
 #include "../common/hid_keys.h"
+#include "../common/pointer.h"
 #include "capture_mac.h"
 #include "channel.h"
 #include "account_words.h"
@@ -2035,6 +2036,8 @@ static void setOpensFull(const std::string& id, bool on) {
   // watching
   SSVideoView* _video;
   NSView *_bar, *_overlay, *_viewDot;
+  NSStackView* _barRow;     // what is in the bar …
+  CGFloat _barRoom, _barWas; // … the room for it and how wide it was when it was last looked at (refillBar)
   NSTextField *_viewTitle, *_viewInfo, *_overlayText;
   NSProgressIndicator* _overlaySpinner;
   NSSlider* _volume;
@@ -2102,6 +2105,7 @@ static void setOpensFull(const std::string& id, bool on) {
   bool _mouseUnavailable;
   std::unique_ptr<MacInputCapture> _capture;
   std::unique_ptr<MacPadReader> _pads; // this Mac's game controllers while capturing
+  std::unique_ptr<MacKeyboardWatch> _keyboards; // … and whether a keyboard goes away, when we may not read them
   int _viewPads;                       // the computer watched: its virtual game controllers (0: ours are not sent)
   int _viewScreens, _viewScreen;       // … its screens, and the one we see (controlling it, we may change that)
   bool _capturing, _rawKeys, _rawMouse;
@@ -2114,7 +2118,9 @@ static void setOpensFull(const std::string& id, bool on) {
   bool _driveAfter;       // the window goes over the whole screen while the other computer is driven: it still is, there
   bool _atTop;            // the pointer is at the top edge, where macOS lets its menu down
   double _coverAt;        // when it was last asked whose window is under the pointer
-  NSButton* _fullButton;
+  bool _placeTold;        // where the pointer is on the picture was told the other computer since control began:
+  int _placeA, _placeB;   // … there
+  NSButton *_fullButton, *_fullWords;
   double _fracX, _fracY, _scrollY, _scrollX;
   uint32_t _heldFlags;
 }
@@ -3750,10 +3756,17 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _muteButton = iconButton(@"speaker.wave.2.fill", self, @selector(toggleMute));
   _volume = [NSSlider sliderWithValue:100 minValue:0 maxValue:100 target:self action:@selector(volumeChanged)];
   _volume.controlSize = NSControlSizeSmall;
-  sizeTo(_volume, 96, 0);
+  _volume.translatesAutoresizingMaskIntoConstraints = NO;
+  NSLayoutConstraint* usual = [_volume.widthAnchor constraintEqualToConstant:96];
+  usual.priority = 480; // (shorter before anything steps aside: the row's own is 490)
+  [NSLayoutConstraint activateConstraints:@[ usual, [_volume.widthAnchor constraintGreaterThanOrEqualToConstant:56] ]];
   NSButton* full = _fullButton = iconButton(@"arrow.up.left.and.arrow.down.right", self, @selector(fullScreen));
-  full.toolTip = @"Teljes képernyő (F)";
-  [full setAccessibilityLabel:@"Teljes képernyő"];
+  _fullWords = [NSButton buttonWithTitle:@"" target:self action:@selector(fullScreen)]; // (the same button in words, where there is room)
+  _fullWords.bordered = NO;
+  _fullWords.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+  _fullWords.translatesAutoresizingMaskIntoConstraints = NO;
+  [_fullWords setAccessibilityElement:NO];
+  [self nameFullButton:false];
   _muteButton.toolTip = @"Némítás (M)";
   _spatial = [NSUserDefaults.standardUserDefaults boolForKey:@"spatial"];
   _spatialButton = iconButton(@"headphones", self, @selector(toggleSpatial));
@@ -3798,11 +3811,12 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _screenButton = button(@"1/2", @"display", self, @selector(nextScreen));
   _screenButton.hidden = YES;
   [_screenButton setAccessibilityLabel:@"A gép másik képernyője"];
-  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _screenButton, _mouseButton, _panelButton, chatBox, more, _spatialButton, _muteButton, _volume, full, leave ], 10);
+  NSStackView* row = hstack(@[ _viewDot, _viewTitle, _viewInfo, _controlButton, _screenButton, _mouseButton, _panelButton, chatBox, more, _spatialButton, _muteButton, _volume, _fullWords, full, leave ], 10);
   // a narrow picture (a panel beside it): the less needed ones step aside first
   [row setVisibilityPriority:600 forView:_viewInfo];
+  [row setVisibilityPriority:620 forView:more]; // (in the menu too, ⌘N)
+  [row setVisibilityPriority:650 forView:_fullWords];
   [row setVisibilityPriority:700 forView:_volume];
-  [row setVisibilityPriority:800 forView:more];
   [row setVisibilityPriority:750 forView:_spatialButton];
   [row setVisibilityPriority:900 forView:_viewTitle];
   // At minimum width with a panel open, keep the mouse and leave buttons reachable (the control panel has the control one).
@@ -3817,8 +3831,10 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   [row setClippingResistancePriority:490 forOrientation:NSLayoutConstraintOrientationHorizontal];
   [row setCustomSpacing:14 afterView:_viewInfo];
   [row setCustomSpacing:4 afterView:_muteButton];
+  [row setCustomSpacing:0 afterView:_fullWords];
   [row setCustomSpacing:14 afterView:full];
   row.edgeInsets = NSEdgeInsetsMake(0, 20, 0, 9);
+  _barRow = row;
   _bar = glassCapsule(row, 25);
   [self applySpatial];
   [_viewer addSubview:_bar];
@@ -4254,7 +4270,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     const double down = size.height - at.y; // (from the top edge)
     _atTop = p.full && at.x >= 0 && at.x < size.width && down >= -1 && (down < 1.5 || (_atTop && down < 64)); // (its menu, and our title under it)
     p.over = !_atTop && NSPointInRect(at, [_viewer convertRect:_viewer.bounds toView:nil]) &&
-             [_viewer hitTest:[_viewer.superview convertPoint:at fromView:nil]] == _video;
+             [self onVideo:at];
     p.onPicture = p.over && NSPointInRect([_video convertPoint:at fromView:nil], [self pictureRect]);
   }
   bool hide = view::arrowHidden(p);
@@ -4272,8 +4288,25 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   else [NSCursor unhide];
 }
 
+/** What stepped aside in a narrow window comes back when there is room for it again. The bar is only as wide as what is in it,
+ *  and a stack view looks at its own width alone: by itself it would never take anything back. So all of it is put back after a
+ *  change, and what still does not fit steps aside again before anything is drawn. */
+- (void)refillBar {
+  const CGFloat room = _video.bounds.size.width, wide = _bar.bounds.size.width;
+  if (!_barRow.detachedViews.count || (room == _barRoom && wide == _barWas)) return;
+  for (NSView* v in _barRow.detachedViews.copy) {
+    const float needed = [_barRow visibilityPriorityForView:v];
+    [_barRow setVisibilityPriority:NSStackViewVisibilityPriorityMustHold forView:v];
+    [_barRow setVisibilityPriority:needed forView:v];
+  }
+  [_viewer layoutSubtreeIfNeeded];
+  _barRoom = room;
+  _barWas = _bar.bounds.size.width;
+}
+
 - (void)barTick {
   [self refreshArrow]; // (what changed without a word: a menu closed, a panel slid in)
+  [self refillBar];
   // the bar (and the window's buttons) fade away while the picture plays and the mouse rests
   if (_current != _viewer || !_picture || _barHidden || _window.attachedSheet) return;
   NSPoint m = [_bar convertPoint:_window.mouseLocationOutsideOfEventStream fromView:nil];
@@ -4719,6 +4752,14 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     b.title = @"Link másolása";
     b.image = symbol(@"doc.on.doc", 13);
   });
+}
+
+/** What the bar's button does now, in its tip and in words. */
+- (void)nameFullButton:(bool)back {
+  _fullButton.toolTip = back ? @"Vissza ablakba (bal Control + bal Option)" : @"Teljes képernyő (F)";
+  [_fullButton setAccessibilityLabel:back ? @"Vissza ablakba" : @"Teljes képernyő"];
+  _fullWords.title = back ? @"Vissza ablakba" : @"Teljes képernyő";
+  _fullWords.toolTip = _fullButton.toolTip;
 }
 
 /** The bar's button: over the whole screen, and back. */
@@ -5197,23 +5238,31 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   [self panelAction:(v.main.id.empty() ? v.second : v.main).id];
 }
 
+/** The other computer's picture, in its own pixels (0 × 0: none yet). */
+- (NSSize)pictureSize {
+  int w = 0, h = 0;
+  if (_player) _player->pictureSize(w, h);
+  return NSMakeSize(w, h);
+}
+
 /** The picture inside the video view (letterboxed as the player draws it), in the view's points. */
 - (NSRect)pictureRect {
   NSRect r = _video.bounds;
-  MacPlayer::Stats st = _player ? _player->stats() : MacPlayer::Stats{};
-  if (st.width <= 0 || st.height <= 0 || r.size.width <= 0 || r.size.height <= 0) return r;
-  const double k = std::min(r.size.width / st.width, r.size.height / st.height);
-  const double w = st.width * k, h = st.height * k;
+  const NSSize its = [self pictureSize];
+  if (its.width <= 0 || its.height <= 0 || r.size.width <= 0 || r.size.height <= 0) return r;
+  const double k = std::min(r.size.width / its.width, r.size.height / its.height);
+  const double w = its.width * k, h = its.height * k;
   return NSMakeRect(NSMinX(r) + (r.size.width - w) / 2, NSMinY(r) + (r.size.height - h) / 2, w, h);
 }
 
-- (bool)onVideo:(NSEvent*)e {
-  return [_viewer hitTest:[_viewer.superview convertPoint:e.locationInWindow fromView:nil]] == _video;
+/** The video's own view takes what happens there (a place in the window): no control, chat or notice of ours lies over it. */
+- (bool)onVideo:(NSPoint)at {
+  return [_viewer hitTest:[_viewer.superview convertPoint:at fromView:nil]] == _video;
 }
 
 - (bool)onPicture:(NSEvent*)e {
   // The floating controls and chat notification overlap the video. Their clicks stay on this Mac.
-  if (!_picture || ![self onVideo:e]) return false;
+  if (!_picture || ![self onVideo:e.locationInWindow]) return false;
   // So do the window's own buttons, while they show (the picture goes under the title bar).
   if (!_barHidden && !_screen.on())
     for (NSWindowButton b : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
@@ -5226,6 +5275,34 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 
 - (void)sendRemote:(const input::Event&)e {
   if (_engine) _engine->sendInput(&e, 1);
+}
+
+/** Where our pointer is on the other computer's picture (beside it: its nearest edge), and that computer told so. It goes
+ *  before what happens there: a press always (its own mouse may have moved the pointer since), a release or the wheel if it is
+ *  news. Our arrow is hidden meanwhile, so theirs has to be exactly here. */
+- (void)tellPlace:(NSPoint)inWindow always:(bool)always {
+  const NSRect r = [self pictureRect];
+  const NSPoint p = [_video convertPoint:inWindow fromView:nil];
+  const double dots = _window.backingScaleFactor; // (in this display's own pixels: a point can be two)
+  const double w = r.size.width * dots, h = r.size.height * dots;
+  const NSSize its = [self pictureSize];
+  const int theirW = int(its.width > 0 ? its.width : w), theirH = int(its.height > 0 ? its.height : h);
+  input::Event ev;
+  ev.type = input::kMoveAbs;
+  ev.a = pointer::toWire(pointer::pixelAt((p.x - NSMinX(r)) * dots, w, theirW), theirW);
+  ev.b = pointer::toWire(pointer::pixelAt((NSMaxY(r) - p.y) * dots, h, theirH), theirH); // (the view: y up)
+  if (!always && _placeTold && ev.a == _placeA && ev.b == _placeB) return;
+  _placeTold = true;
+  _placeA = ev.a;
+  _placeB = ev.b;
+  [self sendRemote:ev];
+}
+
+/** Control began, or the picture moved under the pointer: where it is on it now, without waiting for the mouse. */
+- (void)tellPlaceNow {
+  if (!_capturing || _viewKind == "gaming") return;
+  const NSPoint at = _window.mouseLocationOutsideOfEventStream;
+  if ([self onVideo:at] && NSPointInRect([_video convertPoint:at fromView:nil], [self pictureRect])) [self tellPlace:at always:false];
 }
 
 - (void)startCapture {
@@ -5269,8 +5346,13 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     _pads.reset(new MacPadReader([engine](const input::Event& e) { engine->sendInput(&e, 1); }));
     _pads->start();
   }
+  if (!_rawKeys)
+    _keyboards.reset(new MacKeyboardWatch([weak, generation] {
+      SSWin* win = weak;
+      if (win && generation == win->_captureGeneration) [win stopCapture:panel::Stop::Device];
+    }));
   _capturing = true;
-  _cameBack = _driveAfter = false;
+  _cameBack = _driveAfter = _placeTold = false;
   _heldFlags = _heldButtons = 0;
   _fracX = _fracY = _scrollX = _scrollY = 0;
   _window.acceptsMouseMovedEvents = YES;
@@ -5279,6 +5361,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     _pointerHeld = true;
   }
   if (_screen.on()) [self tuckBar];
+  [self tellPlaceNow];
   [self refreshArrow];
   NSLog(@"CAPTURE raw=%s keyboard-access=%s", got.c_str(), MacInputCapture::keyboardAccess().c_str());
   [self tick];
@@ -5298,6 +5381,8 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     }
   }
   _capture.reset();
+  _keyboards.reset();
+  if (why == panel::Stop::Device) [self moved]; // (the keys that lead back may be gone: the controls, for the mouse alone)
   if (_pads) _pads->stop(); // (before the release below: nothing from them after it)
   _pads.reset();
   _heldButtons = 0;
@@ -5418,13 +5503,8 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     }
     [self refreshArrow];
     // (a drag goes on beside the picture, and over the whole screen the pointer slides along its edge)
-    if (!inside && !_heldButtons && !(_screen.on() && [self onVideo:e])) return e;
-    const NSRect r = [self pictureRect];
-    const NSPoint p = [_video convertPoint:e.locationInWindow fromView:nil];
-    ev.type = input::kMoveAbs;
-    ev.a = std::clamp(int(std::lround((p.x - NSMinX(r)) * 65535 / std::max(1.0, r.size.width - 1))), 0, 65535);
-    ev.b = std::clamp(int(std::lround((NSMaxY(r) - p.y) * 65535 / std::max(1.0, r.size.height - 1))), 0, 65535); // (the view: y up)
-    [self sendRemote:ev];
+    if (!inside && !_heldButtons && !(_screen.on() && [self onVideo:e.locationInWindow])) return e;
+    [self tellPlace:e.locationInWindow always:true];
     return nil;
   }
   if (button) {
@@ -5432,6 +5512,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     const uint32_t bit = 1u << button;
     if (down ? !inside : !(_heldButtons & bit)) return e;
     _heldButtons = down ? _heldButtons | bit : _heldButtons & ~bit;
+    if (!gaming) [self tellPlace:e.locationInWindow always:down];
     ev.type = input::kButton;
     ev.a = button;
     ev.b = down;
@@ -5440,6 +5521,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   }
   if (t == NSEventTypeScrollWheel) {
     if (!inside) return e;
+    if (!gaming) [self tellPlace:e.locationInWindow always:false];
     // the device's own direction (macOS' natural scrolling is the remote computer's to apply); a trackpad's
     // points: about 10 to a notch
     const double sign = e.isDirectionInvertedFromDevice ? -1 : 1;
@@ -5484,12 +5566,12 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 
 - (void)windowDidEnterFullScreen:(NSNotification*)n {
   const bool back = _screen.didEnter();
-  _fullButton.toolTip = @"Vissza ablakba (bal Control + bal Option)";
-  [_fullButton setAccessibilityLabel:@"Vissza ablakba"];
+  [self nameFullButton:true];
   const bool drive = _driveAfter;
   if (back || _homeAfterFullScreen) return [self comeBack:panel::Stop::Keys];
   if (drive && !_capturing) [self startCapture];
   _driveAfter = false;
+  [self tellPlaceNow]; // (another size: the pointer is over another part of it)
   [self updatePanel];
   [self note:@"Vissza ablakba – bal ⌃ + bal ⌥"
          sub:_capturing ? @"A bal Control és a bal Option együtt. A kép, a hang és a kapcsolat megmarad."
@@ -5520,8 +5602,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 
 - (void)backInWindow {
   _cameBack = _driveAfter = false;
-  _fullButton.toolTip = @"Teljes képernyő (F)";
-  [_fullButton setAccessibilityLabel:@"Teljes képernyő"];
+  [self nameFullButton:false];
   [self moved];
   [self updatePanel];
   [self refreshArrow];

@@ -497,7 +497,7 @@ struct VideoPlayer::Impl {
       float rect[4]={float(x)/winW,float(y)/winH,float(x+dw)/winW,float(y+dh)/winH};
       ID3D11RenderTargetView* target=rtv.Get();ctx->OMSetRenderTargets(1,&target,nullptr);
       D3D11_VIEWPORT vp={0,0,float(winW),float(winH),0,1};ctx->RSSetViewports(1,&vp);
-      rgbPainter.draw(ctx.Get(),rgbSrv.Get(),rect,false);
+      rgbPainter.draw(ctx.Get(),rgbSrv.Get(),rect,QuadPainter::How::Instead);
       swap->Present(0,tearing?DXGI_PRESENT_ALLOW_TEARING:0); pictured=true;return;
     }
     if (lumSrv && chromaSrv && showW && showH && texW && texH) {

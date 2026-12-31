@@ -17,8 +17,9 @@ class Target {
   emit(name, ev) { for (const fn of [...(this.listeners.get(name) || [])]) fn(ev); }
 }
 
-/** A page with a 1600×900 picture in an 1000×800 box: 118.75 px black above and below it. */
-function page({ ua = 'Mozilla/5.0 (Windows NT 10.0) Chrome/159.0', mode = 'remote' } = {}) {
+/** A page with a 1600×900 picture in an 1000×800 box: 118.75 px black above and below it – or another picture and box, on a
+ *  display with `dots` pixels to a CSS one. */
+function page({ ua = 'Mozilla/5.0 (Windows NT 10.0) Chrome/159.0', mode = 'remote', its = [1600, 900], box = [1000, 800], dots = 1 } = {}) {
   const doc = new Target();
   doc.visibilityState = 'visible';
   doc.pointerLockElement = null;
@@ -26,14 +27,14 @@ function page({ ua = 'Mozilla/5.0 (Windows NT 10.0) Chrome/159.0', mode = 'remot
   const win = new Target();
   const timers = new Set();
   const newPicture = () => Object.assign(new Target(), {
-    width: 1600, height: 900, style: {},
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }),
+    width: its[0], height: its[1], style: {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: box[0], height: box[1] }),
     setPointerCapture() {},
     requestPointerLock() { doc.pointerLockElement = this; doc.emit('pointerlockchange', {}); return Promise.resolve(); },
   });
   const picture = newPicture();
   const context = {
-    TextEncoder, Uint8Array, DataView, Math, Number, Promise, String, JSON, queueMicrotask, btoa, atob,
+    TextEncoder, Uint8Array, DataView, Math, Number, Promise, String, JSON, queueMicrotask, btoa, atob, devicePixelRatio: dots,
     document: doc, performance: { timeOrigin: 0, now: () => 1 }, navigator: { userAgent: ua, platform: /Mac/.test(ua) ? 'MacIntel' : 'Win32' },
     addEventListener: (n, f) => win.addEventListener(n, f), removeEventListener: (n, f) => win.removeEventListener(n, f),
     setInterval: (fn) => { timers.add(fn); return fn; }, clearInterval: (fn) => timers.delete(fn),
@@ -167,6 +168,47 @@ test('a click in the black bar beside the picture does not reach the computer; o
   assert.deepEqual(p.presses(RIGHT), []);
   assert.equal(p.got.events.filter((e) => e[0] === 'abs').at(-1)[2], 0, 'dragged out at the top: the top edge');
   assert.equal(p.got.buttons, 0);
+});
+
+/** The pixel of a screen `size` wide that a place sent there means, as a sharer takes it (common/pointer.h: fromWire). */
+const pixel = (wire, size) => Math.floor((wire * (size - 1) + 32767) / 65535);
+
+test('a click means the pixel that is seen under it, and both edges of the picture can be reached', async () => {
+  for (const [its, box, dots] of [[[1920, 1080], [1920, 1080], 1], [[3840, 2160], [1920, 1080], 1], [[2560, 1440], [987, 555], 1], [[1366, 768], [1920, 1080], 1], [[3840, 2160], [1920, 1080], 2], [[2560, 1440], [1280, 720], 2]]) {
+    const p = page({ its, box, dots });
+    const s = Math.min(box[0] / its[0], box[1] / its[1]);
+    const shown = its.map((v) => v * s); // (as it is drawn, in CSS pixels; what is left of the box is black)
+    const last = shown.map((v) => Math.ceil(v) - 1);
+    const at = async (x, y) => {
+      await p.pointer('pointerdown', { x: x + (box[0] - shown[0]) / 2, y: y + (box[1] - shown[1]) / 2, button: 0, buttons: 1 });
+      await p.pointer('pointerup', { x: x + (box[0] - shown[0]) / 2, y: y + (box[1] - shown[1]) / 2, button: 0, buttons: 0 });
+      const [, a, b] = p.got.events.filter((e) => e[0] === 'abs').at(-1);
+      return [pixel(a, its[0]), pixel(b, its[1])];
+    };
+    const what = `${its.join('×')} in ${box.join('×')}, ${dots} to a CSS pixel`;
+    assert.deepEqual(await at(0, 0), [0, 0], `${what}: the first corner`);
+    if (Number.isInteger(shown[0]) && Number.isInteger(shown[1])) assert.deepEqual(await at(last[0], last[1]), its.map((v) => v - 1), `${what}: the last corner, told in whole pixels`);
+    for (let i = 1; i < 40; i++) {
+      const x = Math.floor(last[0] * i / 40);
+      const [px] = await at(x, Math.floor(last[1] / 2));
+      assert.ok(px + 1 > x / s - 1e-6 && px < (x + 1) / s + 1e-6, `${what}: at ${x} the pixel ${px}`);
+      if (s === 1) assert.equal(px, x, what);
+    }
+    if (dots === 1) continue;
+    // a browser that tells fractions, on a fine display: each of its pixels is one of the other computer's here
+    for (const x of [0.5, 100.5, 101, 733.5, last[0], last[0] + 0.5]) assert.equal((await at(x, 10.5))[0], x * dots, `${what}: at ${x}`);
+    assert.deepEqual(await at(last[0] + 0.5, last[1] + 0.5), its.map((v) => v - 1), `${what}: the last corner`);
+  }
+});
+
+test('the wheel turns what is under the pointer, though nothing has moved since', async () => {
+  const p = page();
+  await p.wheel(-100, { x: 700, y: 300 });
+  await p.wheel(-100, { x: 700, y: 300 });
+  assert.deepEqual(p.got.events.map((e) => e[0]), ['abs', 'wheel', 'wheel']);
+  const game = page({ mode: 'gaming' });
+  await game.wheel(-100);
+  assert.deepEqual(game.got.events, [['wheel', 120, 0]]);
 });
 
 test('a button pressed outside the page and dragged onto the picture is not a click there', async () => {

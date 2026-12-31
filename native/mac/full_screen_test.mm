@@ -30,10 +30,22 @@ struct PlayedCapture {
   static void requestKeyboardAccess() {}
   static std::vector<MouseSource> mouseSources() { return {}; }
 };
+/** … and of the watch over the keyboards that may not be read: one is pulled out when the test says so. */
+struct PlayedWatch {
+  static inline PlayedWatch* now = nullptr;
+  std::function<void()> gone;
+  explicit PlayedWatch(std::function<void()> g) : gone(std::move(g)) { now = this; }
+  ~PlayedWatch() { if (now == this) now = nullptr; }
+  static void pullOut() {
+    const std::function<void()> tell = now->gone; // (it ends the watch)
+    tell();
+  }
+};
 }  // namespace ss
 
 static int associated = 1; // (0: the pointer stands still)
 #define MacInputCapture PlayedCapture
+#define MacKeyboardWatch PlayedWatch
 #define CGAssociateMouseAndMouseCursorPosition(on) (associated = (on))
 #define main screenShareMain
 #include "main_mac.mm"
@@ -63,7 +75,7 @@ static void runFor(double s) {
 /* ---- what macOS does */
 
 static NSWindow* inFront = nil;
-static NSPoint pointer;       // in the window
+static NSPoint mouseAt;       // in the window
 static bool covered = false;  // another app's window is under the pointer
 static NSRect letterbox;      // the picture, when it does not fill the view
 static int hidden = 0, flashes = 0, wrong = 0; // [NSCursor hide] less unhide; how often it showed again; unbalanced calls
@@ -106,6 +118,20 @@ static void front(NSWindow* w) {
   if (w && was != w) [w.delegate windowDidBecomeKey:note()];
 }
 
+/** (NSEvent makes no wheel events of a window.) */
+@interface PlayedWheel : NSEvent
+@property NSPoint at;
+@end
+@implementation PlayedWheel
+- (NSEventType)type { return NSEventTypeScrollWheel; }
+- (NSWindow*)window { return win.window; }
+- (NSPoint)locationInWindow { return self.at; }
+- (CGFloat)scrollingDeltaX { return 0; }
+- (CGFloat)scrollingDeltaY { return 1; }
+- (BOOL)hasPreciseScrollingDeltas { return NO; }
+- (BOOL)isDirectionInvertedFromDevice { return NO; }
+@end
+
 /* ---- what the user does */
 
 static NSView* part(NSString* name) { return (NSView*)[win valueForKey:name]; }
@@ -123,11 +149,18 @@ static NSEvent* give(NSEvent* e) {
 }
 
 static NSEvent* mouse(NSEventType type, NSPoint at, int clicks = 1) {
-  pointer = at;
+  mouseAt = at;
   return give([NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:0 windowNumber:win.window.windowNumber context:nil eventNumber:0
                                clickCount:clicks pressure:type == NSEventTypeLeftMouseDown]);
 }
 static void move(NSPoint at) { mouse(NSEventTypeMouseMoved, at); }
+static void drag(NSPoint at) { mouse(NSEventTypeLeftMouseDragged, at); }
+static void wheel(NSPoint at) { // (one notch up)
+  mouseAt = at;
+  PlayedWheel* e = [PlayedWheel new];
+  e.at = at;
+  give(e);
+}
 static void click(NSPoint at, int clicks = 1) {
   mouse(NSEventTypeLeftMouseDown, at, clicks);
   mouse(NSEventTypeLeftMouseUp, at, clicks);
@@ -180,6 +213,21 @@ static bool nothingHeld() {
   for (const auto& e : sent) held.note(e);
   return !held.any();
 }
+/** What went there since `from`: P a place, d a button down, u up, w the wheel, k a key, 0 everything let go. */
+static std::string trail(size_t from = 0) {
+  std::string t;
+  for (size_t i = from; i < sent.size(); i++) {
+    const auto& e = sent[i];
+    t += e.type == input::kMoveAbs ? 'P' : e.type == input::kButton ? e.b ? 'd' : 'u' : e.type == input::kWheel ? 'w' : e.type == input::kKey ? 'k' : e.type == input::kState ? '0' : '?';
+  }
+  return t;
+}
+/** The last place told is that part of the picture (from its top left). */
+static bool placeIs(double x, double y) {
+  for (size_t i = sent.size(); i-- > 0;)
+    if (sent[i].type == input::kMoveAbs) return std::abs(sent[i].a / 65535.0 - x) < 0.01 && std::abs(sent[i].b / 65535.0 - y) < 0.01;
+  return false;
+}
 static bool went(int usage) {
   for (const auto& e : sent) if (e.type == input::kKey && e.a == usage && e.b) return true;
   return false;
@@ -210,7 +258,7 @@ int main() {
     instead(NSWindow.class, @selector(makeKeyAndOrderFront:), ^(id, id) {});
     instead(NSWindow.class, @selector(isKeyWindow), ^BOOL(NSWindow* w) { return w == inFront; });
     instead(NSWindow.class, @selector(toggleFullScreen:), ^(id, id) { toggled(); });
-    instead(NSWindow.class, @selector(mouseLocationOutsideOfEventStream), ^NSPoint(id) { return pointer; });
+    instead(NSWindow.class, @selector(mouseLocationOutsideOfEventStream), ^NSPoint(id) { return mouseAt; });
     instead(object_getClass(NSWindow.class), @selector(windowNumberAtPoint:belowWindowWithWindowNumber:), ^NSInteger(id, NSPoint, NSInteger) {
       return covered ? -7 : inFront.windowNumber;
     });
@@ -251,6 +299,18 @@ int main() {
     mouse(NSEventTypeRightMouseDown, middle);
     mouse(NSEventTypeRightMouseUp, middle);
     check(screen.toggles == 1 && sent.empty(), "F, Esc, held down too, and a double click: no way out, and nothing goes there");
+    letterbox = NSInsetRect(part(@"video").bounds, 120, 0); // (black beside the picture)
+    for (NSPoint p : {middle, inVideo(0.02, 0.5)}) {
+      click(p, 2);
+      wheel(p);
+      mouse(NSEventTypeLeftMouseDown, p);
+      drag(middle);
+      mouse(NSEventTypeLeftMouseUp, middle);
+      mouse(NSEventTypeOtherMouseDown, p);
+      mouse(NSEventTypeOtherMouseUp, p);
+    }
+    check(screen.toggles == 1 && sent.empty() && hidden == 1, "… nor do the wheel, a drag, the other buttons, on the black beside the picture either");
+    letterbox = NSZeroRect;
     move(onBar());
     check(!part(@"bar").hidden && !hidden, "at the bottom the controls come up, and the arrow with them");
     move(middle);
@@ -288,7 +348,8 @@ int main() {
     check(screen.toggles == 2 && !hidden, "held, pressed again, F or a double click on the way: still that one way back");
     arrive();
     check([engine isEqual:[win valueForKey:@"session"]] && [[win valueForKey:@"picture"] boolValue] && sent.empty() && !driving(), "in the window: the same room and picture, still only watching");
-    check(!part(@"bar").hidden && named(part(@"bar"), @"Kapcsolat bontása") != nil, "… and the controls are there");
+    check(!part(@"bar").hidden && named(part(@"bar"), @"Kapcsolat bontása") && named(part(@"bar"), @"Teljes képernyő") && part(@"controlButton").hidden,
+          "… and the controls are there: the whole screen, leaving – and no control, as there is no right to it");
     wayBackDown(false);
     wayBackUp();
     check(screen.toggles == 2, "in a window, watching: the keys do nothing");
@@ -306,6 +367,25 @@ int main() {
       click(at);
       check(driving() && hidden == 1, "a click on the picture: driven, and only its own pointer shows");
       check(nothingHeld(), "… and that click does not reach it");
+      check(trail() == "P" && placeIs(0.4, 0.5), "… but its place does, without the mouse moving: its pointer is where ours was");
+      sent.clear();
+      mouse(NSEventTypeLeftMouseDown, at);
+      mouse(NSEventTypeLeftMouseUp, at);
+      const std::string still = trail();
+      sent.clear();
+      mouse(NSEventTypeRightMouseDown, inVideo(0.7, 0.25)); // (a touch pad's tap: no motion before it)
+      mouse(NSEventTypeRightMouseUp, inVideo(0.7, 0.25));
+      check(still == "Pdu" && trail() == "Pdu" && placeIs(0.7, 0.75), "a press: its place goes first, whatever moved the pointer there meanwhile");
+      sent.clear();
+      wheel(inVideo(0.7, 0.25));
+      wheel(inVideo(0.2, 0.6));
+      wheel(inVideo(0.2, 0.6));
+      check(trail() == "wPww" && placeIs(0.2, 0.4), "the wheel turns what is under the pointer");
+      sent.clear();
+      mouse(NSEventTypeLeftMouseDown, at);
+      drag(inVideo(0.5, 0.5));
+      mouse(NSEventTypeLeftMouseUp, inVideo(0.6, 0.5));
+      check(trail() == "PdPPu" && placeIs(0.6, 0.5), "a drag ends where the button came up");
       letterbox = NSInsetRect(part(@"video").bounds, 120, 0); // (black beside the picture)
       move(inVideo(0.02, 0.5));
       const bool there = !hidden;
@@ -324,7 +404,10 @@ int main() {
       [(NSButton*)[win valueForKey:@"fullButton"] performClick:nil];
       front(nil);
       front(win.window);
+      sent.clear();
       arrive();
+      const double whole = part(@"video").bounds.size.width;
+      check(driving() && hidden == 1 && trail() == "P" && placeIs((0.4 * whole - 120) / (whole - 240), 0.5), "over the whole screen: its pointer is under the hidden arrow at once");
       move(at);
       check(screen.toggles == 1 && driving() && hidden == 1, "the bar's button: over the whole screen, still driven");
       check([noteTitle() hasPrefix:@"Vissza ablakba"], "… and how to come back is what the note says");
@@ -350,6 +433,13 @@ int main() {
       check(part(@"bar").hidden && hidden == 1, "at the bottom its own taskbar is reached, not our controls");
       letterbox = NSZeroRect;
 
+      // the display beside this one
+      sent.clear();
+      move(NSMakePoint(win.window.frame.size.width + 400, 300));
+      const bool besideThere = !hidden && sent.empty() && driving();
+      move(at);
+      check(besideThere && hidden == 1 && trail() == "P" && screen.toggles == 1, "on the other display: the arrow is there, nothing goes over; back on the picture hidden again");
+
       // the way back, a button held on the picture
       move(at);
       sent.clear();
@@ -371,6 +461,7 @@ int main() {
       arrive();
       check(screen.at == Screen::Window && screen.toggles == 2, "in the window, after one toggle");
       check([((NSButton*)[win valueForKey:@"controlButton"]).title isEqualToString:@"Irányítás folytatása"], "it can be driven on");
+      check(named(part(@"bar"), @"Irányítás folytatása") && named(part(@"bar"), @"Teljes képernyő") && named(part(@"bar"), @"Kapcsolat bontása"), "… and the three are there to choose from: drive on, the whole screen, leave");
       [(NSButton*)[win valueForKey:@"controlButton"] performClick:nil];
       check(driving(), "… with that button");
 
@@ -397,7 +488,13 @@ int main() {
         PlayedCapture::now->device = true;
         PlayedCapture::now->release();
         runFor(0.05);
-        check(!driving() && !hidden && screen.toggles == 4, "a keyboard unplugged: this Mac's again, and the window stays as it is");
+        check(!driving() && !hidden && screen.toggles == 4 && !PlayedWatch::now, "a keyboard unplugged: this Mac's again, and the window stays as it is");
+      } else {
+        click(at);
+        key(@"a", 0x00);
+        const bool watched = driving() && PlayedWatch::now;
+        PlayedWatch::pullOut();
+        check(watched && !driving() && !hidden && nothingHeld() && screen.toggles == 4 && !PlayedWatch::now, "a keyboard unplugged that may not be read: the same");
       }
       click(at);
       tell("{\"type\":\"control\",\"state\":\"off\",\"why\":\"locked\"}");
@@ -406,29 +503,56 @@ int main() {
       check(!driving(), "… and a click does not take it again without its permission");
     }
 
-    /* ---- a remote game */
+    /* ---- a remote game, with and without Input Monitoring */
 
-    printf("---- a remote game\n");
+    NSPoint at;
+    for (bool allowed : {true, false}) {
+      printf("---- a remote game, %s\n", allowed ? "the keyboard read raw" : "the window's own key events");
+      PlayedCapture::allowed = allowed;
+      room("gaming", true);
+      screen = {};
+      at = inVideo(0.5, 0.5);
+      click(at);
+      check(driving() && hidden == 1 && !associated, "driven: the pointer stands still, the arrow is hidden");
+      check(sent.empty(), "… and no place is told: a game takes the motion");
+      fullScreen();
+      flashes = 0;
+      sent.clear();
+      key(@"\x1b", 0x35);
+      check(went(0x29) == !allowed, "Esc is the game's (read raw, or from the window)");
+      click(at);
+      for (int i = 0; i < 100; i++) move(at);
+      for (int i = 0; i < 8; i++) [win barTick];
+      check(driving() && hidden == 1 && !flashes && part(@"bar").hidden && screen.toggles == 1, "Esc, clicks and motion in the game: no arrow, no controls, no way out");
+      if (allowed) PlayedCapture::now->release();
+      wayBackDown(!allowed);
+      check(!driving() && associated && !hidden && screen.toggles == 2 && nothingHeld(), "the way back: the pointer moves again and shows");
+      runFor(0.05); // (the raw reading's word comes after the window's event)
+      wayBackUp();
+      check(screen.toggles == 2 && screen.ignored == 0, "seen twice, raw and by the window: still one way back");
+      arrive();
+
+      // the keyboard goes: the two keys that give the pointer back are on it
+      click(at);
+      fullScreen();
+      if (!driving()) click(at);
+      const bool before = driving() && hidden == 1 && !associated;
+      if (allowed) {
+        PlayedCapture::now->device = true;
+        PlayedCapture::now->release();
+        runFor(0.05);
+      } else {
+        PlayedWatch::pullOut();
+      }
+      check(before && !driving() && associated && nothingHeld() && screen.at == Screen::Full && !part(@"bar").hidden, "the keyboard is pulled out: the pointer is this Mac's again, and the controls show");
+      move(onBar());
+      NSButton* back = (NSButton*)[win valueForKey:@"fullButton"]; // (its name beside it only where there is room)
+      const bool offered = [back.toolTip hasPrefix:@"Vissza ablakba"] && !back.hiddenOrHasHiddenAncestor && !hidden;
+      [back performClick:nil];
+      arrive();
+      check(offered && screen.at == Screen::Window && !driving(), "… and the mouse alone is enough to come back into the window");
+    }
     PlayedCapture::allowed = true;
-    room("gaming", true);
-    screen.toggles = 0;
-    NSPoint at = inVideo(0.5, 0.5);
-    click(at);
-    check(driving() && hidden == 1 && !associated, "driven: the pointer stands still, the arrow is hidden");
-    fullScreen();
-    flashes = 0;
-    key(@"\x1b", 0x35);
-    click(at);
-    for (int i = 0; i < 100; i++) move(at);
-    for (int i = 0; i < 8; i++) [win barTick];
-    check(driving() && hidden == 1 && !flashes && part(@"bar").hidden && screen.toggles == 1, "Esc, clicks and motion in the game: no arrow, no controls, no way out");
-    PlayedCapture::now->release();
-    wayBackDown(false);
-    check(!driving() && associated && !hidden && screen.toggles == 2, "the way back: the pointer moves again and shows");
-    runFor(0.05); // (the raw reading's word comes after the window's event)
-    wayBackUp();
-    check(screen.toggles == 2 && screen.ignored == 0, "seen twice, raw and by the window: still one way back");
-    arrive();
 
     /* ---- what can go wrong with the window */
 

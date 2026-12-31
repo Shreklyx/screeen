@@ -149,6 +149,95 @@ struct MacInputCaptureTest {
     return true;
   }
 
+  // The built-in keyboard and one on a cable, a mouse button held: the cable is pulled out. All that is held there is let go
+  // at once and only once; the rest of it stays here. Taken again with the built-in one alone, it works, the way back too.
+  static bool pulledOut() {
+    using namespace input;
+    int ids[3];
+    auto builtIn = reinterpret_cast<IOHIDDeviceRef>(&ids[0]), cable = reinterpret_cast<IOHIDDeviceRef>(&ids[1]), pointer = reinterpret_cast<IOHIDDeviceRef>(&ids[2]);
+    Capabilities keys, moves;
+    keys.note(kPageKeyboard, 4, false);
+    moves.note(kPageDesktop, kUsageX, true);
+    moves.note(kPageDesktop, kUsageY, true);
+    moves.note(kPageButton, 1, false);
+    for (bool byKeys : {false, true}) { // (… or the way back is pressed while the button is held)
+      std::vector<Event> sent;
+      int releases = 0;
+      MacInputCapture capture([&](const Event& e) { sent.push_back(e); }, [&] { ++releases; });
+      auto& d = *capture.impl_;
+      d.keyboard.add(builtIn, keys);
+      d.keyboard.add(cable, keys);
+      d.mouse.add(pointer, moves);
+      d.onValue(d.keyboard, builtIn, kPageKeyboard, 0x1A, false, 1, 1);
+      d.onValue(d.keyboard, cable, kPageKeyboard, 0x07, false, 1, 2);
+      d.onValue(d.mouse, pointer, kPageButton, 1, false, 1, 3);
+      if (sent.size() != 3 || releases) return false;
+      if (byKeys) {
+        d.onValue(d.keyboard, builtIn, kPageKeyboard, 0xE0, false, 1, 4);
+        d.onValue(d.keyboard, builtIn, kPageKeyboard, 0xE2, false, 1, 5);
+      } else {
+        MacInputCapture::Impl::removed(&d.keyboard, 0, nullptr, cable);
+      }
+      if (releases != 1 || capture.deviceLost() == byKeys || sent.back().type != kState) return false;
+      const size_t before = sent.size();
+      d.onValue(d.keyboard, builtIn, kPageKeyboard, 0x1A, false, 0, 6);
+      d.onValue(d.keyboard, builtIn, kPageKeyboard, 0x04, false, 1, 7);
+      d.onValue(d.mouse, pointer, kPageDesktop, kUsageX, true, 5, 8);
+      d.onValue(d.mouse, pointer, kPageButton, 1, false, 0, 9);
+      d.onValue(d.mouse, pointer, kPageButton, 1, false, 1, 10);
+      d.flushMove();
+      Held held;
+      for (const auto& e : sent) held.note(e);
+      if (releases != 1 || sent.size() != before || held.any()) return false;
+    }
+    std::vector<Event> sent;
+    int releases = 0;
+    MacInputCapture again([&](const Event& e) { sent.push_back(e); }, [&] { ++releases; });
+    auto& d = *again.impl_;
+    d.keyboard.add(builtIn, keys);
+    d.onValue(d.keyboard, builtIn, kPageKeyboard, 0x04, false, 1, 1);
+    d.onValue(d.keyboard, builtIn, kPageKeyboard, 0x04, false, 0, 2);
+    if (sent.size() != 2 || releases) return false;
+    d.onValue(d.keyboard, builtIn, kPageKeyboard, 0xE2, false, 1, 3);
+    d.onValue(d.keyboard, builtIn, kPageKeyboard, 0xE0, false, 1, 4);
+    return releases == 1 && !again.deviceLost();
+  }
+
+  // Without the permission to read the keyboards: which of the registry's devices they are, and that one going away is told
+  // once, on the main thread, and not in the middle of the registry's own call.
+  static bool watched() {
+    using Watch = MacKeyboardWatch::Impl;
+    auto pairs = [](std::vector<std::pair<int, int>> all) {
+      NSMutableArray* a = [NSMutableArray array];
+      for (auto [page, usage] : all) [a addObject:@{@kIOHIDDeviceUsagePageKey : @(page), @kIOHIDDeviceUsageKey : @(usage)}];
+      return a;
+    };
+    auto keyboard = [](id p, NSString* transport) { return Watch::isKeyboard((__bridge CFTypeRef)p, (__bridge CFTypeRef)transport); };
+    if (!keyboard(pairs({{1, 6}}), @"USB") || !keyboard(pairs({{0xFF00, 11}, {1, 2}, {1, 6}}), @"FIFO") || !keyboard(pairs({{1, 6}}), @"SPI") ||
+        !keyboard(pairs({{1, 6}, {1, 2}}), @"Bluetooth Low Energy") || !keyboard(pairs({{1, 6}}), nil)) return false;
+    if (keyboard(pairs({{1, 2}}), @"USB") || keyboard(pairs({{12, 1}}), @"USB") || keyboard(pairs({{1, 6}}), @"Virtual") || keyboard(pairs({}), @"USB") ||
+        keyboard(nil, @"USB") || keyboard(@"1,6", @"USB") || keyboard(@[ @"x", @{}, @{@kIOHIDDeviceUsagePageKey : @"1"} ], @"USB")) return false;
+
+    auto runMain = [] {
+      NSDate* until = [NSDate dateWithTimeIntervalSinceNow:0.05];
+      while ([until timeIntervalSinceNow] > 0) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:until];
+    };
+    int told = 0;
+    const CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+    std::unique_ptr<MacKeyboardWatch> watch(new MacKeyboardWatch([&] { ++told; }));
+    std::printf("keyboards watched here: %d, set up in %.1f ms\n", watch->count(), (CFAbsoluteTimeGetCurrent() - began) * 1000);
+    Watch* d = watch->impl_.get();
+    Watch::changed(d, 0, kIOMessageServiceIsAttemptingOpen, nullptr);
+    runMain();
+    if (told) return false;
+    Watch::changed(d, 0, kIOMessageServiceIsTerminated, nullptr);
+    Watch::changed(d, 0, kIOMessageServiceIsTerminated, nullptr); // (a keyboard is often more than one device)
+    if (told) return false;
+    watch.reset();
+    runMain();
+    return told == 1;
+  }
+
   // A controller's state arrives as it is, and what is held on it is let go when the reading stops.
   static bool controller() {
     using namespace input;
@@ -180,6 +269,14 @@ int main() {
   }
   if (!ss::MacInputCaptureTest::wayBack()) {
     std::fprintf(stderr, "Mac way back (left Control + left Option) test failed\n");
+    return 1;
+  }
+  if (!ss::MacInputCaptureTest::pulledOut()) {
+    std::fprintf(stderr, "Mac keyboard pulled out test failed\n");
+    return 1;
+  }
+  if (!ss::MacInputCaptureTest::watched()) {
+    std::fprintf(stderr, "Mac keyboard watch test failed\n");
     return 1;
   }
   if (!ss::MacInputCaptureTest::explicitSource() || !ss::MacInputCaptureTest::run(true) || !ss::MacInputCaptureTest::run(false)) {

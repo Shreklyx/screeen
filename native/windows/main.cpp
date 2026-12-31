@@ -70,6 +70,7 @@
 #include "local_mouse.h"
 #include "pads_win.h"
 #include "player.h"
+#include "pointer.h"
 #include "room_code.h"
 #include "service.h"
 #include "shell.h"
@@ -77,6 +78,7 @@
 #include "text.h"
 #include "ui.h"
 #include "update.h"
+#include "view_mode.h"
 #include "view_proof.h"
 #include "widgets.h"
 #include "ws_bench.h"
@@ -2047,6 +2049,46 @@ void sendRemote(const input::Event& e) {
   if (g.engine) g.engine->sendInput(&e, 1);
 }
 
+/** Where our pointer is on the other computer's picture, as that computer is told it. False: it is beside the picture. */
+bool placeOnPicture(input::Event& e) {
+  POINT pt;
+  if (!GetCursorPos(&pt)) return false;
+  ScreenToClient(g.video, &pt);
+  const RECT pr = pictureRect();
+  if (pt.x < pr.left || pt.x >= pr.right || pt.y < pr.top || pt.y >= pr.bottom) return false;
+  const VideoPlayer::Stats st = g.player ? g.player->stats() : VideoPlayer::Stats{};
+  const int w = pr.right - pr.left, h = pr.bottom - pr.top, theirW = st.width > 0 ? st.width : w, theirH = st.height > 0 ? st.height : h;
+  e.type = input::kMoveAbs;
+  e.a = pointer::toWire(pointer::pixelUnder(pt.x - pr.left, w, theirW), theirW);
+  e.b = pointer::toWire(pointer::pixelUnder(pt.y - pr.top, h, theirH), theirH);
+  return true;
+}
+
+/** Theirs is where ours is, at once: control began, or the picture changed its size under it. */
+void tellPlaceNow() {
+  if (input::Event at; g.capturing && g.viewKind != "gaming" && placeOnPicture(at)) sendRemote(at);
+}
+
+/** The other computer's pointer is in its picture: over it ours is hidden while we drive it, and over the whole screen of a
+ *  room where one can only watch. (A game hides it by itself: startCapture.) */
+bool arrowHidden() {
+  view::Pointer p;
+  input::Event at;
+  p.front = GetForegroundWindow() == g.wnd && !g.modal.open;
+  p.picture = g.picture;
+  p.driving = g.capturing;
+  p.full = g.fullscreen && g.viewControl != "granted";
+  p.over = true; // (asked for the video's own window only)
+  p.onPicture = placeOnPicture(at);
+  return view::arrowHidden(p);
+}
+
+/** … at once, without waiting for the mouse to move. */
+void refreshArrow() {
+  POINT pt;
+  if (g.video && GetCursorPos(&pt) && WindowFromPoint(pt) == g.video) SetCursor(arrowHidden() ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
+}
+
 void startCapture() {
   if (g.capturing || g.viewControl != "granted" || !g.video) return;
   stopLocalMouse();
@@ -2072,6 +2114,8 @@ void startCapture() {
     g.pads = std::make_unique<PadReader>([engine](const input::Event& e) { if (engine) engine->sendInput(&e, 1); });
     if (!g.pads->start()) g.pads.reset();
   }
+  tellPlaceNow();
+  refreshArrow();
   updatePanel();
   tick(); // (the bar tells it too: now, not at the next second)
   g.relayout();
@@ -2084,12 +2128,13 @@ void stopCapture(panel::Stop why) {
   g.pads.reset();
   RAWINPUTDEVICE rid[2] = {{0x01, 0x02, RIDEV_REMOVE, nullptr}, {0x01, 0x06, RIDEV_REMOVE, nullptr}};
   RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE));
-  // Desktop-control mode never hides or clips the pointer. Do not change
+  // Desktop control never clips the pointer, and hides it over the picture only (arrowHidden). Do not change
   // the global ShowCursor counter unless gaming mode changed it.
   if (g.viewKind == "gaming") {
     ClipCursor(nullptr);
     while (ShowCursor(TRUE) < 0) {}
   }
+  refreshArrow();
   input::Event none; // nothing held any more: the computer lets go of every key and button
   none.type = input::kState;
   sendRemote(none);
@@ -2185,20 +2230,10 @@ void onRawInput(HRAWINPUT handle) {
       }
     }
   } else {
-    // the pointer's place on the picture
-    POINT pt;
-    GetCursorPos(&pt);
-    ScreenToClient(g.video, &pt);
-    RECT pr = pictureRect();
-    inside = pt.x >= pr.left && pt.x < pr.right && pt.y >= pr.top && pt.y < pr.bottom;
-    if (inside && (m.lLastX || m.lLastY || (m.usFlags & MOUSE_MOVE_ABSOLUTE))) {
-      e.type = input::kMoveAbs;
-      e.a = int(std::lround(double(pt.x - pr.left) * 65535 / std::max<LONG>(1, pr.right - pr.left - 1)));
-      e.b = int(std::lround(double(pt.y - pr.top) * 65535 / std::max<LONG>(1, pr.bottom - pr.top - 1)));
-      e.a = std::clamp(e.a, 0, 65535);
-      e.b = std::clamp(e.b, 0, 65535);
-      sendRemote(e);
-    }
+    // the pointer's place on the picture: when it moved, and before a button or the wheel (that computer's own mouse may have
+    // moved its pointer since)
+    inside = placeOnPicture(e);
+    if (inside && (m.lLastX || m.lLastY || (m.usFlags & MOUSE_MOVE_ABSOLUTE) || m.usButtonFlags)) sendRemote(e);
   }
   const USHORT f = m.usButtonFlags;
   const struct { USHORT down, up; input::Button b; } buttons[] = {
@@ -2442,6 +2477,8 @@ void toggleFullscreen() {
   }
   updateChildren();
   invalidate();
+  tellPlaceNow();
+  refreshArrow();
 }
 
 void setMuted(bool muted) {
@@ -2758,6 +2795,10 @@ LRESULT CALLBACK videoProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       SetFocus(g.wnd);
       if (g.viewControl == "granted") startCapture();
       return 0;
+    case WM_SETCURSOR:
+      if (LOWORD(lp) != HTCLIENT || !arrowHidden()) return DefWindowProcW(h, msg, wp, lp);
+      SetCursor(nullptr);
+      return TRUE;
     case WM_ERASEBKGND: return 1; // the swap chain draws
     default: return DefWindowProcW(h, msg, wp, lp);
   }
@@ -3817,22 +3858,39 @@ int uiWatch(const std::string& server, const std::string& code, const std::wstri
   shootScreen(dir + L"\\watch-panel-here.png");
   const int before = framedEdges();
   auto barSays = [](const wchar_t* text) { return g.viewInfo.rfind(text, 0) == 0; };
+  // Our arrow over that picture (1: seen): there while it is only watched, gone at once when it is driven – the other
+  // computer's own one is in the picture –, and back before the mouse moves. (Where Windows lets the pointer be put there,
+  // and no other window lies over it.)
+  RECT over;
+  GetWindowRect(g.video, &over);
+  const POINT middle{(over.left + over.right) / 2, (over.top + over.bottom) / 2};
+  POINT was{}, at{};
+  GetCursorPos(&was);
+  SetCursorPos(middle.x, middle.y);
+  pumpFor(100);
+  const bool pointed = GetCursorPos(&at) && at.x == middle.x && at.y == middle.y && WindowFromPoint(at) == g.video && GetForegroundWindow() == g.wnd;
+  auto arrow = [] { return GetCursor() ? 1 : 0; };
+  const int arrowWatching = arrow();
   startCapture();
+  const int arrowDriving = arrow();
   const bool captured = g.capturing, barThere = barSays(L"A távoli gépet irányítod"), noteThere = overShows(g.note, cRemote);
   const int atOnce = framedEdges();
   pumpFor(700);
   const int during = framedEdges();
   shootScreen(dir + L"\\watch-panel-there.png");
   stopCapture(panel::Stop::Button);
+  const int arrowBack = arrow();
+  SetCursorPos(was.x, was.y);
   const bool barBack = barSays(L"Irányítás: kattints a képre"), noteBack = overShows(g.note, cOk) && !overShows(g.note, cRemote);
   pumpFor(300);
   const int after = framedEdges();
   shootScreen(dir + L"\\watch-panel-back.png");
   const bool paneled = captured && before == 0 && atOnce == 4 && during == 4 && after == 0 && barThere && barBack && noteThere && noteBack;
   VideoPlayer::Stats st = g.player ? g.player->stats() : VideoPlayer::Stats{};
-  char report[500];
+  char report[600];
   std::snprintf(report, sizeof report,
-                "picture %d, shown %d, grabbed %d, bright %.3f, bars %d/6, chat %d, typed %d, driven %d with the frame at %d/%d/%d/%d edges, the bar %d/%d and the note %d/%d telling it at once, %dx%d, %.0f FPS, decoding %s, latency %.1f ms\n",
+                "our arrow over the picture %d/%d/%d (%s), picture %d, shown %d, grabbed %d, bright %.3f, bars %d/6, chat %d, typed %d, driven %d with the frame at %d/%d/%d/%d edges, the bar %d/%d and the note %d/%d telling it at once, %dx%d, %.0f FPS, decoding %s, latency %.1f ms\n",
+                arrowWatching, arrowDriving, arrowBack, !pointed ? "not tried: the pointer could not be put there" : arrowWatching && !arrowDriving && arrowBack ? "right" : "WRONG",
                 g.picture ? 1 : 0, pictured ? 1 : 0, grabbed ? 1 : 0, share, bars, chatted ? 1 : 0, typed ? 1 : 0, captured ? 1 : 0, before, atOnce, during, after, barThere ? 1 : 0, barBack ? 1 : 0, noteThere ? 1 : 0, noteBack ? 1 : 0, st.width, st.height, st.fps,
                 st.hardware ? "GPU" : "CPU", st.latencyMs);
   if (FILE* f = _wfopen((dir + L"\\ui-watch.txt").c_str(), L"w")) {

@@ -1,9 +1,9 @@
-// The rules of mac/view_mode.h alone: the way back (left Control + left Option), the window over the whole screen and
+// The rules of common/view_mode.h alone: the way back (left Control + left Option), the window over the whole screen and
 // back, and when this Mac's own arrow is hidden.
 #include <cstdio>
 #include <initializer_list>
 
-#include "../mac/view_mode.h"
+#include "../common/view_mode.h"
 
 using namespace ss::view;
 

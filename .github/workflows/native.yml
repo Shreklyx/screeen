@@ -44,6 +44,7 @@ jobs:
           build/local_mouse_test
           build/control_panel_test
           build/sound_state_test
+          build/pointer_test
           build/shown_pace_test
           build/opus_test
           build/route_test
@@ -420,6 +421,9 @@ jobs:
           build/local_mouse_test.exe
           build/control_panel_test.exe
           build/sound_state_test.exe
+          build/pointer_test.exe
+          # (only here can it run at all: until it was seen to pass, it warns and does not keep the apps back)
+          build/windows/pointer_draw_test.exe || echo "::warning::The pointer in the shared picture: the GPU draws it differently from what common/pointer.h says"
           build/shown_pace_test.exe
           build/opus_test.exe
           # (both mostly wait: side by side, and with nothing else going on)
@@ -557,6 +561,7 @@ jobs:
           code=$(grep '^CODE' watch-host.log | awk '{print $2}' | tr -d '\r')
           build/windows/ScreenShare.exe --ui-watch http://127.0.0.1:8093 "$code" "$(cygpath -w "$PWD/ui-shots")" || { cat ui-shots/ui-watch.txt; exit 1; }
           cat ui-shots/ui-watch.txt
+          if grep -q 'WRONG' ui-shots/ui-watch.txt; then echo "::warning::Our own arrow over the picture that is driven: not gone, or not back at once"; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -828,6 +833,7 @@ jobs:
           build-arm64/local_mouse_test
           build-arm64/control_panel_test
           build-arm64/sound_state_test
+          build-arm64/pointer_test
           build-arm64/shown_pace_test
           build-arm64/opus_test
           build-arm64/route_test
@@ -838,6 +844,9 @@ jobs:
         timeout-minutes: 4
         run: |
           for t in capture_devices capture_stop picture_click agent; do build-arm64/mac/mac_${t}_test || exit 1; done
+          # (new on this machine: until it was seen to pass, it warns and does not keep the apps back)
+          perl -e 'alarm 90; exec @ARGV' build-arm64/mac/mac_full_screen_test > full-screen.log 2>&1 || { tail -40 full-screen.log; echo "::warning::Full screen and back"; }
+          grep -c '^ok' full-screen.log || true
           mkdir -p mac-shots
           build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
       # a pretended sound system (no device is touched, nothing is heard): a shared Windows computer's sound up to the

@@ -35,6 +35,8 @@ class MacPlayer {
   /** No more calls to clockOffset / needKeyframe after this returns (before the engine goes). */
   void detach();
   Stats stats() const;
+  /** The picture's own size alone, in its pixels (0: none yet) – asked for at every move of the mouse. */
+  void pictureSize(int& width, int& height) const;
   /** Every picture handed to the screen so far, not only the last second's (up to now: one that stands counts too). */
   ShownPace::Summary pace() const;
 

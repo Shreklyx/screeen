@@ -194,6 +194,8 @@ if(SS_TESTS)
   # … and the viewer's control panel: its words, and the log of what was switched, when and why
   add_executable(control_panel_test tests/control_panel_test.cpp)
   target_include_directories(control_panel_test PRIVATE common)
+  # … the shared computer's pointer: its shape on any background, and the pixel a click means
+  add_executable(pointer_test tests/pointer_test.cpp)
   # … how evenly the pictures were shown, over all of a run
   add_executable(shown_pace_test tests/shown_pace_test.cpp)
   target_include_directories(shown_pace_test PRIVATE common)
@@ -212,7 +214,7 @@ if(SS_TESTS)
   target_link_libraries(room_code_test PRIVATE sscore)
   add_executable(qr_test tests/qr_test.cpp)
   target_include_directories(qr_test PRIVATE common)
-  foreach(t pixel_lossless_test lossless_test audio_ring_test opus_test spatial_test crypto_test crypto_portable_test sscore_test input_test keys_test vinput_test control_panel_test shown_pace_test sound_state_test computers_test room_code_test qr_test frame_pacer_test route_test)
+  foreach(t pixel_lossless_test lossless_test audio_ring_test opus_test spatial_test crypto_test crypto_portable_test sscore_test input_test keys_test vinput_test control_panel_test pointer_test shown_pace_test sound_state_test computers_test room_code_test qr_test frame_pacer_test route_test)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
   set_tests_properties(computers_test room_code_test sound_state_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")

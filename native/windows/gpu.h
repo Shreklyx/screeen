@@ -47,6 +47,10 @@ inline ComPtr<ID3D11Texture2D> makeTexture(ID3D11Device* dev, UINT w, UINT h, DX
 /** Draws a texture into the bound render target over a rectangle (0..1, top-left origin). */
 class QuadPainter {
  public:
+  /** Instead of what is there; laid on it by its alpha; turning its colours round where the texture is not black (a pointer's
+   *  two layers: common/pointer.h). */
+  enum class How { Instead, Over, Turn };
+
   bool init(ID3D11Device* dev) {
     static const char* src =
         "cbuffer Quad : register(b0) { float4 rect; };\n"
@@ -86,15 +90,19 @@ class QuadPainter {
     rt.DestBlendAlpha = D3D11_BLEND_ONE;
     rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    D3D11_BLEND_DESC turn = bl; // texture * (1 - there) + there * (1 - texture)
+    turn.RenderTarget[0].SrcBlend = D3D11_BLEND_INV_DEST_COLOR;
+    turn.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_COLOR;
     D3D11_RASTERIZER_DESC rd = {};
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_NONE;
     rd.DepthClipEnable = TRUE;
     return SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &quad_)) && SUCCEEDED(dev->CreateSamplerState(&sd, &sampler_)) &&
-           SUCCEEDED(dev->CreateBlendState(&bl, &alpha_)) && SUCCEEDED(dev->CreateRasterizerState(&rd, &raster_));
+           SUCCEEDED(dev->CreateBlendState(&bl, &alpha_)) && SUCCEEDED(dev->CreateBlendState(&turn, &turn_)) &&
+           SUCCEEDED(dev->CreateRasterizerState(&rd, &raster_));
   }
 
-  void draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* src, const float rect[4], bool blend) {
+  void draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* src, const float rect[4], How how) {
     ctx->UpdateSubresource(quad_.Get(), 0, nullptr, rect, 0, 0);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     ctx->IASetInputLayout(nullptr);
@@ -105,7 +113,7 @@ class QuadPainter {
     ctx->PSSetSamplers(0, 1, sampler_.GetAddressOf());
     ctx->RSSetState(raster_.Get());
     const float factor[4] = {0, 0, 0, 0};
-    ctx->OMSetBlendState(blend ? alpha_.Get() : nullptr, factor, 0xFFFFFFFF);
+    ctx->OMSetBlendState(how == How::Over ? alpha_.Get() : how == How::Turn ? turn_.Get() : nullptr, factor, 0xFFFFFFFF);
     ctx->Draw(4, 0);
     ID3D11ShaderResourceView* none = nullptr;
     ctx->PSSetShaderResources(0, 1, &none);
@@ -116,7 +124,7 @@ class QuadPainter {
   ComPtr<ID3D11PixelShader> ps_;
   ComPtr<ID3D11Buffer> quad_;
   ComPtr<ID3D11SamplerState> sampler_;
-  ComPtr<ID3D11BlendState> alpha_;
+  ComPtr<ID3D11BlendState> alpha_, turn_;
   ComPtr<ID3D11RasterizerState> raster_;
 };
 

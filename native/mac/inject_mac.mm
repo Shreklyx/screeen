@@ -153,10 +153,11 @@ void MacInjector::apply(const input::Event& e) {
       break;
     }
     case input::kMoveAbs: {
-      // 0…65535 on the shared picture → that point of the shared display
+      // 0…65535 on the shared picture → that point of the shared display (to its last half point: the last pixel of one
+      // with two to a point, and still inside the last one of any other – pointer.h, so every pixel is the one that was meant)
       const CGPoint from = current();
-      CGPoint to = CGPointMake(bounds.origin.x + double(std::clamp(e.a, 0, 65535)) * std::max(0.0, bounds.size.width - 1) / 65535.0,
-                               bounds.origin.y + double(std::clamp(e.b, 0, 65535)) * std::max(0.0, bounds.size.height - 1) / 65535.0);
+      CGPoint to = CGPointMake(bounds.origin.x + double(std::clamp(e.a, 0, 65535)) * std::max(0.0, bounds.size.width - 0.5) / 65535.0,
+                               bounds.origin.y + double(std::clamp(e.b, 0, 65535)) * std::max(0.0, bounds.size.height - 0.5) / 65535.0);
       move(to, int(std::lround(to.x - from.x)), int(std::lround(to.y - from.y)));
       break;
     }

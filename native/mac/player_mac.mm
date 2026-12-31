@@ -474,6 +474,12 @@ ShownPace::Summary MacPlayer::pace() const {
   return impl_->pace.summary(nowMs());
 }
 
+void MacPlayer::pictureSize(int& width, int& height) const {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  width = impl_->stats.width;
+  height = impl_->stats.height;
+}
+
 MacPlayer::Stats MacPlayer::stats() const {
   Stats st;
   std::vector<double> samples;

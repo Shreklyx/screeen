@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/IOMessage.h>
 #import <IOKit/hid/IOHIDLib.h>
 #import <IOKit/hid/IOHIDUsageTables.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace ss {
 
@@ -400,6 +402,72 @@ void MacInputCapture::stop() {
   CFRelease(d->loop);
   d->loop = nullptr;
 }
+
+/* ------------------------------------------------ a keyboard that goes away */
+
+struct MacKeyboardWatch::Impl {
+  std::function<void()> gone;
+  IONotificationPortRef port = nullptr;
+  std::vector<io_object_t> watched;
+
+  /** From the registry's own words about a device: is it a keyboard, and a real one? */
+  static bool isKeyboard(CFTypeRef pairs, CFTypeRef transport) {
+    if (transport && CFEqual(transport, CFSTR(kIOHIDTransportVirtualValue))) return false;
+    if (!pairs || CFGetTypeID(pairs) != CFArrayGetTypeID()) return false;
+    auto number = [](CFTypeRef one, CFStringRef key) {
+      int v = 0;
+      CFTypeRef n = one && CFGetTypeID(one) == CFDictionaryGetTypeID() ? CFDictionaryGetValue((CFDictionaryRef)one, key) : nullptr;
+      return n && CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)n, kCFNumberIntType, &v) ? v : 0;
+    };
+    for (CFIndex i = 0; i < CFArrayGetCount((CFArrayRef)pairs); i++) {
+      CFTypeRef one = CFArrayGetValueAtIndex((CFArrayRef)pairs, i);
+      if (number(one, CFSTR(kIOHIDDeviceUsagePageKey)) == int(kPageDesktop) && number(one, CFSTR(kIOHIDDeviceUsageKey)) == 0x06) return true;
+    }
+    return false;
+  }
+  static bool isKeyboard(io_service_t device) {
+    CFTypeRef pairs = IORegistryEntryCreateCFProperty(device, CFSTR(kIOHIDDeviceUsagePairsKey), kCFAllocatorDefault, 0);
+    CFTypeRef transport = IORegistryEntryCreateCFProperty(device, CFSTR(kIOHIDTransportKey), kCFAllocatorDefault, 0);
+    const bool yes = isKeyboard(pairs, transport);
+    if (pairs) CFRelease(pairs);
+    if (transport) CFRelease(transport);
+    return yes;
+  }
+
+  static void changed(void* ctx, io_service_t, natural_t message, void*) {
+    if (message != kIOMessageServiceIsTerminated) return;
+    std::function<void()> tell;
+    std::swap(tell, static_cast<Impl*>(ctx)->gone); // (once)
+    if (tell) dispatch_async(dispatch_get_main_queue(), ^{ tell(); }); // (not in here: it may end this watch)
+  }
+
+  void watch(io_service_t service) {
+    io_object_t note = 0;
+    if (IOServiceAddInterestNotification(port, service, kIOGeneralInterest, &Impl::changed, this, &note) == KERN_SUCCESS) watched.push_back(note);
+  }
+};
+
+MacKeyboardWatch::MacKeyboardWatch(std::function<void()> gone) : impl_(new Impl) {
+  Impl* d = impl_.get();
+  d->gone = std::move(gone);
+  d->port = IONotificationPortCreate(MACH_PORT_NULL);
+  if (!d->port) return;
+  IONotificationPortSetDispatchQueue(d->port, dispatch_get_main_queue());
+  io_iterator_t all = 0;
+  if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching(kIOHIDDeviceKey), &all) != KERN_SUCCESS) return;
+  while (io_service_t device = IOIteratorNext(all)) {
+    if (Impl::isKeyboard(device)) d->watch(device);
+    IOObjectRelease(device);
+  }
+  IOObjectRelease(all);
+}
+
+MacKeyboardWatch::~MacKeyboardWatch() {
+  for (io_object_t note : impl_->watched) IOObjectRelease(note);
+  if (impl_->port) IONotificationPortDestroy(impl_->port);
+}
+
+int MacKeyboardWatch::count() const { return int(impl_->watched.size()); }
 
 /* ------------------------------------------------ game controllers */
 

@@ -4,6 +4,20 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
+## 2026-12-31 — full screen and one pointer (Claude Code)
+
+- **Places are pixels.** `native/common/pointer.h` (and `wire()` in `public/remote-control.js`): the viewer finds the pixel of the shared picture under its pointer and sends that one as 0…65535, rounded up; the sharer takes the nearest (`fromWire`). A sharer from before cut down and comes to the same pixel. macOS tells the pointer in fractions (`pixelAt`, exact); Windows and many browsers tell whole pixels (`pixelUnder`: one of those drawn under ours, first and last reached). `forSendInput` gives Windows the middle of the pixel; the Mac sharer scales to `size - 0.5` point.
+- **The place goes before every press** (and before a release or the wheel when it is news), at the start of control and after a change of full screen. A game (relative moves) sends none.
+- **Windows' pointer in the shared picture** has two layers: `over` (laid by its alpha) and `turned` (turns round what is under it: text cursor, resize arrows). They used to be black, unseen on a dark page. Shapes are read with their sizes checked.
+- **Windows viewer: one pointer.** `native/common/view_mode.h` (moved from `native/mac`) decides for both apps; `WM_SETCURSOR` of the video's window hides ours over the picture only. The `ShowCursor` counter is not touched outside a game.
+- **A keyboard that goes away** (`MacKeyboardWatch`, IO registry only, no permission): control stops, the controls show, the mouse alone leads back. With Input Monitoring `MacInputCapture` sees it itself.
+- **The bar's button by name** („Teljes képernyő” / „Vissza ablakba”). In a narrow bar the volume slider shrinks, then the info text and the new-window button go first; the round button stays.
+- **Found on the way and fixed:** what had stepped aside in a narrow window never came back into the bar (2.2.152 and 2.2.156 too). An `NSStackView` puts a detached view back only when it is itself wider than its contents, and the bar hugs them. `refillBar` puts all back after a change of width.
+- **Tried here:** `npm test` 271: 270 passed, 1 skipped. C++ server 60/60. CTest 46/46 (new: `pointer_test`, 249 checks, ASan/UBSan too). `mac_full_screen_test` 118, `mac_picture_click_test` 966 clicks. All session scripts and all browser scripts with Chrome 159 (phone 31). Released 2.2.152 and this one together: 12 of 12 pairs. Windows x64 cross build only.
+- **Written, not run here:** `native/windows/pointer_draw_test.cpp` (the GPU's blending on WARP against `pointer.h`) and "our arrow over the picture" in `--ui-watch` (seen while watching, gone while driving, back at once). Both need Windows. With `mac_full_screen_test` they are new in `native.yml`, where all three only warn (`::warning::`). **Next:** once a run has shown them passing, make them fail the job.
+- **Not tried:** Mac to Windows between two real computers, a real display with mouse and trackpad, a keyboard really pulled out.
+- **Known:** on Windows a drag that leaves the picture stops at the last place told; the Mac and the page slide along its edge. A scaled pointer's soft edge is blended with straight alpha (a little dark), as before.
+
 ## 2026-12-31 — where the sound stops, said on both sides (Claude Code)
 
 - **The sharer tells its viewers** what its sound does: control message `{"sound": {"state": "off|starting|failed|listening|silent|on", "step", "code", "elsewhere"}}`, at the connection, at every change and every 2 s (`Engine::setSound`, event `sound`). A viewer from before ignores it; of a sharer from before the viewer says that it cannot tell. The name of an output is never sent. New event `view-link {up}`: connected to the sharer or not.

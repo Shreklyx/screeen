@@ -1,5 +1,6 @@
 // A click on the picture starts (and is part of) the remote control wherever it lands on it: what has faded
-// out over the picture must not take it. The controls and a chat notification that shows keep their clicks.
+// out over the picture must not take it. The controls and a chat notification that shows keep their clicks. And what it
+// means there is the pixel that is seen under it: on any size of picture, with black beside it, on any kind of display.
 //
 // This target compiles the app's window here to drive it as it runs. The window is never shown, nothing is
 // captured, no server is asked, the keychain is not touched and no setting is saved.
@@ -13,6 +14,8 @@
 - (void)hidePop;
 - (void)event:(const std::string&)text session:(int)session;
 - (bool)onPicture:(NSEvent*)e;
+- (NSEvent*)input:(NSEvent*)e;
+- (NSRect)pictureRect;
 @end
 
 static int failures = 0;
@@ -106,6 +109,64 @@ int main() {
     tell("{\"type\":\"view-state\",\"picture\":true}");
     runFor(0.5);
     check(lands(video, middle(video)), "it is back: so is the click");
+
+    // ---- which pixel of the other computer it means
+    static NSSize its;
+    static double dots = 1;
+    static std::vector<input::Event> sent;
+    auto instead = [](Class c, SEL s, id block) { method_setImplementation(class_getInstanceMethod(c, s), imp_implementationWithBlock(block)); };
+    instead(SSWin.class, @selector(pictureSize), ^NSSize(id) { return its; });
+    instead(SSWin.class, @selector(sendRemote:), ^(id, const input::Event& e) { sent.push_back(e); });
+    instead(NSWindow.class, @selector(backingScaleFactor), ^CGFloat(id) { return dots; });
+    tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"remote\"}");
+    tell("{\"type\":\"view-state\",\"picture\":true}");
+    [win setValue:@YES forKey:@"capturing"];
+    [win setValue:@YES forKey:@"barHidden"]; // (faded away)
+    bar.hidden = YES;
+    runFor(0.8);
+    auto press = [&](NSPoint inVideo) {
+      for (NSEventType t : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp})
+        [win input:[NSEvent mouseEventWithType:t location:[video convertPoint:inVideo toView:nil] modifierFlags:0 timestamp:0 windowNumber:win.window.windowNumber
+                                       context:nil eventNumber:0 clickCount:1 pressure:1]];
+    };
+    int off = 0, tried = 0, edges = 0, beside = 0, blackTried = 0;
+    unsigned seed = 7;
+    for (NSSize size : {NSMakeSize(1920, 1080), NSMakeSize(3840, 2160), NSMakeSize(2560, 1440), NSMakeSize(1366, 768), NSMakeSize(1080, 1920), NSMakeSize(3440, 1440), NSMakeSize(800, 600)}) {
+      for (double scale : {1.0, 2.0}) {
+        its = size;
+        dots = scale;
+        const NSRect r = [win pictureRect];
+        const double w = r.size.width * scale, h = r.size.height * scale; // (in this display's pixels)
+        auto one = [&](double x, double y) { // (from the picture's top left, in those)
+          sent.clear();
+          press(NSMakePoint(NSMinX(r) + x / scale, NSMaxY(r) - y / scale));
+          ++tried;
+          if (sent.size() != 3 || sent[0].type != input::kMoveAbs || sent[1].type != input::kButton || !sent[1].b || sent[2].type != input::kButton || sent[2].b) return void(++off);
+          const int px = pointer::fromWire(sent[0].a, int(size.width)), py = pointer::fromWire(sent[0].b, int(size.height));
+          const double kx = size.width / w, ky = size.height / h; // (its pixels to one of ours)
+          if (px > (x + 0.01) * kx || px + 1 < (x - 0.01) * kx || py > (y + 0.01) * ky || py + 1 < (y - 0.01) * ky) ++off;
+          if ((x == 0 && px) || (x > w - 0.02 && px != int(size.width) - 1) || (y == 0 && py) || (y > h - 0.02 && py != int(size.height) - 1)) ++edges;
+        };
+        const double end = scale / 256; // (as far as macOS lets the pointer go)
+        for (double x : {0.0, w / 2, w - end}) for (double y : {end, h / 2, h - end}) one(x, y);
+        for (int i = 0; i < 60; i++) one(w * (rand_r(&seed) / (RAND_MAX + 1.0)), h * (rand_r(&seed) / (RAND_MAX + 1.0)));
+        // on the black beside it: not for the other computer
+        const NSRect all = video.bounds;
+        for (NSPoint p : {NSMakePoint(NSMinX(r) - 3, NSMidY(r)), NSMakePoint(NSMaxX(r) + 3, NSMidY(r)), NSMakePoint(NSMidX(r), NSMinY(r) - 3), NSMakePoint(NSMidX(r), NSMaxY(r) + 3)}) {
+          if (!NSPointInRect(p, all)) continue;
+          sent.clear();
+          press(p);
+          ++blackTried;
+          beside += !sent.empty();
+        }
+      }
+    }
+    char what[128];
+    snprintf(what, sizeof what, "%d clicks on 7 sizes of picture, on both kinds of display: each means the pixel that is seen there", tried);
+    check(tried > 900 && !off, what);
+    check(!edges, "… and the edges and corners are reached");
+    check(blackTried >= 14 && !beside, "a click on the black beside the picture is not for it");
+    [win setValue:@NO forKey:@"capturing"];
 
     [win endSession];
   }

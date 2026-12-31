@@ -64,6 +64,24 @@ class MacInputCapture {
   std::unique_ptr<Impl> impl_;
 };
 
+/** Says when a keyboard of this Mac goes away (pulled out, its battery empty). It looks at the list of devices only and reads
+ *  no key, so it needs no permission. A remote game holds the pointer still, and left Control + left Option gives it back:
+ *  without a keyboard nothing would. (With Input Monitoring MacInputCapture itself sees it.) */
+class MacKeyboardWatch {
+ public:
+  explicit MacKeyboardWatch(std::function<void()> gone); // called on the main thread, once
+  ~MacKeyboardWatch();
+  MacKeyboardWatch(const MacKeyboardWatch&) = delete;
+  MacKeyboardWatch& operator=(const MacKeyboardWatch&) = delete;
+  /** How many are watched (one keyboard can count as more). */
+  int count() const;
+
+ private:
+  friend struct MacInputCaptureTest;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 /** This Mac's game controllers (GameController framework: Xbox, PlayStation and MFi controllers), each change sent
  *  as the controller's whole state (XInput's layout) from a queue of their own while started. Up to four, in the
  *  order macOS lists them; one that goes away is sent as neutral, and so is each one when the reading stops. */

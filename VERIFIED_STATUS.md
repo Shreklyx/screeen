@@ -19,6 +19,33 @@ A ZIP gyökerében az INDITAS.txt tartalmazza a fiók létrehozásának, a páro
 
 A tesztek szintetikus képet, hangot és beviteli adatokat használtak. Két valódi gép között, valódi egérrel, érintőpaddal vagy kontrollerrel ez a változat nem volt kipróbálva. Az új felületet eddig tesztek nyitották meg és rajzolták ki, ember még nem használta. Nem volt próba a nyilvános szerverrel, Safariban, Firefoxban vagy valódi telefonon, és az egyes játékok kompatibilitása is ellenőrizetlen. A csomagban lévő, helyben fordított Windows-programot senki nem indította el. A különálló WDK- és RP2040-forrásokból nem készült telepíthető illesztőprogram vagy firmware.
 
+## Teljes képernyő és egyetlen egérmutató (a 2.2.152 utáni kiadás, 2026. december 31.)
+
+- **Egy mutató, a Windows-appban is.** Irányításkor a távoli kép fölött csak a távoli gép mutatója látszik. A sajátod a kép mellett, a chatben és a gombokon megmarad, és az irányítás végén azonnal visszajön, akkor is, ha nem mozdítod az egeret.
+- **A szövegkurzor sötét háttéren is látszik.** A Windows a szövegkurzort és az átméretező nyilakat úgy rajzolja, hogy a háttér színét fordítja meg. Ezt eddig feketének vettük, ezért sötét oldalon eltűntek.
+- **Pontosan oda kattint, ahová mutatsz.** Eddig a kép közepe felé egy képponttal elcsúszhatott a kattintás, a jobb és az alsó szél utolsó képpontja pedig néha nem volt elérhető. Most a Mac-app, a Windows-app és a weboldal is ugyanazt a képpontot küldi, amelyik a mutató alatt van.
+- **A kattintás helye a gombbal együtt érkezik.** Ha a távoli gép egerét közben valaki megmozdította, a kattintásod akkor is oda megy, ahol te állsz.
+- **Szándékos visszatérés név szerint.** A Mac-app sávjában a kör alakú gomb mellett ki van írva: „Teljes képernyő”, illetve „Vissza ablakba”.
+- **Visszajönnek a gombok.** Ha a Mac-app ablaka egyszer keskeny volt, a sávból kiesett gombok a szélesítés után sem tértek vissza. Most visszatérnek.
+- **Kihúzott billentyűzet.** Ha irányítás közben elveszik a Mac billentyűzete, az app elengedi a távoli gépet, és megjelennek a gombok, így egérrel is vissza lehet lépni. Ehhez nem kell külön engedély.
+- **Csak nézéskor semmi nem megy át.** Kattintás, húzás, görgetés, billentyű: egyik sem. A próba minden eseményt megszámol, és a várt szám nulla.
+
+| Ellenőrzés | Állapot | Eredmény |
+| --- | --- | --- |
+| Teljes képernyő a Mac-appban: 25 be- és kilépés, billentyűkombinációk, egér, görgő, fókuszvesztés, kihúzott billentyűzet (a macOS szerepét a próba játssza) | Sikeres | 118 ellenőrzés, 0 véletlen kilépés, 0 beragadt gomb |
+| Kattintás képpontra pontosan a Mac-appban | Sikeres | 966 kattintás, 7 képméret, két kijelzőskála, a sarkok és a fekete sáv is |
+| Mutatóformák és helyszámítás (közös kód) | Sikeres | 249 ellenőrzés, memóriahibák keresésével együtt |
+| Weboldal és szerver tesztjei | Sikeres | 271-ből 270 sikerült, 1 kimaradt |
+| Ugyanezek a C++ szerverrel | Sikeres | 60-ból 60 |
+| Natív tesztek a Macen | Sikeres | 46-ból 46 |
+| Két program közti próbák és a böngészős próbák Chrome-ban | Sikeres | mind hibátlan, a teljes kör 244 másodperc |
+| Régi (2.2.152) és új változat együtt | Sikeres | 12 párosításból 12, UDP-n, közvetítőn és TCP-n, a régi és az új szerverrel is |
+| A Windows-app fordítása | Sikeres | hibátlanul lefordul |
+| A Windows mutatójának rajzolása és az egy mutató próbája Windowson | Nem futott | a próba kész, először a GitHub Windows-gépén fut le |
+| Mac → Windows nézés, távoli asztal és játék két valódi gép között | Nem futott | ehhez be kell kapcsolni a Windows-gépet |
+| Húsz be- és kilépés valódi kijelzőn, egérrel és trackpaddel | Nem futott | elfoglalná a képernyődet, ezért csak veled egyeztetve indul |
+| Valóban kihúzott billentyűzet | Nem futott | ugyanazért |
+
 ## A Windows gép hangja a nézőnél (a 2.2.152 utáni kiadás, 2026. december 30–31.)
 
 - **Az ok.** A Windows-app 1970 óta számolt idővel bélyegezte a hangcsomagokat. A nézők hangpuffere december 2. óta minden ekkora időt eldobott. A csomag megérkezett, a számláló is mutatta, lejátszva mégsem lett. Így volt ez a Mac-appban, a Windows-appban és a weboldalon is.

@@ -760,6 +760,21 @@ int main(int argc, char** argv) {
     [win stopCapture:panel::Stop::Button];
     doubleClick();
     check(whileDriving == 0 && fullScreens == 1, "a double click: full screen, but not while the other computer is driven");
+    [win.window layoutIfNeeded];
+    NSView* controls = view(@"bar");
+    check(named(controls, @"Irányítás folytatása") && named(controls, @"Teljes képernyő") && named(controls, @"Kapcsolat bontása"), "given back: drive on, the whole screen and leaving are in the bar, by name");
+    shot(win, @"mac-12b-visszavett");
+    auto wide = [&](int w) {
+      [win setWindowFrame:NSMakeRect(0, 0, w, 720) animate:NO];
+      [win.window layoutIfNeeded];
+      [win barTick];
+      [win.window layoutIfNeeded];
+      return named(controls, @"Teljes képernyő") != nil;
+    };
+    const bool narrow = wide(1000), again = wide(1180), after = wide(1180);
+    check(!narrow && again && after && named(controls, @"Kapcsolat bontása"), "a narrow window's bar has less in it, a wide one's all of it again");
+    [named(controls, @"Teljes képernyő") performClick:nil];
+    check(fullScreens == 2, "… and the name is the button as well");
 
     // the two side panels, and the picture between them – and what is typed in the chat stays here
     [win setValue:@YES forKey:@"capturing"];
