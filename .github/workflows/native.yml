@@ -71,6 +71,10 @@ jobs:
         run: native/tests/account_session.sh build 8123 3523
       - name: "The account's own computers without pairing: approved devices only, taken back at once; codes and rooms"
         run: native/tests/own_devices_session.sh build 8200 3600
+      # What arrives is compared file by file (SHA-256); beside it the picture and the mouse go on
+      - name: "Files in a control session: every way, either end killed in the middle, rights taken back, strangers"
+        timeout-minutes: 4
+        run: python3 native/tests/files_session.py build 8960 4360
       # The sound paths measured on this machine: raw PCM, FLAC, Opus 2.5 / 5 ms (delay, bitrate, CPU)
       - name: "Sound paths: PCM / FLAC / Opus measured"
         run: build/audio_bench 10
@@ -440,6 +444,10 @@ jobs:
           build/crypto_portable_test.exe --expect portable
           build/audio_ring_test.exe
           build/pixel_lossless_bench.exe 3840 2160 15
+      - name: "Files in a control session, on Windows' own disk: every way, either end killed, rights taken back"
+        timeout-minutes: 5
+        shell: bash
+        run: python native/tests/files_session.py build 8960 4360
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         shell: bash
         run: native/tests/input_bench.sh build 8124 3524
@@ -873,6 +881,9 @@ jobs:
       - name: "The always-available Mac on a server that wants accounts: who comes in, what they may do, its sign-in and its room"
         timeout-minutes: 4
         run: bash native/tests/mac_agent_session.sh build-arm64 8164 3564
+      - name: "Files in a control session: every way, either end killed in the middle, rights taken back, strangers"
+        timeout-minutes: 4
+        run: python3 native/tests/files_session.py build-arm64 8960 4360
       - name: "The Windows app's screens on a server that wants accounts (drawn and pressed on this Mac: a simulation)"
         timeout-minutes: 4
         run: bash native/tests/windows_screens_session.sh build-arm64 8168 3568 "$PWD/mac-shots/windows"

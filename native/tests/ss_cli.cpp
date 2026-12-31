@@ -29,7 +29,10 @@
 //         [--no-input (this computer cannot apply input: control is refused, "unsupported")]
 //         [--input-blocked WHY (input not allowed here now, as a Mac without the Accessibility permission: control
 //          is refused with WHY, e.g. "permission")]
-//   both: [--chacha] (ChaCha20-Poly1305 first, as a browser – else AEGIS-128L between two apps)
+//   both: [--files NOTES (files beside a control session: exchange.h. Asked on the standard input, a JSON a line – {"policy": …}
+//          at the computer they are on, a request at the one that controls –, told as FILES lines; NOTES: a folder for what
+//          outlives this run)] [--disk-mbps N (as if the disk took no more)]
+//         [--chacha] (ChaCha20-Poly1305 first, as a browser – else AEGIS-128L between two apps)
 //         [--aead NAME (measuring: this cipher alone: aegis-128l, aes-128-gcm, chacha20-poly1305)]
 //         [--no-relay (straight to the other end only)] [--relay] [--turn] [--tcp] (that way only)
 //   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
@@ -57,6 +60,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -67,6 +71,7 @@
 #include "audio_ring.h"
 #include "clock.h"
 #include "engine.h"
+#include "exchange.h"
 #include "flac_sender.h"
 #include "opus_audio.h"
 #include "card_codec.h"
@@ -78,6 +83,11 @@ static const double kPi = 3.14159265358979323846;
 #include "ws_bench.h"
 #ifdef __APPLE__
 #include <sys/event.h>
+#endif
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 using namespace ss;
@@ -206,6 +216,37 @@ static void line(const std::string& s) {
   std::lock_guard<std::mutex> l(printMu);
   std::printf("%s\n", s.c_str());
   std::fflush(stdout);
+}
+
+/** --files NOTES (see above). */
+static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
+  if (!flag(argc, argv, "--files")) return nullptr;
+  files::Setup s;
+  s.notes = arg(argc, argv, "--files");
+  s.os = arg(argc, argv, "--os", "linux");
+  s.name = arg(argc, argv, "--device-name", "ss-cli");
+  if (const int most = std::atoi(arg(argc, argv, "--disk-mbps", "0").c_str())) s.writing = [most](size_t n) { sleepExactly(double(n) / most / 1000); };
+  auto exchange = std::make_shared<Exchange>(s, [](const Json& e) { line("FILES " + e.dump()); });
+  std::thread([to = std::weak_ptr<Exchange>(exchange)] {
+    std::string rest;
+    char b[4096];
+#ifdef _WIN32
+    for (int n; (n = _read(0, b, sizeof b)) > 0;) {
+#else
+    for (ssize_t n; (n = read(0, b, sizeof b)) > 0;) {
+#endif
+      rest.append(b, size_t(n));
+      for (size_t at; (at = rest.find('\n')) != std::string::npos; rest.erase(0, at + 1)) {
+        const Json j = Json::parse(rest.substr(0, at));
+        const auto x = to.lock();
+        if (!x) return;
+        if (j.has("policy")) x->policy(j["policy"]);
+        else if (j.has("stop")) x->stop(j["stop"].str(""));
+        else if (j.isObject()) x->ask(j);
+      }
+    }
+  }).detach();
+  return exchange;
 }
 
 /** The chat options (both modes): prints what is said, says --chat once in the room, answers others
@@ -432,6 +473,7 @@ static int host(int argc, char** argv) {
     std::getline(in, controlAnswers.back(), ',');
   }
   cfg.unattendedControl = arg(argc, argv, "--ask-control").empty();
+  cfg.exchange = exchangeArg(argc, argv);
   // --own-devices: the account's approved devices come in without pairing (--own-off-at S: until then); --unpair-at S: the
   // pairings are taken back; --own-grace-ms: how long the server's last word counts; --watch-only: nobody controls
   // (--watch-only-at S: from then on)
@@ -860,6 +902,7 @@ static int view(int argc, char** argv) {
   trusted.load();
   if (!trusted.path.empty()) cfg.pairedDevice = [&trusted](const std::string& pub) { return trusted.find(pub); };
   cfg.testInputWithoutControl = flag(argc, argv, "--spoof-input");
+  cfg.exchange = exchangeArg(argc, argv);
   const int controlMoves = std::atoi(arg(argc, argv, "--control", "0").c_str());
   const bool pair = flag(argc, argv, "--pair");
   std::atomic<bool> granted{false};

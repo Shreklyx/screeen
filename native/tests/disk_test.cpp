@@ -3,11 +3,14 @@
 // folder of its own under the system's temporary one, which is removed at the end.
 #include "disk.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <thread>
@@ -308,6 +311,24 @@ void deep() {
   CHECK(chain.size() == 1, "a mély mappák eltávolítása");
 }
 
+void drives() {
+  const std::vector<disk::Root> all = disk::roots();
+  size_t open = 0, room = 0;
+  std::string names;
+  for (const disk::Root& r : all) {
+    disk::Error e;
+    open += bool(Dir::open(r.path, e)), room += r.free && *r.free > 0;
+    names += (names.empty() ? "" : ", ") + r.path;
+  }
+  std::printf("a gép meghajtói: %s\n", names.c_str());
+#ifdef _WIN32
+  CHECK(!all.empty() && all[0].path.size() == 3 && all[0].path.compare(1, 2, ":\\") == 0, "a meghajtók a betűjükkel kezdődnek");
+#else
+  CHECK(!all.empty() && all[0].path == "/", "az első a rendszeré");
+#endif
+  CHECK(open == all.size() && room > 0, "mindegyik nyitható, és tudni, mennyi a szabad hely");
+}
+
 }  // namespace
 
 int main() {
@@ -319,6 +340,7 @@ int main() {
   folders();
   files();
   deep();
+  drives();
   std::printf("%d ellenőrzés, %d hiba\n", checks, failures);
   return failures ? 1 : 0;
 }

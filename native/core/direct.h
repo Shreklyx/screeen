@@ -221,6 +221,8 @@ class DirectEndpoint {
   void sendNacks(Peer& p, double t);
   void sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId, const uint8_t* data, size_t n);
   void pumpParts();
+  void giveTcp(Peer& p, const Bytes& packet, bool picture);
+  size_t pictureWaits(const Peer& p) const;
   void enqueue(Peer& p, std::shared_ptr<const Bytes> payload, uint8_t type);
   void sendNumbered(Peer& p, uint8_t type, const Bytes& payload);
   size_t sendIndependentPacket(Peer& p);
@@ -229,8 +231,8 @@ class DirectEndpoint {
   void onAck(Peer& p, const uint8_t* body, size_t n, double t);
   void report(Peer& p, double t);
   void adapt(Peer& p, const Json& r, double t);
-  void pumpBulk(Peer& p, double t);
-  void pumpBulks();
+  void pumpBulk(Peer& p, double t, int packets);
+  void pumpBulks(int packets);
   void scheduleBulk();
   Peer* bySession(uint32_t s);
 

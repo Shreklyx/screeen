@@ -25,8 +25,12 @@ export async function lab(t, { files = { 'a.txt': 'egy\n', 'mappa/árvíztűrő 
   const pid = () => { const m = fs.readFileSync(path.join(state, 'pid'), 'utf8'); return Number(m); };
   t.after(async () => {
     for (const c of opened) c.close();
-    try { process.kill(pid(), 'SIGTERM'); } catch { /* never started, or ended by the test */ }
-    for (let i = 0; i < 100; i++) { try { process.kill(pid(), 0); await sleep(50); } catch { break; } }
+    // (every runner that was started in this folder, also one that a test set up in a profile of its own)
+    const pids = fs.readdirSync(dir, { recursive: true }).filter((f) => path.basename(f) === 'pid').map((f) => Number(fs.readFileSync(path.join(dir, f), 'utf8'))).filter((n) => n > 1);
+    for (const p of pids) {
+      try { process.kill(p, 'SIGTERM'); } catch { /* ended by the test */ }
+      for (let i = 0; i < 100; i++) { try { process.kill(p, 0); await sleep(50); } catch { break; } }
+    }
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   return { dir, project, state, home, connect, pid, src: path.join(state, 'work', 'p', 'src'), write: (name, text) => write(project, name, text) };

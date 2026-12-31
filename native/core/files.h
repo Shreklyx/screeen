@@ -6,8 +6,8 @@
 //               that is looked at for every question, every file and every piece. It trusts nothing it is asked: a place is a
 //               folder of the owner's, the way in it a row of names – never a path –, each step from the open folder before.
 //
-// Both live on a thread of their own (the caller's Loop): the disk may take its time, the picture and the mouse do not wait
-// for it. Neither knows a socket: what they write goes out through Wire::Out, what comes is given to record().
+// Both live on the thread of the app's Exchange (exchange.h), one of each for all sessions. Neither knows a socket: what they
+// write goes into a Wire, what comes is given to said() and came().
 //
 // What they say to each other (JSON, one record each, in the Talk stream; contents: file_move.h's records in Data):
 //
@@ -61,6 +61,8 @@ class Wire {
     std::function<void(int channel, size_t bytes)> release; // a Data record is done with
   };
   Wire(Loop& loop, Out out, int channel) : channel(channel), loop_(loop), out_(std::move(out)) {}
+  Wire(const Wire&) = delete;
+  Wire& operator=(const Wire&) = delete;
   const int channel;
 
   void talk(const Json& message);
@@ -164,17 +166,19 @@ struct Policy {
 
 class Keeper {
  public:
-  Keeper(Loop& loop, Wire::Out out, Tell tell, Setup setup);
+  Keeper(Loop& loop, Tell tell, Setup setup);
   ~Keeper();
   void policy(Policy p);
-  /** A device's connection (one that may ask at all: its key was proven, it is nobody's guest); allowed: now. */
-  void opened(int channel, const std::string& device, const std::string& name, bool allowed);
+  /** A device's connection (one that may ask at all: its key was proven, it is nobody's guest); allowed: now. The wire is
+   *  there until closed(). */
+  void opened(Wire& wire, const std::string& device, const std::string& name, bool allowed);
   void allowed(int channel, bool yes);
   void closed(int channel);
-  void record(int channel, Bulk::Stream stream, Bytes record);
-  void room(int channel, uint64_t gone);
+  void said(int channel, const Json& m);
+  void came(int channel, const Bytes& record);
   /** The owner ends this one here, now. */
   void stop(const std::string& id);
+  void tellApp();
 
  private:
   struct Job;
@@ -183,8 +187,6 @@ class Keeper {
   Json hello(const Caller& c) const;
   const Place* place(const std::string& id) const;
   disk::Dir folder(const Json& place, const Json& way, Right right, const char*& no) const;
-  void talk(Caller& c, const Json& m);
-  void contents(Caller& c, const Bytes& record);
   void question(Caller& c, const Json& m);
   void transfer(Caller& c, const Json& m);
   void begin(Caller& c, uint32_t x, const Json& m);
@@ -197,11 +199,9 @@ class Keeper {
   void again();
   void turn();
   void changed();
-  void tellApp();
   void clean();
   void removeHalf(const std::string& notes);
   Loop& loop_;
-  Wire::Out out_;
   Tell tell_;
   Setup setup_;
   Policy policy_;
@@ -215,30 +215,36 @@ class Keeper {
 
 class Asker {
  public:
-  Asker(Loop& loop, Wire::Out out, Tell tell, Setup setup);
+  Asker(Loop& loop, Tell tell, Setup setup);
   ~Asker();
-  /** The channel to a computer (its device's key: a transfer goes on only with the computer it was begun with). */
-  void opened(int channel, const std::string& host, const std::string& name);
-  void closed();
-  void record(int channel, Bulk::Stream stream, Bytes record);
-  void room(int channel, uint64_t gone);
-  /** The app's (see engine.h: files()). */
+  /** The channel to a computer (its device's key: a transfer goes on only with the computer it was begun with); the wire is
+   *  there until closed(). */
+  void opened(Wire& wire, const std::string& host);
+  void closed(int channel);
+  void said(int channel, const Json& m);
+  void came(int channel, const Bytes& record);
+  /** The app's (see exchange.h). */
   void ask(const Json& request);
 
  private:
   struct Transfer;
+  struct Peer { // a computer there is a channel to
+    Wire* wire;
+    std::string host;
+    Json hello; // what it said is allowed (null: nothing yet)
+  };
   enum class State { Queue, Listing, Looking, Asking, Preparing, Moving, Ending, Waiting, Paused, Done, Failed, Cancelled };
   static const char* word(State s);
   static bool active(State s) { return s >= State::Listing && s <= State::Ending; }
   static bool over(State s) { return s >= State::Done; }
   Transfer* find(const std::string& id);
-  Transfer* byNumber(const Json& x);
-  void talk(const Json& m);
-  void contents(const Bytes& record);
+  Transfer* byNumber(int channel, double x);
+  /** The one of this key; "": the only one there is. */
+  Peer* peer(const std::string& host);
   void onTransfer(Transfer& t, const Json& m);
   void local(const Json& request);
   void make(const Json& request);
-  const char* mayNot(const Transfer& t) const; // why it cannot go on now ("": it can)
+  const char* mayNot(const Transfer& t); // why it cannot go on now ("": it can)
   void schedule();
   void start(Transfer& t); // from the beginning, or from where it was
   void startPut(Transfer& t);
@@ -247,9 +253,12 @@ class Asker {
   void listed(Transfer& t);
   bool lookHere(Transfer& t);
   void looked(Transfer& t, std::optional<uint64_t> room);
+  void asks(const Transfer& t);
+  void tellThere(const Peer& p);
   void choose(Transfer& t, const Json& request);
   void go(Transfer& t);
   void move(Transfer& t, const std::optional<Part>& part);
+  void send(Transfer& t);
   bool step(Transfer& t); // true: it has more to do
   void fileDone(Transfer& t, size_t i, const std::string& sha, const std::string& name);
   void fileBad(Transfer& t, size_t i, const std::string& why, bool again);
@@ -268,12 +277,9 @@ class Asker {
   void again();
   void turn();
   Loop& loop_;
-  Wire::Out out_;
   Tell tell_;
   Setup setup_;
-  std::unique_ptr<Wire> wire_;
-  std::string host_, hostName_;
-  Json there_; // what the other one said is allowed (null: nothing yet)
+  std::map<int, Peer> peers_; // by the channel's number
   std::vector<std::unique_ptr<Transfer>> all_;
   std::map<int, std::unique_ptr<Search>> searches_; // (here: by the app's number)
   std::map<std::string, std::string> toForget_;     // given up while nobody was there to be told: the transfer, whose

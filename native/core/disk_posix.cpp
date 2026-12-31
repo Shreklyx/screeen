@@ -360,6 +360,34 @@ std::string Dir::path() const {
 #endif
 }
 
+std::vector<Root> roots() {
+  std::vector<Root> all = {{"/", "", std::nullopt}};
+#ifdef __APPLE__
+  // (the system's own disk is there too: a link to "/", which says its name)
+  if (DIR* d = ::opendir("/Volumes")) {
+    while (const dirent* one = ::readdir(d)) {
+      const std::string name = one->d_name, path = "/Volumes/" + name;
+      struct stat s;
+      char to[PATH_MAX];
+      if (name[0] == '.' || ::lstat(path.c_str(), &s)) continue;
+      if (S_ISLNK(s.st_mode)) {
+        const ssize_t n = ::readlink(path.c_str(), to, sizeof to);
+        if (n == 1 && to[0] == '/') all[0].name = composed(name.c_str());
+      } else if (S_ISDIR(s.st_mode)) {
+        struct statfs f;
+        if (!::statfs(path.c_str(), &f) && path == f.f_mntonname) all.push_back({path, composed(name.c_str()), std::nullopt});
+      }
+    }
+    ::closedir(d);
+  }
+#endif
+  for (Root& r : all) {
+    Error e;
+    if (const Dir d = Dir::open(r.path, e)) r.free = d.freeBytes();
+  }
+  return all;
+}
+
 bool split(const std::string& path, std::string& folder, std::string& name) {
   std::string p = path;
   while (p.size() > 1 && p.back() == '/') p.pop_back();

@@ -26,6 +26,8 @@
 
 namespace ss {
 
+class Exchange; // (exchange.h)
+
 /** What a session is for – each with its own permissions (see Engine: remote control, pairing):
  *  ScreenShare, Cinema, LocalGaming: watching only. Anyone with the room's code or link may watch (the sharer's options
  *    decide); input from a viewer is never applied, whatever it sends – there is no way to ask for it.
@@ -71,6 +73,11 @@ struct EngineConfig {
   // sharer: the app can write text as text (EngineCallbacks::input's kText), not only press keys: a phone's keyboard then
   // types here what it says, on any layout
   bool textInput = false;
+  // both, control sessions: the app's files (exchange.h) – one for all its engines. Between two devices that have proven
+  // their keys the engine opens a channel for them beside the picture; a guest, a watching room: never. The sharer's
+  // devices may do what its policy says – with unattendedControl false only after the owner's yes to control in this
+  // connection. Empty: the app has none.
+  std::shared_ptr<Exchange> exchange;
   // sharer: this is the computer's always-available sharing (its owner's other devices see it: "computers")
   bool alwaysOn = false;
   // viewer, control sessions: the computer we connect to – its device public key (base64), from pairing.

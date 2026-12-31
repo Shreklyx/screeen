@@ -356,6 +356,28 @@ std::string Dir::path() const {
   return s;
 }
 
+std::vector<Root> roots() {
+  std::vector<Root> all;
+  const DWORD there = GetLogicalDrives();
+  // (an empty card reader must not ask for a card)
+  DWORD before = 0;
+  SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &before);
+  for (int i = 0; i < 26; i++) {
+    if (!(there & (1u << i))) continue;
+    const wchar_t root[] = {wchar_t(L'A' + i), L':', L'\\', 0};
+    wchar_t label[MAX_PATH + 1] = {};
+    if (GetDriveTypeW(root) == DRIVE_NO_ROOT_DIR || !GetVolumeInformationW(root, label, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0)) continue;
+    Root r;
+    narrow(root, r.path);
+    narrow(label, r.name);
+    ULARGE_INTEGER mine;
+    if (GetDiskFreeSpaceExW(root, &mine, nullptr, nullptr)) r.free = uint64_t(mine.QuadPart);
+    all.push_back(r);
+  }
+  SetThreadErrorMode(before, nullptr);
+  return all;
+}
+
 bool split(const std::string& path, std::string& folder, std::string& name) {
   std::string p = path;
   std::replace(p.begin(), p.end(), '/', '\\');

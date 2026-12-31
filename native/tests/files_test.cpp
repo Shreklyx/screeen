@@ -1,11 +1,11 @@
-// Files between two computers (core/files.h): both ends, each on a thread of its own, on real folders – and between them a
-// connection made up here, which can be cut at any byte. What arrives is compared with what was sent; what was not finished
+// Files between two computers (core/files.h): both ends' Exchange, on real folders – and between them a connection made up
+// here, which can be cut at any byte. What arrives is compared with what was sent; what was not finished
 // must not look finished; nothing leads out of what the owner allowed. Everything is made in a folder of its own under the
 // system's temporary one, which is removed at the end.
 //
 // files_test big <folder>: files of 4 GiB, 4 GiB + 1, 5 GiB and 20 GiB, each when there is room for it (not among the usual
 // tests). files_test <part>: only that part.
-#include "files.h"
+#include "exchange.h"
 
 #include <algorithm>
 #include <atomic>
@@ -112,9 +112,7 @@ void on(Loop& loop, const std::function<void()>& fn) {
 class Pair {
  public:
   static constexpr size_t kWindow = 16u << 20; // (as in bulk.h: so much may be on its way to the disk)
-  Loop loops[2];                               // 0: who asks, 1: whose computer it is
-  std::unique_ptr<Asker> asker;
-  std::unique_ptr<Keeper> keeper;
+  std::unique_ptr<Exchange> ends[2];           // 0: who asks, 1: whose computer it is
   Setup setups[2];
   std::string host = "gep-1", device = "eszkoz-1";
   bool allowed = true;
@@ -126,57 +124,64 @@ class Pair {
     cutAfter[0] = cutAfter[1] = ~0ull;
     setups[0].notes = askerNotes, setups[0].os = "mac", setups[0].name = "Az enyém";
     setups[1].notes = keeperNotes, setups[1].os = "windows", setups[1].name = "A másik";
-    for (Loop& l : loops) l.start();
-    makeAsker();
-    makeKeeper();
+    for (int side : {0, 1}) make(side);
   }
-  ~Pair() {
+  ~Pair() { cut(); }
+  /** This end's app anew. */
+  void make(int side) {
     cut();
-    on(loops[0], [&] { asker.reset(); });
-    on(loops[1], [&] { keeper.reset(); });
-    for (Loop& l : loops) l.stop();
+    ends[side].reset();
+    ends[side].reset(new Exchange(setups[side], [this, side](const Json& e) { event(side, e); }));
   }
-  void makeAsker() {
-    on(loops[0], [&] { asker.reset(new Asker(loops[0], out(0), [this](const Json& e) { event(0, e); }, setups[0])); });
-  }
-  void makeKeeper() {
-    on(loops[1], [&] { keeper.reset(new Keeper(loops[1], out(1), [this](const Json& e) { event(1, e); }, setups[1])); });
-  }
+  void makeAsker() { make(0); }
+  void makeKeeper() { make(1); }
   void policy(const std::vector<Place>& places, bool files = true) {
-    on(loops[1], [&] { keeper->policy(Policy{files, places}); });
+    Json all = Json::array();
+    for (const Place& p : places) all.push(Json::object().set("id", p.id).set("name", p.name).set("path", p.path).set("read", p.read).set("write", p.write));
+    const size_t before = events(0, "there").size();
+    ends[1]->policy(Json::object().set("files", files).set("places", all));
+    until([&] { return events(0, "there").size() > before || !connected(); }, 5000);
   }
   /** … and each knows of the other. */
   void connect() {
     cut();
     const size_t before = events(0, "there").size();
-    int n;
     {
       std::lock_guard<std::mutex> lock(m_);
-      n = channel_ = ++last_;
       for (Way1& w : ways_) w = Way1();
+      turn_++;
     }
-    on(loops[1], [&] { keeper->opened(n, device, "Telefon", allowed); });
-    on(loops[0], [&] { asker->opened(n, host, "A másik"); });
+    const int c1 = ends[1]->open(port(1), true, device, "Telefon", allowed), c0 = ends[0]->open(port(0), false, host);
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      channels_[0] = c0, channels_[1] = c1;
+      open_ = true;
+      flow(0);
+      flow(1);
+    }
     until([&] { return events(0, "there").size() > before || !connected(); }, 5000);
   }
   /** Gone, from one moment to the other. */
   void cut() {
-    int n;
     {
       std::lock_guard<std::mutex> lock(m_);
-      n = channel_;
-      channel_ = 0;
+      if (!open_) return;
+      open_ = false;
     }
-    if (!n) return;
-    on(loops[0], [&] { if (asker) asker->closed(); });
-    on(loops[1], [&] { if (keeper) keeper->closed(n); });
+    for (int side : {0, 1}) ends[side]->close(channels_[side]);
+    settle();
+  }
+  /** All that was handed over before was looked at. */
+  void settle() {
+    for (auto& e : ends) on(e->loop(), [] {});
   }
   bool connected() {
     std::lock_guard<std::mutex> lock(m_);
-    return channel_ != 0;
+    return open_;
   }
   void ask(const Json& r) {
-    on(loops[0], [&] { asker->ask(r); });
+    ends[0]->ask(r);
+    on(ends[0]->loop(), [] {});
   }
   /** Straight to the keeper, as anybody could who does not keep to the rules. */
   void talkToKeeper(const Json& m) {
@@ -280,25 +285,26 @@ class Pair {
     uint64_t others = 0; // (written by the test itself)
     uint64_t written = 0, waiting = 0, unreleased = 0, below = 0;
   };
-  Wire::Out out(int side) {
+  Wire::Out port(int side) {
     Wire::Out o;
-    o.write = [this, side](int channel, Bulk::Stream s, Bytes r) {
-      std::unique_lock<std::mutex> lock(m_);
-      if (channel != channel_) return;
+    const int turn = turn_;
+    o.write = [this, side, turn](int, Bulk::Stream s, Bytes r) {
+      std::lock_guard<std::mutex> lock(m_);
+      if (turn != turn_) return;
       Way1& w = ways_[side];
       w.written += r.size() + 4, w.waiting += r.size() + 4;
       w.queue.emplace_back(s, std::move(r));
       flow(side);
     };
-    o.askRoom = [this, side](int channel, size_t below) {
-      std::unique_lock<std::mutex> lock(m_);
-      if (channel != channel_) return;
+    o.askRoom = [this, side, turn](int, size_t below) {
+      std::lock_guard<std::mutex> lock(m_);
+      if (turn != turn_) return;
       ways_[side].below = below;
       flow(side);
     };
-    o.release = [this, side](int channel, size_t n) {
-      std::unique_lock<std::mutex> lock(m_);
-      if (channel != channel_) return;
+    o.release = [this, side, turn](int, size_t n) {
+      std::lock_guard<std::mutex> lock(m_);
+      if (turn != turn_) return;
       ways_[1 - side].unreleased -= n;
       flow(1 - side);
     };
@@ -306,40 +312,33 @@ class Pair {
   }
   /** (locked) Hands over what may go. */
   void flow(int from) {
+    if (!open_) return;
     Way1& w = ways_[from];
-    const int to = 1 - from, channel = channel_;
+    const int to = 1 - from;
     for (auto it = w.queue.begin(); it != w.queue.end();) {
       const bool isData = it->first == Bulk::Data;
-      if (isData && w.unreleased + it->second.size() > kWindow) break;
       const size_t n = it->second.size();
+      if (isData && w.unreleased + n > kWindow) break;
       w.waiting -= n + 4;
       if (isData) {
         w.unreleased += n;
         mostWaiting = std::max<size_t>(mostWaiting, w.unreleased);
         if (data[to] + n > cutAfter[to]) { // here it ends
           cutAfter[to] = ~0ull;
-          channel_ = 0;
-          loops[0].post([this] { if (asker) asker->closed(); });
-          loops[1].post([this, channel] { if (keeper) keeper->closed(channel); });
+          open_ = false;
+          for (int side : {0, 1}) ends[side]->loop().post([this, side, c = channels_[side]] { ends[side]->close(c); });
           return;
         }
         data[to] += n;
       } else if (from == 1) {
         heard.push_back(Json::parse(std::string(it->second.begin(), it->second.end())));
       }
-      auto rec = std::make_shared<std::pair<Bulk::Stream, Bytes>>(std::move(*it));
+      ends[to]->record(channels_[to], it->first, std::move(it->second));
       it = w.queue.erase(it);
-      loops[to].post([this, to, channel, rec] {
-        if (to && keeper) keeper->record(channel, rec->first, std::move(rec->second));
-        else if (!to && asker) asker->record(channel, rec->first, std::move(rec->second));
-      });
     }
     if (w.below && w.waiting < w.below) {
       w.below = 0;
-      loops[from].post([this, from, channel, gone = w.written + w.others - w.waiting] {
-        if (from && keeper) keeper->room(channel, gone);
-        else if (!from && asker) asker->room(channel, gone);
-      });
+      ends[from]->room(channels_[from], w.written + w.others - w.waiting);
     }
   }
   void event(int side, const Json& e) {
@@ -347,7 +346,8 @@ class Pair {
     events_[side].push_back(e);
   }
   std::mutex m_;
-  int channel_ = 0, last_ = 0;
+  bool open_ = false;
+  int channels_[2] = {}, turn_ = 0;
   Way1 ways_[2];
   std::vector<Json> events_[2];
   std::atomic<int> asks_{0};
@@ -468,6 +468,8 @@ void conflicts() {
     CHECK(t["state"].str("") == "asking", std::string(put ? "küldés" : "lekérés") + ", foglalt nevek: " + stateOf(t));
     const auto asked = two.p->events(0, "ask");
     CHECK(asked.size() == 1 && asked[0]["count"].num() == 6 && !asked[0]["short"].b(), "a kérdés: " + (asked.empty() ? "nincs" : asked[0].dump()));
+    two.p->ends[0]->ask(Json::object().set("do", "state")); // (a window opened later: the same question once more)
+    CHECK(two.p->until([&] { return two.p->events(0, "ask").size() == 2; }, 5000) && two.p->events(0, "ask")[1].dump() == asked[0].dump(), "a kérdés kérésre újra");
     if (asked.empty()) continue;
     CHECK(read(to / "m" / "a.txt") == "régi a.txt" && !fs::exists(to / "m" / "uj.txt"), "döntés előtt már írt oda");
     Json one = Json::array();
@@ -658,8 +660,7 @@ void rights() {
   }
   CHECK(shaOf(two.theirs / "nagy.bin") == shaOf(two.mine / "nagy.bin") && shaOf(to / "onnan.bin") == shaOf(two.theirs / "onnan.bin"), "a visszavonás után más ért át");
   // the device itself is not allowed any more
-  on(two.p->loops[1], [&] { two.p->keeper->policy(Policy{false, {}}); });
-  two.p->until([&] { const auto e = two.p->events(0, "there"); return !e.empty() && !e.back()["files"].b(true); });
+  two.p->policy({}, false);
   CHECK(two.p->put({two.mine / "nagy.bin"}) == "nem: off", "kikapcsolt fájlátvitelnél is elindult");
   CHECK(two.p->answer(Json::object().set("do", "list").set("place", "p").set("way", Json::array()))["no"].str("") == "off", "kikapcsolva is felsorolt");
 }
@@ -963,7 +964,7 @@ void givenUp() {
   two.p->connect();
   two.p->cutAfter[1] = two.p->data[1] + 10000000;
   two.p->wait(two.p->put({two.mine / "nagy.bin"}), {"waiting"});
-  on(two.p->loops[1], [] {}); // (it has heard of the end, too)
+  two.p->settle(); // (it has heard of the end, too)
   CHECK(halves(two.theirs) == 1 && !fs::is_empty(two.notes1), "előkészítés");
   for (const auto& e : fs::directory_iterator(two.notes1)) fs::last_write_time(e.path(), fs::file_time_type::clock::now() - std::chrono::hours(24 * 15));
   two.p->setups[1].cleanAfterMs = 100;
@@ -1027,8 +1028,184 @@ void questions() {
   CHECK(list(a) == "itt.txt:f:5", "a saját mappa: " + list(a));
   a = two.p->answer(Json::object().set("do", "find").set("here", narrow(two.temp.at)).set("text", "jelentes"));
   CHECK(a["rows"].size() == 1, "keresés itt: " + a.dump());
+  a = two.p->answer(Json::object().set("do", "list").set("here", ""));
+  bool drives = a["rows"].size() > 0;
+  for (const Json& r : a["rows"].items()) drives &= r.items()[1].str("") == "v" && r.items().size() == 6 && !r.items()[5].str("").empty();
+  CHECK(drives && a["end"].b(false) && a["path"].str("?").empty(), "ennek a gépnek a meghajtói: " + a.dump());
+  // a window that is opened later hears of everything once more
+  const size_t before = two.p->events(0, "there").size(), lists = two.p->events(0, "transfers").size(), hosts = two.p->events(1, "host").size();
+  two.p->ends[0]->ask(Json::object().set("do", "state"));
+  two.p->ends[1]->ask(Json::object().set("do", "state"));
+  CHECK(two.p->until([&] { return two.p->events(0, "there").size() == before + 1 && two.p->events(0, "transfers").size() > lists && two.p->events(1, "host").size() > hosts; }, 5000), "az állapot kérésre újra");
   const auto there = two.p->events(0, "there");
   CHECK(!there.empty() && there.back()["os"].str("") == "windows" && there.back()["places"].size() == 1 && there.back()["places"].items()[0]["free"].isString(), "a másik gép bemutatkozása");
+}
+
+/* ------------------------------------------------ more than one computer at once */
+
+/** A connection between two of them without anything lost, a window's worth on its way. */
+class Straight {
+ public:
+  Straight(Exchange& asker, const std::string& host, Exchange& keeper, const std::string& device) {
+    std::lock_guard<std::mutex> lock(m_); // (nothing goes before both numbers are known)
+    end_[1] = {&keeper, 0}, end_[0] = {&asker, 0};
+    end_[1].channel = keeper.open(port(1), true, device, "Telefon", true);
+    end_[0].channel = asker.open(port(0), false, host);
+  }
+  ~Straight() {
+    for (End& e : end_) e.app->close(e.channel);
+  }
+
+ private:
+  struct End {
+    Exchange* app = nullptr;
+    int channel = 0;
+    uint64_t written = 0, waiting = 0, below = 0; // (what this one wrote; of it, what the other end has not released)
+  };
+  Wire::Out port(int side) {
+    Wire::Out o;
+    o.write = [this, side](int, Bulk::Stream s, Bytes r) {
+      std::lock_guard<std::mutex> lock(m_);
+      end_[side].written += r.size() + 4;
+      if (s == Bulk::Data) end_[side].waiting += r.size();
+      end_[1 - side].app->record(end_[1 - side].channel, s, std::move(r));
+    };
+    o.askRoom = [this, side](int, size_t below) {
+      std::lock_guard<std::mutex> lock(m_);
+      end_[side].below = below;
+      room(end_[side]);
+    };
+    o.release = [this, side](int, size_t n) {
+      std::lock_guard<std::mutex> lock(m_);
+      end_[1 - side].waiting -= n;
+      room(end_[1 - side]);
+    };
+    return o;
+  }
+  void room(End& e) {
+    if (!e.below || e.waiting > Pair::kWindow) return;
+    e.below = 0;
+    e.app->room(e.channel, e.written);
+  }
+  std::mutex m_;
+  End end_[2];
+};
+
+/** One app here, two computers there – with a place of the same number, and files of the same names in it. */
+void twoComputers() {
+  Temp temp;
+  struct Computer {
+    fs::path files;
+    std::unique_ptr<Exchange> app;
+    std::unique_ptr<Straight> way;
+  } there[2];
+  std::mutex m;
+  std::vector<Json> events;
+  Setup mine;
+  mine.notes = narrow(temp.at / "itt"), mine.os = "mac", mine.name = "Az enyém";
+  std::atomic<int> slow[2] = {}; // (each one's disk: ms a record)
+  for (int i : {0, 1}) {
+    there[i].files = temp.at / ("gep" + std::to_string(i));
+    fs::create_directories(there[i].files);
+    Setup s;
+    s.notes = narrow(temp.at / ("jegyzet" + std::to_string(i))), s.os = "windows", s.name = i ? "Játékgép" : "Irodai gép";
+    s.writing = [&slow, i](size_t) { std::this_thread::sleep_for(std::chrono::milliseconds(slow[i].load())); };
+    there[i].app.reset(new Exchange(s, [](const Json&) {}));
+    there[i].app->policy(Json::object().set("files", true).set("places", Json::array().push(Json::object().set("id", "p").set("name", i ? "Játékok" : "Iratok").set("path", narrow(there[i].files)).set("read", true).set("write", true))));
+  }
+  std::unique_ptr<Exchange> app(new Exchange(mine, [&](const Json& e) {
+    std::lock_guard<std::mutex> lock(m);
+    events.push_back(e);
+  }));
+  auto find = [&](const char* what, const std::function<bool(const Json&)>& is) {
+    std::lock_guard<std::mutex> lock(m);
+    for (auto e = events.rbegin(); e != events.rend(); ++e)
+      if ((*e)["what"].str() == what && is(*e)) return *e;
+    return Json();
+  };
+  auto until = [](const std::function<bool()>& yes, double ms = 20000) {
+    for (const double end = nowMs() + ms; !yes(); std::this_thread::sleep_for(std::chrono::milliseconds(3)))
+      if (nowMs() > end) return false;
+    return true;
+  };
+  double asks = 0;
+  auto ask = [&](Json r, const std::vector<const char*>& answers) {
+    const double n = ++asks;
+    app->ask(r.set("ask", n));
+    Json a;
+    until([&] {
+      for (const char* what : answers) {
+        a = find(what, [&](const Json& e) { return e["ask"].num() == n && (std::strcmp(what, "answer") || e.has("end") || e.has("no")); });
+        if (!a.isNull()) return true;
+      }
+      return false;
+    });
+    return a;
+  };
+  auto at = [&](const std::string& id) {
+    const Json list = find("transfers", [](const Json&) { return true; });
+    for (const Json& t : list["list"].items())
+      if (t["id"].str("") == id) return t;
+    return Json();
+  };
+  auto ends = [&](const std::string& id, const char* state) { return until([&] { return at(id)["state"].str("") == state; }, 60000); };
+  auto connect = [&](int i) { there[i].way.reset(new Straight(*app, "gep-" + std::to_string(i), *there[i].app, "eszkoz-1")); };
+  auto knows = [&](int i, bool yes) { return until([&] { return find("there", [&](const Json& e) { return e["host"].str("") == "gep-" + std::to_string(i); })["files"].b(false) == yes; }); };
+  connect(0), connect(1);
+  CHECK(knows(0, true) && knows(1, true), "mindkét gép bemutatkozott");
+
+  // the same name on both: each gets its own
+  make(temp.at / "itt.bin", 9000001, 7);
+  make(there[0].files / "jelentés.txt", 1000, 1), make(there[1].files / "jelentés.txt", 2000, 2);
+  Json l = ask(Json::object().set("do", "list").set("place", "p").set("way", Json::array()), {"answer"});
+  CHECK(l["no"].str("") == "offline", "melyik gép? – ha kettő van, meg kell mondani: " + l.dump());
+  for (int i : {0, 1}) {
+    const std::string host = "gep-" + std::to_string(i);
+    l = ask(Json::object().set("do", "list").set("host", host).set("place", "p").set("way", Json::array()), {"answer"});
+    l = find("answer", [&](const Json& e) { return e["ask"].num() == asks && e["rows"].size(); });
+    CHECK(l["rows"].size() == 1 && l["rows"].items()[0].items()[2].str("") == (i ? "2000" : "1000"), host + " mappája: " + l.dump());
+    fs::create_directories(temp.at / ("onnan" + std::to_string(i)));
+  }
+  slow[0] = 40, slow[1] = 4; // (the first one is far from done when it leaves, however busy this computer is)
+  std::string ids[2][2];
+  const fs::path source[2] = {temp.at / "egy" / "közös.bin", temp.at / "kettő" / "közös.bin"};
+  for (int i : {0, 1}) {
+    fs::create_directories(source[i].parent_path());
+    make(source[i], 30000000 + uint64_t(i), 11 + uint32_t(i));
+    const std::string host = "gep-" + std::to_string(i);
+    ids[i][0] = ask(Json::object().set("do", "put").set("host", host).set("from", Json::array().push(narrow(source[i]))).set("place", "p").set("way", Json::array()), {"made", "refused"})["id"].str("");
+    ids[i][1] = ask(Json::object().set("do", "get").set("host", host).set("names", wayOf({"jelentés.txt"})).set("place", "p").set("way", Json::array()).set("to", narrow(temp.at / ("onnan" + std::to_string(i)))), {"made", "refused"})["id"].str("");
+  }
+  // one of them leaves in the middle: the other one's goes on
+  CHECK(until([&] { return number(at(ids[0][0])["safe"]).value_or(0) > 4000000 && number(at(ids[1][0])["safe"]).value_or(0) > 4000000; }), "mindkettő halad");
+  there[0].way.reset();
+  CHECK(ends(ids[0][0], "waiting") && at(ids[0][0])["why"].str("") == "offline" && at(ids[1][0])["why"].str("") != "offline", "csak az egyik szakadt meg: " + stateOf(at(ids[0][0])) + ", " + stateOf(at(ids[1][0])));
+  slow[0] = slow[1] = 0;
+  CHECK(ends(ids[1][0], "done"), "a másik közben kész: " + stateOf(at(ids[1][0])));
+  CHECK(!fs::exists(there[0].files / wide("közös.bin")), "az elsőn még nem látszik");
+  connect(0);
+  CHECK(ends(ids[0][0], "done") && ends(ids[0][1], "done") && ends(ids[1][1], "done"), "az első is, miután visszajött: " + stateOf(at(ids[0][0])));
+  for (int i : {0, 1}) {
+    CHECK(shaOf(there[i].files / wide("közös.bin")) == shaOf(source[i]), "mindegyik gép a sajátját kapta");
+    CHECK(shaOf(temp.at / ("onnan" + std::to_string(i)) / wide("jelentés.txt")) == shaOf(there[i].files / wide("jelentés.txt")), "… és mindegyikről a sajátja jött");
+    CHECK(at(ids[i][0])["placeName"].str("") == (i ? "Játékok" : "Iratok") && at(ids[i][0])["hostName"].str("") == (i ? "Játékgép" : "Irodai gép"), "a neve is a saját gépé");
+  }
+  // one's owner takes it back: the other one's word stands
+  there[1].app->policy(Json::object().set("files", false).set("places", Json::array()));
+  CHECK(knows(1, false), "a második gépen kikapcsolták");
+  CHECK(ask(Json::object().set("do", "put").set("host", "gep-1").set("from", Json::array().push(narrow(temp.at / "itt.bin"))).set("place", "p").set("way", Json::array()), {"made", "refused"})["no"].str("") == "off", "oda már nem");
+  const std::string id = ask(Json::object().set("do", "put").set("host", "gep-0").set("from", Json::array().push(narrow(temp.at / "itt.bin"))).set("place", "p").set("way", Json::array()), {"made", "refused"})["id"].str("");
+  CHECK(ends(id, "done") && shaOf(there[0].files / "itt.bin") == shaOf(temp.at / "itt.bin") && !fs::exists(there[1].files / "itt.bin"), "a másikra igen");
+  // the same computer in a second connection (the app's window opened anew before the old one was gone)
+  auto old = std::move(there[0].way);
+  connect(0);
+  make(temp.at / "még.bin", 3000000, 9);
+  const std::string more = ask(Json::object().set("do", "put").set("host", "gep-0").set("from", Json::array().push(narrow(temp.at / wide("még.bin")))).set("place", "p").set("way", Json::array()), {"made", "refused"})["id"].str("");
+  old.reset();
+  CHECK(ends(more, "done") && shaOf(there[0].files / wide("még.bin")) == shaOf(temp.at / wide("még.bin")), "a kapcsolat cseréje közben is egyszer, épen: " + stateOf(at(more)));
+  // nothing said or told about a computer that is not there
+  CHECK(ask(Json::object().set("do", "list").set("host", "gep-9").set("place", "p").set("way", Json::array()), {"answer"})["no"].str("") == "offline", "nem létező gép");
+  for (Computer& c : there) c.way.reset();
 }
 
 /* ------------------------------------------------ files beyond 4 GiB */
@@ -1091,7 +1268,7 @@ int main(int argc, char** argv) {
   } else {
     const std::pair<const char*, std::function<void()>> parts[] = {{"sizes", sizes}, {"trees", trees}, {"conflicts", conflicts}, {"breaks", breaks}, {"restarts", restarts}, {"changed", changedSource}, {"rights", rights},
                                                                    {"hostile", hostile}, {"oneway", oneWay}, {"full", fullAndSlow}, {"parallel", parallel}, {"small", [] { small(2000); }}, {"given-up", givenUp},
-                                                                   {"some", someFail}, {"questions", questions}, {"many", [] { small(10000); }}};
+                                                                   {"some", someFail}, {"questions", questions}, {"computers", twoComputers}, {"many", [] { small(10000); }}};
     for (const auto& part : parts) {
       if (argc > 1 && std::strcmp(argv[1], part.first)) continue;
       if (argc < 2 && !std::strcmp(part.first, "many")) continue;

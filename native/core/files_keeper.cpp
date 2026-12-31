@@ -64,15 +64,15 @@ struct Keeper::Job {
 };
 
 struct Keeper::Caller {
-  Wire wire;
+  Wire& wire;
   std::string device, name;
   bool allowed;
   std::map<uint32_t, std::unique_ptr<Job>> jobs;
   std::map<double, std::unique_ptr<Search>> searches;
-  Caller(Loop& loop, const Wire::Out& out, int channel, std::string d, std::string n, bool a) : wire(loop, out, channel), device(std::move(d)), name(std::move(n)), allowed(a) {}
+  Caller(Wire& w, std::string d, std::string n, bool a) : wire(w), device(std::move(d)), name(std::move(n)), allowed(a) {}
 };
 
-Keeper::Keeper(Loop& loop, Wire::Out out, Tell tell, Setup setup) : loop_(loop), out_(std::move(out)), tell_(std::move(tell)), setup_(std::move(setup)) {
+Keeper::Keeper(Loop& loop, Tell tell, Setup setup) : loop_(loop), tell_(std::move(tell)), setup_(std::move(setup)) {
   if (setup_.notes.empty()) return;
   cleanTimer_ = loop_.setTimer(setup_.cleanAfterMs, [this] {
     clean();
@@ -132,10 +132,8 @@ void Keeper::policy(Policy p) {
   for (auto& c : callers_) check(*c.second);
 }
 
-void Keeper::opened(int channel, const std::string& device, const std::string& name, bool allowed) {
-  std::unique_ptr<Caller>& c = callers_[channel];
-  c.reset(new Caller(loop_, out_, channel, device, name, allowed));
-  c->wire.take = [this, c = c.get()](const Bytes& record) { contents(*c, record); };
+void Keeper::opened(Wire& wire, const std::string& device, const std::string& name, bool allowed) {
+  callers_[wire.channel].reset(new Caller(wire, device, name, allowed));
 }
 
 void Keeper::allowed(int channel, bool yes) {
@@ -160,14 +158,8 @@ void Keeper::check(Caller& c) {
 void Keeper::closed(int channel) {
   auto it = callers_.find(channel);
   if (it == callers_.end()) return;
-  it->second->wire.takeRest();
   while (!it->second->jobs.empty()) end(*it->second, it->second->jobs.begin()->first, nullptr);
   callers_.erase(it);
-}
-
-void Keeper::room(int channel, uint64_t gone) {
-  auto it = callers_.find(channel);
-  if (it != callers_.end()) it->second->wire.room(gone);
 }
 
 void Keeper::stop(const std::string& id) {
@@ -178,28 +170,21 @@ void Keeper::stop(const std::string& id) {
 
 /* ------------------------------------------------ what comes */
 
-void Keeper::record(int channel, Bulk::Stream stream, Bytes record) {
+void Keeper::came(int channel, const Bytes& record) {
   auto it = callers_.find(channel);
-  if (it == callers_.end()) return;
-  Caller& c = *it->second;
-  if (stream == Bulk::Talk) {
-    const Json m = Json::parse(std::string(record.begin(), record.end()));
-    if (m.isObject()) talk(c, m);
-    return;
-  }
-  c.wire.came(std::move(record));
-}
-
-void Keeper::contents(Caller& c, const Bytes& record) {
   Head h;
-  if (!readHead(record.data(), record.size(), h)) return;
+  if (it == callers_.end() || !readHead(record.data(), record.size(), h)) return;
+  Caller& c = *it->second;
   auto j = c.jobs.find(h.x); // (what still comes of one that is over is of no use)
   if (j == c.jobs.end() || j->second->phase != Job::Phase::Moving || !j->second->taking) return;
   if (setup_.writing) setup_.writing(record.size());
   if (!j->second->taking->take(h, record.data() + kRecHead, record.size() - kRecHead)) end(c, h.x, "rules");
 }
 
-void Keeper::talk(Caller& c, const Json& m) {
+void Keeper::said(int channel, const Json& m) {
+  auto it = callers_.find(channel);
+  if (it == callers_.end()) return;
+  Caller& c = *it->second;
   if (m["q"].isNumber()) question(c, m);
   else if (m["x"].isNumber()) transfer(c, m);
   else if (m.has("hello")) c.wire.talk(hello(c));

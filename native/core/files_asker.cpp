@@ -53,6 +53,7 @@ struct Asker::Transfer {
   Json shown;        // … that
   std::unique_ptr<Notes> notes;
   // of this connection
+  Wire* wire = nullptr;
   uint32_t x = 0;
   std::unique_ptr<Walk> walk;
   std::unique_ptr<Sending> sending;
@@ -60,6 +61,8 @@ struct Asker::Transfer {
   disk::Dir hereDir;
   std::vector<Taking::There> found, question;
   bool tooFull = false;
+  uint64_t need = 0;            // (of the question: what is to come,
+  std::optional<uint64_t> room; //  and what is free there)
   std::map<size_t, std::string> shas, sent; // of what went over; of all that was read here
   std::map<size_t, int> tries;
   struct Result {
@@ -97,7 +100,7 @@ struct Asker::Transfer {
   }
 };
 
-Asker::Asker(Loop& loop, Wire::Out out, Tell tell, Setup setup) : loop_(loop), out_(std::move(out)), tell_(std::move(tell)), setup_(std::move(setup)) {
+Asker::Asker(Loop& loop, Tell tell, Setup setup) : loop_(loop), tell_(std::move(tell)), setup_(std::move(setup)) {
   load();
   changed();
 }
@@ -107,24 +110,20 @@ Asker::~Asker() {
     if (t->taking) t->taking->close();
 }
 
-/* ------------------------------------------------ the connection */
+/* ------------------------------------------------ the connections */
 
-void Asker::opened(int channel, const std::string& host, const std::string& name) {
-  if (wire_) closed();
-  wire_.reset(new Wire(loop_, out_, channel));
-  wire_->take = [this](const Bytes& record) { contents(record); };
-  host_ = host;
-  hostName_ = name;
-  talk(Json::object().set("hello", 1).set("os", setup_.os).set("name", setup_.name));
+void Asker::opened(Wire& wire, const std::string& host) {
+  peers_[wire.channel] = Peer{&wire, host, Json()};
+  wire.talk(Json::object().set("hello", 1).set("os", setup_.os).set("name", setup_.name));
 }
 
-void Asker::closed() {
-  if (!wire_) return;
-  wire_->takeRest();
-  wire_.reset();
-  there_ = Json();
+void Asker::closed(int channel) {
+  auto it = peers_.find(channel);
+  if (it == peers_.end()) return;
+  const std::string host = it->second.host;
   for (auto& t : all_) {
-    if (!active(t->state) || !t->x) continue;
+    if (!active(t->state) || t->wire != it->second.wire) continue;
+    t->wire = nullptr;
     if (t->state == State::Asking) { // (the question stays; when it is answered there may be a connection again)
       const std::vector<Taking::There> question = t->question;
       suspend(*t, State::Asking, "");
@@ -133,15 +132,15 @@ void Asker::closed() {
       suspend(*t, State::Waiting, "offline");
     }
   }
-  tell_(of("there").set("files", false).set("why", "offline"));
+  peers_.erase(it);
+  tell_(of("there").set("host", host).set("files", false).set("why", "offline"));
 }
 
-void Asker::talk(const Json& m) {
-  if (wire_) wire_->talk(m);
-}
-
-void Asker::room(int channel, uint64_t gone) {
-  if (wire_ && wire_->channel == channel) wire_->room(gone);
+Asker::Peer* Asker::peer(const std::string& host) {
+  Peer* found = nullptr; // (the newest)
+  for (auto& p : peers_)
+    if ((host.empty() ? peers_.size() == 1 : p.second.host == host) && (!found || !p.second.hello.isNull())) found = &p.second;
+  return found;
 }
 
 Asker::Transfer* Asker::find(const std::string& id) {
@@ -150,46 +149,45 @@ Asker::Transfer* Asker::find(const std::string& id) {
   return nullptr;
 }
 
-Asker::Transfer* Asker::byNumber(const Json& x) {
+Asker::Transfer* Asker::byNumber(int channel, double x) {
   for (auto& t : all_)
-    if (t->x && double(t->x) == x.num(-1)) return t.get();
+    if (t->x && double(t->x) == x && t->wire && t->wire->channel == channel) return t.get();
   return nullptr;
 }
 
-void Asker::record(int channel, Bulk::Stream stream, Bytes record) {
-  if (!wire_ || wire_->channel != channel) return;
-  if (stream == Bulk::Talk) {
-    const Json m = Json::parse(std::string(record.begin(), record.end()));
-    if (m.has("hello")) {
-      there_ = m;
-      Json e = of("there");
-      for (const char* key : {"files", "why", "os", "name", "places"})
-        if (m.has(key)) e.set(key, m[key]);
-      tell_(e.set("host", host_));
-      for (auto it = toForget_.begin(); it != toForget_.end();) {
-        const bool now = it->second == host_;
-        const std::string id = it->first;
-        it = now ? toForget_.erase(it) : std::next(it);
-        if (now) forget(id);
-      }
-      return again();
-    }
-    if (m["q"].isNumber()) {
-      if (m["q"].num() == 0) return; // (ours: nobody waits for it)
-      Json a = of("answer").set("ask", m["q"]);
-      for (const char* key : {"rows", "end", "no", "path", "free", "name", "more"})
-        if (m.has(key)) a.set(key, m[key]);
-      return tell_(a);
-    }
-    if (Transfer* t = byNumber(m["x"])) onTransfer(*t, m);
-    return;
+void Asker::said(int channel, const Json& m) {
+  auto it = peers_.find(channel);
+  if (it == peers_.end()) return;
+  Peer& p = it->second;
+  if (m.has("hello")) {
+    p.hello = m;
+    tellThere(p);
+    std::vector<std::string> now;
+    for (const auto& f : toForget_)
+      if (f.second == p.host) now.push_back(f.first);
+    for (const std::string& id : now) forget(id);
+    return again();
   }
-  wire_->came(std::move(record));
+  if (m["q"].isNumber()) {
+    if (m["q"].num() == 0) return; // (ours: nobody waits for it)
+    Json a = of("answer").set("ask", m["q"]);
+    for (const char* key : {"rows", "end", "no", "path", "free", "name", "more"})
+      if (m.has(key)) a.set(key, m[key]);
+    return tell_(a);
+  }
+  if (Transfer* t = byNumber(channel, m["x"].num(-1))) onTransfer(*t, m);
 }
 
-void Asker::contents(const Bytes& record) {
+void Asker::tellThere(const Peer& p) {
+  Json e = of("there").set("host", p.host);
+  for (const char* key : {"files", "why", "os", "name", "places"})
+    if (p.hello.has(key)) e.set(key, p.hello[key]);
+  tell_(e);
+}
+
+void Asker::came(int channel, const Bytes& record) {
   Head h;
-  Transfer* t = readHead(record.data(), record.size(), h) ? byNumber(Json(double(h.x))) : nullptr;
+  Transfer* t = readHead(record.data(), record.size(), h) ? byNumber(channel, h.x) : nullptr;
   if (!t || !t->taking || t->state != State::Moving) return;
   if (setup_.writing) setup_.writing(record.size());
   if (!t->taking->take(h, record.data() + kRecHead, record.size() - kRecHead)) finish(*t, State::Failed, "rules");
@@ -202,14 +200,22 @@ void Asker::ask(const Json& r) {
   const std::string& what = r["do"].str();
   if (r.has("here") && !r.has("place")) return local(r);
   if (what == "list" || what == "find" || what == "folder" || what == "stop") {
-    if (there_.isNull()) return tell_(of("answer").set("ask", r["ask"]).set("no", "offline"));
+    Peer* p = peer(r["host"].str(""));
+    if (!p || p->hello.isNull()) return what == "stop" ? void() : tell_(of("answer").set("ask", r["ask"]).set("no", "offline"));
     Json m = Json::object().set("q", r["ask"]).set("do", what);
     for (const char* key : {"place", "way", "hidden", "text", "name"})
       if (r.has(key)) m.set(key, r[key]);
-    return talk(m);
+    return p->wire->talk(m);
   }
   if (what == "put" || what == "get") return make(r);
-  if (what == "state") return tellApp();
+  if (what == "state") { // (a window that was opened later: everything that was told is told again)
+    for (const auto& p : peers_)
+      if (!p.second.hello.isNull()) tellThere(p.second);
+    tellApp();
+    for (const auto& t : all_)
+      if (t->state == State::Asking) asks(*t);
+    return;
+  }
   Transfer* t = find(r["id"].str(""));
   if (!t) return;
   if (what == "choose") return choose(*t, r);
@@ -292,6 +298,11 @@ void Asker::local(const Json& r) {
   const int ask = int(r["ask"].num());
   auto answer = [&](Json a) { tell_(a.set("type", "files").set("what", "answer").set("ask", ask)); };
   if (what == "stop") return void(searches_.erase(ask));
+  if (what == "list" && r["here"].str("").empty()) { // (the drives)
+    Json rows = Json::array();
+    for (const disk::Root& root : disk::roots()) rows.push(Json::array().push(root.name).push("v").push(root.free ? text(*root.free) : "").push(0).push(false).push(root.path));
+    return answer(Json::object().set("rows", rows).set("end", true).set("path", ""));
+  }
   disk::Error e;
   const disk::Dir d = disk::Dir::open(r["here"].str(""), e);
   if (!d) return answer(Json::object().set("no", disk::word(e)));
@@ -323,16 +334,19 @@ void Asker::make(const Json& r) {
   std::unique_ptr<Transfer> t(new Transfer);
   t->id = randomHex(16);
   t->put = put;
-  t->host = host_;
-  t->hostName = hostName_;
   t->place = r["place"].str("");
-  for (const Json& p : there_["places"].items())
-    if (p["id"].str("") == t->place) t->placeName = p["name"].str("");
+  const Peer* to = peer(r["host"].str(""));
+  if (to) {
+    t->host = to->host;
+    t->hostName = to->hello["name"].str("");
+    for (const Json& p : to->hello["places"].items())
+      if (p["id"].str("") == t->place) t->placeName = p["name"].str("");
+  }
   for (const Json& name : r["way"].items()) t->way.push_back(name.str(""));
   for (const Json& one : r[put ? "from" : "names"].items()) t->what.push_back(one.str(""));
   t->here = put ? "" : r["to"].str("");
   t->at = nowMs();
-  const char* no = there_.isNull() ? "offline" : t->what.empty() || (!put && t->here.empty()) ? "missing" : mayNot(*t);
+  const char* no = !to ? "offline" : t->what.empty() || (!put && t->here.empty()) ? "missing" : mayNot(*t);
   if (*no) return tell_(of("refused").set("ask", r["ask"]).set("no", no));
   t->notes = Notes::open(setup_.notes, t->id + kRuns);
   t->note(Json::object()
@@ -356,11 +370,11 @@ void Asker::make(const Json& r) {
 
 /* ------------------------------------------------ whose turn it is */
 
-const char* Asker::mayNot(const Transfer& t) const {
-  if (!wire_ || there_.isNull()) return "offline";
-  if (t.host != host_) return "host";
-  if (!there_["files"].b(false)) return there_["why"].str() == "control" ? "control" : "off";
-  for (const Json& p : there_["places"].items())
+const char* Asker::mayNot(const Transfer& t) {
+  const Peer* to = t.host.empty() ? nullptr : peer(t.host);
+  if (!to || to->hello.isNull()) return "offline";
+  if (!to->hello["files"].b(false)) return to->hello["why"].str("") == "control" ? "control" : "off";
+  for (const Json& p : to->hello["places"].items())
     if (p["id"].str("") == t.place) return p[t.put ? "write" : "read"].b(false) ? "" : "denied";
   return "denied";
 }
@@ -429,6 +443,7 @@ void Asker::start(Transfer& t) {
   t.tries.clear();
   t.found.clear();
   t.results.clear();
+  if (!t.put || t.listed) t.wire = peer(t.host)->wire;
   if (t.put) startPut(t);
   else startGet(t);
   changed();
@@ -463,7 +478,7 @@ void Asker::startPut(Transfer& t) {
     if (d) t.tree.tops[int64_t(top.first)] = d;
     else t.tree.tops.erase(int64_t(top.first));
   }
-  talk(Json::object().set("x", double(t.x)).set("do", "put").set("id", t.id).set("place", t.place).set("way", wayOf(t.way)));
+  t.wire->talk(Json::object().set("x", double(t.x)).set("do", "put").set("id", t.id).set("place", t.place).set("way", wayOf(t.way)));
   sendList(t);
 }
 
@@ -472,18 +487,18 @@ void Asker::startGet(Transfer& t) {
   t.state = t.listed ? State::Looking : State::Listing;
   Json m = Json::object().set("x", double(t.x)).set("do", "get").set("id", t.id).set("place", t.place).set("way", wayOf(t.way));
   if (t.listed) m.set("again", true);
-  talk(m);
+  t.wire->talk(m);
   if (t.listed) return sendList(t);
   t.tree = Tree();
   t.namesBytes = 0;
   t.left.clear();
-  wire_->talkAll(Json::object().set("x", double(t.x)), "names", wayOf(t.what));
-  talk(Json::object().set("x", double(t.x)).set("do", "walk"));
+  t.wire->talkAll(Json::object().set("x", double(t.x)), "names", wayOf(t.what));
+  t.wire->talk(Json::object().set("x", double(t.x)).set("do", "walk"));
 }
 
 /** The whole list, as fast as it goes; then what is known of it. */
 void Asker::sendList(Transfer& t) {
-  wire_->add(t.x, [this, &t, x = double(t.x), at = size_t(0)](size_t, Wire::Next& n) mutable {
+  t.wire->add(t.x, [&t, x = double(t.x), at = size_t(0)](size_t, Wire::Next& n) mutable {
     const List& items = t.tree.items;
     if (at < items.size()) {
       const std::string s = Json::object().set("x", x).set("rows", rows(items, at)).dump();
@@ -492,8 +507,8 @@ void Asker::sendList(Transfer& t) {
       return Sending::Step::Record;
     }
     const Json last = Json::object().set("x", x).set("do", "listed").set("items", double(items.size()));
-    if (t.put) wire_->talkAll(Json::object().set("x", x), "have", ranges(items.size(), [&](size_t i) { return !items[i].folder && t.mark[i] != Transfer::Open; }));
-    talk(last);
+    if (t.put) t.wire->talkAll(Json::object().set("x", x), "have", ranges(items.size(), [&](size_t i) { return !items[i].folder && t.mark[i] != Transfer::Open; }));
+    t.wire->talk(last);
     return Sending::Step::Over;
   });
 }
@@ -615,16 +630,22 @@ void Asker::looked(Transfer& t, std::optional<uint64_t> room) {
   if (t.begun && t.tooFull) return suspend(t, State::Paused, "full");
   if (t.question.empty() && !t.tooFull) return go(t);
   t.state = State::Asking;
+  t.need = need;
+  t.room = room;
+  asks(t);
+  changed();
+}
+
+void Asker::asks(const Transfer& t) {
   Json list = Json::array();
   for (const Taking::There& f : t.question) {
     if (list.size() >= kMostAsked) break;
     const Item& i = t.tree.items[f.index];
     list.push(Json::array().push(double(f.index)).push(pathOf(t.tree.items, f.index)).push(text(i.size)).push(double(i.modified)).push(text(f.size)).push(double(f.modified)).push(f.why));
   }
-  Json q = describe(t).set("type", "files").set("what", "ask").set("list", list).set("count", double(t.question.size())).set("need", text(need)).set("short", t.tooFull);
-  if (room) q.set("free", text(*room));
+  Json q = describe(t).set("type", "files").set("what", "ask").set("list", list).set("count", double(t.question.size())).set("need", text(t.need)).set("short", t.tooFull);
+  if (t.room) q.set("free", text(*t.room));
   tell_(q);
-  changed();
 }
 
 void Asker::choose(Transfer& t, const Json& r) {
@@ -674,8 +695,8 @@ void Asker::go(Transfer& t) {
     if (!o.second.name.empty()) row.push(o.second.name);
     said.push(row);
   }
-  wire_->talkAll(Json::object().set("x", double(t.x)), "one", said);
-  talk(Json::object().set("x", double(t.x)).set("do", "go"));
+  t.wire->talkAll(Json::object().set("x", double(t.x)), "one", said);
+  t.wire->talk(Json::object().set("x", double(t.x)).set("do", "go"));
 }
 
 /** The files. */
@@ -684,10 +705,10 @@ void Asker::move(Transfer& t, const std::optional<Part>& part) {
   if (!t.begun) t.note(Json::object().set("begun", true));
   t.begun = true;
   if (!t.put) {
-    wire_->talkAll(Json::object().set("x", double(t.x)), "want", ranges(t.mark.size(), [&](size_t i) { return t.toCome(i); }));
+    t.wire->talkAll(Json::object().set("x", double(t.x)), "want", ranges(t.mark.size(), [&](size_t i) { return t.toCome(i); }));
     Json give = Json::object().set("x", double(t.x)).set("do", "give");
     if (part) give.set("part", Json::array().push(double(part->index)).push(text(part->length)).push(FileHash::hex(part->sha)));
-    talk(give);
+    t.wire->talk(give);
   } else {
     t.part.reset();
     if (part) t.part = std::make_pair(part->index, part->length);
@@ -702,10 +723,14 @@ void Asker::move(Transfer& t, const std::optional<Part>& part) {
     if (part) t.sending->goOnFrom(*part), t.sending->add(part->index);
     for (size_t i = 0; i < t.mark.size(); i++)
       if (t.toCome(i) && (!part || part->index != i)) t.sending->add(i);
-    wire_->add(t.x, [of](size_t piece, Wire::Next& n) { return of->sending->next(piece, n.record); });
+    send(t);
   }
   changed();
   allMarked(t);
+}
+
+void Asker::send(Transfer& t) {
+  if (!t.wire->has(t.x)) t.wire->add(t.x, [of = &t](size_t piece, Wire::Next& n) { return of->sending->next(piece, n.record); });
 }
 
 /* ------------------------------------------------ what the other end says of it */
@@ -713,7 +738,7 @@ void Asker::move(Transfer& t, const std::optional<Part>& part) {
 void Asker::onTransfer(Transfer& t, const Json& m) {
   if (m.has("no")) {
     const std::string why = m["no"].str("");
-    wire_->drop(t.x);
+    t.wire->drop(t.x);
     t.x = 0; // (it is over there: nothing more is said about it)
     return suspend(t, State::Paused, why);
   }
@@ -838,13 +863,9 @@ void Asker::fileBad(Transfer& t, size_t i, const std::string& why, bool more) {
   const bool once = more && t.tries[i]++ < kTries;
   if (t.put && t.sending) {
     t.sending->skip(i);
-    if (once) t.sending->add(i);
-    if (once && !wire_->has(t.x)) {
-      Transfer* of = &t;
-      wire_->add(t.x, [of](size_t piece, Wire::Next& n) { return of->sending->next(piece, n.record); });
-    }
+    if (once) t.sending->add(i), send(t);
   } else if (!t.put && t.x && t.state == State::Moving) {
-    talk(Json::object().set("x", double(t.x)).set("do", once ? "again" : "skip").set("i", double(i)));
+    t.wire->talk(Json::object().set("x", double(t.x)).set("do", once ? "again" : "skip").set("i", double(i)));
   }
   if (once) return;
   t.mark[i] = Transfer::Bad;
@@ -867,7 +888,7 @@ void Asker::settle(Transfer& t) {
 void Asker::allMarked(Transfer& t) {
   if (t.done + t.skipped + t.bad.size() < t.files) return;
   t.state = State::Ending;
-  talk(Json::object().set("x", double(t.x)).set("do", "end").set("files", double(t.shas.size())).set("sha", summary(t.tree.items, t.shas)));
+  t.wire->talk(Json::object().set("x", double(t.x)).set("do", "end").set("files", double(t.shas.size())).set("sha", summary(t.tree.items, t.shas)));
   changed();
 }
 
@@ -879,10 +900,11 @@ void Asker::suspend(Transfer& t, State s, const std::string& why) {
   t.sending.reset();
   t.walk.reset();
   t.hereDir = disk::Dir();
-  if (wire_ && t.x) {
-    wire_->drop(t.x);
-    talk(Json::object().set("x", double(t.x)).set("do", "leave"));
+  if (t.wire && t.x) {
+    t.wire->drop(t.x);
+    t.wire->talk(Json::object().set("x", double(t.x)).set("do", "leave"));
   }
+  t.wire = nullptr;
   t.x = 0;
   t.results.clear();
   t.found.clear();
@@ -924,15 +946,16 @@ void Asker::cancel(Transfer& t) {
     t.part.reset();
   }
   finish(t, State::Cancelled, "");
-  if (t.put && t.listed && !there_.isNull() && t.host == host_) {
-    toForget_.erase(t.id);
-    forget(t.id);
-  }
+  if (t.put && t.listed) forget(t.id);
 }
 
-/** Tells the keeper that this one does not go on. */
+/** Tells the keeper that this one does not go on, if it can be told now. */
 void Asker::forget(const std::string& id) {
-  talk(Json::object().set("q", 0).set("do", "forget").set("id", id));
+  auto it = toForget_.find(id);
+  Peer* to = it == toForget_.end() ? nullptr : peer(it->second);
+  if (!to || to->hello.isNull()) return;
+  toForget_.erase(it);
+  to->wire->talk(Json::object().set("q", 0).set("do", "forget").set("id", id));
   Transfer* t = find(id);
   if (!t) return;
   if (const std::unique_ptr<Notes> n = Notes::open(setup_.notes, id + kOver)) n->add(Json::object().set("over", describe(*t)), true);

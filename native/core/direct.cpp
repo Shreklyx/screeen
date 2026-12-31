@@ -718,6 +718,7 @@ struct DirectEndpoint::Peer {
   std::deque<Bytes> partsOut;
   size_t partsOutBytes = 0, partsLow = kPartsLowMin;
   bool partsGiven = false;
+  uint64_t tcpGiven = 0, tcpPicture = 0; // bytes the socket got; … up to the end of the picture's newest part (see giveTcp)
   // the WebSocket path, receiving: the frame coming in parts, its next part, and the bytes of it so far
   std::optional<uint32_t> partsFrame;
   uint16_t partsNext = 0;
@@ -897,14 +898,20 @@ DirectEndpoint::Peer* DirectEndpoint::bySession(uint32_t s) {
 
 void DirectEndpoint::onReadable() {
   static thread_local std::vector<uint8_t> buf(65536);
+  bool more = true;
   for (int i = 0; i < 256; i++) {
     Rinfo from;
     int n = socket_.recvFrom(buf.data(), buf.size(), from.address, from.port);
-    if (n < 0) break;
+    if (n < 0) {
+      more = false;
+      break;
+    }
     onMessage(buf.data(), size_t(n), from);
     if (closed_) return;
   }
-  pumpBulks();
+  // (packets of files take only the time that is left: while others still wait here to be read – the picture's, the
+  // mouse's among them – no more than a few go out)
+  pumpBulks(more ? kBulkPackets / 4 : kBulkPackets);
 }
 
 void DirectEndpoint::resolveServer(uint16_t port, std::function<void(bool)> done) {
@@ -1126,7 +1133,7 @@ void DirectEndpoint::openTcp(Peer& p) {
     onLoop([this, data](Peer& q) {
       Rinfo from{"tcp:" + std::to_string(q.session), 0, true, false};
       onMessage(data->data(), data->size(), from);
-      if (!closed_) pumpBulks();
+      if (!closed_) pumpBulks(kBulkPackets);
     });
   };
   ev.closed = [onLoop] {
@@ -1175,11 +1182,25 @@ void DirectEndpoint::setState(Peer& p, const std::string& state, const Json& dia
 
 /* ---- sending packets */
 
+/** Into the WebSocket – which says only how much waits in it altogether: how much of that came after the picture's newest
+ *  part (files' packets, confirmations, the sound) is counted here. */
+void DirectEndpoint::giveTcp(Peer& p, const Bytes& packet, bool picture) {
+  p.tcp->sendBinary(packet.data(), packet.size());
+  p.tcpGiven += packet.size() + 14; // (with a message's own head, at most)
+  if (picture) p.tcpPicture = p.tcpGiven;
+}
+
+/** What still waits here of the picture, and before it in the line. */
+size_t DirectEndpoint::pictureWaits(const Peer& p) const {
+  const uint64_t buffered = p.tcp->bufferedAmount(), after = p.tcpGiven - p.tcpPicture;
+  return p.partsOutBytes + size_t(buffered > after ? buffered - after : 0);
+}
+
 void DirectEndpoint::transmit(const Bytes& packet, const std::string& address, uint16_t port) {
   if (address.compare(0, 4, "tcp:") == 0) {
     Peer* p = bySession(uint32_t(std::stoul(address.substr(4))));
     // (control messages: always – what waits in the socket is kept small by the frames' parts, see pumpParts)
-    if (p && p->tcp && p->tcpReady && p->tcp->bufferedAmount() < 2 * kTcpQueueMax) p->tcp->sendBinary(packet.data(), packet.size());
+    if (p && p->tcp && p->tcpReady && p->tcp->bufferedAmount() < 2 * kTcpQueueMax) giveTcp(*p, packet, false);
     return;
   }
   if (!socket_.valid()) return;
@@ -1412,7 +1433,7 @@ void DirectEndpoint::onMessage(const uint8_t* msg, size_t n, const Rinfo& from) 
       else p.bulk->onAck(body.data(), body.size(), t);
       p.bulkAt = t;
       // (many at once: answered on the way, so that the other end goes on evenly)
-      if (++p.bulkGot >= 8) pumpBulk(p, t);
+      if (++p.bulkGot >= 8) pumpBulk(p, t, 0);
       break;
     case BYE:
       p.path.reset();
@@ -2141,9 +2162,11 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
       late = t - oldest.at - base > (oldest.key ? kKeyQueueMs : kTcpQueueMs);
     }
     // before the first confirmation (or from a viewer that sends none): what the socket holds, ~150 ms of
-    // video at most
+    // video at most. (A picture of its own waits for nothing: the one before it must be out – what a file sent since
+    // does not count.)
     double limit = std::max(256.0 * 1024, bitrate_ / 8 * 0.15);
-    bool full = late || queued > kTcpQueueMax || (!p.acks && queued > limit) || (meta.independent && queued > 0);
+    const double picture = double(pictureWaits(p));
+    bool full = late || queued > kTcpQueueMax || (!p.acks && picture > limit) || (meta.independent && picture > 0);
     if (meta.independent && full) {
       ++p.droppedVideo;
       return;
@@ -2186,7 +2209,7 @@ void DirectEndpoint::sendWhole(Peer& p, const MediaMeta& meta, uint32_t frameId,
     p.wireSent += packet.size();
     if (!video) p.audioWire += packet.size();
     if (!queue) {
-      p.tcp->sendBinary(packet.data(), packet.size());
+      giveTcp(p, packet, video);
       continue;
     }
     p.partsOutBytes += packet.size();
@@ -2226,7 +2249,7 @@ void DirectEndpoint::pumpParts() {
     }
     while (!p.partsOut.empty() && buffered < p.partsLow) {
       Bytes& b = p.partsOut.front();
-      p.tcp->sendBinary(b.data(), b.size());
+      giveTcp(p, b, true);
       buffered += b.size();
       p.partsOutBytes -= b.size();
       p.partsOut.pop_front();
@@ -2464,7 +2487,7 @@ std::optional<Bulk::Stats> DirectEndpoint::bulkStats(const std::string& id) cons
 }
 
 /** Its turn: only when nothing of the picture or the sound waits here for its own (its answers go in any case). */
-void DirectEndpoint::pumpBulk(Peer& p, double t) {
+void DirectEndpoint::pumpBulk(Peer& p, double t, int packets) {
   p.bulkGot = 0;
   p.bulkBehind = false;
   if (!p.bulk || !p.path || p.state != "connected") {
@@ -2480,7 +2503,7 @@ void DirectEndpoint::pumpBulk(Peer& p, double t) {
                           : p.active || p.latest || !p.repairs.empty() || !p.out.empty();
   p.bulk->setPiece(tcp ? kBulkPiece : kMtu - kHeader - kTag - Bulk::kHead);
   p.bulk->setBusy(t - p.mediaAt < 1000);
-  double wait = p.bulk->pump(t, behind ? 0 : kBulkPackets);
+  double wait = p.bulk->pump(t, behind ? 0 : packets);
   if (behind && wait >= 0) {
     p.bulkBehind = true;
     wait = std::max(wait, 1.0);
@@ -2489,13 +2512,13 @@ void DirectEndpoint::pumpBulk(Peer& p, double t) {
 }
 
 /** Everybody's turn whose time has come; then what arrived is handed on. */
-void DirectEndpoint::pumpBulks() {
+void DirectEndpoint::pumpBulks(int packets) {
   const double t = nowMs();
   std::vector<std::string> told;
   for (auto& kv : peers_) {
     Peer& p = *kv.second;
     if (!p.bulk) continue;
-    if (p.bulkAt >= 0 && p.bulkAt <= t) pumpBulk(p, t);
+    if (p.bulkAt >= 0 && p.bulkAt <= t) pumpBulk(p, t, packets);
     if (!p.bulkIn.empty() || p.bulkBroken || (p.bulkBelow && p.bulk->waiting() < p.bulkBelow)) told.push_back(kv.first);
   }
   for (const std::string& id : told) {
@@ -2542,7 +2565,7 @@ void DirectEndpoint::scheduleBulk() {
     if (alive.expired() || !*alive.lock() || turn != bulkTurn_) return;
     bulkTimer_ = 0;
     bulkDue_ = -1;
-    pumpBulks();
+    pumpBulks(kBulkPackets);
   };
   const double wait = at - nowMs();
   if (wait > 0.05) bulkTimer_ = loop_.setTimer(std::max(0.2, wait), on);

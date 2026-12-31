@@ -7,11 +7,13 @@
 #include <cstring>
 #include <deque>
 #include <chrono>
+#include <iterator>
 #include <regex>
 #include <thread>
 #include <utility>
 
 #include "clock.h"
+#include "exchange.h"
 #include "sound_json.h"
 
 namespace ss {
@@ -382,6 +384,7 @@ struct Engine::Impl {
     double controlRequest = 0; // latest request number on this direct connection (0 for older viewers)
     std::string controlPrompt; // local dialog token, invalidated on cancellation or disconnect
     double controlUntil = 0;
+    bool saidYes = false;      // … and the owner said yes to its control in this connection
     bool guest = false;    // came in with a temporary invitation: it only ever watches
     std::string invite;    // (which one)
   };
@@ -494,6 +497,7 @@ struct Engine::Impl {
     bool localGaming = false; // presentation hint only, never grants or removes privileges
     std::string profile; // the session's picture format (from the sharer's offer)
     bool deviceAuth = false; // control sessions: our paired computer, both device keys in the keys
+    std::string hostDev;     // … its own (proven)
     std::string ownHost; // … or (not paired) an approved one of the account: its key
   };
   std::unique_ptr<View> view;
@@ -1310,6 +1314,7 @@ struct Engine::Impl {
     auto it = viewers.find(id);
     if (it == viewers.end() || !it->second.direct) return;
     if (c["screen"].isNumber()) return onScreenAsked(id, c["screen"].num());
+    if (c["files"].isNumber()) return onPassageAsked(it->second);
     if (!c["want"].isBool()) return;
     Viewer& v = it->second;
     const double request = c["request"].num();
@@ -1363,8 +1368,11 @@ struct Engine::Impl {
       if (v.controlPrompt != prompt) return; // stale dialog, possibly from an earlier connection
       v.controlPrompt.clear();
       if (nowMs() >= v.controlUntil) return controlReply(v, false, "timeout");
+      if (allow) v.saidYes = true, tellPassage(v);
     } else if (!cfg.unattendedControl && allow) return;
     if (!allow) {
+      v.saidYes = false;
+      tellPassage(v);
       if (controller == id) endControl("taken", true);
       else { v.controlPrompt.clear(); controlReply(v, false, "denied"); }
       return;
@@ -1541,6 +1549,7 @@ struct Engine::Impl {
 
   void onViewControl(const Json& c) {
     if (c["sound"].isObject()) return onHostSound(sound::sourceFrom(c["sound"]));
+    if (c["files"].isObject()) return onPassage(c["files"]["v"].num(0) >= 1);
     if (c["typed"].isNumber()) return emit(Json::object().set("type", "typed").set("pieces", c["typed"].num()));
     if (c["screens"].isNumber()) {
       const int before = hostScreen;
@@ -1609,6 +1618,92 @@ struct Engine::Impl {
     ep->sendInput("host", packet.data(), packet.size());
   }
 
+  /* ------------------------------------------------ files, beside the session (exchange.h) */
+
+  struct Passage {
+    int channel = 0;
+    uint64_t written = 0; // (into both of its streams, the records' lengths and all)
+  };
+  std::map<std::string, Passage> passages; // by the other end's id here
+  int passageTimer = 0;
+
+  Passage* passage(const std::string& id, int channel) {
+    auto p = passages.find(id);
+    return p == passages.end() || p->second.channel != channel || !ep ? nullptr : &p->second;
+  }
+
+  void openPassage(const std::string& id, bool keeper, const std::string& peer, const std::string& name, bool allowed) {
+    if (passages.count(id) || !ep || !ep->openBulk(id)) return;
+    files::Wire::Out port; // (called on the exchange's thread)
+    port.write = [this, id](int channel, Bulk::Stream stream, Bytes record) {
+      loop.post([this, id, channel, stream, record = std::move(record)]() mutable {
+        const size_t n = record.size() + 4;
+        Passage* p = passage(id, channel);
+        if (p && ep->writeBulk(id, stream, std::move(record))) p->written += n;
+      });
+    };
+    port.askRoom = [this, id](int channel, size_t below) {
+      loop.post([this, id, channel, below] { if (passage(id, channel)) ep->askBulkRoom(id, below); });
+    };
+    port.release = [this, id](int channel, size_t n) {
+      loop.post([this, id, channel, n] { if (passage(id, channel)) ep->releaseBulk(id, n); });
+    };
+    passages[id].channel = cfg.exchange->open(std::move(port), keeper, peer, name, allowed);
+  }
+
+  void closePassage(const std::string& id) {
+    auto p = passages.find(id);
+    if (p == passages.end()) return;
+    const int channel = p->second.channel;
+    passages.erase(p);
+    cfg.exchange->close(channel);
+    if (ep) ep->closeBulk(id);
+  }
+
+  void passageEvents(DirectEndpoint::Events& ev) {
+    if (!cfg.exchange) return;
+    ev.bulk = [this](const std::string& id, Bulk::Stream stream, Bytes record) {
+      auto p = passages.find(id);
+      if (p != passages.end()) cfg.exchange->record(p->second.channel, stream, std::move(record));
+    };
+    ev.bulkRoom = [this](const std::string& id) {
+      auto p = passages.find(id);
+      if (p != passages.end()) cfg.exchange->room(p->second.channel, p->second.written - ep->bulkWaiting(id));
+    };
+    ev.bulkBroken = [this](const std::string& id) { closePassage(id); };
+  }
+
+  // sharer: the device's app asks whether this one can; the channel is open here before it hears so
+  void onPassageAsked(Viewer& v) {
+    if (cfg.exchange && controlSession(cfg.sessionType) && v.deviceAuth && !v.guest) openPassage(v.id, true, v.devicePub, v.deviceName, passageAllowed(v));
+    ep->sendControl(v.id, Json::object().set("files", Json::object().set("v", passages.count(v.id) ? 1 : 0)));
+  }
+  bool passageAllowed(const Viewer& v) const { return cfg.unattendedControl || v.saidYes; }
+  void tellPassage(const Viewer& v) {
+    auto p = passages.find(v.id);
+    if (p != passages.end()) cfg.exchange->allowed(p->second.channel, passageAllowed(v));
+  }
+
+  // viewer: asks until it hears (a CTRL packet may be lost); an app from before this never answers
+  void askPassage() {
+    loop.cancel(passageTimer);
+    passageTimer = 0;
+    if (!cfg.exchange || !view || !view->deviceAuth) return;
+    auto ask = [this] { if (ep && view) ep->sendControl("host", Json::object().set("files", 1)); };
+    ask();
+    passageTimer = loop.setTimer(500, [this, ask, tries = 0]() mutable {
+      if (++tries <= 20) return ask();
+      onPassage(false);
+    }, true);
+  }
+  void onPassage(bool yes) {
+    if (!passageTimer || !view) return;
+    loop.cancel(passageTimer);
+    passageTimer = 0;
+    if (yes) openPassage("host", false, view->hostDev, "", true);
+    else cfg.exchange->tooOld(view->hostDev);
+  }
+
   /* ------------------------------------------------ sharer */
 
   void ensureEndpoint(DirectEndpoint::Role role) {
@@ -1631,6 +1726,7 @@ struct Engine::Impl {
       ev.stats = [this](const std::string&, const Json& r) { if (view) view->report = r; };
       ev.media = [this](const MediaMeta& m, const uint8_t* d, size_t n) { onViewMedia(m, d, n); };
     }
+    passageEvents(ev);
     ev.log = [](const std::string&) {};
     ep.reset(new DirectEndpoint(loop, role, serverHost, tcpUrl, cfg.webSocket, ev));
     ep->forceRelay = cfg.forceRelay;
@@ -1902,6 +1998,8 @@ struct Engine::Impl {
     if (controller == v.id) endControl("gone", false);
     if (!v.direct) return;
     v.direct = false;
+    v.saidYes = false;
+    closePassage(v.id);
     if (ep) ep->removePeer(v.id);
     updateStreaming();
   }
@@ -2544,6 +2642,7 @@ struct Engine::Impl {
       deviceProof = device::proof(secret, "viewer", viewSession, view->mine.pub);
       psk = device::psk(secret, psk, viewSession, data["pub"].str(), view->mine.pub);
       view->deviceAuth = true;
+      view->hostDev = want;
     }
     view->negotiated = true;
     view->localGaming = !controlSession(viewKind) && data["localGaming"].b(false);
@@ -2568,6 +2667,7 @@ struct Engine::Impl {
       emit(Json::object().set("type", "view-link").set("up", true));
     }
     if (state == "connected" && !wasConnected && wantControl) askControl();
+    if (state == "connected" && !wasConnected) askPassage();
     view->path = info["path"].str("");
     view->aead = info["aead"].str(view->aead);
     if (info["rtt"].isNumber()) view->rtt = info["rtt"].num();
@@ -2638,6 +2738,9 @@ struct Engine::Impl {
       emit(Json::object().set("type", "view-link").set("up", false));
     }
     if (!view) return;
+    loop.cancel(passageTimer);
+    passageTimer = 0;
+    closePassage("host");
     view.reset();
     if (ep && ep->role() == DirectEndpoint::Role::Viewer) ep->removePeer("host");
   }
@@ -2856,7 +2959,10 @@ void Engine::setControlAllowed(bool on) {
 
 void Engine::setUnattended(bool on) {
   auto impl = impl_.get();
-  impl->loop.post([impl, on] { impl->cfg.unattendedControl = on; });
+  impl->loop.post([impl, on] {
+    impl->cfg.unattendedControl = on;
+    for (auto& kv : impl->viewers) impl->tellPassage(kv.second);
+  });
 }
 void Engine::pairedChanged() {
   auto impl = impl_.get();

@@ -109,6 +109,13 @@ class Dir {
   std::shared_ptr<const Handle> h_;
 };
 
+/** What a computer's folders begin with: its drives. */
+struct Root {
+  std::string path, name; // "C:\\", "/", "/Volumes/Ruca"; as the system calls it ("" on Windows: it has no name)
+  std::optional<uint64_t> free;
+};
+std::vector<Root> roots();
+
 /** A path cut into the folder it is in and its name. */
 bool split(const std::string& path, std::string& folder, std::string& name);
 
