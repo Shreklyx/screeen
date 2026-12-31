@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -260,6 +261,14 @@ int openFile(int dir, const std::string& name, int how, Error& e) {
   e = Error::None;
   return fd;
 }
+
+/** … to be written, by one program at a time. (A file system that knows no locks: then without.) */
+int openToWrite(int dir, const std::string& name, int how, Error& e) {
+  const int fd = openFile(dir, name, how, e);
+  if (fd < 0 || !calling([&] { return ::flock(fd, LOCK_EX | LOCK_NB); }) || errno != EWOULDBLOCK) return fd;
+  ::close(fd);
+  return e = Error::Busy, -1;
+}
 }  // namespace
 
 File Dir::read(const std::string& name, Error& e) const {
@@ -275,14 +284,14 @@ File Dir::read(const std::string& name, Error& e) const {
 
 File Dir::create(const std::string& name, Error& e) const {
   File f;
-  const int fd = h_ ? openFile(h_->fd, name, O_RDWR | O_CREAT | O_EXCL, e) : (e = Error::Missing, -1);
+  const int fd = h_ ? openToWrite(h_->fd, name, O_RDWR | O_CREAT | O_EXCL, e) : (e = Error::Missing, -1);
   if (fd >= 0) f.h_.reset(new File::Handle(fd));
   return f;
 }
 
 File Dir::reopen(const std::string& name, Error& e) const {
   File f;
-  const int fd = h_ ? openFile(h_->fd, name, O_RDWR, e) : (e = Error::Missing, -1);
+  const int fd = h_ ? openToWrite(h_->fd, name, O_RDWR, e) : (e = Error::Missing, -1);
   if (fd >= 0) f.h_.reset(new File::Handle(fd));
   return f;
 }

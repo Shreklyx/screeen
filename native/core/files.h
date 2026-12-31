@@ -106,11 +106,12 @@ class Wire {
 
 /* ------------------------------------------------ what outlives the app */
 
-/** Notes about one transfer: lines of JSON in a file, only ever added to. */
+/** Notes about one transfer: lines of JSON in a file, only ever added to. Whoever has it open has the transfer: another window
+ *  of the app (on Windows a program of its own), or the always-available agent, leaves it alone meanwhile. */
 class Notes {
  public:
-  /** Goes on with the file of this name, or begins it; nothing when it cannot be. */
-  static std::unique_ptr<Notes> open(const std::string& folder, const std::string& name);
+  /** Goes on with the file of this name, or begins it; nothing when it cannot be (busy: somebody has it). */
+  static std::unique_ptr<Notes> open(const std::string& folder, const std::string& name, bool* busy = nullptr);
   void add(const Json& line, bool now = false); // (now: it is on the disk when this returns)
   /** The lines there are; a last one that is not whole is not given. False: there is no such file. */
   static bool read(const std::string& folder, const std::string& name, const std::function<void(const Json& line)>& each);
@@ -129,6 +130,7 @@ class Notes {
 struct Setup {
   std::string notes;    // the folder for the notes (its whole path); "": nothing outlives the app
   std::string os, name; // this computer's
+  bool asks = true;     // false: only its owner's other devices ask here (the always-available agent)
   double keepDays = 14; // the keeper: what is half here, and nobody came back for, is removed after so long
   double cleanAfterMs = 20000; // … first looked for so long after the start
   // tests: the disk as if it were almost full, or slow
@@ -268,7 +270,8 @@ class Asker {
   void finish(Transfer& t, State s, const std::string& why);
   void cancel(Transfer& t);
   void forget(const std::string& id);
-  void load();
+  void forgetHere(Transfer& t);
+  void look();
   bool loadAll(Transfer& t, const std::string& ending) const;
   void prune();
   Json describe(const Transfer& t) const;

@@ -366,6 +366,9 @@ void Keeper::listed(Caller& c, Job& j, const Json& m) {
     if (!eachIn(r, items.size(), [&](size_t i) { have[i] = true; })) return end(c, x, "list");
   j.ranges.clear();
   const std::string notes = j.id + kEnding;
+  bool busy = false;
+  j.notes = Notes::open(setup_.notes, notes, &busy);
+  if (busy) return end(c, x, "busy"); // (the computer's other program has it, on a connection it does not know to be gone yet)
   // what is known here of an earlier connection: files that are done, though the other end may not have heard it, and how much
   // of the last one is safe
   struct Known {
@@ -413,7 +416,6 @@ void Keeper::listed(Caller& c, Job& j, const Json& m) {
     j.done++, j.doneBytes += items[k.first].size;
     c.wire.talk(Json::object().set("x", x).set("done", Json::array().push(double(k.first)).push(k.second.sha).push(k.second.name)));
   }
-  j.notes = Notes::open(setup_.notes, notes);
   if (j.notes && path.empty()) j.notes->add(Json::object().set("id", j.id).set("from", c.device).set("name", c.name).set("path", j.path).set("at", nowMs()));
   Wire* w = &c.wire;
   Job* job = &j;

@@ -124,6 +124,8 @@ static void play(const Json& c) {
       else if (what == "folder") p.makeFolder(b(1), t(2));
       else if (what == "copy") p.copy(b(1), rows);
       else if (what == "put") p.put(names);
+      else if (what == "mark") p.mark(b(1), rows);
+      else if (what == "paste") p.pasteMarked(b(1));
       else if (what == "press") p.press(t(1), t(2));
       else if (what == "later") p.later();
       else if (what == "giveUp") p.giveUp();

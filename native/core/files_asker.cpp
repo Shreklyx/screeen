@@ -101,7 +101,7 @@ struct Asker::Transfer {
 };
 
 Asker::Asker(Loop& loop, Tell tell, Setup setup) : loop_(loop), tell_(std::move(tell)), setup_(std::move(setup)) {
-  load();
+  look();
   changed();
 }
 
@@ -113,6 +113,7 @@ Asker::~Asker() {
 /* ------------------------------------------------ the connections */
 
 void Asker::opened(Wire& wire, const std::string& host) {
+  look();
   peers_[wire.channel] = Peer{&wire, host, Json()};
   wire.talk(Json::object().set("hello", 1).set("os", setup_.os).set("name", setup_.name));
 }
@@ -209,6 +210,7 @@ void Asker::ask(const Json& r) {
   }
   if (what == "put" || what == "get") return make(r);
   if (what == "state") { // (a window that was opened later: everything that was told is told again)
+    look();
     for (const auto& p : peers_)
       if (!p.second.hello.isNull()) tellThere(p.second);
     tellApp();
@@ -228,7 +230,7 @@ void Asker::ask(const Json& r) {
     return again();
   }
   if (what == "retry" && t->state == State::Failed) { // only what did not come
-    if (!t->whole && !loadAll(*t, kOver)) return;
+    if (!t->whole && !loadAll(*t, kOver)) return forgetHere(*t);
     t->notes.reset();
     Notes::rename(setup_.notes, t->id + kOver, t->id + kRuns);
     t->notes = Notes::open(setup_.notes, t->id + kRuns);
@@ -243,12 +245,7 @@ void Asker::ask(const Json& r) {
   }
   if (what == "forget" && over(t->state)) {
     Notes::remove(setup_.notes, t->id + kOver);
-    for (auto it = all_.begin(); it != all_.end(); ++it)
-      if (it->get() == t) {
-        all_.erase(it);
-        break;
-      }
-    return changed();
+    return forgetHere(*t);
   }
   if (what == "details" || what == "sums") {
     Transfer full;
@@ -290,6 +287,12 @@ void Asker::ask(const Json& r) {
     }
     tell_(of("sums").set("id", t->id).set("to", r["to"]).set("files", double(lines.size())).set("no", disk::word(e)));
   }
+}
+
+/** Out of the list. (Its notes are gone already: another window goes on with it, or it was to be so.) */
+void Asker::forgetHere(Transfer& t) {
+  all_.erase(std::remove_if(all_.begin(), all_.end(), [&](const auto& one) { return one.get() == &t; }), all_.end());
+  changed();
 }
 
 /** The same questions about this computer's own folders (by their path): nobody else is asked. */
@@ -1027,17 +1030,22 @@ bool Asker::loadAll(Transfer& t, const std::string& ending) const {
   return t.whole = true;
 }
 
-void Asker::load() {
+/** What the notes know and we do not: at the start, and later what another window began that is closed by now. */
+void Asker::look() {
+  if (!setup_.asks) return;
+  const size_t before = all_.size();
   for (const disk::Entry& one : Notes::all(setup_.notes, kRuns)) {
     std::unique_ptr<Transfer> t(new Transfer);
     t->id = one.name.substr(0, one.name.size() - (sizeof kRuns - 1));
-    if (!loadAll(*t, kRuns)) continue;
+    if (find(t->id)) continue;
+    t->notes = Notes::open(setup_.notes, one.name); // (nothing: it belongs to a window that is there)
+    if (!t->notes || !loadAll(*t, kRuns)) continue;
     t->state = State::Paused;
     if (t->why.empty() || t->why == "offline") t->why = "restart";
-    t->notes = Notes::open(setup_.notes, one.name);
     all_.push_back(std::move(t));
   }
   for (const disk::Entry& one : Notes::all(setup_.notes, kOver)) {
+    if (find(one.name.substr(0, one.name.size() - (sizeof kOver - 1)))) continue;
     const Json last = Notes::last(setup_.notes, one.name)["over"];
     if (!last.isObject()) continue;
     std::unique_ptr<Transfer> t(new Transfer);
@@ -1053,8 +1061,10 @@ void Asker::load() {
     if (last["forget"].b(false)) toForget_[t->id] = t->host;
     all_.push_back(std::move(t));
   }
+  if (all_.size() == before) return;
   std::sort(all_.begin(), all_.end(), [](const auto& a, const auto& b) { return a->at < b->at; });
   prune();
+  changed();
 }
 
 void Asker::prune() {

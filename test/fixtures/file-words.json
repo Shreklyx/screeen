@@ -249,6 +249,35 @@
       ]
     },
     {
+      "name": "copied in one list, pasted in the other: into the folder that is open by then",
+      "host": "pc", "hostName": "Dolgozó", "home": "/Users/x",
+      "steps": [
+        {"event": {"what": "answer", "ask": -1, "rows": [["a.txt", "f", "3", 0, false], ["Képek", "d", "0", 0, false], ["régi", "l", "0", 0, false]], "end": true, "path": "/Users/x"}},
+        {"event": {"what": "there", "host": "pc", "files": true, "places": [{"id": "d", "name": "Letöltések", "read": true, "write": true}, {"id": "b", "name": "Bedobó", "read": false, "write": true}]}},
+        {"do": ["mark", false, [1]]},
+        {"notice": "1 elem kijelölve. Nyisd meg a célmappát a másik oldalon, és illeszd be oda."},
+        {"asked": [{"do": "list", "here": "/Users/x", "hidden": false}, {"do": "state"}]},
+        {"do": ["paste", false]},
+        {"notice": ""},
+        {"do": ["paste", true]},
+        {"notice": "Nyiss meg egy mappát a másik gépen."},
+        {"do": ["open", true, 0]},
+        {"event": {"what": "answer", "ask": -1, "rows": [["Munka", "d", "0", 0, false], ["b.txt", "f", "3", 0, false]], "end": true}},
+        {"do": ["open", true, 0]},
+        {"do": ["paste", true]},
+        {"asked": [{"do": "list", "hidden": false, "host": "pc", "place": "d", "way": []}, {"do": "list", "hidden": false, "host": "pc", "place": "d", "way": ["Munka"]}, {"do": "put", "from": ["/Users/x/a.txt"], "host": "pc", "place": "d", "way": ["Munka"]}]},
+        {"do": ["up", true]},
+        {"event": {"what": "answer", "ask": -1, "rows": [["Munka", "d", "0", 0, false], ["b.txt", "f", "3", 0, false]], "end": true}},
+        {"do": ["mark", true, [0, 1]]},
+        {"do": ["open", false, 0]},
+        {"do": ["paste", false]},
+        {"asked": [{"do": "list", "hidden": false, "host": "pc", "place": "d", "way": []}, {"do": "list", "here": "/Users/x/Képek", "hidden": false}, {"do": "get", "host": "pc", "names": ["Munka", "b.txt"], "place": "d", "to": "/Users/x/Képek", "way": []}]},
+        {"do": ["mark", false, [2]]},
+        {"do": ["paste", true]},
+        {"asked": []}
+      ]
+    },
+    {
       "name": "a new folder; a search in many folders, and what it found is copied from where it is",
       "host": "mac", "hostName": "MacBook", "home": "C:\\Users\\x",
       "steps": [

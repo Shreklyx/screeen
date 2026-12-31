@@ -88,7 +88,8 @@ class Dir {
   Error list(const std::function<bool(const Entry&)>& each) const;
   Error look(const std::string& name, Entry& e) const;
   File read(const std::string& name, Error& e) const;
-  /** A new one, hidden where a dot does not do that. */
+  /** A new one, hidden where a dot does not do that. While it is open nobody else can open it with these two (Error::Busy),
+   *  no other program of ours either. */
   File create(const std::string& name, Error& e) const;
   /** One that is there, to go on with. */
   File reopen(const std::string& name, Error& e) const;

@@ -102,6 +102,7 @@ struct Side {
   By by = By::Name;
   bool down = false;
   std::vector<Row> rows;
+  int revision = 0; // another number whenever the rows are others, or in another order
 };
 
 struct Card { // a transfer
@@ -251,7 +252,7 @@ class Panel {
     if (s.by == by) s.down = !s.down;
     else s.by = by, s.down = by != By::Name; // (the biggest, the newest first)
     sort(s);
-    revision_++;
+    s.revision++, revision_++;
   }
 
   /** A new folder in the one that is open. */
@@ -276,44 +277,33 @@ class Panel {
   /** The chosen rows of one side into the folder that is open on the other; their number. */
   size_t copy(bool toThere, const std::vector<size_t>& rows) {
     if (const std::string no = cannot(toThere); !no.empty()) return say(no), 0;
-    const Side& from = sides_[!toThere];
-    std::map<Way, std::vector<std::string>> by; // (what a search found is in many folders: a transfer for each)
-    size_t n = 0, links = 0;
-    for (const size_t i : rows) {
-      if (i >= from.rows.size()) continue;
-      const Row& r = from.rows[i];
-      if (!r.copies()) {
-        links++;
-        continue;
-      }
-      by[r.way].push_back(r.name);
-      n++;
-    }
-    if (!n) return say(links ? "A hivatkozásokat nem másoljuk, mert máshová vezethetnek." : "Jelölj ki legalább egy fájlt vagy mappát."), 0;
-    if (toThere) {
-      std::vector<std::string> paths;
-      for (const auto& f : by) {
-        std::string in = from.path;
-        for (const std::string& w : f.first) in = join(in, w);
-        for (const std::string& name : f.second) paths.push_back(join(in, name));
-      }
-      put(paths);
-    } else {
-      for (const auto& f : by) {
-        Way way = from.way;
-        way.insert(way.end(), f.first.begin(), f.first.end());
-        make(Json::object().set("do", "get").set("place", from.place).set("way", listOf(way)).set("names", listOf(f.second)).set("to", sides_[0].path));
-      }
-    }
+    size_t n = 0;
+    const std::vector<Json> all = picked(!toThere, rows, n);
+    for (const Json& r : all) into(r);
     return n;
+  }
+
+  /** Ctrl+C, Cmd+C in one of the lists: these, to be pasted into the folder that is open on the other side by then. */
+  size_t mark(bool there, const std::vector<size_t>& rows) {
+    size_t n = 0;
+    marked_ = sides_[there].gives ? picked(there, rows, n) : std::vector<Json>();
+    markedThere_ = there;
+    if (n) say(filewords::count(n) + " elem kijelölve. Nyisd meg a célmappát a másik oldalon, és illeszd be oda.");
+    return n;
+  }
+  /** … Ctrl+V, Cmd+V there. False: nothing was chosen on the other side. */
+  bool pasteMarked(bool intoThere) {
+    if (marked_.empty() || markedThere_ == intoThere) return false;
+    if (const std::string no = takesNow(intoThere); !no.empty()) return say(no), true;
+    for (const Json& r : marked_) into(r);
+    return true;
   }
 
   /** Files of this computer by their paths (dropped here, pasted): into the folder that is open there. */
   bool put(const std::vector<std::string>& paths) {
     if (paths.empty()) return false;
-    if (const std::string no = cannot(true); !no.empty()) return say(no), false;
-    const Side& to = sides_[1];
-    make(Json::object().set("do", "put").set("from", listOf(paths)).set("place", to.place).set("way", listOf(to.way)));
+    if (const std::string no = takesNow(true); !no.empty()) return say(no), false;
+    into(Json::object().set("do", "put").set("from", listOf(paths)));
     return true;
   }
 
@@ -405,6 +395,43 @@ class Panel {
   }
 
   void say(const std::string& s) { notice_ = s, revision_++; }
+
+  /** The chosen rows of a side as what is to be copied: without the folder they go into. */
+  std::vector<Json> picked(bool there, const std::vector<size_t>& rows, size_t& n) {
+    const Side& from = sides_[there];
+    std::map<Way, std::vector<std::string>> by; // (what a search found is in many folders: from there a transfer for each)
+    size_t links = 0;
+    n = 0;
+    for (const size_t i : rows) {
+      if (i >= from.rows.size()) continue;
+      const Row& r = from.rows[i];
+      if (r.copies()) by[r.way].push_back(r.name), n++;
+      else links++;
+    }
+    if (!n) return say(links ? "A hivatkozásokat nem másoljuk, mert máshová vezethetnek." : "Jelölj ki legalább egy fájlt vagy mappát."), std::vector<Json>();
+    std::vector<Json> all;
+    std::vector<std::string> paths;
+    for (const auto& f : by) {
+      if (there) {
+        Way way = from.way;
+        way.insert(way.end(), f.first.begin(), f.first.end());
+        all.push_back(Json::object().set("do", "get").set("place", from.place).set("way", listOf(way)).set("names", listOf(f.second)));
+        continue;
+      }
+      std::string in = from.path;
+      for (const std::string& w : f.first) in = join(in, w);
+      for (const std::string& name : f.second) paths.push_back(join(in, name));
+    }
+    if (!there) all.push_back(Json::object().set("do", "put").set("from", listOf(paths)));
+    return all;
+  }
+  /** … into the folder that is open on the other side now. */
+  void into(Json r) {
+    if (r["do"].str("") == "put") r.set("place", sides_[1].place).set("way", listOf(sides_[1].way));
+    else r.set("to", sides_[0].path);
+    make(r);
+  }
+  std::string takesNow(bool there) const { return !files_ ? filewords::noFiles(why_) : sides_[there].takes ? "" : takesNot(there); }
   std::string takesNot(bool there) const {
     const Side& s = sides_[there];
     if (!there) return "Nyiss meg egy mappát ezen a gépen.";
@@ -447,7 +474,7 @@ class Panel {
       s.gives = p && (*p)["read"].b(false), s.takes = p && (*p)["write"].b(false);
       s.free = p && (*p)["free"].isString() ? "Szabad hely: " + filewords::size(bytesOf((*p)["free"])) : "";
       if (!files_ || !p) {
-        s.path.clear(), s.rows.clear(), s.search.clear();
+        s.path.clear(), s.rows.clear(), s.search.clear(), s.revision++;
         if (files_) s.place.clear(), s.way.clear(); // (not connected now: it goes on in the same folder later)
         s.crumbs = crumbs(there);
         if (!files_) s.empty = filewords::noFiles(why_);
@@ -470,7 +497,7 @@ class Panel {
     s.loading = true;
     if (s.search.empty()) return ask(there, Json::object().set("do", "list").set("hidden", s.hidden), Asked::List);
     s.searching = true;
-    s.rows.clear();
+    s.rows.clear(), s.revision++;
     ask(there, Json::object().set("do", "find").set("text", s.search).set("hidden", s.hidden), Asked::Find);
   }
 
@@ -533,6 +560,7 @@ class Panel {
       if (!end && at.what != Asked::Find) return; // (a folder is shown when all of it is here; what is found, as it comes)
       s.rows = at.rows;
       sort(s);
+      s.revision++;
       if (!end) return;
       at.number = -1;
       s.loading = s.searching = false;
@@ -705,6 +733,8 @@ class Panel {
   std::map<std::string, std::string> states_; // (what each was the last time)
   std::vector<Question> questions_;
   std::set<std::string> later_;
+  std::vector<Json> marked_; // (Ctrl+C in a list)
+  bool markedThere_ = false;
   std::optional<Details> details_;
   std::string notice_, summary_, last_;
   int running_ = 0, revision_ = 0;

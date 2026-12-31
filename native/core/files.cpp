@@ -142,13 +142,14 @@ disk::Dir notesFolder(const std::string& folder) {
 }
 }  // namespace
 
-std::unique_ptr<Notes> Notes::open(const std::string& folder, const std::string& name) {
+std::unique_ptr<Notes> Notes::open(const std::string& folder, const std::string& name, bool* busy) {
   const disk::Dir d = notesFolder(folder);
   if (!d) return nullptr;
   disk::Error e;
   std::unique_ptr<Notes> n(new Notes);
   n->file_ = d.reopen(name, e);
   if (e == disk::Error::Missing) n->file_ = d.create(name, e);
+  if (busy) *busy = e == disk::Error::Busy;
   disk::Entry there;
   if (!n->file_ || !n->file_.look(there)) return nullptr;
   n->at_ = there.size;

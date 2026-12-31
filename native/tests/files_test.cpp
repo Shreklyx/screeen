@@ -596,6 +596,65 @@ void restarts() {
   CHECK(t["state"].str("") == "done" && all(to) == all(two.theirs) && !halves(to), "lekérés folytatva: " + stateOf(t));
 }
 
+/** An app nobody is connected to: what it says of its transfers. */
+struct Alone {
+  std::mutex m;
+  Json list;
+  int told = 0;
+  Exchange x; // (the last: it is gone before the others)
+  explicit Alone(const Setup& s) : x(s, [this](const Json& e) {
+    if (e["what"].str() != "transfers") return;
+    std::lock_guard<std::mutex> lock(m);
+    list = e["list"], told++;
+  }) {}
+  /** Asked, and answered: this one's state ("" – it does not know it). */
+  std::string state(const std::string& id) {
+    int before;
+    {
+      std::lock_guard<std::mutex> lock(m);
+      before = told;
+    }
+    x.ask(Json::object().set("do", "state"));
+    for (int i = 0; i < 500; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      std::lock_guard<std::mutex> lock(m);
+      if (told == before) continue;
+      for (const Json& t : list.items())
+        if (t["id"].str("") == id) return t["state"].str("") + ":" + t["why"].str("");
+      return "";
+    }
+    return "?";
+  }
+};
+
+/** More windows of the app on one computer (on Windows each is a program), and the always-available agent: a transfer is one's
+ *  at a time, and goes to the next one when that window is closed. */
+void moreWindows() {
+  Two two;
+  make(two.mine / "nagy.bin", 50000003, 3);
+  two.p->cutAfter[1] = 10000000;
+  const std::string id = two.p->put({two.mine / "nagy.bin"});
+  two.p->wait(id, {"waiting", "done", "failed"});
+  Setup agents = two.p->setups[0];
+  agents.asks = false;
+  Alone second(two.p->setups[0]), agent(agents);
+  CHECK(second.state(id).empty() && agent.state(id).empty(), "egy másik ablak futó átvitele: " + second.state(id) + ", " + agent.state(id));
+  two.p->cut();
+  two.p->ends[0].reset(); // (the window it was begun in is closed)
+  CHECK(agent.state(id).empty() && second.state(id) == "paused:restart", "az ablak bezárása után a másiké: " + agent.state(id) + ", " + second.state(id));
+  two.p->forgetEvents();
+  two.p->makeAsker(); // (a new one: it stays with the one that has it)
+  two.p->connect();
+  two.p->ask(Json::object().set("do", "state"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  CHECK(two.p->transfer(id).isNull(), "egyszerre két ablaké");
+  second.x.ask(Json::object().set("do", "cancel").set("id", id));
+  CHECK(second.state(id) == "cancelled:", "megszakítva ott: " + second.state(id));
+  two.p->ask(Json::object().set("do", "state"));
+  const Json t = two.p->wait(id, {"cancelled"}, 3000);
+  CHECK(t["state"].str("") == "cancelled", "az előzmény mindkettőben: " + stateOf(t));
+}
+
 /** Another file by the same name in the middle of it: nothing of the two is mixed. */
 void changedSource() {
   for (const bool put : {true, false})
@@ -1266,7 +1325,7 @@ int main(int argc, char** argv) {
   if (argc == 3 && !std::strcmp(argv[1], "big")) {
     big(fs::u8path(argv[2]));
   } else {
-    const std::pair<const char*, std::function<void()>> parts[] = {{"sizes", sizes}, {"trees", trees}, {"conflicts", conflicts}, {"breaks", breaks}, {"restarts", restarts}, {"changed", changedSource}, {"rights", rights},
+    const std::pair<const char*, std::function<void()>> parts[] = {{"sizes", sizes}, {"trees", trees}, {"conflicts", conflicts}, {"breaks", breaks}, {"restarts", restarts}, {"windows", moreWindows}, {"changed", changedSource}, {"rights", rights},
                                                                    {"hostile", hostile}, {"oneway", oneWay}, {"full", fullAndSlow}, {"parallel", parallel}, {"small", [] { small(2000); }}, {"given-up", givenUp},
                                                                    {"some", someFail}, {"questions", questions}, {"computers", twoComputers}, {"many", [] { small(10000); }}};
     for (const auto& part : parts) {
