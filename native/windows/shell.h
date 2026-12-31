@@ -19,6 +19,7 @@
 #include "computers.h"
 #include "control_panel.h"
 #include "engine.h"
+#include "file_places.h"
 #include "json.h"
 #include "local_hid.h"
 #include "local_mouse.h"
@@ -46,17 +47,18 @@ enum Id {
   B_TAB0, B_TAB1, B_TAB2, B_PROFILE,                      // the panes, in their order
   B_FOR_SCREEN, B_FOR_REMOTE, B_FOR_GAMES, B_FOR_REMOTE_GAME, B_FOR_LOCAL_GAME, B_SHARE_BACK, // what the sharing is for
   B_SECURITY, B_DEVICES, B_OWN_SETUP, B_ALWAYS_SETUP, B_TOTP, // the profile: Biztonság; and the ways there
-  B_AGENT, B_AGENT_UNATTENDED, B_AGENT_UPDATE, B_OWN_DEVICES, B_AGENT_CONTROL, // … and always-on access
+  B_AGENT, B_AGENT_UNATTENDED, B_AGENT_UPDATE, B_OWN_DEVICES, B_AGENT_VIEW, B_AGENT_CONTROL, B_AGENT_FILES, B_PLACE_ADD, // … and always-on access
   B_GATE_NEW, B_GATE_HAVE, B_GATE_OTHER, B_GUEST,         // the gate: a new account, one made before, another than the one kept; a guest
   B_DISMISS, B_DELETE_ROOM,                               // sharing: everyone out; the permanent room given up
-  B_PANEL, B_PANEL_CLOSE, B_PANEL_MAIN, B_PANEL_SECOND, B_PANEL_LEAVE, B_QUIT, // the control panel
+  B_PANEL, B_PANEL_CLOSE, B_PANEL_MAIN, B_PANEL_SECOND, B_PANEL_FILES, B_PANEL_LEAVE, B_QUIT, // the control panel
+  B_FILES,                                                // … and the bar's own way to the files
   kRowIds = 10000, // (from here on: a list's buttons, by what they are about – Shell::rowId)
 };
 constexpr size_t kMostBoxes = 3; // (a question's: ID_MODAL_EDIT …)
 
-/** What a button in a list is about: the computer, the room or the device itself, not the row it is in – the list may
+/** What a button in a list is about: the computer, the room, the device or the folder itself, not the row it is in – the list may
  *  change between the press and the click. */
-enum class RowDoes { Watch, Control, ComputerMenu, Enter, RoomMenu, Approve, RemoveDevice, Unpair };
+enum class RowDoes { Watch, Control, ComputerMenu, Enter, RoomMenu, Approve, RemoveDevice, Unpair, PlaceWay, PlaceOff };
 
 /** What the sharing is for (the settings and the kept rooms know it by its place here). */
 struct Kind {
@@ -177,6 +179,7 @@ struct Shell : Stage {
   AgentNow agent;
   bool agentBusy = false; // (being set up or removed: UAC)
   double agentCheckedAt = -1e9;
+  std::map<std::string, std::string> placeWhy; // the folders given that cannot be opened now, and why (disk::word)
 
   // what is shared, and how
   std::vector<std::wstring> screens; // the monitors' names
@@ -283,6 +286,11 @@ struct Shell : Stage {
   virtual void startAgent() = 0;                   // its service starts it now
   virtual void stopAgent() = 0;
   virtual void agentTold() = 0;                    // its settings changed: in force at once
+  // … and the folders of this computer that those devices may use
+  virtual std::vector<places::Place> usualPlaces() = 0;             // Letöltések, Asztal, Dokumentumok: until its owner chose
+  virtual std::string homeFolder() = 0;
+  virtual std::vector<places::Place> pickPlaces() = 0;              // chosen now (none: closed without)
+  virtual void tryPlaces(const std::vector<std::string>& paths) = 0; // whether each can be opened: placesTried says so
   // the rest
   virtual void copy(const std::string& text) = 0;
   virtual void openSite() = 0;
@@ -367,6 +375,14 @@ struct Shell : Stage {
   const wchar_t* permanentRoomKey() const { return sessionType() == SessionType::LocalGaming ? L"LocalGamingRoom" : L"PermanentRoom"; }
   void forgetPermanentRoom(const std::string& code);
   bool ownDevicesComeIn() { return number(L"OwnDevices", 0) != 0; }
+  /** What the devices that come in may do, apart from each other: see the screen (and hear it), control it – that only with
+   *  it –, copy files, in these folders. */
+  bool agentViewOn() { return number(L"AgentView", 1) != 0; }
+  bool agentControlOn() { return agentViewOn() && number(L"AgentControl", 1) != 0; }
+  bool agentFilesOn() { return number(L"AgentFiles", 0) != 0; }
+  std::vector<places::Place> agentPlaces();
+  void lookIntoPlaces();
+  void placesTried(const std::map<std::string, std::string>& why);
 
   int rowId(RowDoes what, const std::string& item);
 
@@ -391,6 +407,7 @@ struct Shell : Stage {
   float notice(float x, float y, float w);
   float deviceList(float x, float y, float w);
   float agentRows(float x, float y, float w);
+  float placeRows(float x, float y, float w);
   float localDevices(float x, float y, float w);
   std::vector<RowButton> deviceButtons(const home::Device& d);
   // shell_sharing.cpp
@@ -426,6 +443,9 @@ struct Shell : Stage {
   void agentTurnOff();
   bool agentFirstTime();
   void ownDevicesClicked();
+  void keepPlaces(const std::vector<places::Place>& all);
+  void addPlaces(std::vector<places::Place> more);
+  void placeWay(const std::string& path, int under);
   void askStop();
   void askDismiss();
   void askInviteMinutes(const InviteKind& k);

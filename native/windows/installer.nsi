@@ -151,7 +151,13 @@ Section "Uninstall"
   Delete "$DESKTOP\${APP}.lnk"
   DeleteRegKey HKCU "${UNINST}"
 !ifdef CHANNEL
-  ; (a test leaves nothing behind: its settings, and the test server's account in them)
+  ; (a test leaves nothing behind: its settings, the test server's account in them, and its notes of what was copied –
+  ;  only what it wrote itself, by name: whatever else is in the folder stays, and the folder with it)
   DeleteRegKey HKCU "Software\ZeyluTeszt"
+  Delete "$LOCALAPPDATA\Zeylu Teszt\files\*.open"
+  Delete "$LOCALAPPDATA\Zeylu Teszt\files\*.over"
+  Delete "$LOCALAPPDATA\Zeylu Teszt\files\*.in"
+  RMDir "$LOCALAPPDATA\Zeylu Teszt\files"
+  RMDir "$LOCALAPPDATA\Zeylu Teszt"
 !endif
 SectionEnd

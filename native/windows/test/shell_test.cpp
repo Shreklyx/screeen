@@ -295,6 +295,60 @@ void sharing() {
   check(t.share == Share::Choices, "… and one more");
 }
 
+/* ------------------------------------------------ what the devices that come in may do, and which folders they reach */
+
+void folders(TestShell& t) {
+  auto flip = [&t](const wchar_t* which) { // (each in force at once)
+    t.did.clear();
+    return press(t, which) && t.has("agent told");
+  };
+  auto kept = [&t] { return places::from(narrow(t.texts[L"AgentPlaces"])); };
+  check(reads(t, L"Kérdés nélkül") && !reads(t, L"Az eszközeid által elérhető mappák") && !t.agentFilesOn(), "always-on access: seeing and driving are on, files are not until its owner turns them on");
+  check(flip(L"Irányítás") && t.numbers[L"AgentControl"] == 0 && !reads(t, L"Kérdés nélkül"), "only to be watched: at once, and there is nothing to ask about then");
+  check(flip(L"Irányítás") && t.agentControlOn() && reads(t, L"Kérdés nélkül"), "… and driven again");
+  check(flip(L"Nézés") && t.numbers[L"AgentView"] == 0 && !t.agentControlOn() && t.numbers[L"AgentControl"] == 1, "not even watched: nobody drives what they cannot see");
+  check(!press(t, L"Irányítás") && !reads(t, L"Kérdés nélkül"), "… that switch waits for the other");
+  look(t, "allando-eleres-nezes-nelkul");
+  t.tried.clear();
+  check(flip(L"Fájlátvitel") && t.agentFilesOn() && t.tried.size() == 3 && reads(t, L"Kérdés nélkül"), "files alone: the usual three folders, looked into; and whether they are asked for each time");
+  check(t.texts[L"AgentPlaces"].empty() && reads(t, L"Letöltések") && reads(t, L"C:\\Users\\Anna\\Downloads") && reads(t, L"Asztal") && reads(t, L"Dokumentumok"), "… each with its path");
+  look(t, "allando-eleres-mappak");
+  t.picks = L"Csak letöltés innen";
+  check(flip(L"Letöltés és feltöltés") && t.opened.size() == 3 && t.opened[0].checked && kept().size() == 3 && kept()[0].read && !kept()[0].write && kept()[1].write, "a direction for each, from its menu");
+  t.did.clear();
+  check(press(t, L"Letöltés és feltöltés") && !t.has("agent told"), "… closed without a choice: nothing");
+  t.placesTried({{"C:\\Users\\Anna\\Desktop", "denied"}, {"C:\\Users\\Anna\\Documents", "missing"}});
+  check(reads(t, L"A Windows nem engedi megnyitni ezt a mappát.") && reads(t, L"Ez a mappa most nincs meg."), "one that cannot be opened says why");
+  look(t, "allando-eleres-mappak-baj");
+  t.did.clear();
+  check(pressIcon(t, L"Mappa elvétele: Dokumentumok") && t.has("agent told") && kept().size() == 2 && !reads(t, L"Ez a mappa most nincs meg."), "one is taken back");
+
+  t.picked = {{"D:\\Filmek", "Filmek"}};
+  t.tried.clear();
+  check(flip(L"Mappa hozzáadása…") && !t.modal.open && kept().size() == 3 && kept()[2].path == "D:\\Filmek" && t.tried.size() == 3, "another is given, and looked into");
+  t.picked = {{"C:\\Users\\Anna", "Anna"}, {"d:\\filmek\\", "filmek"}, {"E:\\", "Adatok (E:)"}};
+  press(t, L"Mappa hozzáadása…");
+  check(t.modal.open && t.modal.title == L"Biztosan ezt a mappát adod meg? Anna" && t.modal.text.find(L"jelszavak és kulcsok") != std::wstring::npos && kept().size() == 3, "all that is its owner's own: asked first, with why");
+  look(t, "allando-eleres-mappa-biztosan");
+  press(t, L"Mégse");
+  check(t.modal.open && t.modal.title == L"Ezt a mappát nem adtuk hozzá" && t.modal.text.find(L"már a listán van") != std::wstring::npos, "… not that one; the next is there already, however it is written");
+  press(t, L"Rendben");
+  check(!t.modal.open && kept().size() == 4 && kept()[3].path == "E:\\", "… and the third is given");
+  t.picked = {{"C:\\Users\\Anna\\AppData\\Roaming", "Roaming"}};
+  press(t, L"Mappa hozzáadása…");
+  check(t.modal.open && t.modal.text.find(L"alkalmazások adatai") != std::wstring::npos, "where programs keep their data: asked, too");
+  check(press(t, L"Hozzáadás") && kept().size() == 5, "… and given to who means it");
+  t.did.clear();
+  press(t, L"Mappa hozzáadása…");
+  check(t.has("folders picked") && !t.has("agent told") && !t.modal.open, "the picker closed without a choice: nothing");
+  look(t, "allando-eleres-mappak-tobb");
+  for (const wchar_t* one : {L"Mappa elvétele: Letöltések", L"Mappa elvétele: Asztal", L"Mappa elvétele: Filmek", L"Mappa elvétele: Adatok (E:)", L"Mappa elvétele: Roaming"}) pressIcon(t, one);
+  check(kept().empty() && !t.texts[L"AgentPlaces"].empty() && t.agentPlaces().empty() && reads(t, L"Egyetlen mappa sincs megadva: így semmit sem lehet másolni."), "all taken back: none, not the usual ones again");
+  look(t, "allando-eleres-nincs-mappa");
+  check(flip(L"Fájlátvitel") && !t.agentFilesOn() && !reads(t, L"Az eszközeid által elérhető mappák"), "files off again: at once");
+  check(flip(L"Nézés") && t.agentControlOn(), "… and to be seen again: driven too, as before");
+}
+
 /* ------------------------------------------------ the profile */
 
 void profile() {
@@ -377,9 +431,7 @@ void profile() {
   check(told(AgentNow::Service::Missing, false, L"nincs telepítve") && told(AgentNow::Service::Stopped, false, L"szolgáltatás nem fut") && told(AgentNow::Service::Running, false, L"Indul…") &&
             told(AgentNow::Service::Running, true, L"elérhető a fiókodból"),
         "what it said last is told only while it is there to say it");
-  t.did.clear();
-  press(t, L"Irányíthatják is");
-  check(t.numbers[L"AgentControl"] == 0 && t.has("agent told") && !reads(t, L"Kérdés nélkül irányíthatják"), "only to be watched: at once, and there is nothing to ask about then");
+  folders(t);
   press(t, L"Megszüntetés…");
   check(t.modal.open && t.modal.title == L"Megszünteted a párosítást: Anna régi laptopja?", "a pairing is taken back alone: " + narrow(t.modal.title));
   press(t, L"Megszüntetés");

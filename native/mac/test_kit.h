@@ -44,7 +44,7 @@ static NSButton* named(NSView* v, NSString* title) {
   return nil;
 }
 
-static bool pick(NSMenu* menu, NSString* title) { // (chosen in a menu that is not on the screen)
+[[maybe_unused]] static bool pick(NSMenu* menu, NSString* title) { // (chosen in a menu that is not on the screen)
   for (NSMenuItem* it in menu.itemArray) {
     if (it.submenu && pick(it.submenu, title)) return true;
     if (![it.title isEqualToString:title] || !it.action || it.hidden || !it.enabled) continue;
@@ -59,7 +59,7 @@ static bool pick(NSMenu* menu, NSString* title) { // (chosen in a menu that is n
 static NSMutableArray<NSTask*>* others = [NSMutableArray array];
 
 /** ss-cli with these words, its lines in SS_DIR/log; `asked`: what it is asked for meanwhile (--files). */
-static NSTask* cli(NSString* log, NSArray<NSString*>* words, NSPipe* asked = nil) {
+[[maybe_unused]] static NSTask* cli(NSString* log, NSArray<NSString*>* words, NSPipe* asked = nil) {
   NSString* dir = @(getenv("SS_DIR"));
   NSTask* t = [NSTask new];
   t.executableURL = [NSURL fileURLWithPath:@(getenv("SS_CLI"))];
@@ -73,13 +73,13 @@ static NSTask* cli(NSString* log, NSArray<NSString*>* words, NSPipe* asked = nil
   [others addObject:t];
   return t;
 }
-static void ended(NSTask* t) {
+[[maybe_unused]] static void ended(NSTask* t) {
   wait(15, ^{ return (bool)!t.running; });
 }
 static NSString* logOf(NSString* log) {
   return [NSString stringWithContentsOfFile:[@(getenv("SS_DIR")) stringByAppendingPathComponent:log] encoding:NSUTF8StringEncoding error:nil] ?: @"";
 }
-static NSString* after(NSString* log, NSString* word) { // (what follows "WORD " at the start of a line)
+[[maybe_unused]] static NSString* after(NSString* log, NSString* word) { // (what follows "WORD " at the start of a line)
   for (NSString* line in [logOf(log) componentsSeparatedByString:@"\n"])
     if ([line hasPrefix:[word stringByAppendingString:@" "]]) return [line substringFromIndex:word.length + 1];
   return @"";

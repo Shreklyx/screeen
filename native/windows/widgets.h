@@ -105,7 +105,7 @@ void button(int id, const Rect& r, const std::wstring& label, Style style, bool 
 /** How wide a button with these words is. */
 float buttonWidth(const std::wstring& label);
 /** An on/off switch (the Mac's) at the right of its row; the whole row toggles it. */
-void toggleSwitch(int id, const Rect& row, bool on);
+void toggleSwitch(int id, const Rect& row, bool on, bool enabled = true);
 /** A text box: drawn here, the Windows edit control sits inside it. */
 void field(int id, const Rect& r);
 /** A pop-up button (the Mac's): the choice and the up-down arrows; a click opens its menu. */
@@ -143,7 +143,8 @@ struct RowButton {
   Style style = Style::Secondary;
   bool enabled = true;
   std::wstring why;  // (off: why, and what helps; one with an icon only: what it does)
-  bool icon = false; // the three dots instead of words: what else there is
+  bool icon = false; // a picture instead of words: the three dots for what else there is, or another
+  Icon picture = Icon::More;
 };
 /** A line in a list: whether it is there (the dot), its name and what it does, its buttons – and under them, what helps. */
 struct ListRow {

@@ -263,8 +263,9 @@ void run() {
   w.picks = L"Meghajtók";
   pressIcon(w, L"Más mappák, további lehetőségek");
   check(asks() == R"({"do":"list","here":""})", "the drives");
-  answered(number, R"([["Windows","v","0",0,false,[],"C:\\"],["Adatok","v","0",0,false,[],"D:\\"]])", R"(,"path":"","free":"")");
+  answered(number, R"([["Windows","v","11800000000",0,false,"C:\\"],["Adatok","v","",0,false,"D:\\"]])", R"(,"path":"")");
   look(w, "win-fajlok-4-meghajtok");
+  check(reads(w, L"11,8 GB szabad") && !reads(w, L"0 bájt szabad") && !reads(w, L"Szabad hely: 0 bájt"), "… with their room – and none made up for the one that cannot say it");
   w.picks = L"Másik mappa…";
   w.folder = home;
   pressIcon(w, L"Más mappák, további lehetőségek");

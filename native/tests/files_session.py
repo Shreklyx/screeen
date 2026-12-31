@@ -3,7 +3,9 @@
 the server's relay and over its WebSocket, beside a picture that goes on; either end killed in the middle and started again;
 rights taken back; who may not even ask. What arrives is compared by SHA-256 of every file.
 
-Usage: [SCREEEN_SERVER_BINARY=…] native/tests/files_session.py BUILD_DIR [HTTP_PORT] [UDP_PORT]
+Usage: [SCREEEN_SERVER_BINARY=…] [ONLY=part] native/tests/files_session.py BUILD_DIR [HTTP_PORT] [UDP_PORT]
+APP=PROGRAM (CI only: it keeps the test's device among the app's own paired ones for a while): the real app instead, always
+available, with one folder that may be used – its account's phone (ss-cli) copies there and back.
 (The parts run side by side; everything is in a folder of its own under the system's temporary one, removed at the end.)"""
 import hashlib, json, os, pathlib, random, re, shutil, subprocess, sys, tempfile, threading, time, unicodedata, urllib.request
 
@@ -338,6 +340,95 @@ def strangers(dir):
         home.end()
 
 
+class Paired:
+    """On Windows the app knows its paired devices from the registry: the test's phone is one of them for so long."""
+
+    def __init__(self, key):
+        self.key = key if WINDOWS else None
+
+    def __enter__(self):
+        if self.key:
+            import winreg
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r'Software\ScreenShare\Paired') as k:
+                winreg.SetValueEx(k, self.key, 0, winreg.REG_SZ, 'Telefon')
+
+    def __exit__(self, *_):
+        if self.key:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\ScreenShare\Paired', 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, self.key)
+
+
+def app(dir, program):
+    """The app itself, always available (--smoke-agent, given a folder that may be used): the phone of the same account."""
+    home, agent = Home(dir, 'alkalmazás'), None
+    log = home.dir / 'agent.log'
+    token = {who: home.dir / f'{who}.token' for who in ('gep', 'telefon')}
+
+    def said(begin, seconds=30):
+        until = time.time() + seconds
+        while time.time() < until:
+            for l in log.read_text(encoding='utf-8', errors='replace').splitlines() if log.exists() else []:
+                if l.startswith(begin):
+                    return l[len(begin):].strip()
+                if l.startswith('HOST-ERROR'):
+                    return ''
+            if agent and agent.poll() is not None:
+                break
+            time.sleep(0.1)
+        return ''
+
+    try:
+        for who, how in (('gep', '--register'), ('telefon', '--login')):
+            Cli('account', '--server', SRV, how, 'anna:jelszo-12345' + (':ci' if how == '--register' else ''), '--token-file', token[who], '--seconds', 2).p.wait(30)
+        for n, size in (('Képek/nyár/tó.jpg', 3_000_017), ('Képek/üres.txt', 0), ('Képek/ékezetes árvíztűrő.txt', 1), ('Képek/😀.bin', 262_145), ('nagy.bin', 60_000_003)):
+            make(home.mine / n, size, len(n))
+        (home.mine / 'Képek' / 'üres mappa').mkdir()
+        with Paired(home.phone):
+            agent = subprocess.Popen([program, '--smoke-agent', SRV, str(token['gep']), '75', str(log), str(home.theirs)])
+            me = ['--device-key', home.dir / 'phone.key', '--device-name', 'Telefon', '--account-token-file', token['telefon'], '--expect-host', said('DEVICE '), '--kind', 'remote', '--hevc']
+            room = said('ROOM ')
+            if not check(room, 'az alkalmazás szobája él', log.read_text(encoding='utf-8', errors='replace') if log.exists() else 'nincs napló'):
+                return
+            if not WINDOWS:  # (paired by its link; in this mode the app says yes by itself)
+                pair = Cli('view', '--server', SRV, '--code', said('PAIRLINK '), '--seconds', 5, '--pair', *me)
+                check(pair.line('PAIRED ', 20), 'a telefon párosítva', pair.lines[-3:])
+                pair.p.wait(30)
+            v = Cli('view', '--server', SRV, '--code', room, '--seconds', 45, *me, *home.files('phone'))
+            home.runs.append(v)
+            check(v.wait(lambda: v.there().get('files'), 20), 'az alkalmazás megmondja, mit enged', (v.there(), v.lines[-3:]))
+            place = (v.there().get('places') or [{}])[0]
+            check(place.get('name') == 'Próba' and place.get('read') and place.get('write') and v.there().get('os') == ('windows' if WINDOWS else 'mac'), '… a mappáját, mindkét irányban', v.there())
+            p = {'place': place.get('id', ''), 'way': []}
+            t0 = time.time()
+            t = v.until(v.make({'do': 'put', 'from': [str(home.mine / 'Képek'), str(home.mine / 'nagy.bin')], **p}), 'done', 'failed', 'paused', 'asking')
+            check(t.get('state') == 'done' and tree(home.mine) == tree(home.theirs), f'mappa és nagy fájl az alkalmazás gépére ({time.time() - t0:.1f} s, 63 MB)', t)
+            (home.dir / 'vissza').mkdir()
+            t0 = time.time()
+            t = v.until(v.make({'do': 'get', 'names': ['Képek', 'nagy.bin'], 'to': str(home.dir / 'vissza'), **p}), 'done', 'failed', 'paused', 'asking')
+            check(t.get('state') == 'done' and tree(home.dir / 'vissza') == tree(home.mine), f'… és vissza ({time.time() - t0:.1f} s)', t)
+            a = v.answer({'do': 'find', 'text': 'arvizturo', **p})
+            check([r[0] for r in a['rows']] == ['ékezetes árvíztűrő.txt'], 'keresés az alkalmazás gépén', a)
+            again = v.make({'do': 'put', 'from': [str(home.mine / 'nagy.bin')], **p})
+            check(v.until(again, 'asking', 'done', 'failed').get('state') == 'asking', 'ami már ott van: kérdez', v.transfer(again))
+            v.say({'do': 'choose', 'id': again, 'rest': 'both'})
+            t = v.until(again, 'done', 'failed', 'paused')
+            both = sorted(p.name for p in home.theirs.iterdir())
+            check(t.get('state') == 'done' and len(both) == 3 and {sha(home.theirs / n) for n in both if n != 'Képek'} == {sha(home.mine / 'nagy.bin')}, '… mindkettő megmarad', (t, both))
+            check(v.answer({'do': 'list', **p, 'way': ['..']}).get('no') and v.answer({'do': 'list', 'place': 'nincs', 'way': []}).get('no'), 'a mappáján kívülre nem lehet belátni')
+            check(not halves(home.dir), 'félkész nem maradt', halves(home.dir))
+            check(said('FILES begin') is not None and 'FILES begin' in log.read_text(encoding='utf-8', errors='replace') and 'FILES end' in log.read_text(encoding='utf-8', errors='replace'), 'a gépen látszott, hogy másolás folyik')
+            v.end()
+    finally:
+        home.end()
+        if agent:
+            agent.terminate()
+            try:
+                agent.wait(5)
+            except subprocess.TimeoutExpired:
+                agent.kill()
+
+
 def main():
     dir = pathlib.Path(tempfile.mkdtemp(prefix='zeylu-files-')).resolve()
     server = os.environ.get('SCREEEN_SERVER_BINARY')
@@ -359,6 +450,8 @@ def main():
             'rights': lambda: rights(dir),
             'strangers': lambda: strangers(dir),
         }
+        if program := os.environ.get('APP'):
+            parts = {'app': lambda: app(dir, program)}
 
         def run(name, fn):
             try:

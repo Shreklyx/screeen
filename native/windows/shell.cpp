@@ -146,7 +146,7 @@ void Shell::openPane(int pane) {
   paneBack = pane < tab;
   tab = pane;
   share = Share::Choices; // (sharing starts from what it is for)
-  if (tab == kProfilePane) refreshAgent();
+  if (tab == kProfilePane) refreshAgent(), lookIntoPlaces();
   else keepNumber(L"HomeTab", tab);
   anim.set("pane", 0);
   anim.set("scroll", 0);
@@ -544,6 +544,13 @@ void Shell::rowClicked(RowDoes what, const std::string& item) {
         if (d.id == item) return what == RowDoes::Approve ? approveDevice(d) : removeDevice(d);
       return;
     case RowDoes::Unpair: return unpair(item);
+    case RowDoes::PlaceWay: return placeWay(item, id);
+    case RowDoes::PlaceOff: {
+      std::vector<places::Place> all = agentPlaces();
+      all.erase(std::remove_if(all.begin(), all.end(), [&](const places::Place& p) { return places::same(p.path, item); }), all.end());
+      placeWhy.erase(item);
+      return keepPlaces(all);
+    }
   }
 }
 
@@ -657,6 +664,7 @@ void Shell::refreshAgent() {
   else if (agent.service == Service::Stopped) agent.said = L"A háttérszolgáltatás nem fut.";
   else if (!agent.there) agent.said = L"Indul…";
   else if (agent.said.empty()) agent.said = L"Fut.";
+  if (!placeWhy.empty()) lookIntoPlaces(); // (there again meanwhile, perhaps)
 }
 
 /** It was never on here: turning it on then lets the account's own devices in at once, as it says. (Where it was on before
@@ -751,6 +759,64 @@ void Shell::ownDevicesClicked() {
       });
 }
 
+/* ---- the folders that those devices may use: nothing kept, the usual ones – and only while files are on at all */
+
+std::vector<places::Place> Shell::agentPlaces() {
+  const std::wstring kept = words(L"AgentPlaces");
+  return kept.empty() ? usualPlaces() : places::from(narrow(kept));
+}
+
+/** In force at once: what is on its way elsewhere stops now. */
+void Shell::keepPlaces(const std::vector<places::Place>& all) {
+  keepWords(L"AgentPlaces", widen(places::text(all)));
+  agentTold();
+  relayout();
+}
+
+void Shell::lookIntoPlaces() {
+  if (!agentFilesOn()) return;
+  std::vector<std::string> paths;
+  for (const places::Place& p : agentPlaces()) paths.push_back(p.path);
+  if (!paths.empty()) tryPlaces(paths);
+}
+
+void Shell::placesTried(const std::map<std::string, std::string>& why) {
+  if (placeWhy == why) return;
+  placeWhy = why;
+  relayout();
+}
+
+/** Its direction, chosen from a menu under it. */
+void Shell::placeWay(const std::string& path, int under) {
+  std::vector<places::Place> all = agentPlaces();
+  const auto it = std::find_if(all.begin(), all.end(), [&](const places::Place& p) { return places::same(p.path, path); });
+  if (it == all.end()) return;
+  std::vector<MenuItem> items;
+  for (int i = 0; i < int(std::size(places::kWays)); i++) items.push_back({i + 1, widen(places::kWays[i]), places::way(*it) == i});
+  const int chosen = menu(items, under) - 1;
+  if (chosen < 0 || chosen == places::way(*it)) return;
+  places::setWay(*it, chosen);
+  keepPlaces(all);
+}
+
+/** One after the other: what an owner should think of before giving one is asked first. */
+void Shell::addPlaces(std::vector<places::Place> more) {
+  if (more.empty()) return;
+  const places::Place one = more.front();
+  more.erase(more.begin());
+  const auto next = [this, more] { addPlaces(more); };
+  const auto add = [this, one, next] {
+    std::vector<places::Place> all = agentPlaces();
+    if (const std::string why = places::add(all, one); !why.empty()) return ask(L"Ezt a mappát nem adtuk hozzá", widen(why), L"Rendben", L"", false, next, next);
+    keepPlaces(all);
+    lookIntoPlaces();
+    next();
+  };
+  const std::string risk = places::risk(one.path, homeFolder());
+  if (risk.empty()) return add();
+  ask(L"Biztosan ezt a mappát adod meg? " + widen(one.name), widen(risk), L"Hozzáadás", L"Mégse", true, add, next);
+}
+
 void Shell::unpair(const std::string& key) {
   std::string name;
   for (const auto& p : listed(Keep::Paired))
@@ -842,11 +908,23 @@ bool Shell::click(int id) {
       setupAgent(true);
       break;
     case B_OWN_DEVICES: ownDevicesClicked(); break;
+    case B_AGENT_VIEW: // (off: the picture, the sound and the control end now, for everyone; files go on by their own switch)
+      keepNumber(L"AgentView", !agentViewOn());
+      agentTold();
+      relayout();
+      break;
     case B_AGENT_CONTROL:
       keepNumber(L"AgentControl", number(L"AgentControl", 1) == 0);
       agentTold();
       relayout();
       break;
+    case B_AGENT_FILES: // (off: what is on its way stops now)
+      keepNumber(L"AgentFiles", !agentFilesOn());
+      agentTold();
+      relayout();
+      lookIntoPlaces();
+      break;
+    case B_PLACE_ADD: addPlaces(pickPlaces()); break;
     case B_AGENT_UNATTENDED:
       keepNumber(L"AgentUnattended", number(L"AgentUnattended", 1) == 0);
       agentTold();

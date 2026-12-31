@@ -50,6 +50,8 @@ jobs:
           build/bulk_test
           build/disk_test
           build/files_test
+          build/file_places_test
+          build/file_panel_test
           build/route_test
       # Remote control: who may send input, pairing with the link and the owner's yes, held keys let go
       - name: "Remote control: only a paired device, never a guest"
@@ -436,6 +438,8 @@ jobs:
           build/bulk_test.exe
           build/disk_test.exe
           build/files_test.exe
+          build/file_places_test.exe
+          build/file_panel_test.exe
           # (both mostly wait: side by side, and with nothing else going on)
           build/win_timers_test.exe & timers=$!
           build/route_test.exe
@@ -707,6 +711,10 @@ jobs:
             console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
           '
           if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
+      - name: "Always available: files to the app's computer and back, in the one folder its owner allows"
+        shell: bash
+        timeout-minutes: 3
+        run: APP="$(cygpath -w "$PWD/build/windows/ScreenShare.exe")" python native/tests/files_session.py build 8962 4362
       - name: "WebSocket round trips: WinHTTP and ours"
         shell: bash
         timeout-minutes: 6
@@ -853,6 +861,8 @@ jobs:
           build-arm64/bulk_test
           build-arm64/disk_test
           build-arm64/files_test
+          build-arm64/file_places_test
+          build-arm64/file_panel_test
           build-arm64/route_test
           build-arm64/audio_bench 5
           build-arm64/pixel_lossless_bench 3840 2160 15
@@ -861,11 +871,12 @@ jobs:
         timeout-minutes: 4
         run: |
           for t in capture_devices capture_stop picture_click agent; do build-arm64/mac/mac_${t}_test || exit 1; done
-          # (new on this machine: until it was seen to pass, it warns and does not keep the apps back)
-          perl -e 'alarm 90; exec @ARGV' build-arm64/mac/mac_full_screen_test > full-screen.log 2>&1 || { grep -v '^ok' full-screen.log | tail -40; echo "::warning::Full screen and back: $(grep '^FAIL' full-screen.log | head -3 | tr '\n' ' ')"; }
-          grep -c '^ok' full-screen.log || true
+          # (seen to pass whole on this machine in runs 159 and 160)
+          perl -e 'alarm 90; exec @ARGV' build-arm64/mac/mac_full_screen_test > full-screen.log 2>&1 || { grep -v '^ok' full-screen.log | tail -40; exit 1; }
+          grep -c '^ok' full-screen.log
           mkdir -p mac-shots
           build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
+          build-arm64/mac/mac_files_window_test "$PWD/mac-shots"
       # a pretended sound system (no device is touched, nothing is heard): a shared Windows computer's sound up to the
       # output of the one that watches, on Windows and on a Mac – every format, other outputs, everything that can fail
       - name: "The sound's way from one computer's output to the other's, and what is said where it stops"
@@ -886,7 +897,10 @@ jobs:
         run: python3 native/tests/files_session.py build-arm64 8960 4360
       - name: "The Windows app's screens on a server that wants accounts (drawn and pressed on this Mac: a simulation)"
         timeout-minutes: 4
-        run: bash native/tests/windows_screens_session.sh build-arm64 8168 3568 "$PWD/mac-shots/windows"
+        run: |
+          build-arm64/mac/windows_shell_test
+          build-arm64/mac/windows_files_test
+          bash native/tests/windows_screens_session.sh build-arm64 8168 3568 "$PWD/mac-shots/windows"
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         run: native/tests/input_bench.sh build-arm64 8124 3524
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different
@@ -1273,6 +1287,9 @@ jobs:
             console.log("agent ok:", rooms.length, "rooms,", rooms[0]);
           '
           if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
+      - name: "Always available: files to the app's Mac and back, in the one folder its owner allows"
+        timeout-minutes: 3
+        run: APP="$PWD/dist/Screen Share.app/Contents/MacOS/Screen Share" python3 native/tests/files_session.py build-arm64 8962 4362
       - name: "Always available after an update: the new version's agent runs"
         timeout-minutes: 6
         run: |

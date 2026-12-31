@@ -49,6 +49,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -62,6 +63,9 @@
 #include "control_panel.h"
 #include "bytes.h"
 #include "engine.h"
+#include "exchange.h"
+#include "file_places.h"
+#include "files_window.h"
 #include "hid_keys.h"
 #include "gpu.h"
 #include "host.h"
@@ -81,6 +85,7 @@
 #include "view_mode.h"
 #include "view_proof.h"
 #include "widgets.h"
+#include "win_parts.h"
 #include "ws_bench.h"
 
 #ifndef SS_VERSION
@@ -113,6 +118,8 @@ const UINT WM_AGENT_SETUP = WM_APP + 8; // wParam: what the setup (as an adminis
 const UINT WM_CLOSE_FOR_UPDATE = WM_APP + 6; // from another window or the installer: end, an update replaces the app
 const UINT WM_CLOSE_QUIT = WM_APP + 9;       // from this or another window: the app quits (asked there)
 const UINT WM_ACCOUNT_KEPT = WM_APP + 10;    // from another window: somebody signed in there – this one's gate opens too
+const UINT WM_FILES = WM_APP + 11;           // lParam: std::string* (what the exchange tells, as JSON)
+const UINT WM_PLACES = WM_APP + 12;          // lParam: std::map<std::string, std::string>* (the folders given that cannot be opened, and why)
 
 const UINT_PTR TIMER_TICK = 1, TIMER_ANIM = 3, TIMER_HID = 4, TIMER_MOUSE_TEST = 5;
 
@@ -126,8 +133,6 @@ const wchar_t* kVersion = WIDEN(SS_VERSION);
 const wchar_t* kBuild = WIDEN(SS_BUILD);
 const wchar_t* kCopyright = L"Copyright © 2026 mozizas.hu.\nMinden jog fenntartva.";
 const UINT kSysAbout = 0x1010, kSysNew = 0x1020; // "About" and "New window" in the window menu (Alt+Space)
-
-const COLORREF kFieldGdi = RGB(0x1B, 0x1B, 0x1E), kTextGdi = RGB(0xF2, 0xF2, 0xF5), kBgGdi = RGB(0x2E, 0x2E, 0x32);
 
 /** One entry of the control panel's log, as shown (measured once). */
 struct PanelLine {
@@ -215,6 +220,19 @@ struct App : ss::ui::Shell {
   HWND frame = nullptr;
   RECT framed{};           // where the frame is now (on the screen)
   bool chatOpen = true;    // the chat at the right of the picture (kept)
+
+  // files between this computer and the one that is watched (a control session)
+  std::shared_ptr<Exchange> exchange; // this window's, from its first room on until it ends
+  std::string filesHost;              // that computer's key ("": nothing of the kind)
+  Json filesThere;                    // what it allows (exchange.h: there; null: not told yet)
+  std::string filesNow;               // … what is on its way with it, in a few words
+  int filesRunning = 0;
+  std::set<std::string> filesAsked;   // the transfers whose question came up here already
+  std::shared_ptr<FilesWindow> files; // the „Fájlok” window, while it is open
+  bool placesTrying = false, placesAgain = false;
+  std::string shotFolder;             // (--ui-shot: this computer's folder in it)
+  void endFiles();
+
   Over pop;                // … closed: the newest message over the picture for a few seconds (in full screen too)
 
   // the account's connection (its sign-in kept encrypted, DPAPI, and resumed on every start)
@@ -283,6 +301,10 @@ struct App : ss::ui::Shell {
   void startAgent() override;
   void stopAgent() override;
   void agentTold() override;
+  std::vector<places::Place> usualPlaces() override;
+  std::string homeFolder() override;
+  std::vector<places::Place> pickPlaces() override;
+  void tryPlaces(const std::vector<std::string>& paths) override;
   void copy(const std::string& text) override;
   void openSite() override;
   void controlled() override;
@@ -307,6 +329,7 @@ void toggleFullscreen();
 void hidePop();
 void showPop(const ChatLine& m);
 void hideNote();
+void showFiles();
 void copyText(const std::string& text);
 void openSiteFrom(HWND over);
 std::vector<HWND> otherWindows();
@@ -429,10 +452,15 @@ DWORD loadDword(const wchar_t* name, DWORD fallback) {
 void saveDword(const wchar_t* name, DWORD v) { RegSetKeyValueW(HKEY_CURRENT_USER, kKey, name, REG_DWORD, &v, sizeof v); }
 
 std::wstring loadString(const wchar_t* name) {
-  wchar_t buf[256] = {};
-  DWORD size = sizeof buf - sizeof(wchar_t);
-  if (RegGetValueW(HKEY_CURRENT_USER, kKey, name, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return L"";
-  return buf;
+  std::wstring text(255, L'\0');
+  for (int i = 0; i < 4; i++) { // (longer than thought – or made so by another window meanwhile: once more)
+    DWORD size = DWORD((text.size() + 1) * sizeof(wchar_t));
+    const LSTATUS r = RegGetValueW(HKEY_CURRENT_USER, kKey, name, RRF_RT_REG_SZ, nullptr, &text[0], &size);
+    if (r == ERROR_SUCCESS) return text.c_str();
+    if (r != ERROR_MORE_DATA) break;
+    text.assign(size / sizeof(wchar_t) + 1, L'\0');
+  }
+  return L"";
 }
 
 void saveString(const wchar_t* name, const std::wstring& v) {
@@ -697,6 +725,29 @@ void App::agentTold() {
   applyAccess();
 }
 
+std::vector<places::Place> App::usualPlaces() { return usualFolders(); }
+std::string App::homeFolder() { return ui::homeFolder(); }
+
+std::vector<places::Place> App::pickPlaces() {
+  std::vector<places::Place> all;
+  for (const std::string& path : pickFolders(wnd, L"Melyik mappát érhetik el az eszközeid? Minden, ami benne van, elérhető lesz nekik.", L"Hozzáadás", "", true)) all.push_back({path, folderName(path)});
+  return all;
+}
+
+/** (Off this thread: a folder on another computer may take its time.) */
+void App::tryPlaces(const std::vector<std::string>& paths) {
+  if (shots) return;
+  placesAgain = placesTrying;
+  if (std::exchange(placesTrying, true)) return;
+  const HWND to = wnd;
+  std::thread([to, paths] {
+    auto* why = new std::map<std::string, std::string>;
+    for (const std::string& p : paths)
+      if (const std::string w = tryFolder(p); !w.empty()) (*why)[p] = w;
+    if (!PostMessageW(to, WM_PLACES, 0, LPARAM(why))) delete why;
+  }).detach();
+}
+
 /** … on what this window shares to be controlled: whoever is here with what was taken back goes at once. */
 void App::applyAccess() {
   if (screen != Screen::Hosting || !engine || !controlSession(sessionType())) return;
@@ -800,10 +851,14 @@ void controlPanel(const Rect& p) {
     button(B_PANEL_SECOND, {x, y, w, 28}, toW(v.second.label), Style::Secondary);
     y += 28 + 10;
   }
+  if (!v.files.id.empty()) {
+    button(B_PANEL_FILES, {x, y, w, 28}, toW(v.files.label), Style::Secondary, true, Icon::Folder);
+    y += 28 + 10;
+  }
 
   // what is on and what is off
   static const std::map<std::string, Icon> icons = {{"remote", Icon::Monitor}, {"mouse", Icon::Mouse}, {"keyboard", Icon::Keyboard}, {"pad", Icon::Pad},
-                                                    {"control", Icon::Shield}, {"picture", Icon::Picture}, {"sound", Icon::Volume}, {"access", Icon::User}};
+                                                    {"control", Icon::Shield}, {"files", Icon::Folder}, {"picture", Icon::Picture}, {"sound", Icon::Volume}, {"access", Icon::User}};
   const float tx = x + 42, tw = w - 42 - 12; // (the words, right of the icon)
   float total = 0;
   std::vector<float> details;
@@ -886,14 +941,15 @@ const float kBarH = 52;
 
 /** The viewer's bar: where its parts are (the drawing and the volume drag use the same numbers). */
 struct BarLayout {
-  Rect panel, leave, full, volume, mute, spatial, more, chat, control, screen; // (0 wide: no room for it, or nothing to do)
+  Rect panel, leave, full, volume, mute, spatial, more, chat, files, control, screen; // (0 wide: no room for it, or nothing to do)
   float textLeft, textRight;
 };
 
 BarLayout barLayout(float W) {
   const float control = g.inRoom && !firstAction().id.empty() ? buttonWidth(toW(firstAction().label)) : 0;
   BarLayout b;
-  // a narrow window: first the headphones, then the new window, then the volume's bar make way for the room's name
+  // a narrow window: first the headphones, then the new window, the volume's bar, and the files (the control panel has them,
+  // too) make way for the room's name
   for (int less = 0;; less++) {
     b = {};
     b.panel = {12, 11, 34, 30};
@@ -916,10 +972,11 @@ BarLayout barLayout(float W) {
     if (less < 1) b.spatial = take(34, 8);
     if (less < 2) b.more = take(34, 8);
     b.chat = take(34, 8);
+    if (less < 4 && !g.panelView.files.id.empty()) b.files = take(34, 8);
     if (control > 0) b.control = take(control, 8);
     if (g.inRoom && g.viewControl == "granted" && g.viewScreens > 1) b.screen = take(66, 8);
     b.textRight = right - 12;
-    if (less == 3 || b.textRight - b.textLeft >= 170) return b;
+    if (less == 4 || b.textRight - b.textLeft >= 170) return b;
   }
 }
 
@@ -954,6 +1011,11 @@ float drawViewing(float W, float H) {
     if (b.screen.w > 0) {
       button(B_SCREEN, b.screen, std::to_wstring(g.viewScreen + 1) + L"/" + std::to_wstring(g.viewScreens), Style::Secondary, true, Icon::Monitor);
       tip(B_SCREEN, b.screen, L"A gép " + std::to_wstring(g.viewScreen + 1) + L". képernyőjét látod. Kattints a következőhöz.");
+    }
+    if (b.files.w > 0) {
+      button(B_FILES, b.files, L"", g.files ? Style::Secondary : Style::Ghost, true, Icon::Folder);
+      tip(B_FILES, b.files, L"Fájlok a két gép között" + (g.filesNow.empty() ? L"" : L": " + toW(g.filesNow)) + L" (Ctrl+J)");
+      if (g.filesRunning) c.fillCircle(b.files.right() - 5, b.files.y + 6, 4, cAccent); // (something is on its way)
     }
     if (g.unread > 0 && !g.chatOpen) { // what came while it was closed
       std::wstring n = g.unread > 99 ? L"99+" : std::to_wstring(g.unread);
@@ -1344,20 +1406,6 @@ void App::paneLeft() {
   if (screen == Screen::Home) stopLocalMouse(); // (the mouse trial is of the pane it was started in)
 }
 
-/** Windows' own menu of these entries. (A name may have "&" in it: that would only underline the letter after it.) */
-HMENU makeMenu(const std::vector<MenuItem>& items) {
-  HMENU m = CreatePopupMenu();
-  for (const MenuItem& i : items) {
-    std::wstring text;
-    for (wchar_t c : i.text) text.append(c == L'&' ? 2 : 1, c);
-    const UINT flags = (i.checked ? MF_CHECKED : 0u) | (i.enabled ? 0u : MF_GRAYED);
-    if (!i.sub.empty()) AppendMenuW(m, MF_POPUP | flags, UINT_PTR(makeMenu(i.sub)), text.c_str()); // (it goes with this one)
-    else if (text.empty()) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    else AppendMenuW(m, MF_STRING | flags, UINT_PTR(i.id), text.c_str());
-  }
-  return m;
-}
-
 int App::menu(const std::vector<MenuItem>& items, int under) {
   Rect r{};
   const auto at = controlRects.find(under);
@@ -1366,10 +1414,7 @@ int App::menu(const std::vector<MenuItem>& items, int under) {
   ClientToScreen(wnd, &p);
   pressed = hover = resting = ID_NONE;
   animate();
-  HMENU m = makeMenu(items);
-  const int chosen = int(TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, p.x, p.y, wnd, nullptr));
-  DestroyMenu(m);
-  return chosen;
+  return openMenu(wnd, items, p);
 }
 
 /* ------------------------------------------------ painting */
@@ -1535,16 +1580,14 @@ LRESULT CALLBACK popProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 
 /* ------------------------------------------------ the control panel (what it does) */
 
-/** The last switch, over the top of the picture for a few seconds (only to read: the clicks go through it). */
+/** Over the top of the picture for a few seconds (only to read: the clicks go through it) … */
 void hideNote() { hideOver(g.note); }
 
-void showNote() {
+void showNote(const std::wstring& title, const std::wstring& sub, const Color& ink, Icon icon) {
   if (IsIconic(g.wnd) || g.screen != Screen::Viewing) return;
   if (!g.note.wnd)
     g.note.wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"SSNote", L"", WS_POPUP, 0, 0, 10, 10, g.wnd, nullptr, g.inst, nullptr);
   if (!g.note.wnd) return;
-  const std::wstring title = toW(g.panelView.title), sub = toW(g.panelState.switchText());
-  const panel::Tone tone = g.panelView.tone;
   RECT rc;
   GetClientRect(g.wnd, &rc);
   const float left = g.panelOpen ? kPanelW : 0, room = dip(rc.right) - left - (g.chatOpen ? kChatW : 0);
@@ -1555,13 +1598,18 @@ void showNote() {
   const int w = px(std::ceil(std::min(most, std::max(tw, sw))) + 72), h = px(std::ceil(th + sh) + 2 + 22);
   showOver(g.note, {px(left + room / 2) - w / 2, (g.fullscreen ? 0 : px(kBarH)) + px(16)}, w, h, [&](Canvas& c) {
     const float W = c.width(), H = c.height();
-    const Color ink = toneColor(tone);
     c.fillRound({0, 0, W, H}, 16, rgb(0x1E1E23));
     c.strokeRound({0, 0, W, H}, 16, withAlpha(ink, 0.6f), 1);
-    c.icon(tone == panel::Tone::Remote ? Icon::Monitor : Icon::Laptop, 28, H / 2, 24, ink, 1.9f);
+    c.icon(icon, 28, H / 2, 24, ink, 1.9f);
     c.text(title, {50, 11, W - 70, th + 2}, 14, Semibold, ink, Left, false, true);
     c.text(sub, {50, 11 + th + 2, W - 70, H - th - 20}, 12, Regular, cText, Left, false, true);
   });
+}
+
+/** … the last switch. */
+void showNote() {
+  const panel::Tone tone = g.panelView.tone;
+  showNote(toW(g.panelView.title), toW(g.panelState.switchText()), toneColor(tone), tone == panel::Tone::Remote ? Icon::Monitor : Icon::Laptop);
 }
 
 LRESULT CALLBACK noteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1621,6 +1669,11 @@ panel::Input panelInput() {
   in.keyboardText = "Nyers jel";
   in.pad = g.padHere;
   in.remotePads = g.viewPads;
+  if (!g.filesHost.empty()) {
+    const bool on = g.filesThere["files"].b(false);
+    in.files = !g.filesThere.isObject() ? "offline" : on && !g.filesThere["places"].size() ? "none" : on ? "on" : g.filesThere["why"].str("offline");
+    in.filesText = in.files == "on" ? g.filesNow : filewords::noFiles(in.files);
+  }
   in.guest = g.guest;
   in.guestUntil = g.guestUntil;
   in.user = g.account.isObject() ? g.account["user"].str("") : "";
@@ -1790,6 +1843,7 @@ void App::endSession() {
   pictureDelay = -1;
   soundSince = 0;
   soundFrom = {};
+  endFiles();
   panelState.clear();
   noteSwitch = 0;
   panelScroll = panelScrollTarget = 0;
@@ -1918,6 +1972,21 @@ void App::startSharing(const std::string& code, const std::string& token) {
   engine->host("", resumeAt, resumeWith);
 }
 
+/** Files between two of the account's computers. asks: this one's user may copy from here, too (the program in the
+ *  background only does what its owner's other devices ask for). What it tells goes to that window, as text. notes: the
+ *  folder where it keeps what it is doing. */
+std::shared_ptr<Exchange> makeExchange(bool asks, HWND to, UINT message, const std::string& notes) {
+  files::Setup s;
+  s.notes = notes;
+  s.os = "windows";
+  s.name = computerName();
+  s.asks = asks;
+  return std::make_shared<Exchange>(s, [to, message](const Json& e) {
+    auto* text = new std::string(e.dump());
+    if (!PostMessageW(to, message, 0, LPARAM(text))) delete text;
+  });
+}
+
 /** Into a room: only to watch it, or asking for control at once; `full`: over the whole screen, once its picture is here. */
 void App::watch(const std::string& given, bool control, bool full) {
   const std::string room = given; // (a copy: ending the session before may change where it came from)
@@ -1937,6 +2006,8 @@ void App::watch(const std::string& given, bool control, bool full) {
   cfg.device = deviceIdentity();
   cfg.ownDevices = true;
   cfg.pairedDevice = [](const std::string& pub) { return pairedName(kComputersKey, pub); };
+  if (!exchange) exchange = makeExchange(true, wnd, WM_FILES, filesNotes());
+  cfg.exchange = exchange; // (files, in a control session)
   player.reset(new VideoPlayer(video));
   audioOut.reset(new AudioPlayer());
   audioOut->setVolume(muted ? 0.0f : volume);
@@ -2155,6 +2226,85 @@ void pairHere() {
   });
 }
 
+/* ---- files between this computer and the one that is watched */
+
+/** That connection is over: its window goes, what is on its way waits for the next one. */
+void App::endFiles() {
+  if (files) files->close();
+  files.reset();
+  filesHost.clear();
+  filesThere = Json();
+  filesNow.clear();
+  filesRunning = 0;
+  filesAsked.clear();
+}
+
+/** The „Fájlok” window of this connection: one, wherever it is opened from. */
+void showFiles() {
+  if (g.filesHost.empty() || !g.exchange) return;
+  if (g.files) return g.files->show();
+  std::string here = g.shots ? g.shotFolder : narrow(loadString(L"FilesHere"));
+  const DWORD kind = here.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(widen(here).c_str());
+  if (kind == INVALID_FILE_ATTRIBUTES || !(kind & FILE_ATTRIBUTE_DIRECTORY)) {
+    const std::vector<places::Place> usual = usualFolders();
+    here = usual.empty() ? ui::homeFolder() : usual.front().path;
+  }
+  FilesWindow::Setup s;
+  s.inst = g.inst;
+  s.beside = g.wnd;
+  s.host = g.filesHost;
+  s.name = g.filesThere["name"].str("");
+  if (s.name.empty()) s.name = remoteKnown("name");
+  s.own = computerName();
+  s.home = here;
+  s.ask = [](const Json& r) { if (g.exchange) g.exchange->ask(r); };
+  s.onFolder = [](const std::string& path) { if (!g.shots && onThisComputer(path)) saveString(L"FilesHere", widen(path)); };
+  s.onClosed = [] {
+    g.files.reset();
+    g.animate();
+  };
+  g.files = FilesWindow::open(std::move(s));
+  g.animate();
+}
+
+/** What the exchange tells: what is about this window's connection. */
+void filesEvent(const Json& e) {
+  if (g.filesHost.empty()) return;
+  const std::string what = e["what"].str("");
+  const bool ours = e["host"].str("") == g.filesHost;
+  if (what == "there" && ours) {
+    g.filesThere = e;
+    updatePanel();
+  } else if (what == "transfers") {
+    int running = 0;
+    const std::string now = filepanel::Panel::summaryOf(e, g.filesHost, &running);
+    if (running != g.filesRunning || now != g.filesNow) {
+      g.filesRunning = running;
+      g.filesNow = now;
+      updatePanel();
+    }
+  } else if (what == "ask" && ours && g.filesAsked.insert(e["id"].str("")).second && !g.files) {
+    // its window was closed meanwhile: the question comes up in it – but not while this computer's mouse and keyboard are there
+    if (!g.capturing) return showFiles(); // (it asks for everything that was told by itself)
+    showNote(L"Egy fájlátvitel a válaszodra vár", L"Gyere vissza ehhez a géphez (bal Ctrl + bal Alt), és nyomd meg a Ctrl+J-t: a Fájlok ablakban válaszolhatsz.", cYellow, Icon::Folder);
+  }
+  if (const std::shared_ptr<FilesWindow> files = g.files) files->event(e);
+}
+
+/** Files are still on their way: nothing is lost by leaving, but they stop. Asked first. */
+void leaving(const wchar_t* title, const wchar_t* ok, std::function<void()> then) {
+  if (!g.filesRunning) return then();
+  if (g.modal.open) g.closeModal(false);
+  g.ask(title, toW(filewords::leaving(g.filesRunning)), ok, L"Mégse", false, std::move(then));
+}
+
+void leavePressed() {
+  const int session = g.session;
+  leaving(L"Bontod a kapcsolatot?", L"Bontás", [session] {
+    if (session == g.session) g.stopToHome();
+  });
+}
+
 /** The control panel's buttons – and the bar's. */
 void panelAction(const std::string what) { // (a copy: the panel changes meanwhile)
   if (what == "back") return stopCapture(panel::Stop::Button);
@@ -2177,9 +2327,10 @@ void panelAction(const std::string what) { // (a copy: the panel changes meanwhi
  *  closed; the rooms watched are left. (The always-available host is apart: its icon by the clock turns it off.) */
 void quitApp(bool sure = false) {
   const std::vector<HWND> others = otherWindows();
-  if (!sure && !others.empty()) {
-    g.ask(L"Kilépsz az appból?", L"A többi Zeylu-ablak is bezárul, és ami bennük fut, az véget ér. Egy futó megosztás szobája 10 percig megmarad.", L"Kilépés", L"Mégse", false,
-        [] { quitApp(true); });
+  if (!sure && (!others.empty() || g.filesRunning)) {
+    std::wstring text = others.empty() ? L"" : L"A többi Zeylu-ablak is bezárul, és ami bennük fut, az véget ér. Egy futó megosztás szobája 10 percig megmarad.";
+    if (g.filesRunning) text += (text.empty() ? L"" : L"\n\n") + toW(filewords::leaving(g.filesRunning));
+    g.ask(L"Kilépsz az appból?", text, L"Kilépés", L"Mégse", false, [] { quitApp(true); });
     return;
   }
   for (HWND h : others) PostMessageW(h, WM_CLOSE_QUIT, 0, 0);
@@ -2297,6 +2448,7 @@ void viewingEvent(const Json& e) {
     const std::string why = e["why"].str("");
     g.controlNote = why == "unsupported"       ? "Ezt a gépet nem lehet távolról vezérelni, csak nézni (régebbi Zeylu fut rajta)"
                   : why == "disabled"          ? "Ez a gép most csak nézhető: a tulajdonosa kikapcsolta rajta az irányítást"
+                  : why == "view"              ? "A gép tulajdonosa most nem engedi a képernyő nézését, így irányítani sem lehet"
                   : why == "permission"        ? "A Mac tulajdonosa még nem adott Kisegítő hozzáférést a Zeylunak, addig nem lehet vezérelni"
                   : why == "locked"            ? "A gép képernyője zárolva: amíg fel nem oldják, senki nem vezérelheti"
                   : why == "timeout"           ? "Az irányítási kérés lejárt. Próbáld újra."
@@ -2307,6 +2459,11 @@ void viewingEvent(const Json& e) {
     if (g.viewControl != "granted") stopCapture(panel::Stop::Taken);
     tick();
     g.relayout();
+  } else if (type == "files-with") {
+    if (g.filesHost == e["host"].str("")) return;
+    g.filesHost = e["host"].str("");
+    if (g.exchange) g.exchange->ask(Json::object().set("do", "state")); // (what was going on with it before)
+    updatePanel();
   } else if (type == "screens") {
     g.viewScreens = int(e["screens"].num(1));
     g.viewScreen = int(e["screen"].num(0));
@@ -2578,28 +2735,7 @@ void installUpdate(bool othersAsked = false) {
   g.animate();
 }
 
-/* ------------------------------------------------ the title bar, the About window */
-
-/** The title bar in the app's colours (Windows 10 2004+ dark mode; Windows 11 caption colour, round corners). */
-void styleTitleBar(HWND wnd) {
-  typedef HRESULT(WINAPI * SetAttr)(HWND, DWORD, LPCVOID, DWORD);
-  static SetAttr set = [] {
-    SetAttr f = nullptr;
-    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
-      FARPROC p = GetProcAddress(dwm, "DwmSetWindowAttribute");
-      std::memcpy(&f, &p, sizeof f);
-    }
-    return f;
-  }();
-  if (!set) return;
-  BOOL dark = TRUE;
-  set(wnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
-  COLORREF caption = kBgGdi, text = kTextGdi;
-  set(wnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
-  set(wnd, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof text);
-  DWORD round = 2; // DWMWCP_ROUND
-  set(wnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &round, sizeof round);
-}
+/* ------------------------------------------------ the About window */
 
 const float kAboutW = 320, kAboutH = 384;
 
@@ -2772,10 +2908,12 @@ void onClick(int id) {
     case B_SCREEN: if (g.engine && g.viewScreens > 1) g.engine->chooseScreen((g.viewScreen + 1) % g.viewScreens); break;
     case B_PANEL_MAIN: panelAction(g.panelView.main.id); break;
     case B_PANEL_SECOND: panelAction(g.panelView.second.id); break;
+    case B_PANEL_FILES:
+    case B_FILES: showFiles(); break;
     case B_PANEL: setPanelOpen(!g.panelOpen); break;
     case B_PANEL_CLOSE: setPanelOpen(false); break;
     case B_PANEL_LEAVE:
-    case B_LEAVE: g.stopToHome(); break;
+    case B_LEAVE: leavePressed(); break;
     case B_QUIT: quitApp(); break;
     case B_FULL: toggleFullscreen(); break;
     case B_MUTE: setMuted(!g.muted); break;
@@ -3144,6 +3282,18 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (int(wp) == g.session) onEngineEvent(Json::parse(*text));
       return 0;
     }
+    case WM_FILES: {
+      const std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
+      filesEvent(Json::parse(*text));
+      return 0;
+    }
+    case WM_PLACES: {
+      const std::unique_ptr<std::map<std::string, std::string>> why(reinterpret_cast<std::map<std::string, std::string>*>(lp));
+      g.placesTrying = false;
+      if (std::exchange(g.placesAgain, false)) g.lookIntoPlaces(); // (the list changed meanwhile)
+      else g.placesTried(*why);
+      return 0;
+    }
     case WM_UPDATE: {
       std::unique_ptr<UpdateInfo> u(reinterpret_cast<UpdateInfo*>(lp));
       if (wp) g.checking = false;
@@ -3211,8 +3361,10 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             });
         return 0;
       }
-      g.forgetSaved(); // (a viewer's window closed: leaving the room)
-      DestroyWindow(h);
+      leaving(L"Bezárod?", L"Bezárás", [h] {
+        g.forgetSaved(); // (a viewer's window closed: leaving the room)
+        DestroyWindow(h);
+      });
       return 0;
     case WM_QUERYENDSESSION:
       return TRUE;
@@ -3226,6 +3378,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
       if (g.keepRooms && g.engine) g.engine->keepRoom(); // (the room is not closed: the app will be back)
       g.endSession();
+      g.exchange.reset(); // (what is on its way is written down; it goes on in the next connection)
       Sleep(150); // the goodbye to the server leaves before the process ends
       PostQuitMessage(0);
       return 0;
@@ -3354,6 +3507,10 @@ void dispatch(MSG& msg) {
       newWindow(); // Ctrl+N: another window
       return;
     }
+    if (msg.wParam == 'J' && (GetKeyState(VK_CONTROL) & 0x8000) && !g.modal.open && !g.capturing && g.screen == Screen::Viewing) {
+      showFiles(); // Ctrl+J: the files of the two computers
+      return;
+    }
     if (!typing && (g.modal.open || g.screen == Screen::Viewing)) {
       SendMessageW(g.wnd, WM_KEYDOWN, msg.wParam, msg.lParam);
       return;
@@ -3414,6 +3571,129 @@ const char* kShotAccount = R"js({"type":"account","to":"account-login","user":"a
   "rooms":[{"code":"h3m8ws","kind":"screen","permanent":true,"sharing":true,"live":true,"computer":"tv"},
            {"code":"own111","kind":"gaming","permanent":true,"sharing":false,"live":false,"computer":"pc"}]})js";
 
+/** What is on the clipboard (or in a drag) as files, the way another program reads it. */
+std::vector<std::wstring> filesIn(IDataObject* data) {
+  std::vector<std::wstring> all;
+  FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+  STGMEDIUM m{};
+  if (!data || FAILED(data->GetData(&f, &m))) return all;
+  const HDROP drop = HDROP(m.hGlobal);
+  const UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+  for (UINT i = 0; i < n; i++) {
+    std::wstring path(DragQueryFileW(drop, i, nullptr, 0) + 1, L'\0');
+    path.resize(DragQueryFileW(drop, i, &path[0], UINT(path.size())));
+    all.push_back(path);
+  }
+  ReleaseStgMedium(&m);
+  return all;
+}
+
+/** … of the „Fájlok” window: a real one, with this computer's side real too (a folder made here); the other computer is
+ *  made up. While control of it is given, nothing captured. */
+void filesShots(const std::function<void(const wchar_t*, HWND)>& snap, const std::function<void(const char*, bool)>& check) {
+  wchar_t temp[MAX_PATH + 1] = {};
+  GetTempPathW(MAX_PATH, temp);
+  const std::wstring top = std::wstring(temp) + L"Zeylu-kepek-" + std::to_wstring(GetCurrentProcessId()), sub = top + L"\\Nyaralás 2026", one = top + L"\\számla.pdf", two = top + L"\\előadás.pptx";
+  CreateDirectoryW(top.c_str(), nullptr);
+  CreateDirectoryW(sub.c_str(), nullptr);
+  auto make = [](const std::wstring& path, size_t bytes) {
+    const std::string part(bytes, 'x');
+    if (FILE* f = _wfopen(path.c_str(), L"wb")) {
+      std::fwrite(part.data(), 1, part.size(), f);
+      std::fclose(f);
+    }
+  };
+  make(one, 182000);
+  make(two, 1500000);
+  wchar_t whole[MAX_PATH + 1] = {}; // (the temporary folder's name may be a short one)
+  g.shotFolder = narrow(GetLongPathNameW(top.c_str(), whole, MAX_PATH) ? whole : top.c_str());
+  auto told = [](const char* json) { filesEvent(Json::parse(json).set("type", "files")); };
+  auto until = [](const std::function<bool()>& there) {
+    for (const double end = nowMs() + 5000; nowMs() < end && !there();) pumpFor(50);
+    return there();
+  };
+  auto shown = [](int id) { return std::any_of(g.hits.begin(), g.hits.end(), [id](const Hit& h) { return h.id == id; }); };
+  auto names = [] {
+    std::string all;
+    if (g.files)
+      for (const filepanel::Row& r : g.files->panel.side(false).rows) all += (all.empty() ? "" : "|") + r.name;
+    return all;
+  };
+  g.exchange = makeExchange(true, g.wnd, WM_FILES, "");
+  viewingEvent(Json::object().set("type", "files-with").set("host", "irodai"));
+  updatePanel();
+  pumpFor(300);
+  check("files: a button in the bar and on the panel", shown(B_FILES) && shown(B_PANEL_FILES) && g.panelView.files.id == "files");
+  onClick(B_FILES);
+  const HWND w = g.files ? g.files->handle() : nullptr;
+  check("files: their own window, in front", w && IsWindowVisible(w) && GetForegroundWindow() == w);
+  if (!w) return;
+  check("files: this computer's folder, as it is on the disk", until([&] { return names() == "Nyaralás 2026|előadás.pptx|számla.pdf"; }));
+  told(R"js({"what":"there","host":"irodai","files":true,"os":"windows","name":"Irodai gép","places":[
+    {"id":"p","name":"Közös","path":"D:\\Közös","read":true,"write":true,"free":"512000000000"},{"id":"k","name":"Képek","path":"D:\\Képek","read":true,"write":false,"free":"512000000000"}]})js");
+  snap(L"10e-files", w);
+  // typed in its text boxes; the keys of the lists
+  g.files->focusBox(ID_FIND_HERE);
+  pressKeys({'S', 'Z', VK_OEM_MINUS, VK_BACK});
+  check("files: a name typed is looked for in the folder", g.files->boxText(ID_FIND_HERE) == L"sz" && until([&] { return names() == "számla.pdf"; }));
+  snap(L"10f-files-search", w);
+  pressKeys({VK_ESCAPE});
+  check("files: Escape: the folder again, the keys are the list's", until([&] { return names() == "Nyaralás 2026|előadás.pptx|számla.pdf"; }) && g.files->boxText(ID_FIND_HERE).empty() && GetFocus() == w);
+  pressKeys({VK_END});
+  check("files: End: the last one is chosen", g.files->chosen(false) == std::vector<size_t>{2});
+  // the clipboard, as the File Explorer reads and fills it
+  const std::wstring kept = widen(g.shotFolder) + L"\\számla.pdf";
+  g.files->copyFiles({narrow(kept)});
+  Microsoft::WRL::ComPtr<IDataObject> clip;
+  check("files: copied, any other program finds the file on the clipboard", SUCCEEDED(OleGetClipboard(&clip)) && filesIn(clip.Get()) == std::vector<std::wstring>{kept} && g.files->copiedHere());
+  check("files: … and so does this window", g.files->copiedFiles() == std::vector<std::string>{narrow(kept)});
+  clip.Reset();
+  copyText("más");
+  check("files: other words copied since: not ours any more", !g.files->copiedHere() && g.files->copiedFiles().empty());
+  // what is on its way, and a question about it
+  const char* moving = R"js({"what":"transfers","list":[
+    {"id":"a","put":true,"name":"Nyaralás 2026","more":1,"host":"irodai","hostName":"Irodai gép","placeName":"Közös","here":"","way":[],"state":"moving","why":"","files":412,"done":127,"bytes":"3400000000","safe":"1200000000","rate":48000000,"leftMs":46000},
+    {"id":"b","put":false,"name":"számla.pdf","more":0,"host":"irodai","hostName":"Irodai gép","placeName":"Közös","here":"C:\\Users\\Anna\\Downloads","way":[],"state":"done","why":"","files":1,"done":1,"bytes":"182000","safe":"182000","ended":1798699980000}]})js";
+  told(moving);
+  snap(L"10g-files-running", w);
+  check("files: on their way: counted", g.filesRunning == 1 && !g.filesNow.empty());
+  const char* taken = R"js({"what":"ask","host":"irodai","id":"a","put":true,"name":"Nyaralás 2026","more":0,"need":"400","free":"5000000","short":false,"count":2,
+    "list":[[1,"Nyaralás 2026/tó.jpg","3200000",1798699980000,"3100000",1798664700000,"same"],[2,"Nyaralás 2026/hegy.jpg","100",1798699980000,"100",0,"same"]]})js";
+  told(R"js({"what":"transfers","list":[{"id":"a","put":true,"name":"Nyaralás 2026","more":0,"host":"irodai","hostName":"Irodai gép","placeName":"Közös","here":"","way":[],"state":"asking","files":2,"bytes":"3200100","safe":"0"}]})js");
+  told(taken);
+  snap(L"10h-files-question", w);
+  // closed by its user; the question comes back by itself, unless the other computer is driven
+  PostMessageW(w, WM_CLOSE, 0, 0);
+  check("files: closed", until([] { return !g.files; }) && !IsWindow(w));
+  told(R"js({"what":"ask","host":"irodai","id":"c","put":true,"name":"terv.pdf","more":0,"need":"100","free":"5000000","short":false,"count":1,"list":[[1,"terv.pdf","100",1798699980000,"100",0,"same"]]})js");
+  check("files: a question opens the window again", g.files && IsWindowVisible(g.files->handle()));
+  if (g.files) PostMessageW(g.files->handle(), WM_CLOSE, 0, 0);
+  until([] { return !g.files; });
+  SetForegroundWindow(g.wnd);
+  pumpFor(200);
+  g.capturing = true;
+  told(R"js({"what":"ask","host":"irodai","id":"d","put":true,"name":"rajz.pdf","more":0,"need":"100","free":"5000000","short":false,"count":1,"list":[[1,"rajz.pdf","100",1798699980000,"100",0,"same"]]})js");
+  check("files: driving the other computer, only a note over the picture", !g.files && overShows(g.note, cYellow));
+  g.capturing = false;
+  hideNote();
+  // leaving while something is on its way
+  pumpFor(300); // (the window opened again asked what there is: that is over)
+  told(moving);
+  if (g.filesRunning) onClick(B_LEAVE);
+  check("files: leaving asks first", g.modal.open && g.modal.title == L"Bontod a kapcsolatot?" && g.screen == Screen::Viewing);
+  snap(L"10i-files-leaving", g.wnd);
+  g.closeModal(false);
+  g.endFiles();
+  g.exchange.reset();
+  updatePanel();
+  pumpFor(200);
+  check("files: gone with their connection", !shown(B_FILES) && !shown(B_PANEL_FILES));
+  DeleteFileW(one.c_str());
+  DeleteFileW(two.c_str());
+  RemoveDirectoryW(sub.c_str());
+  RemoveDirectoryW(top.c_str());
+}
+
 /** --ui-shot <folder>: each screen as it looks with made-up content, saved as a PNG, and whether
  *  Direct2D drew it (a frame it refuses – a resource of another factory, say – fails: exit 1) – and what
  *  has to hold on them: without an account only the gate, what is typed goes where it is typed. */
@@ -3426,7 +3706,7 @@ int uiShots(const std::wstring& dir) {
   auto snap = [&](const wchar_t* name, HWND h) {
     pumpFor(hold);
     bool saved = h && shoot(h, dir + L"\\" + name + L".png");
-    HRESULT drawn = (h && h == g.about ? g.aboutCanvas : g.canvas).lastResult();
+    HRESULT drawn = (h && h == g.about ? g.aboutCanvas : g.files && h == g.files->handle() ? g.files->canvas : g.canvas).lastResult();
     char line[200];
     std::snprintf(line, sizeof line, "%s: %s, drawn 0x%08lX\n", narrow(name).c_str(), saved ? "saved" : "not saved", static_cast<unsigned long>(drawn));
     report += line;
@@ -3650,6 +3930,7 @@ int uiShots(const std::wstring& dir) {
     pumpFor(50);
   }
   check(("a new window's first picture is seen: " + std::to_string(seen) + " of 10").c_str(), seen == 10);
+  filesShots(snap, check);
   check("back: the log tells why", !g.capturing && g.panelLog.size() >= 3 && g.panelLog.front().detail.find(L"megnyomtad") != std::wstring::npos);
   // what is typed in the chat is not a shortcut of the viewer's; without a text box it is
   setChatOpen(true);
@@ -3912,8 +4193,10 @@ int uiWatch(const std::string& server, const std::string& code, const std::wstri
  * A locked screen: nobody controls it (the system's secure desktop is never touched). Exit 0: it is not wanted
  * here (off, quit from its menu) – the service starts it again only at the next sign-in. */
 
-const UINT WM_AGENT_ENGINE = WM_APP + 20, WM_AGENT_TRAY = WM_APP + 21, WM_AGENT_STOP = WM_APP + 22, WM_AGENT_SCREEN = WM_APP + 24;
-const int kAgentMenuOpen = 1, kAgentMenuOff = 2, kAgentMenuQuit = 3, kAgentMenuTake = 4, kAgentMenuDismiss = 5, kAgentMenuDevices = 6;
+const UINT WM_AGENT_ENGINE = WM_APP + 20, WM_AGENT_TRAY = WM_APP + 21, WM_AGENT_STOP = WM_APP + 22, WM_AGENT_SCREEN = WM_APP + 24,
+           WM_AGENT_FILES = WM_APP + 25; // (lParam: std::string*, what its exchange tells)
+const int kAgentMenuOpen = 1, kAgentMenuOff = 2, kAgentMenuQuit = 3, kAgentMenuTake = 4, kAgentMenuDismiss = 5, kAgentMenuDevices = 6,
+          kAgentMenuFiles = 100; // (and from here on: the transfers, each to be stopped)
 const UINT_PTR TIMER_AGENT_RETRY = 1, TIMER_AGENT_TOKEN = 2;
 
 struct Agent {
@@ -3937,6 +4220,9 @@ struct Agent {
   Json viewers = Json::array();
   std::string controlId;       // who controls this computer
   std::wstring controlBy;
+  std::shared_ptr<Exchange> exchange; // files, for the devices that come in: in the folders the owner chose, while that is on
+  Json moving;                        // … what they do with them now (exchange.h: host)
+  std::string smokeFiles;             // (CI: the folder that may be used)
   std::string askId, askPrompt; // the request to control that is asked about now
   HWND question = nullptr;     // … and its window
   UINT taskbarCreated = 0;
@@ -4024,6 +4310,15 @@ bool agentScreenLocked() {
   return !ours;
 }
 
+/** Which folders, and which direction – in force at once, for what is on its way, too. */
+void agentTellPlaces() {
+  if (!agent.exchange) return;
+  std::vector<places::Place> all;
+  if (agent.smoke) all.push_back({agent.smokeFiles, "Próba"});
+  else all = g.agentPlaces();
+  agent.exchange->policy(places::policy(agent.smoke || g.agentFilesOn(), all));
+}
+
 void agentStart() {
   KillTimer(agent.wnd, TIMER_AGENT_RETRY);
   agentStop();
@@ -4061,10 +4356,12 @@ void agentStart() {
   cfg.sessionType = SessionType::RemoteDesktop;
   cfg.alwaysOn = true;
   cfg.pairedDevice = [](const std::string& pub) { return pairedName(kPairedKey, pub); };
-  // what the owner chose (Profil): the account's own devices without pairing, whether anyone may control it at all, and at
-  // once or only after a yes at this computer
+  // what the owner chose (Profil): the account's own devices without pairing; whether those that come in see the screen,
+  // control it, copy files – and at once, or only after a yes at this computer
   cfg.ownDevices = !agent.smoke && loadDword(L"OwnDevices", 0) != 0;
+  cfg.viewingAllowed = agent.smoke || g.agentViewOn();
   cfg.controlAllowed = agent.smoke || loadDword(L"AgentControl", 1) != 0;
+  cfg.exchange = agent.exchange;
   cfg.unattendedControl = agent.smoke || loadDword(L"AgentUnattended", 1) != 0;
   cfg.textInput = true;
   EngineCallbacks cb;
@@ -4146,13 +4443,26 @@ std::wstring agentName(const Json& v) {
   return toW(!device.empty() ? device : !name.empty() ? name : "Egy eszköz");
 }
 
-std::wstring agentOnline() {
+std::wstring agentOnlineAs() {
   if (agent.locked) return L"Elérhető, a képernyő zárolva";
   if (!agent.controlId.empty()) return agent.controlBy + L" irányítja ezt a gépet";
   const size_t n = agent.viewers.size();
+  if (n && !agent.smoke && !g.agentViewOn())
+    return n == 1 ? L"Elérhető – " + agentName(agent.viewers.items().front()) + L" kapcsolódott, a képernyőt nem látja" : L"Elérhető – " + std::to_wstring(n) + L" eszköz kapcsolódott, a képernyőt nem látják";
   if (n == 1) return L"Elérhető – most " + agentName(agent.viewers.items().front()) + L" nézi";
   if (n > 1) return L"Elérhető – most " + std::to_wstring(n) + L" eszköz nézi";
   return L"Elérhető: a fiókod eszközei a Gépek fülön látják";
+}
+
+/** … and files go on whatever else there is: said beside it. */
+std::wstring agentOnline() { return agentOnlineAs() + (agent.moving["list"].size() ? L" · fájlmásolás folyik" : L""); }
+
+void agentFilesEvent(const Json& e) {
+  if (e["what"].str("") != "host") return;
+  const bool was = agent.moving["list"].size() > 0;
+  agent.moving = e;
+  if (was != (agent.moving["list"].size() > 0)) agentLog(std::string("FILES ") + (was ? "end" : "begin"));
+  if (agent.connected) agentState(agentOnline());
 }
 
 /** The question's window: over everything, and gone by itself once it cannot be answered. */
@@ -4305,6 +4615,13 @@ void agentMenu() {
   std::vector<MenuItem> items = {{0, agent.state, false, false}, {}};
   if (!agent.controlId.empty()) items.push_back({kAgentMenuTake, L"Irányítás visszavétele"});
   if (agent.viewers.size()) items.push_back({kAgentMenuDismiss, L"Kapcsolat bontása"});
+  std::vector<std::string> moving; // what is copied now, each with a way to stop it
+  for (const Json& h : agent.moving["list"].items()) {
+    if (moving.size() >= 5) break;
+    items.push_back({0, toW(filewords::hostRoute(h) + "  (" + filewords::hostLine(h) + ")"), false, false});
+    items.push_back({kAgentMenuFiles + int(moving.size()), L"Átvitel leállítása"});
+    moving.push_back(h["id"].str(""));
+  }
   size_t waiting = 0;
   if (home::canApprove(agent.account))
     for (const home::Device& d : home::devices(agent.account)) waiting += d.approved ? 0 : 1;
@@ -4323,6 +4640,7 @@ void agentMenu() {
   if (chosen == kAgentMenuTake && agent.engine) agent.engine->allowControl(controller, false);
   else if (chosen == kAgentMenuDismiss && agent.engine) agent.engine->dismissViewers();
   else if (chosen == kAgentMenuDevices) agentOpenApp(L"--profile");
+  else if (chosen >= kAgentMenuFiles && agent.exchange) agent.exchange->stop(moving[size_t(chosen - kAgentMenuFiles)]);
   else if (chosen == kAgentMenuOpen) agentOpenApp(nullptr);
   if (chosen == kAgentMenuOff) saveDword(L"AgentEnabled", 0);
   if (chosen == kAgentMenuOff || chosen == kAgentMenuQuit) DestroyWindow(agent.wnd);
@@ -4331,21 +4649,29 @@ void agentMenu() {
 /** The app changed something: another sign-in (or none), or who may come in and what they may do. */
 void agentReload() {
   if (agent.smoke) return;
+  agentTellPlaces();
   const std::string now = agentToken();
   if (!agent.engine || now != agent.token) {
     if (now.empty() || now != agent.refused) agentStart();
     return;
   }
   agent.engine->setOwnDevices(loadDword(L"OwnDevices", 0) != 0);
+  agent.engine->setViewingAllowed(g.agentViewOn());
   agent.engine->setControlAllowed(loadDword(L"AgentControl", 1) != 0);
   agent.engine->setUnattended(loadDword(L"AgentUnattended", 1) != 0);
   agent.engine->pairedChanged();
+  if (agent.connected) agentState(agentOnline());
 }
 
 LRESULT CALLBACK agentProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
   if (msg == WM_AGENT_ENGINE) {
     std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
     if (int(wp) == agent.session) agentEvent(Json::parse(*text));
+    return 0;
+  }
+  if (msg == WM_AGENT_FILES) {
+    const std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
+    agentFilesEvent(Json::parse(*text));
     return 0;
   }
   if (msg == WM_AGENT_SCREEN) {
@@ -4390,6 +4716,7 @@ LRESULT CALLBACK agentProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_DESTROY:
       agentStop();
+      agent.exchange.reset();
       agentTray(NIM_DELETE);
       if (!agent.smoke) saveString(L"AgentState", L"");
       WTSUnRegisterSessionNotification(wnd);
@@ -4399,9 +4726,9 @@ LRESULT CALLBACK agentProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(wnd, msg, wp, lp);
 }
 
-/** --agent (from the service) and --smoke-agent <server> <token file> <seconds> <log> (CI). */
+/** --agent (from the service) and --smoke-agent <server> <token file> <seconds> <log> [a folder for files] (CI). */
 int runAgent(int argc, wchar_t** argv) {
-  agent.smoke = argc == 6 && std::wstring(argv[1]) == L"--smoke-agent";
+  agent.smoke = (argc == 6 || argc == 7) && std::wstring(argv[1]) == L"--smoke-agent";
   agent.server = g.server;
   if (agent.smoke) {
     agent.server = narrow(argv[2]);
@@ -4415,6 +4742,7 @@ int runAgent(int argc, wchar_t** argv) {
     while (!agent.smokeToken.empty() && (agent.smokeToken.back() == '\n' || agent.smokeToken.back() == '\r')) agent.smokeToken.pop_back();
     SecureZeroMemory(buf, sizeof buf);
     agent.log = _wfopen(argv[5], L"w");
+    if (argc == 7) agent.smokeFiles = narrow(argv[6]);
   } else {
     // one for each user's session; only for whoever turned it on
     HANDLE one = CreateMutexW(nullptr, TRUE, SS_PICK(L"Local\\ScreeenAgent", L"Local\\ZeyluTesztAgent"));
@@ -4431,7 +4759,12 @@ int runAgent(int argc, wchar_t** argv) {
   agent.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
   WTSRegisterSessionNotification(agent.wnd, NOTIFY_FOR_THIS_SESSION);
   agentTray(NIM_ADD);
+  agentLog("DEVICE " + base64Encode(deviceIdentity().key.pub.data(), 32));
   agentState(L"Indul…");
+  if (!agent.smoke || !agent.smokeFiles.empty()) {
+    agent.exchange = makeExchange(false, agent.wnd, WM_AGENT_FILES, agent.smoke ? "" : filesNotes());
+    agentTellPlaces();
+  }
   // the service's signal to end (set when it stops, or when another user is at the screen)
   if (HANDLE stop = OpenEventW(SYNCHRONIZE, FALSE, svc::kStopEvent)) {
     HWND wnd = agent.wnd;
@@ -4655,7 +4988,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
     std::fclose(log);
     return 0;
   }
-  if ((argc == 2 && std::wstring(argv[1]) == L"--agent") || (argc == 6 && std::wstring(argv[1]) == L"--smoke-agent")) {
+  if ((argc == 2 && std::wstring(argv[1]) == L"--agent") || ((argc == 6 || argc == 7) && std::wstring(argv[1]) == L"--smoke-agent")) {
     int code = runAgent(argc, argv);
     timeEndPeriod(1);
     MFShutdown();

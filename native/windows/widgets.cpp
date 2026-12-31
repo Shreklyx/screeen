@@ -182,10 +182,11 @@ void button(int id, const Rect& r, const std::wstring& label, Style style, bool 
 
 float buttonWidth(const std::wstring& label) { return std::ceil(C().measure(label, 13, Semibold)) + 32; }
 
-void toggleSwitch(int id, const Rect& row, bool on) {
+void toggleSwitch(int id, const Rect& row, bool on, bool enabled) {
   if (stage->measuring) return;
-  hit(id, row);
+  if (enabled) hit(id, row);
   Canvas& c = C();
+  if (!enabled) c.pushAlpha(0.4f);
   // the knob on a spring (a hair past and back); held – and while it moves – it stretches, as the Mac's
   float k = A().spring(key("t", id), on ? 1.0f : 0.0f, 360, 0.66f);
   float hov = A().to(key("h", id), hovered(id) ? 1.0f : 0.0f, 120);
@@ -198,6 +199,7 @@ void toggleSwitch(int id, const Rect& row, bool on) {
   Rect knob{kx, track.y + 2, kw, track.h - 4};
   c.fillRound(knob.offset(0, 0.7f), knob.h / 2, rgb(0x000000, 0.25f));
   c.fillRound(knob, knob.h / 2, mix(cWhite, rgb(0x2A2A2E), on01)); // (on: a dark knob on the white track)
+  if (!enabled) c.popAlpha();
 }
 
 void field(int id, const Rect& r) {
@@ -332,9 +334,12 @@ RowPlan planOf(const ListRow& row, float w) {
 
 float list(float x, float y, float w, const std::vector<ListRow>& rows, const std::wstring& empty) {
   if (rows.empty()) {
-    group({x, y, w, 46});
-    if (!stage->measuring) C().text(empty, {x + 12, y, w - 24, 46}, 13, Regular, cMuted);
-    return y + 46;
+    float words = 0;
+    C().measure(empty, 13, Regular, w - 24, &words);
+    const float all = std::max(46.0f, std::ceil(words) + 2 * kRowPad + 8);
+    group({x, y, w, all});
+    if (!stage->measuring) C().text(empty, {x + 12, std::floor(y + (all - words) / 2), w - 24, words + 2}, 13, Regular, cMuted, Left, false, true);
+    return y + all;
   }
   std::vector<RowPlan> plans;
   float all = 0;
@@ -360,7 +365,7 @@ float list(float x, float y, float w, const std::vector<ListRow>& rows, const st
     for (const RowButton& b : row.buttons) {
       const Rect at{bx, std::floor(middle - kRowButton / 2), widthOf(b), kRowButton};
       stage->controlRects[b.id] = at; // (a menu may open under it)
-      button(b.id, at, b.icon ? L"" : b.label, b.style, b.icon, Icon::More, b.enabled);
+      button(b.id, at, b.icon ? L"" : b.label, b.style, b.icon, b.picture, b.enabled);
       if (b.icon || !b.enabled) tip(b.id, at, b.why);
       bx += at.w + kRowGap;
     }

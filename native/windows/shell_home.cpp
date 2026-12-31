@@ -22,11 +22,16 @@ std::wstring dayText(double ms) {
 }
 
 /** A row with a switch: its words beside it, as tall as they need. Returns where it ends. */
-float switchRow(int id, float x, float y, float w, const std::wstring& title, const std::wstring& sub, bool on) {
+float switchRow(int id, float x, float y, float w, const std::wstring& title, const std::wstring& sub, bool on, bool enabled = true) {
   const float tw = w - 12 - 42 - 24, h = rowHeight(sub, tw, 48);
   wrappedRow({x, y, w, h}, tw, title, sub);
-  toggleSwitch(id, {x, y, w, h}, on);
+  toggleSwitch(id, {x, y, w, h}, on, enabled);
   return y + h;
+}
+
+/** Why a folder that was given cannot be opened now, in words. */
+std::wstring closedText(const std::string& why) {
+  return why == "denied" ? L"A Windows nem engedi megnyitni ezt a mappát." : why == "missing" ? L"Ez a mappa most nincs meg." : L"Ez a mappa most nem nyitható meg.";
 }
 
 }  // namespace
@@ -370,6 +375,7 @@ float Shell::profilePane(float x, float y, float w) {
   y = deviceList(x, y, w);
   y = heading(L"Ennek a gépnek az állandó elérése", x, y, w);
   y = agentRows(x, y, w);
+  if (agent.on && agentFilesOn()) y = placeRows(x, y + 20, w);
   // the devices paired with this computer: each can be taken back alone
   auto paired = listed(Keep::Paired);
   if (!paired.empty()) {
@@ -418,11 +424,12 @@ float Shell::agentRows(float x, float y, float w) {
   const float bw = 120, tw = w - 12 - bw - 24, sw = w - 12 - 42 - 24;
   const std::wstring said = agentBusy ? L"A Windows most az engedélyedre vár…" : agent.said;
   const std::wstring old = agent.old.empty() ? L"" : L"most még a régi (" + agent.old + L") fut; a Windows rendszergazdai engedélyt kér hozzá";
-  const std::wstring mine = L"amelyeket a fiókodban jóváhagytál", drive = L"kikapcsolva csak nézhetik", asks = L"kikapcsolva itt, ezen a gépen kell igent mondani";
-  const bool own = ownDevicesComeIn(), control = number(L"AgentControl", 1) != 0;
+  const std::wstring mine = L"amelyeket a fiókodban jóváhagytál", asks = L"kikapcsolva itt, ezen a gépen kell igent mondani";
+  const std::wstring see = widen(places::kViewHint), drive = widen(places::kControlHint), copy = widen(places::kFilesHint);
+  const bool own = ownDevicesComeIn(), view = agentViewOn(), control = agentControlOn(), files = agentFilesOn(), without = control || files;
   const float oldH = old.empty() ? 0 : rowHeight(old, tw, 54), mainH = rowHeight(said, tw, 54);
   float all = oldH + mainH;
-  if (agent.on) all += rowHeight(mine, sw, 48) + rowHeight(drive, sw, 48) + (control ? rowHeight(asks, sw, 48) : 0);
+  if (agent.on) all += rowHeight(mine, sw, 48) + rowHeight(see, sw, 48) + rowHeight(drive, sw, 48) + rowHeight(copy, sw, 48) + (without ? rowHeight(asks, sw, 48) : 0);
   group({x, y, w, all});
   if (oldH > 0) {
     wrappedRow({x, y, w, oldH}, tw, L"Frissítés az új verzióra", old);
@@ -438,10 +445,14 @@ float Shell::agentRows(float x, float y, float w) {
     rowLine(x, y, w);
     y = switchRow(B_OWN_DEVICES, x, y, w, L"Saját eszközeim párosítás nélkül", mine, own);
     rowLine(x, y, w);
-    y = switchRow(B_AGENT_CONTROL, x, y, w, L"Irányíthatják is", drive, control);
-    if (control) {
+    y = switchRow(B_AGENT_VIEW, x, y, w, widen(places::kView), see, view);
+    rowLine(x, y, w);
+    y = switchRow(B_AGENT_CONTROL, x, y, w, widen(places::kControl), drive, control, view); // (nobody drives what they cannot see)
+    rowLine(x, y, w);
+    y = switchRow(B_AGENT_FILES, x, y, w, widen(places::kFiles), copy, files);
+    if (without) { // (each time anew, or not)
       rowLine(x, y, w);
-      y = switchRow(B_AGENT_UNATTENDED, x, y, w, L"Kérdés nélkül irányíthatják", asks, number(L"AgentUnattended", 1) != 0);
+      y = switchRow(B_AGENT_UNATTENDED, x, y, w, L"Kérdés nélkül", asks, number(L"AgentUnattended", 1) != 0);
     }
   }
   // (off: what it will be like, turned on – the first time the account's own devices come in with it: agentTurnOn)
@@ -453,6 +464,31 @@ float Shell::agentRows(float x, float y, float w) {
                               : L"Csak azok az eszközök érik el, amelyeket ezzel a géppel párosítottál. ") +
                       L"Zárolt képernyőn senki nem irányíthatja.",
                   x + 12, y, w - 24, 11, cMuted);
+}
+
+/** The folders the devices that come in may use: each with its direction, and why it cannot be opened now, if so. */
+float Shell::placeRows(float x, float y, float w) {
+  y = heading(widen(places::kFolders), x, y, w);
+  const std::vector<places::Place> all = agentPlaces();
+  const std::vector<std::string> names = places::titles(all);
+  std::vector<ListRow> rows;
+  for (size_t i = 0; i < all.size(); i++) {
+    ListRow row;
+    const auto why = placeWhy.find(all[i].path);
+    row.dot = why == placeWhy.end() ? cOk : cWarn;
+    row.name = widen(names[i]);
+    row.state = widen(all[i].path);
+    if (why != placeWhy.end()) row.help = closedText(why->second);
+    row.buttons = {{rowId(RowDoes::PlaceWay, all[i].path), widen(places::kWays[places::way(all[i])])},
+                   {rowId(RowDoes::PlaceOff, all[i].path), L"", Style::Secondary, true, L"Mappa elvétele: " + row.name, true, Icon::Close}};
+    rows.push_back(std::move(row));
+  }
+  y = list(x, y, w, rows, widen(places::kNoFolders)) + 8;
+  const std::wstring add = widen(places::kAdd);
+  const float bw = buttonWidth(add) + 20;
+  button(B_PLACE_ADD, {x + w - bw, y, bw, 26}, add, Style::Secondary, true, Icon::Plus);
+  y += 26 + 8;
+  return y + note(widen(places::kFoldersNote), x + 12, y, w - 24, 11, cMuted);
 }
 
 /* ------------------------------------------------ the gate */

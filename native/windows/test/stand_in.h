@@ -26,6 +26,8 @@ struct TestShell : Shell {
   std::wstring title;
   int flashes = 0;
   AgentNow now;
+  std::vector<places::Place> picked; // … the folders chosen in the next picker
+  std::vector<std::string> tried;    // … and the ones looked into last
   double clock = 1000;
 
   /* ---- the app's part */
@@ -109,6 +111,15 @@ struct TestShell : Shell {
   void startAgent() override { did.push_back("agent started"); }
   void stopAgent() override { did.push_back("agent stopped"); }
   void agentTold() override { did.push_back("agent told"); }
+  std::vector<places::Place> usualPlaces() override {
+    return {{"C:\\Users\\Anna\\Downloads", "Letöltések"}, {"C:\\Users\\Anna\\Desktop", "Asztal"}, {"C:\\Users\\Anna\\Documents", "Dokumentumok"}};
+  }
+  std::string homeFolder() override { return "C:\\Users\\Anna"; }
+  std::vector<places::Place> pickPlaces() override {
+    did.push_back("folders picked");
+    return std::exchange(picked, {});
+  }
+  void tryPlaces(const std::vector<std::string>& paths) override { tried = paths; }
   void copy(const std::string& text) override { clipboard = text; }
   void openSite() override { did.push_back("site"); }
   void refreshDevices() override {}
