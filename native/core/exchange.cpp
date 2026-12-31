@@ -15,16 +15,26 @@ Exchange::Exchange(files::Setup setup, files::Tell tell, clip::Setup clip) : set
     for (const std::string& path : from) all.push(path);
     asker_->ask(Json::object().set("do", "put").set("ask", "clip").set("host", host).set("from", all).set("place", to.place).set("way", files::wayOf(to.way)));
   };
+  rest.get = [this](const std::string& host, const Json& names, const std::string& place, const Json& way, const std::string& to) {
+    asker_->ask(Json::object().set("do", "get").set("ask", "paste").set("host", host).set("names", names).set("place", place).set("way", way).set("to", to));
+  };
+  rest.drop = [this](const std::string& id) {
+    for (const char* what : {"cancel", "forget"}) asker_->ask(Json::object().set("do", what).set("id", id));
+  };
   rest.pasted = [this](int c, uint32_t p, bool go, const std::string& why) {
     std::lock_guard<std::mutex> lock(mu_);
     const auto it = ports_.find(c);
     if (it != ports_.end() && it->second.pasted) it->second.pasted(c, p, go, why);
   };
+  if (setup_.asks) clip.folder = setup_.notes;
   clip_.reset(new clip::Clip(loop_, tell_, std::move(clip), std::move(rest)));
   loop_.start(false);
   loop_.post([this] {
     keeper_.reset(new files::Keeper(loop_, tell_, setup_));
-    asker_.reset(new files::Asker(loop_, tell_, setup_));
+    asker_.reset(new files::Asker(loop_, [this](const Json& e) {
+      tell_(e);
+      clip_->told(e);
+    }, setup_));
   });
 }
 

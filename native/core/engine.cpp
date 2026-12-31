@@ -476,7 +476,6 @@ struct Engine::Impl {
                        [this](uint32_t p, const char* why) { pasteOver(p, why); }, [this](uint32_t) { tellPaste("slow"); }}};
   int gateTimer = 0;
   bool drives = false;     // the app: the keyboard and the mouse are for the other computer now
-  bool pasteSlow = false;  // (a paste took so long that it was told)
   std::string hostOs;      // the other computer's system (control's "os")
   int askTimer = 0; // the viewer asks again until the sharer answers (a control packet can be lost or come early)
   int answerTimer = 0; // the sharer has acknowledged the request and is asking the owner
@@ -1527,7 +1526,6 @@ struct Engine::Impl {
     armGate();
   }
   void tellPaste(const char* state, const std::string& why = "") {
-    pasteSlow = !std::strcmp(state, "slow");
     Json e = Json::object().set("type", "paste").set("state", state);
     if (!why.empty()) e.set("why", why);
     emit(e);
@@ -1539,18 +1537,15 @@ struct Engine::Impl {
   }
   void pasteMay(uint32_t p, bool go, const std::string& why) {
     if (!gate.waitsFor(p)) return;
-    const bool slow = pasteSlow;
-    pasteSlow = false;
-    gate.pasted(p, go, nowMs());
+    const bool made = gate.pasted(p, go, nowMs());
     armGate();
-    if (!go && why != "again") tellPaste("no", why); // (files: they are copied, the exchange tells of it)
-    else if (slow) tellPaste("done");
+    if (made) tellPaste("made");
+    else if (!go && why != "again" && why != "files") tellPaste("no", why); // (files: they are copied, the exchange tells of it)
   }
   void pasteOver(uint32_t p, const char* why) {
     auto h = passages.find("host");
     if (h != passages.end()) cfg.exchange->pasteOver(h->second.channel, p);
     if (*why) tellPaste("no", why);
-    else pasteSlow = false;
   }
   void paste(bool plain) {
     if (controlState != "granted") return;

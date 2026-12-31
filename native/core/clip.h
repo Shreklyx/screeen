@@ -8,7 +8,9 @@
 // other computer when what it pastes is there – or it does not take place at all. What a computer was sent is not sent back.
 //
 // Files are never in it. Copied here and pasted there, they go as a transfer (files.h) into the folder that is open there;
-// copied there, they are told by the owner's folders and by name, and come as a transfer when somebody takes them.
+// copied there, they are told by the owner's folders and by name, and come as a transfer when somebody takes them. A few small
+// ones come by themselves when its user turns to this computer – into a folder of ours, and only then they are on this
+// clipboard, as files from there: so that they can be pasted in this computer's own file manager like any others.
 //
 // What they say (JSON in Talk; contents that are bigger than an answer: records in Data):
 //
@@ -45,6 +47,7 @@
 namespace ss::clip {
 
 constexpr size_t kMost = 64u << 20; // of one content, in all (in memory at both ends: a bigger one goes as a file)
+constexpr uint64_t kFetchMost = 64u << 20; // files that were copied there come by themselves up to so much, in all
 
 struct Content {
   std::string text, html, rtf;    // UTF-8; the text's lines end with \n
@@ -84,6 +87,7 @@ struct Setup {
   std::function<void(std::function<void()>)> onBoard;
   double tickMs = 120;        // the controlled computer looks so often whether something was copied (while it is driven)
   double hiddenMs = 90 * 1e3; // a password that came from the other computer is taken away again after so long
+  std::string folder;         // where files that were copied there come to, to be pasted here ("": they do not)
 };
 
 class Clip {
@@ -94,6 +98,9 @@ class Clip {
     std::function<const char*(int channel, const std::string& path, files::Where& at)> writable;
     // the one that controls: its files go there; what becomes of a paste (from any thread)
     std::function<void(const std::string& host, const std::vector<std::string>& from, const files::Where& to)> put;
+    // … or come from there into this folder of ours (it is told as asked for with "paste"); this one is not needed any more
+    std::function<void(const std::string& host, const Json& names, const std::string& place, const Json& way, const std::string& to)> get;
+    std::function<void(const std::string& id)> drop;
     std::function<void(int channel, uint32_t p, bool go, const std::string& why)> pasted;
   };
   Clip(Loop& loop, files::Tell tell, Setup setup, Rest rest);
@@ -120,12 +127,15 @@ class Clip {
   /** The app's: {use: true | false} – this device's own switch; {get: true, host} – what is on that one's clipboard, for
    *  this one's; {} – how it is, once more. */
   void ask(const Json& request);
+  /** What is told of files: some of them may be ours. */
+  void told(const Json& e);
 
  private:
   struct Link;
   struct Desk;
   struct Back;
   struct Quick;
+  struct Fetch;
   /** What is on this computer's clipboard, for the other one: what that one has (or something older), what is on its way
    *  there, something new – which goes now –, or not: nothing of use, a password while no paste was pressed, files … */
   enum class Look { Same, Going, New, Nothing, Hidden, Files, Big, Closed };
@@ -150,6 +160,9 @@ class Clip {
   void over(Link& l, bool go, const std::string& why = "");
   void note(const Link& l);
   void use(bool on);
+  void fetch(Link& l);
+  void fetched(const std::string& no);
+  void tidy(int64_t olderThan);
   void forgetLater(uint64_t number);
   Json of(const Link& l, const char* what) const;
   Loop& loop_;
@@ -159,6 +172,7 @@ class Clip {
   std::shared_ptr<Desk> desk_;
   std::shared_ptr<Back> back_;
   std::shared_ptr<Quick> quick_;
+  std::unique_ptr<Fetch> fetch_;
   std::map<int, std::unique_ptr<Link>> links_;
   bool share_ = false, use_ = true;
   int driver_ = -1, timer_ = 0, forget_ = 0;

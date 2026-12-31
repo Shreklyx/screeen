@@ -52,6 +52,7 @@ jobs:
           build/files_test
           build/clip_test
           build/key_gate_test
+          build/clip_words_test
           build/file_places_test
           build/file_panel_test
           build/route_test
@@ -446,6 +447,7 @@ jobs:
           build/files_test.exe
           build/clip_test.exe
           build/key_gate_test.exe
+          build/clip_words_test.exe
           build/file_places_test.exe
           build/file_panel_test.exe
           # (both mostly wait: side by side, and with nothing else going on)
@@ -875,6 +877,7 @@ jobs:
           build-arm64/files_test
           build-arm64/clip_test
           build-arm64/key_gate_test
+          build-arm64/clip_words_test
           build-arm64/file_places_test
           build-arm64/file_panel_test
           build-arm64/route_test
@@ -891,6 +894,8 @@ jobs:
           mkdir -p mac-shots
           build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
           build-arm64/mac/mac_files_window_test "$PWD/mac-shots"
+          # (clipboards of its own: this computer's is not looked at)
+          build-arm64/mac/mac_clip_test
       # a pretended sound system (no device is touched, nothing is heard): a shared Windows computer's sound up to the
       # output of the one that watches, on Windows and on a Mac – every format, other outputs, everything that can fail
       - name: "The sound's way from one computer's output to the other's, and what is said where it stops"

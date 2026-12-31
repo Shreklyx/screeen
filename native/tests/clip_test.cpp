@@ -50,6 +50,18 @@ bool until(const std::function<bool()>& yes, double ms = 10000) {
 }
 void rest(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
+fs::path testFolder() {
+  return fs::canonical(fs::temp_directory_path()) / ("zeylu-vagolap-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+}
+void put(const fs::path& p, const std::string& what) {
+  fs::create_directories(p.parent_path());
+  std::ofstream(p, std::ios::binary) << what;
+}
+std::string has(const fs::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(f), {});
+}
+
 /** Something done on a loop's thread, and waited for. */
 void on(Loop& loop, const std::function<void()>& fn) {
   std::mutex m;
@@ -659,11 +671,10 @@ void plain() {
 }
 
 void copiedFiles() {
-  const fs::path top = fs::canonical(fs::temp_directory_path()) / ("zeylu-vagolap-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const fs::path top = testFolder();
   auto s8 = [](const fs::path& p) { return p.u8string(); };
   const fs::path here = top / fs::u8path("itt"), shared = top / fs::u8path("Megosztott ő"), readOnly = top / "csak-innen", outside = top / "titkos";
   for (const fs::path& p : {here / fs::u8path("mappa/mély"), shared / fs::u8path("Képek/üres"), readOnly, outside, top / "n0", top / "n1"}) fs::create_directories(p);
-  auto put = [](const fs::path& p, const std::string& what) { std::ofstream(p, std::ios::binary) << what; };
   put(here / fs::u8path("levél.txt"), "tartalom"), put(here / fs::u8path("mappa/mély/másik.txt"), "mélyen");
   put(shared / fs::u8path("Képek/nyár.jpg"), "kép"), put(shared / fs::u8path("Képek/tél.jpg"), "másik kép"), put(readOnly / "innen.txt", "innen"), put(outside / "jelszavak.txt", "nem");
   {
@@ -749,6 +760,106 @@ void copiedFiles() {
     some.files.assign(6000, s8(shared / fs::u8path("Képek/nyár.jpg")));
     pc.paper->copy(some);
     CHECK(until([&] { return mac.last("came")["why"].str("") == "many"; }), "thousands of them: only that");
+  }
+  fs::remove_all(top);
+}
+
+/** Copied there, pasted here – in this computer's own file manager. */
+void fetched() {
+  const fs::path top = testFolder(), shared = top / fs::u8path("Közös ő"), notes = top / "n0";
+  for (const fs::path& p : {notes, top / "n1"}) fs::create_directories(p);
+  put(shared / fs::u8path("nyár.jpg"), "kép"), put(shared / fs::u8path("mappa/mély/másik.txt"), "mélyen"), put(shared / fs::u8path("mappa/üres.txt"), "");
+  put(shared / fs::u8path("nagy mappa/benne.bin"), std::string(66u << 20, 'x')), put(top / "titkos.txt", "nem");
+  // what an app that ended left there: too old, a link in it is not followed; one of today stays
+  put(notes / "paste/regi/V/a/b.txt", "x"), put(notes / "paste/mai/V/a.txt", "x"), put(top / "kint/marad.txt", "x");
+  fs::create_directory_symlink(top / "kint", notes / "paste/regi/V/ki");
+  fs::last_write_time(notes / "paste/regi", fs::file_time_type::clock::now() - std::chrono::hours(50));
+  auto s8 = [](const fs::path& p) { return p.u8string(); };
+  auto folders = [&] { return fs::exists(notes / "paste") ? std::distance(fs::directory_iterator(notes / "paste"), fs::directory_iterator()) : 0; };
+  {
+    Computer mac("mac", s8(notes)), pc("windows", s8(top / "n1"));
+    Session s(mac, pc);
+    Json places = Json::array();
+    places.push(Json::object().set("id", "p").set("name", "Közös").set("path", s8(shared)).set("read", true).set("write", true));
+    pc.x->policy(Json::object().set("places", places).set("clipboard", true).set("files", true));
+    s.drive();
+    until([&] { return !mac.said("there", "files").empty() && mac.said("there", "files").back()["files"].b(false); });
+    CHECK(!fs::exists(notes / "paste/regi") && fs::exists(notes / "paste/mai/V/a.txt") && fs::exists(top / "kint/marad.txt"), "what was left there days ago is gone, and only that");
+
+    auto copyThere = [&](std::vector<fs::path> all) {
+      mac.forget();
+      Content c;
+      for (const fs::path& p : all) c.files.push_back(s8(p));
+      pc.paper->copy(c);
+      return until([&] { return !mac.said("came").empty(); });
+    };
+    CHECK(copyThere({shared / fs::u8path("nyár.jpg"), shared / "mappa", top / "titkos.txt"}), "copied there");
+    s.settle();
+    CHECK(mac.said("made", "files").empty() && mac.paper->there().sign, "while the other computer is driven, nothing comes by itself");
+    s.drive(false);
+    CHECK(until([&] { return !mac.said("fetched").empty(); }), "its user turns to this one: they come");
+    Content c = mac.paper->there();
+    CHECK(c.files.size() == 2 && !c.sign && !mac.last("fetched").has("no") && mac.last("fetched")["count"].num() == 2, "… and are on this clipboard: " + mac.last("fetched").dump());
+    if (c.files.size() == 2) {
+      const fs::path in = fs::u8path(c.files[0]).parent_path();
+      CHECK(in.filename() == fs::u8path("Vágólap") && in.parent_path().parent_path() == notes / "paste", "… from a folder of ours: " + s8(in));
+      CHECK(has(in / fs::u8path("nyár.jpg")) == "kép" && has(in / fs::u8path("mappa/mély/másik.txt")) == "mélyen" && fs::exists(in / fs::u8path("mappa/üres.txt")), "… all of them, whole");
+    }
+    s.drive();
+    const uint64_t quiet = s.talk(0);
+    CHECK(s.paste().go && s.talk(0) == quiet && mac.said("into").empty(), "pasted there after all: that computer copies its own");
+
+    // something is copied here while they are on their way: that is what is pasted here
+    s.hold(1, true, true);
+    copyThere({shared / fs::u8path("nyár.jpg")});
+    s.drive(false);
+    until([&] { return !mac.said("made", "files").empty(); });
+    mac.paper->copy("itt másolt");
+    s.hold(1, false, true);
+    CHECK(until([&] { return !mac.said("fetched").empty(); }) && mac.last("fetched")["no"].str("") == "newer" && mac.paper->words() == "itt másolt", "something newer from here stays: " + mac.last("fetched").dump());
+    CHECK(until([&] { return folders() == 2; }), "… and they are removed again");
+
+    // how much is in a folder is known only when it is looked into: too much does not come by itself, and nothing of it is left
+    s.drive();
+    copyThere({shared / "nagy mappa"});
+    CHECK(mac.last("came")["bytes"].str("") == "0" && mac.last("came")["folders"].num() == 1, "a folder: its size is not known yet");
+    s.drive(false);
+    CHECK(until([&] { return !mac.said("fetched").empty(); }) && mac.last("fetched")["no"].str("") == "big" && mac.paper->there().sign, "a folder with too much in it: " + mac.last("fetched").dump());
+    CHECK(until([&] { return folders() == 2; }), "… nothing of it stays");
+    CHECK(until([&] {
+            const auto all = mac.said("transfers", "files");
+            if (all.empty()) return false;
+            for (const Json& t : all.back()["list"].items())
+              if (t["state"].str("") != "done") return false;
+            return true;
+          }), "… nor in the list of transfers");
+    s.drive();
+    copyThere({shared / fs::u8path("nagy mappa/benne.bin")});
+    s.drive(false);
+    s.settle();
+    CHECK(mac.said("made", "files").empty() && mac.said("fetched").empty(), "a big file: only told, never fetched unasked");
+
+    // the connection ends on the way
+    s.drive();
+    s.hold(1, true, true);
+    copyThere({shared / fs::u8path("nyár.jpg")});
+    s.drive(false);
+    until([&] { return !mac.said("made", "files").empty(); });
+    s.cut();
+    CHECK(until([&] { return !mac.said("fetched").empty(); }) && mac.last("fetched")["no"].str("") == "closed" && until([&] { return folders() == 2; }), "the connection ends on the way: nothing stays");
+    // its user does not want one clipboard: nothing comes
+    mac.x->ask(Json::object().set("do", "clip").set("use", false));
+    Session t(mac, pc);
+    pc.x->policy(Json::object().set("places", places).set("clipboard", true).set("files", true));
+    t.drive();
+    mac.forget();
+    Content one;
+    one.files = {s8(shared / fs::u8path("nyár.jpg"))};
+    pc.paper->copy(one);
+    rest(50);
+    t.drive(false);
+    t.settle();
+    CHECK(mac.said("made", "files").empty() && mac.said("came").empty(), "switched off here: nothing comes");
   }
   fs::remove_all(top);
 }
@@ -941,7 +1052,7 @@ int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> all[] = {
       {"texts", texts}, {"asks", asks}, {"crossing", crossing}, {"while", onlyWhile}, {"pictures", pictures}, {"breaks", breaks}, {"hidden", hidden}, {"rights", rights},
-      {"plain", plain}, {"files", copiedFiles}, {"hostile", hostile}, {"quick", quick}, {"asked", asked}, {"order", [&] { anyOrder(argc > 2 ? std::atoi(argv[2]) : 60, argc > 3 ? unsigned(std::atoi(argv[3])) : 31); }}};
+      {"plain", plain}, {"files", copiedFiles}, {"fetched", fetched}, {"hostile", hostile}, {"quick", quick}, {"asked", asked}, {"order", [&] { anyOrder(argc > 2 ? std::atoi(argv[2]) : 60, argc > 3 ? unsigned(std::atoi(argv[3])) : 31); }}};
   bool any = false;
   for (const auto& one : all) {
     if (!only.empty() && only != one.first) continue;

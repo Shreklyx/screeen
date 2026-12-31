@@ -198,8 +198,8 @@ struct EngineCallbacks {
    *                                                        "view": its owner does not let it be seen);
    *                                                        granted: whether it takes text as text (kText), how many
    *                                                        screens it has, which one we see, and its system
-   *   paste {state: slow|done|no, why}                     viewer: a paste into the other computer that did not go at once:
-   *                                                        its content is still on its way; it was made; or it is not made –
+   *   paste {state: slow|made|no, why}                     viewer: a paste into the other computer: its content is still on its
+   *                                                        way (it takes long); it was made now; or it is not made –
    *                                                        why: closed (it is not allowed any more), closed-here (this
    *                                                        system does not let us read our clipboard), big, notext (paste
    *                                                        with plain), board, rules, keys (something else was pressed

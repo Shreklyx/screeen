@@ -88,9 +88,9 @@ class KeyGate {
     return true;
   }
 
-  /** What was asked for with this number: its content is there (go), or it is not to be pasted. */
-  void pasted(uint32_t p, bool go, double nowMs) {
-    if (!wait_ || p != wait_) return;
+  /** What was asked for with this number: its content is there (go), or it is not to be pasted. True: it is made. */
+  bool pasted(uint32_t p, bool go, double nowMs) {
+    if (!wait_ || p != wait_) return false;
     now_ = nowMs;
     const std::vector<Event> then = std::exchange(queue_, {});
     const bool open = open_;
@@ -107,6 +107,7 @@ class KeyGate {
       bool other = false; // (Shift is held by now: it would be another shortcut)
       for (int u = kLeftCtrl; u <= kRightGui; u++) other = other || (there_[size_t(u)] && !has(u));
       if (other) {
+        go = false;
         if (out_.over) out_.over(p, "keys");
       } else {
         std::vector<int> made;
@@ -117,6 +118,7 @@ class KeyGate {
       }
     }
     flush();
+    return go;
   }
 
   /** When tick is to be called next (< 0: not at all). */

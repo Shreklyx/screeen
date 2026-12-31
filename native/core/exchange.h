@@ -47,6 +47,8 @@ class Exchange {
    *                 folders, "bytes", outside} · other {why: "" closed big many} · broken (it was cut off on its way)
    *    into       {host, count, name, no}     files were pasted there: into this folder (a transfer: made / refused with
    *                 ask "clip"), or why not: front outside denied off control
+   *    fetched    {host, kind: files, count, no}  files that were copied there can be pasted here now, by any app (small ones:
+   *                 they came by themselves, as a transfer asked for with "paste"); no: newer big failed board
    *    with       {device, name, on}          the controlled computer: this device's clipboard is this one's now */
   Exchange(files::Setup setup, files::Tell tell, clip::Setup clip = {});
   ~Exchange();

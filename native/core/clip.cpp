@@ -5,6 +5,8 @@
 #include <optional>
 #include <utility>
 
+#include "clock.h"
+#include "disk.h"
 #include "names.h"
 
 namespace ss::clip {
@@ -75,6 +77,12 @@ struct Clip::Link {
   uint32_t paste = 0, fetch = 0;   // a paste that waits; what was asked for
   bool plain = false;
   std::vector<std::string> files;  // copied here, to be pasted there
+  struct Theirs {                  // copied there, while nothing newer is on this clipboard
+    Json groups;
+    size_t count = 0;
+    uint64_t bytes = 0, number = 0; // (number: of what stands for them on it)
+  };
+  std::optional<Theirs> theirs;
   // … of the one that is controlled
   uint32_t got = 0, last = 0;      // the last of its contents that is done with; that came
   uint32_t waits = 0, waitsFor = 0; // its paste, for which content
@@ -113,6 +121,13 @@ struct Clip::Desk {
   }
 };
 
+struct Clip::Fetch { // files that were copied there on their way to a folder of ours
+  std::string host, name, path; // name: of the folder that is only for these; path: of the one in it that they come into
+  uint64_t number = 0;          // of what stands for them on this clipboard
+  size_t count = 0, asked = 0;  // asked: how many transfers they are
+  std::map<std::string, bool> ids; // … and whether each has ended well
+};
+
 struct Clip::Back { // the way back from that thread, for as long as there is somebody
   std::mutex mu;
   Loop* loop;
@@ -134,6 +149,10 @@ Clip::Clip(Loop& loop, files::Tell tell, Setup setup, Rest rest) : loop_(loop), 
   back_ = std::make_shared<Back>();
   back_->loop = &loop_;
   quick_ = std::make_shared<Quick>();
+  if (!setup_.folder.empty())
+    loop_.post([this, alive = std::weak_ptr<bool>(alive_)] { // (what was left there by an app that ended)
+      if (!alive.expired()) tidy(int64_t(nowMs()) - 24 * 3600 * 1000);
+    });
 }
 
 Clip::~Clip() {
@@ -185,6 +204,7 @@ void Clip::closed(int channel) {
   if (l->keeper) controls(channel, false);
   else if (l->paste) over(*l, false, "closed");
   if (!l->keeper && l->coming) tell_(of(*l, "came").set("kind", "broken").set("kept", false));
+  if (!l->keeper && fetch_ && fetch_->host == l->peer) fetched("closed");
   links_.erase(channel);
   if (!quick_) return;
   std::lock_guard<std::mutex> lock(quick_->mu);
@@ -450,6 +470,7 @@ void Clip::arrived(Link& l, const Json& head, std::shared_ptr<Content> c) {
   }
   Json e = of(l, "came");
   const bool files = head["files"].isArray(), other = !files && !c->size();
+  l.theirs.reset();
   if (files) {
     e.set("kind", "files");
     for (const char* key : {"files", "count", "folders", "bytes", "outside"}) e.set(key, head[key]);
@@ -462,16 +483,20 @@ void Clip::arrived(Link& l, const Json& head, std::shared_ptr<Content> c) {
   }
   if (asked) e.set("asked", true);
   setup_.board->unfit(*c);
-  atBoard([this, c, e, n, asked, other, peer = l.peer, driving = l.driving](Desk& d) -> Then {
+  atBoard([this, channel, c, e, n, asked, other, peer = l.peer, driving = l.driving](Desk& d) -> Then {
     d.base[peer] = n;
     bool kept = asked || driving || d.is(d.left, peer, d.board->number()); // (else something was copied here since: that is newer)
     if (kept) {
       if (!other) kept = d.board->write(*c);
       d.older[peer] = d.left[peer] = d.board->number();
     }
-    return [this, e, kept, hidden = c->hidden, number = d.board->number()] {
+    return [this, channel, e, kept, hidden = c->hidden, number = d.board->number()] {
       if (kept && hidden) forgetLater(number);
       tell_(Json(e).set("kept", kept));
+      Link* l = link(channel);
+      if (!l || !kept || !e["files"].isArray()) return;
+      l->theirs = Link::Theirs{e["files"], size_t(whole(e["count"])), files::number(e["bytes"]).value_or(0), number};
+      if (!l->driving) fetch(*l);
     };
   });
 }
@@ -618,8 +643,10 @@ void Clip::driving(int channel, bool yes) {
   Link* l = link(channel);
   if (!l || l->keeper) return;
   l->driving = yes;
-  if (!yes && desk_)
-    return atBoard([peer = l->peer](Desk& d) -> Then { return d.left[peer] = d.board->number(), nullptr; });
+  if (!yes && desk_) {
+    atBoard([peer = l->peer](Desk& d) -> Then { return d.left[peer] = d.board->number(), nullptr; });
+    return fetch(*l);
+  }
   if (!yes || !usable(*l)) return;
   look(*l, false, [this](Link& l, Look what) {
     if (what == Look::Files) tell_(of(l, "here").set("kind", "files").set("count", l.files.size()));
@@ -719,6 +746,131 @@ void Clip::pasteSlowly(int channel, uint32_t p, bool plain) {
     if (!l.plain && l.settled >= l.sent) return over(l, true); // (it has all there is)
     l.wire.talk(clip("paste").set("p", p).set("n", l.sent > l.settled ? l.sent : 0).set("plain", l.plain));
   });
+}
+
+/* ------------------------------------------------ files that were copied there, for this computer's own file manager */
+
+namespace {
+constexpr char kOurs[] = "paste", kShown[] = "V\xC3\xA1g\xC3\xB3lap"; // (the second one its user sees, as where they went)
+
+/** A folder of ours with all that is in it. A link is taken off, not followed. */
+void clear(const disk::Dir& in, const std::string& name, int deep = 0) {
+  disk::Error e = disk::Error::None;
+  if (deep < 100) {
+    std::vector<disk::Entry> all;
+    const disk::Dir d = in.folder(name, e);
+    if (!d) return;
+    d.list([&](const disk::Entry& x) { return all.push_back(x), true; });
+    for (const disk::Entry& x : all) {
+      if (x.kind == disk::Kind::Folder) clear(d, x.name, deep + 1);
+      else d.removeFile(x.name);
+    }
+  }
+  in.removeFolder(name);
+}
+}  // namespace
+
+/** … and nobody will paste them any more. (The one that is on its way is never old.) */
+void Clip::tidy(int64_t olderThan) {
+  disk::Error e = disk::Error::None;
+  const disk::Dir all = disk::Dir::open(setup_.folder, e), ours = all ? all.folder(kOurs, e) : disk::Dir();
+  if (!ours) return;
+  std::vector<std::string> old;
+  ours.list([&](const disk::Entry& x) {
+    if (x.kind == disk::Kind::Folder && x.modified < olderThan && (!fetch_ || x.name != fetch_->name)) old.push_back(x.name);
+    return true;
+  });
+  for (const std::string& name : old) clear(ours, name);
+}
+
+/** Its user turns to this computer: a few small ones may be pasted here now. */
+void Clip::fetch(Link& l) {
+  if (!l.theirs || !rest_.get || setup_.folder.empty() || !usable(l)) return;
+  const Link::Theirs t = *std::exchange(l.theirs, std::nullopt);
+  if (!t.count || t.bytes > kFetchMost) return;
+  if (fetch_) fetched("newer");
+  disk::Error e = disk::Error::None;
+  std::unique_ptr<Fetch> f(new Fetch);
+  f->host = l.peer, f->name = files::randomHex(8), f->number = t.number, f->count = t.count;
+  const disk::Dir all = disk::Dir::open(setup_.folder, e), ours = all ? all.makeFolder(kOurs, e) : disk::Dir();
+  const disk::Dir one = ours ? ours.makeFolder(f->name, e) : disk::Dir(), in = one ? one.makeFolder(kShown, e) : disk::Dir();
+  if (!in) return;
+  f->path = in.path();
+  std::vector<Json> groups;
+  for (const Json& g : t.groups.items())
+    if (g.size() == 3) groups.push_back(g);
+  f->asked = groups.size();
+  fetch_ = std::move(f);
+  const std::string to = fetch_->path;
+  for (const Json& g : groups) rest_.get(l.peer, g.items()[2], g.items()[0].str(""), g.items()[1], to);
+}
+
+void Clip::told(const Json& e) {
+  if (!fetch_ || e["type"].str("") != "files") return;
+  const std::string what = e["what"].str("");
+  const char* no = "";
+  if (what == "made" && e["ask"].str("") == "paste") {
+    fetch_->ids[e["id"].str("")] = false;
+  } else if (what == "refused" && e["ask"].str("") == "paste") {
+    no = "failed";
+  } else if (what == "transfers" && !fetch_->ids.empty()) {
+    for (const Json& t : e["list"].items()) {
+      const auto it = fetch_->ids.find(t["id"].str(""));
+      if (it == fetch_->ids.end()) continue;
+      const std::string state = t["state"].str("");
+      it->second = state == "done";
+      if (files::number(t["bytes"]).value_or(0) > kFetchMost) no = "big"; // (a folder: how much is in it, is known only now)
+      else if (state == "failed" || state == "cancelled" || state == "paused" || state == "asking") no = "failed";
+    }
+  }
+  bool all = fetch_->ids.size() == fetch_->asked;
+  for (const auto& one : fetch_->ids) all = all && one.second;
+  if (*no || all) // (not from within what tells it)
+    loop_.post([this, no = std::string(no), name = fetch_->name, alive = std::weak_ptr<bool>(alive_)] {
+      if (!alive.expired() && fetch_ && fetch_->name == name) fetched(no);
+    });
+}
+
+/** They are all here – or they are not going to be. */
+void Clip::fetched(const std::string& no) {
+  const std::shared_ptr<Fetch> f = std::move(fetch_);
+  auto over = [this, f](const std::string& no) {
+    if (!no.empty()) {
+      disk::Error e = disk::Error::None;
+      const disk::Dir all = disk::Dir::open(setup_.folder, e), ours = all ? all.folder(kOurs, e) : disk::Dir();
+      if (ours) clear(ours, f->name);
+    }
+    Json m = Json::object().set("type", "clip").set("what", "fetched").set("host", f->host).set("kind", "files").set("count", f->count);
+    tell_(no.empty() ? m : m.set("no", no));
+  };
+  if (!no.empty()) {
+    for (const auto& one : f->ids)
+      if (!one.second && rest_.drop) rest_.drop(one.first);
+    return over(no);
+  }
+  auto c = std::make_shared<Content>();
+  disk::Error e = disk::Error::None;
+#ifdef _WIN32
+  constexpr char kIn = '\\';
+#else
+  constexpr char kIn = '/';
+#endif
+  if (const disk::Dir in = disk::Dir::open(f->path, e)) in.list([&](const disk::Entry& x) { return c->files.push_back(f->path + kIn + x.name), true; });
+  std::sort(c->files.begin(), c->files.end());
+  if (c->files.empty()) return over("failed");
+  atBoard([c, f, over](Desk& d) -> Then {
+    // (something else was copied meanwhile: that is what is pasted)
+    std::string no = d.board->number() != f->number ? "newer" : d.board->write(*c) ? "" : "board";
+    if (no.empty()) {
+      const uint64_t now = d.board->number();
+      for (auto* of : {&d.older, &d.left})
+        for (auto& one : *of)
+          if (one.second == f->number) one.second = now;
+      if (d.known == f->number) d.known = d.seen = now;
+    }
+    return [over, no] { over(no); };
+  });
+  tidy(int64_t(nowMs()) - 3600 * 1000);
 }
 
 void Clip::pasteOver(int channel, uint32_t p) {
