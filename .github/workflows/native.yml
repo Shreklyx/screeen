@@ -12,7 +12,8 @@ on:
 jobs:
   core:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # (it takes 16–17 minutes; with 20 one slow download was enough to leave the apps unpublished)
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -20,10 +21,13 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # (ffmpeg, for a check below, comes meanwhile: from a slow mirror it took four minutes once)
       - name: Build
         run: |
+          (sudo timeout 240 apt-get update -q && sudo timeout 240 apt-get install -y -q ffmpeg) > apt.log 2>&1 &
           cmake -S native -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j4
+          wait || tail -5 apt.log
       - name: Core tests
         run: |
           build/sscore_test
@@ -39,6 +43,8 @@ jobs:
           build/vinput_test
           build/local_mouse_test
           build/control_panel_test
+          build/sound_state_test
+          build/shown_pace_test
           build/opus_test
           build/route_test
       # Remote control: who may send input, pairing with the link and the owner's yes, held keys let go
@@ -70,9 +76,9 @@ jobs:
       # Lossless sound: what our FLAC encoder makes, ffmpeg's FLAC decoder plays back bit for bit
       - name: "Lossless sound: standard FLAC"
         run: |
-          # (the package list first: the image's own one can name packages no longer on the mirror)
-          sudo apt-get update -q > /dev/null
-          sudo apt-get install -y -q ffmpeg > /dev/null
+          # (it came with the build – if not, once more; the package list first: the image's own one can name packages
+          # no longer on the mirror)
+          command -v ffmpeg > /dev/null || { sudo timeout 240 apt-get update -q; sudo timeout 240 apt-get install -y -q ffmpeg; } > /dev/null
           c++ -O2 -std=c++17 -Inative/common native/tests/flac_file.cpp native/common/lossless.cpp -o flac_file
           for ch in 1 2 6 8; do
             ./flac_file $ch ours.flac ours.raw
@@ -413,6 +419,8 @@ jobs:
           build/vinput_test.exe
           build/local_mouse_test.exe
           build/control_panel_test.exe
+          build/sound_state_test.exe
+          build/shown_pace_test.exe
           build/opus_test.exe
           # (both mostly wait: side by side, and with nothing else going on)
           build/win_timers_test.exe & timers=$!
@@ -819,6 +827,8 @@ jobs:
           build-arm64/vinput_test
           build-arm64/local_mouse_test
           build-arm64/control_panel_test
+          build-arm64/sound_state_test
+          build-arm64/shown_pace_test
           build-arm64/opus_test
           build-arm64/route_test
           build-arm64/audio_bench 5
@@ -830,6 +840,13 @@ jobs:
           for t in capture_devices capture_stop picture_click agent; do build-arm64/mac/mac_${t}_test || exit 1; done
           mkdir -p mac-shots
           build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
+      # a pretended sound system (no device is touched, nothing is heard): a shared Windows computer's sound up to the
+      # output of the one that watches, on Windows and on a Mac – every format, other outputs, everything that can fail
+      - name: "The sound's way from one computer's output to the other's, and what is said where it stops"
+        timeout-minutes: 6
+        run: |
+          for part in sharer viewer; do build-arm64/windows_sound_test $part || exit 1; done
+          for part in outputs faults; do build-arm64/mac/mac_audio_out_test $part || exit 1; done
       - name: "The test card through this Mac's own H.265 encoder and decoder (where the runner has them)"
         run: native/tests/card_session.sh build-arm64 8184 3584 "lossless hevc"
       - name: "Mac app: a new account, the account's computers, pairing and control on a server that wants accounts"

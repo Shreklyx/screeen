@@ -35,6 +35,9 @@ jobs:
           python -m pip install playwright==1.51.0
           python -m playwright install --with-deps chromium
           python test/browser/pixel_session.py
+      # (offline: from what the page sends to what its player gives out, sample for sample – no device, nothing is heard)
+      - name: The page's own sound, word for word
+        run: python test/browser/audio_fixture.py
       - name: The account in a browser (passkey through Chromium's virtual authenticator)
         run: python test/browser/account_session.py
       # Remote control from a browser against the real native sharer (ss-cli: the apps' C++ engine): pairing with
