@@ -204,6 +204,45 @@ void arrives() {
   }
 }
 
+/** Pieces that overlap in every way, in any order, make the same stream. */
+void overlaps() {
+  Dice dice(5);
+  int wrong = 0;
+  for (uint32_t round = 0; round < 300; round++) {
+    std::vector<Bytes> sent, got;
+    Bytes whole;
+    for (uint32_t i = 0, n = 1 + uint32_t(dice.upTo(12)); i < n; i++) {
+      sent.push_back(record(round * 100 + i, 1 + dice.upTo(dice.upTo(3) ? 40 : 900)));
+      uint8_t length[4];
+      putU32(length, uint32_t(sent.back().size()));
+      whole.insert(whole.end(), length, length + 4);
+      whole.insert(whole.end(), sent.back().begin(), sent.back().end());
+    }
+    Bulk::Events ev;
+    ev.send = [](const uint8_t*, size_t) {};
+    ev.ack = ev.send;
+    ev.record = [&](Bulk::Stream, Bytes r) { got.push_back(std::move(r)); };
+    Bulk b(ev);
+    uint64_t number = 0;
+    auto give = [&](size_t at, size_t n) {
+      Bytes p(Bulk::kHead + n);
+      p[0] = uint8_t(Bulk::Data);
+      putU64(&p[8], ++number);
+      putU64(&p[16], at);
+      std::copy_n(whole.begin() + long(at), n, p.begin() + long(Bulk::kHead));
+      b.onPacket(p.data(), p.size(), double(number));
+    };
+    for (int i = 0; i < 60; i++) {
+      const size_t at = dice.upTo(whole.size());
+      give(at, 1 + dice.upTo(std::min<size_t>(whole.size() - at, dice.upTo(2) ? 30 : 400)));
+    }
+    if (got.size() > sent.size() || !std::equal(got.begin(), got.end(), sent.begin())) wrong++;
+    for (size_t at = 0; at < whole.size(); at += 500) give(at, std::min<size_t>(whole.size() - at, 777));
+    if (b.broken() || b.stats().early || !same(got, sent)) wrong++;
+  }
+  CHECK(!wrong, "átfedő darabokból nem ugyanaz lett: " + std::to_string(wrong));
+}
+
 /* ------------------------------------------------ how fast, and what waits behind it */
 
 struct Speed {
@@ -553,6 +592,7 @@ void cost() {
 
 int main() {
   arrives();
+  overlaps();
   refuses();
   fast();
   besidePicture();

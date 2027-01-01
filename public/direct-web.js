@@ -14,18 +14,24 @@
 // proxy, the sockets – shows at the sharer, which drops frames before the delay grows. The viewer
 // hands every frame to the page the moment it arrives.
 //
+// What must arrive whole (files, the clipboard, what is asked of the other computer) goes beside it in a channel of its
+// own (bulk.js) – only where both ends opened it, and behind the picture, the mouse and the pings.
+//
 // window.ScreenShareWebDirect: { supported(): Promise<{ ok, keys, audio }>, create({ tcpUrl }) } – the
 // object create() returns has the same calls as the apps' engine.
 
 (() => {
   const PEER = 0x53;
-  const T = { PROBE: 1, PROBE_ACK: 2, MEDIA: 3, NACK: 4, PLI: 5, PING: 6, PONG: 7, REPORT: 8, BYE: 9, ACK: 11, PART: 12, INPUT: 13, CTRL: 14 };
+  const T = { PROBE: 1, PROBE_ACK: 2, MEDIA: 3, NACK: 4, PLI: 5, PING: 6, PONG: 7, REPORT: 8, BYE: 9, ACK: 11, PART: 12, INPUT: 13, CTRL: 14, BULK: 15, BULK_ACK: 16 };
   const ROLE = { host: 1, viewer: 2 };
   const HEADER = 14;
   const MEDIA_HEADER = 32;
   // the largest frame: a lossless SLP1 one (64 MiB of pixels and its header – as the apps); H.265 ones are smaller
   const PART_BYTES = 65536, PARTS = 16, MAX_FRAME = 64 * 1024 * 1024 + 13;
   const WHOLE = 4; // media flag: the whole frame in this one packet
+  // what must arrive whole: its biggest piece, a packet's own head, how many go at once, and how much may wait in the
+  // socket before it waits too
+  const BULK_PIECE = 16 * 1024, BULK_HEAD = 24, BULK_PACKETS = 32, BULK_QUEUED = 4 * BULK_PIECE;
   // how long frames may queue on their way to a viewer that confirms them (a keyframe longer: it is big,
   // and what comes after it needs it) – beyond that they are dropped, not delayed. Only a line clearly
   // slower than the picture: every drop costs that viewer a keyframe.
@@ -133,6 +139,13 @@
       this.stats = { packets: 0, bytes: 0, frames: 0, skips: 0 };
       this.prevStats = null;
       this.clock = { rtt: null, offset: null, samples: [] };
+      this.mediaAt = -Infinity; // when the picture, the sound or the mouse last used the line (either way)
+      // what must arrive whole (openBulk): the channel, what came and is not handed on yet, what the page waits for
+      this.bulk = null;
+      this.bulkIn = [];
+      this.bulkTelling = this.bulkBroken = false;
+      this.bulkBelow = 0;
+      this.bulkTimer = null;
     }
 
     get sendDir() { return this.role === 'host' ? 1 : 2; }
@@ -272,6 +285,7 @@
       if (peer.path) peer.send(T.BYE, new Uint8Array(1));
       clearTimeout(peer.failTimer);
       this.peers.delete(id);
+      this.dropBulk(peer);
       const ws = peer.ws;
       peer.ws = null;
       try {
@@ -298,8 +312,11 @@
       const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
       if (view.getUint32(2) !== peer.session) return null;
       // only a viewer takes packets bigger than 1200 bytes (the sharer's picture); a sharer drops a big one
-      // before decrypting it
-      const limit = (packet[1] === T.MEDIA || packet[1] === T.PART) && this.role === 'viewer' ? PART_BYTES + MEDIA_HEADER + HEADER + 16 : 1200;
+      // before decrypting it. (And what must arrive whole: both ways, only where it was agreed on.)
+      const bulk = packet[1] === T.BULK || packet[1] === T.BULK_ACK;
+      if (bulk && !peer.bulk) return null;
+      const limit = bulk ? BULK_PIECE + BULK_HEAD + HEADER + 16
+        : (packet[1] === T.MEDIA || packet[1] === T.PART) && this.role === 'viewer' ? PART_BYTES + MEDIA_HEADER + HEADER + 16 : 1200;
       if (packet.byteLength > limit) return null;
       const iv = new Uint8Array(12);
       iv[0] = peer.recvDir;
@@ -311,7 +328,8 @@
       if (this.peers.get(peer.id) !== peer) return;
       const t = now();
       peer.lastRecv = t;
-      peer.stats.bytes += packet.length;
+      if (packet[1] !== T.BULK && packet[1] !== T.BULK_ACK) peer.stats.bytes += packet.length;
+      if (packet[1] === T.MEDIA || packet[1] === T.PART || packet[1] === T.INPUT) peer.mediaAt = t;
       const bv = new DataView(body.buffer, body.byteOffset, body.byteLength);
       switch (packet[1]) {
         case T.PROBE:
@@ -367,6 +385,14 @@
               // not ours
             }
           }
+          break;
+        case T.BULK:
+          peer.bulk.onPacket(body, t);
+          this.pumpBulk(peer);
+          break;
+        case T.BULK_ACK:
+          peer.bulk.onAck(body, t);
+          this.pumpBulk(peer);
           break;
         case T.BYE:
           peer.path = null;
@@ -524,10 +550,100 @@
           v.setFloat64(16, Number(meta.capture) || 0); v.setFloat64(24, Number(meta.ts) || 0);
           p.set(part, MEDIA_HEADER); peer.send(i ? T.PART : T.MEDIA, p);
         }
+        peer.mediaAt = t;
         if (video) {
           peer.inFlight.push({ id: frameId, at: t, key: Boolean(meta.key) });
           if (peer.inFlight.length > 600) peer.inFlight.shift(); // (a viewer that confirms nothing any more)
         }
+      }
+    }
+
+    /* ---- what must arrive whole (bulk.js) */
+
+    /** The channel beside the picture: both ends open it, when they have agreed on it. */
+    openBulk(id) {
+      const peer = this.peers.get(id), made = globalThis.ScreenShareBulk;
+      if (!peer || !made) return false;
+      if (peer.bulk) return true;
+      peer.bulk = new made.Bulk({
+        send: (body) => peer.send(T.BULK, body),
+        ack: (body) => peer.send(T.BULK_ACK, body),
+        // (handed on in tellBulk: whoever gets them may close the connection)
+        record: (stream, bytes) => peer.bulkIn.push({ stream, bytes }),
+        broken: () => { peer.bulkBroken = true; },
+      });
+      peer.bulk.setPiece(BULK_PIECE);
+      return true;
+    }
+
+    dropBulk(peer) {
+      clearTimeout(peer.bulkTimer);
+      peer.bulk = peer.bulkTimer = null;
+      peer.bulkIn = [];
+      peer.bulkBroken = false;
+      peer.bulkBelow = 0;
+    }
+
+    closeBulk(id) {
+      const peer = this.peers.get(id);
+      if (peer) this.dropBulk(peer);
+    }
+
+    /** One record, whole and once at the other end (not to be changed after this); false: no channel, or not such a size. */
+    writeBulk(id, stream, bytes) {
+      const peer = this.peers.get(id);
+      if (!peer?.bulk?.write(stream, bytes)) return false;
+      this.pumpBulk(peer);
+      return true;
+    }
+
+    /** To be told (bulk-room) once less than this waits to be sent. */
+    askBulkRoom(id, below) {
+      const peer = this.peers.get(id);
+      if (!peer?.bulk) return;
+      peer.bulkBelow = below;
+      clearTimeout(peer.bulkTimer);
+      peer.bulkTimer = setTimeout(() => this.pumpBulk(peer), 0); // (not before this call is over)
+    }
+
+    releaseBulk(id, n) {
+      const peer = this.peers.get(id);
+      if (!peer?.bulk) return;
+      peer.bulk.release(n);
+      this.pumpBulk(peer);
+    }
+
+    /** Its turn: only while little waits in the socket (its answers go in any case). Then what came is handed on. */
+    pumpBulk(peer) {
+      clearTimeout(peer.bulkTimer);
+      peer.bulkTimer = null;
+      if (!peer.bulk || peer.state !== 'connected' || this.peers.get(peer.id) !== peer) return;
+      const t = now(), behind = (peer.ws?.bufferedAmount ?? 0) > BULK_QUEUED;
+      peer.bulk.setBusy(t - peer.mediaAt < 1000);
+      const wait = peer.bulk.pump(t, behind ? 0 : BULK_PACKETS);
+      // (nothing tells when the socket has sent what waits in it: looked at again soon)
+      if (wait >= 0) peer.bulkTimer = setTimeout(() => this.pumpBulk(peer), behind ? Math.max(wait, 4) : wait);
+      this.tellBulk(peer);
+    }
+
+    /** What came, in order – one at a time, also when the page writes, or closes all of it, meanwhile. */
+    tellBulk(peer) {
+      if (peer.bulkTelling) return;
+      peer.bulkTelling = true;
+      try {
+        while (peer.bulk && peer.bulkIn.length) {
+          const { stream, bytes } = peer.bulkIn.shift();
+          this.emit('bulk', peer.id, stream, bytes);
+        }
+        if (peer.bulk && peer.bulkBroken) {
+          this.dropBulk(peer);
+          this.emit('bulk-broken', peer.id);
+        } else if (peer.bulk && peer.bulkBelow && peer.bulk.waiting() < peer.bulkBelow) {
+          peer.bulkBelow = 0;
+          this.emit('bulk-room', peer.id);
+        }
+      } finally {
+        peer.bulkTelling = false;
       }
     }
 
@@ -607,6 +723,7 @@
       sendInput: (body) => {
         const peer = ep?.role === 'viewer' ? ep.peers.get('host') : null;
         if (!peer || peer.state !== 'connected' || !(body instanceof Uint8Array) || body.length > 1100) return false;
+        peer.mediaAt = now();
         peer.send(T.INPUT, body);
         return true;
       },
@@ -625,6 +742,16 @@
         peer.send(T.CTRL, body);
         return true;
       },
+      // what must arrive whole: a channel beside the picture (bulk.js), both ways, once both ends have opened it. Events:
+      // bulk(id, stream, bytes) – a record, whole and in order; bulk-room(id) – see askBulkRoom; bulk-broken(id) – the
+      // other end does not keep to the rules: the channel is gone. It ends with the connection.
+      openBulk: (id) => ep?.openBulk(String(id)) ?? false,
+      closeBulk: (id) => ep?.closeBulk(String(id)),
+      writeBulk: (id, stream, bytes) => ep?.writeBulk(String(id), stream, bytes) ?? false,
+      bulkWaiting: (id) => ep?.peers.get(String(id))?.bulk?.waiting() ?? 0,
+      askBulkRoom: (id, below) => ep?.askBulkRoom(String(id), below),
+      releaseBulk: (id, n) => ep?.releaseBulk(String(id), n),
+      bulkStats: (id) => ep?.peers.get(String(id))?.bulk?.stats ?? null,
       bitrate: (bps) => { if (ep) ep.bps = Number.isFinite(Number(bps)) ? Math.max(0, Math.min(3e9, Number(bps))) : 0; },
       stop: () => {
         ep?.close();
