@@ -23,83 +23,103 @@ jobs:
       - run: npm ci
       # (ffmpeg, for a check below, comes meanwhile: from a slow mirror it took four minutes once)
       - name: Build
+        id: build
         run: |
           (sudo timeout 240 apt-get update -q && sudo timeout 240 apt-get install -y -q ffmpeg) > apt.log 2>&1 &
           cmake -S native -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j4
+          cmake --build build -j4 -- -k # (after a fault too: every one of them in one run)
           wait || tail -5 apt.log
       - name: Core tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
         run: |
-          build/sscore_test
-          build/pixel_lossless_test
-          build/pixel_tiles_test
-          build/crypto_test --expect hardware
-          build/crypto_portable_test --expect portable
-          build/lossless_test
-          build/spatial_test
-          build/audio_ring_test
-          build/input_test
-          build/keys_test
-          build/vinput_test
-          build/local_mouse_test
-          build/control_panel_test
-          build/sound_state_test
-          build/pointer_test
-          build/shown_pace_test
-          build/opus_test
-          build/bulk_test
-          build/disk_test
-          build/files_test
-          build/clip_test
-          build/key_gate_test
-          build/clip_words_test
-          build/power_test
-          build/start_links_test
-          build/power_words_test
-          build/pc_text_test
-          build/file_places_test
-          build/file_panel_test
-          build/route_test
+          . native/tests/each.sh
+          try build/sscore_test
+          try build/pixel_lossless_test
+          try build/pixel_tiles_test
+          try build/crypto_test --expect hardware
+          try build/crypto_portable_test --expect portable
+          try build/lossless_test
+          try build/spatial_test
+          try build/audio_ring_test
+          try build/input_test
+          try build/keys_test
+          try build/vinput_test
+          try build/local_mouse_test
+          try build/control_panel_test
+          try build/sound_state_test
+          try build/pointer_test
+          try build/shown_pace_test
+          try build/opus_test
+          try build/bulk_test
+          try build/disk_test
+          try build/files_test
+          try build/clip_test
+          try build/key_gate_test
+          try build/clip_words_test
+          try build/power_test
+          try build/start_links_test
+          try build/power_words_test
+          try build/pc_text_test
+          try build/file_places_test
+          try build/file_panel_test
+          try build/route_test
+          every
       # Remote control: who may send input, pairing with the link and the owner's yes, held keys let go
       - name: "Remote control: only a paired device, never a guest"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/control_session.sh build 8120 3520
       - name: "Pairing: a question that nobody can answer any more is taken back"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/pairing_session.sh build 8132 3532
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/input_bench.sh build 8124 3524
       - name: "The test card: every picture exact, every click answered, over every route"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/card_session.sh build 8180 3580 lossless
       # Gaming sound: Opus to the viewers whose session has it, FLAC (bit for bit) to the others of the same sharer
       - name: "Gaming sound: Opus and FLAC side by side, lost packets from the copies"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/audio_session.sh build 8121 3521
       - name: "Temporary invitations: guests watch only, single use, revoke, invite-only"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/invite_session.sh build 8122 3522
       - name: "A pause leaves the viewers in; sent out, nobody comes back by themselves"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/sharing_session.sh build 8142 3542
       - name: "Accounts in the app: kept sign-in, My Computers, the account's own control room"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/account_session.sh build 8123 3523
       - name: "The account's own computers without pairing: approved devices only, taken back at once; codes and rooms"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/own_devices_session.sh build 8200 3600
       # What arrives is compared file by file (SHA-256); beside it the picture and the mouse go on
       - name: "Files in a control session: every way, either end killed in the middle, rights taken back, strangers"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: python3 native/tests/files_session.py build 8960 4360
       # (the clipboards are made up: no test looks at the machine's own)
       - name: "One clipboard for the two computers: every way, everything that can be copied, what its owner allows"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: python3 native/tests/clip_session.py build 8964 4364
       # (a made-up computer: nothing is started again here, and what would wake one is not sent)
       - name: "A computer's own start: looked at without its picture, started again once and followed until it is back, woken"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: python3 native/tests/power_session.py build 8968 4368
       # The sound paths measured on this machine: raw PCM, FLAC, Opus 2.5 / 5 ms (delay, bitrate, CPU)
       - name: "Sound paths: PCM / FLAC / Opus measured"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: build/audio_bench 10
       # The lossless picture codec's speed on this machine: 4K encode / decode, p50/p95/p99 ms, per content
       - name: "Lossless picture: 4K speed"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: build/pixel_lossless_bench 3840 2160 15
       # Lossless sound: what our FLAC encoder makes, ffmpeg's FLAC decoder plays back bit for bit
       - name: "Lossless sound: standard FLAC"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           # (it came with the build – if not, once more; the package list first: the image's own one can name packages
           # no longer on the mirror)
@@ -112,6 +132,7 @@ jobs:
             echo "$ch channels: ffmpeg decodes ours bit for bit"
           done
       - name: Native sharer → native viewer through the server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8090 HOST_PASSWORD=ci DIRECT_PORT=3479 node server/server.js &
           sleep 2
@@ -136,6 +157,7 @@ jobs:
       # byte for byte and ffmpeg decodes what arrived. A viewer that does not play H.265 is told why (no picture –
       # never another format instead); the sharer switches to lossless mid-share and the viewer gets both, checked.
       - name: "H.265: native sharer → native viewer; a viewer without H.265; the switch to lossless"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8091 HOST_PASSWORD=ci DIRECT_PORT=3481 node server/server.js &
           sleep 2
@@ -170,6 +192,7 @@ jobs:
       # End to end: a viewer with the link takes only a sharer that proves the room's key – one whose key does
       # not match (someone in between, who does not have it) gets no picture; with only the code it works.
       - name: "End to end: the room's key is checked"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 node server/server.js &
           sleep 2
@@ -191,6 +214,7 @@ jobs:
       # the sharer's app takes it back on its own), the viewer goes on. And a permanent room with an entry
       # password: kept on the server's disk, no picture without the password, with it the picture comes.
       - name: "Rooms: the server starts again; a permanent room with a password"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           data=$(mktemp -d)
           PORT=8093 HOST_PASSWORD=ci DIRECT_PORT=3493 DATA_DIR=$data node server/server.js > rs-srv1.log 2>&1 &
@@ -230,6 +254,7 @@ jobs:
       # A room kept: its sharer's app goes away without closing it (a crash, an update, a restart) and
       # takes it back with its token – the same code, no password; the viewer in it gets the picture again
       - name: "A room kept: the sharer goes away and comes back"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8098 HOST_PASSWORD=ci DIRECT_PORT=3498 node server/server.js &
           sleep 2
@@ -257,6 +282,7 @@ jobs:
       # The room's chat through the server: a viewer (Anna) writes, the sharer (Tamás) answers; both
       # see both, with names; someone who comes later gets what was said
       - name: "Chat: the sharer and a viewer talk"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8096 HOST_PASSWORD=ci DIRECT_PORT=3496 node server/server.js &
           sleep 2
@@ -287,6 +313,7 @@ jobs:
       # without end (without them the delay grows to seconds) – the picture keeps moving. With 1% loss TCP
       # slows down: BBR (the server's) keeps more speed.
       - name: "Latency: every path"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8099 HOST_PASSWORD=ci DIRECT_PORT=3499 node server/server.js &
           sleep 2
@@ -347,6 +374,7 @@ jobs:
       # still for good, the sound going on: the keyframe asked for while frames were dropped was dropped
       # as well, and nothing asked for another.)
       - name: "A stalled line: the picture comes back"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8089 HOST_PASSWORD=ci DIRECT_PORT=3489 node server/server.js &
           sleep 2
@@ -379,6 +407,7 @@ jobs:
       # The same with the H.265 picture (the default): after the 2 s stop the viewer asks for a keyframe and the
       # picture goes on from it – every access unit that arrives is one of the file's, byte for byte.
       - name: "A stalled line: the H.265 picture comes back"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8088 HOST_PASSWORD=ci DIRECT_PORT=3488 node server/server.js &
           sleep 2
@@ -423,67 +452,77 @@ jobs:
       - run: npm ci
       # MSVC from whichever Visual Studio the runner has (vswhere), /MT: no runtime to install
       - name: Build
+        id: build
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          set GEN=NMake Makefiles
-          where ninja >nul 2>nul && set GEN=Ninja
+          set "GEN=NMake Makefiles"
+          set "GOON=/K"
+          where ninja >nul 2>nul && set "GEN=Ninja" && set "GOON=-k 0"
           cmake -S native -B build -G "%GEN%" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSS_VERSION=2.2.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }} || exit /b 1
-          cmake --build build || exit /b 1
+          cmake --build build -- %GOON% || exit /b 1
           dir build\windows
       - name: Core tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
+        timeout-minutes: 15
         run: |
-          build/sscore_test.exe
-          build/pixel_lossless_test.exe
-          build/pixel_tiles_test.exe
-          build/crypto_test.exe --expect hardware
-          build/input_test.exe
-          build/keys_test.exe
-          build/vinput_test.exe
-          build/local_mouse_test.exe
-          build/control_panel_test.exe
-          build/sound_state_test.exe
-          build/pointer_test.exe
+          . native/tests/each.sh
+          try build/sscore_test.exe
+          try build/pixel_lossless_test.exe
+          try build/pixel_tiles_test.exe
+          try build/crypto_test.exe --expect hardware
+          try build/input_test.exe
+          try build/keys_test.exe
+          try build/vinput_test.exe
+          try build/local_mouse_test.exe
+          try build/control_panel_test.exe
+          try build/sound_state_test.exe
+          try build/pointer_test.exe
           # (it can only run here: the GPU's drawing of the pointer against what common/pointer.h says)
-          build/windows/pointer_draw_test.exe
-          build/shown_pace_test.exe
-          build/opus_test.exe
-          build/bulk_test.exe
-          build/disk_test.exe
-          build/files_test.exe
-          build/clip_test.exe
-          build/key_gate_test.exe
-          build/clip_words_test.exe
-          build/power_test.exe
-          build/start_links_test.exe
-          build/power_words_test.exe
-          build/pc_text_test.exe
-          build/file_places_test.exe
-          build/file_panel_test.exe
+          try build/windows/pointer_draw_test.exe
+          try build/shown_pace_test.exe
+          try build/opus_test.exe
+          try build/bulk_test.exe
+          try build/disk_test.exe
+          try build/files_test.exe
+          try build/clip_test.exe
+          try build/key_gate_test.exe
+          try build/clip_words_test.exe
+          try build/power_test.exe
+          try build/start_links_test.exe
+          try build/power_words_test.exe
+          try build/pc_text_test.exe
+          try build/file_places_test.exe
+          try build/file_panel_test.exe
           # (both mostly wait: side by side, and with nothing else going on)
           build/win_timers_test.exe & timers=$!
-          build/route_test.exe
-          wait $timers
-          build/audio_bench.exe 5
-          build/crypto_portable_test.exe --expect portable
-          build/audio_ring_test.exe
-          build/pixel_lossless_bench.exe 3840 2160 15
+          try build/route_test.exe
+          try wait $timers
+          try build/audio_bench.exe 5
+          try build/crypto_portable_test.exe --expect portable
+          try build/audio_ring_test.exe
+          try build/pixel_lossless_bench.exe 3840 2160 15
+          every
       - name: "Files in a control session, on Windows' own disk: every way, either end killed, rights taken back"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 5
         shell: bash
         run: python native/tests/files_session.py build 8960 4360
       - name: "One clipboard for the two computers: every way, everything that can be copied, what its owner allows"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 5
         shell: bash
         run: python native/tests/clip_session.py build 8964 4364
       - name: "A computer's own start: looked at without its picture, started again once and followed until it is back, woken"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 5
         shell: bash
         run: python native/tests/power_session.py build 8968 4368
       # (read only, a virtual machine here: what it can is not what the owner's own computer can)
       - name: "Indítás és BIOS: what the app finds out about a real Windows"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           build/windows/ScreenShare.exe --machine machine.json
@@ -505,9 +544,11 @@ jobs:
               if not ok: print(f'::warning::--machine on this computer: not found out: {what}')
           PY
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: native/tests/input_bench.sh build 8124 3524
       - name: "Smoke: the app shares the screen, a native viewer receives it; the app watches a native sharer"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           PORT=8090 HOST_PASSWORD=ci DIRECT_PORT=3479 node server/server.js &
@@ -559,6 +600,7 @@ jobs:
             if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
           "
       - name: "Smoke: the app shares H.265 to a native viewer (where the runner has an H.265 encoder)"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           PORT=8085 HOST_PASSWORD=ci DIRECT_PORT=3475 node server/server.js &
@@ -587,6 +629,7 @@ jobs:
       # frame Direct2D refuses – as one with a resource of another factory: a white window – fails
       # Six windows of the app watching at once (each its own process, as "Új ablak" opens them)
       - name: "Six viewers at once"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           PORT=8094 HOST_PASSWORD=ci DIRECT_PORT=3484 node server/server.js &
@@ -613,7 +656,7 @@ jobs:
           "
       # (drawn after a failure too: the pictures help to find it)
       - name: "UI: every screen drawn"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           build/windows/ScreenShare.exe --ui-shot "$(cygpath -w "$PWD/ui-shots")" || { cat ui-shots/ui-check.txt; exit 1; }
@@ -621,7 +664,7 @@ jobs:
       # The app watches a live room in its real window – the video in its child window over the
       # drawn UI – and the screen there is looked at: the colour bars must show (not black)
       - name: "UI: the picture shows when watching"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           PORT=8093 HOST_PASSWORD=ci DIRECT_PORT=3483 node server/server.js &
@@ -642,6 +685,7 @@ jobs:
       # towards browsers) next to our own (Nagle off). A platform one that holds the end of a message
       # back shows here as long round trips for the big messages.
       - name: "Always available: the service installs, starts with Windows, comes back after a crash, uninstalls"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           app=build/windows/ScreenShare.exe
@@ -684,6 +728,7 @@ jobs:
       # An update of the app does not touch the copy the service runs (only an administrator may): the app has to see
       # that it is still the earlier version, and setting it up again has to replace it, though it runs
       - name: "Always available after an update: the service's earlier copy is noticed, and replaced by this version"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           app=build/windows/ScreenShare.exe
@@ -711,6 +756,7 @@ jobs:
           "$app" --uninstall-service || fail "uninstall: exit $?"
           echo "ok"
       - name: "Always available: the agent hosts the account's computer with no password, and gets its room back"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           app=build/windows/ScreenShare.exe
@@ -764,10 +810,12 @@ jobs:
           '
           if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
       - name: "Always available: files to the app's computer and back, in the one folder its owner allows"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         timeout-minutes: 3
         run: APP="$(cygpath -w "$PWD/build/windows/ScreenShare.exe")" python native/tests/files_session.py build 8962 4362
       - name: "WebSocket round trips: WinHTTP and ours"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         timeout-minutes: 6
         run: |
@@ -878,12 +926,13 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Build (Apple silicon)
+        id: build
         run: |
           set -e
           cmake -S native -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_C_FLAGS=-mcpu=apple-m1 -DCMAKE_CXX_FLAGS=-mcpu=apple-m1 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 -DSS_VERSION=2.2.${{ github.run_number }} -DSS_BUILD=${{ github.run_number }}
-          cmake --build build-arm64 -j4
+          cmake --build build-arm64 -j4 -- -k
           mkdir -p dist
           cp -R "build-arm64/mac/Screen Share.app" dist/
           lipo -info "dist/Screen Share.app/Contents/MacOS/Screen Share"
@@ -894,91 +943,115 @@ jobs:
           echo "shown as: $shown"
           [ "$shown" = Zeylu ] || { echo "::error::macOS shows the app as $shown"; exit 1; }
       - name: Core tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
         run: |
-          build-arm64/sscore_test
-          build-arm64/pixel_lossless_test
-          build-arm64/pixel_tiles_test
-          build-arm64/crypto_test --expect hardware
-          build-arm64/crypto_portable_test --expect portable
-          build-arm64/audio_ring_test
-          build-arm64/input_test
-          build-arm64/keys_test
-          build-arm64/vinput_test
-          build-arm64/local_mouse_test
-          build-arm64/control_panel_test
-          build-arm64/sound_state_test
-          build-arm64/pointer_test
-          build-arm64/shown_pace_test
-          build-arm64/opus_test
-          build-arm64/bulk_test
-          build-arm64/disk_test
-          build-arm64/files_test
-          build-arm64/clip_test
-          build-arm64/key_gate_test
-          build-arm64/clip_words_test
-          build-arm64/power_test
-          build-arm64/start_links_test
-          build-arm64/power_words_test
-          build-arm64/pc_text_test
-          build-arm64/file_places_test
-          build-arm64/file_panel_test
-          build-arm64/route_test
-          build-arm64/audio_bench 5
-          build-arm64/pixel_lossless_bench 3840 2160 15
+          . native/tests/each.sh
+          try build-arm64/sscore_test
+          try build-arm64/pixel_lossless_test
+          try build-arm64/pixel_tiles_test
+          try build-arm64/crypto_test --expect hardware
+          try build-arm64/crypto_portable_test --expect portable
+          try build-arm64/audio_ring_test
+          try build-arm64/input_test
+          try build-arm64/keys_test
+          try build-arm64/vinput_test
+          try build-arm64/local_mouse_test
+          try build-arm64/control_panel_test
+          try build-arm64/sound_state_test
+          try build-arm64/pointer_test
+          try build-arm64/shown_pace_test
+          try build-arm64/opus_test
+          try build-arm64/bulk_test
+          try build-arm64/disk_test
+          try build-arm64/files_test
+          try build-arm64/clip_test
+          try build-arm64/key_gate_test
+          try build-arm64/clip_words_test
+          try build-arm64/power_test
+          try build-arm64/start_links_test
+          try build-arm64/power_words_test
+          try build-arm64/pc_text_test
+          try build-arm64/file_places_test
+          try build-arm64/file_panel_test
+          try build-arm64/route_test
+          try build-arm64/audio_bench 5
+          try build-arm64/pixel_lossless_bench 3840 2160 15
+          every
       # the app's own code, with made-up input: no window shown, no permission asked, no server, no keychain
       - name: "Mac app: input devices and controllers, the end of a capture, clicks on the picture, the always-available Mac's questions, the account and the control panel"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
-          for t in capture_devices capture_stop picture_click agent; do build-arm64/mac/mac_${t}_test || exit 1; done
+          . native/tests/each.sh
+          export LIMIT=90
+          for t in capture_devices capture_stop picture_click agent; do try build-arm64/mac/mac_${t}_test; done
           # (seen to pass whole on this machine in runs 159 and 160)
-          perl -e 'alarm 90; exec @ARGV' build-arm64/mac/mac_full_screen_test > full-screen.log 2>&1 || { grep -v '^ok' full-screen.log | tail -40; exit 1; }
-          grep -c '^ok' full-screen.log
+          full_screen() {
+            perl -e 'alarm 90; exec @ARGV' build-arm64/mac/mac_full_screen_test > full-screen.log 2>&1 || { grep -v '^ok' full-screen.log | tail -40; return 1; }
+            grep -c '^ok' full-screen.log
+          }
+          try full_screen
           mkdir -p mac-shots
-          build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
-          build-arm64/mac/mac_files_window_test "$PWD/mac-shots"
-          build-arm64/mac/mac_start_window_test "$PWD/mac-shots"
+          try build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
+          try build-arm64/mac/mac_files_window_test "$PWD/mac-shots"
+          try build-arm64/mac/mac_start_window_test "$PWD/mac-shots"
           # (clipboards of its own: this computer's is not looked at)
-          build-arm64/mac/mac_clip_test
+          try build-arm64/mac/mac_clip_test
+          every
       # a pretended sound system (no device is touched, nothing is heard): a shared Windows computer's sound up to the
       # output of the one that watches, on Windows and on a Mac – every format, other outputs, everything that can fail
       - name: "The sound's way from one computer's output to the other's, and what is said where it stops"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 6
         run: |
-          for part in sharer viewer; do build-arm64/windows_sound_test $part || exit 1; done
-          for part in outputs faults; do build-arm64/mac/mac_audio_out_test $part || exit 1; done
+          . native/tests/each.sh
+          for part in sharer viewer; do try build-arm64/windows_sound_test $part; done
+          for part in outputs faults; do try build-arm64/mac/mac_audio_out_test $part; done
+          every
       - name: "The test card through this Mac's own H.265 encoder and decoder (where the runner has them)"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/card_session.sh build-arm64 8184 3584 "lossless hevc"
       - name: "Mac app: a new account, the account's computers, pairing and control on a server that wants accounts"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: bash native/tests/mac_account_session.sh build-arm64 8160 3560 "$PWD/mac-shots"
       # (a made-up computer: nothing is started again on this one)
       - name: "Mac app: another computer started again from here, on a real server – its picture back in the window that stayed"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: bash native/tests/mac_start_session.sh build-arm64 8168 3568 "$PWD/mac-shots"
       - name: "The always-available Mac on a server that wants accounts: who comes in, what they may do, its sign-in and its room"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: bash native/tests/mac_agent_session.sh build-arm64 8164 3564
       - name: "Files in a control session: every way, either end killed in the middle, rights taken back, strangers"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: python3 native/tests/files_session.py build-arm64 8960 4360
       - name: "One clipboard for the two computers: every way, everything that can be copied, what its owner allows"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: python3 native/tests/clip_session.py build-arm64 8964 4364
       - name: "A computer's own start: looked at without its picture, started again once and followed until it is back, woken"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: python3 native/tests/power_session.py build-arm64 8968 4368
       - name: "The Windows app's screens on a server that wants accounts (drawn and pressed on this Mac: a simulation)"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
-          build-arm64/mac/windows_shell_test
-          build-arm64/mac/windows_files_test
-          build-arm64/mac/windows_start_test
-          bash native/tests/windows_screens_session.sh build-arm64 8168 3568 "$PWD/mac-shots/windows"
+          . native/tests/each.sh
+          for t in shell files start; do try build-arm64/mac/windows_${t}_test; done
+          try bash native/tests/windows_screens_session.sh build-arm64 8168 3568 "$PWD/mac-shots/windows"
+          every
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: native/tests/input_bench.sh build-arm64 8124 3524
       # the app signs itself and its updates with this Mac's own identity (sign_local.sh): two different
       # builds must get the same designated requirement, so that macOS keeps the permissions it gave
       - name: "Own signature: another build, the same identity"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 5
         run: |
           set -e
@@ -1008,6 +1081,7 @@ jobs:
       # keychain gives each build signed without an Apple team a partition of its own – the app saves
       # and reads through security(1)); a question would hang here, so every call has 20 s
       - name: "Keychain: another build reads the password, nothing asked"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           set -e
@@ -1055,6 +1129,7 @@ jobs:
             echo "the old item is gone"
           fi
       - name: "Smoke: the app watches a native sharer; shares the screen to a native viewer"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8090 HOST_PASSWORD=ci DIRECT_PORT=3479 node server/server.js &
           sleep 3
@@ -1113,6 +1188,7 @@ jobs:
       # The chat in a real window: it watches a room and writes; its message has to come back as its
       # own, the sharer's answer has to show in the panel; the window is saved to look at
       - name: "Smoke: the app shares H.265 to a native viewer (where the runner has an H.265 encoder)"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8086 HOST_PASSWORD=ci DIRECT_PORT=3476 node server/server.js &
           sleep 3
@@ -1141,6 +1217,7 @@ jobs:
       # tells little): capture to arrival at a native viewer, median and p95 of each run. Reported, not a failure.
       # The app uses the usual one (see host_mac.mm): the quicker one for H.265, and it keeps 60 pictures a second.
       - name: "Latency: H.265 encoder, low-latency rate control or the usual one"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8087 HOST_PASSWORD=ci DIRECT_PORT=3477 node server/server.js &
           sleep 3
@@ -1173,6 +1250,7 @@ jobs:
             console.log('median of the medians: low latency', mid(all.low), 'ms, usual', mid(all.usual), 'ms');
           "
       - name: "UI: the chat (a window watches and talks)"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8097 HOST_PASSWORD=ci DIRECT_PORT=3497 node server/server.js &
           sleep 3
@@ -1195,6 +1273,7 @@ jobs:
       # other in a window of its own, and says that the closed one is gone. Signed out it goes into none of
       # them: only the sign-in shows
       - name: "UI: back into the rooms (the app started again)"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8092 REQUIRE_ACCOUNT=1 DATA_DIR=$(mktemp -d) DIRECT_PORT=3482 node server/server.js &
           sleep 3
@@ -1260,6 +1339,7 @@ jobs:
             mac-shots/windows/*.png
           if-no-files-found: warn
       - name: "Six viewers in one app"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PORT=8094 HOST_PASSWORD=ci DIRECT_PORT=3484 node server/server.js &
           sleep 3
@@ -1275,6 +1355,7 @@ jobs:
             if (!(r.viewers && r.viewers.length === 6 && r.fewestReceived > 100 && r.slowestFps > 10)) { console.error('not every viewer got and showed the picture'); process.exit(1); }
           "
       - name: "Always available: the menu-bar agent hosts the account's Mac with no password and gets its room back; the paired phone controls it"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           app="dist/Screen Share.app/Contents/MacOS/Screen Share"
           cli=build-arm64/ss-cli
@@ -1361,9 +1442,11 @@ jobs:
           '
           if grep -qF -- "$(cat pc.token)" agent.log; then echo "::error::the sign-in was written in the log"; exit 1; fi
       - name: "Always available: files to the app's Mac and back, in the one folder its owner allows"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 3
         run: APP="$PWD/dist/Screen Share.app/Contents/MacOS/Screen Share" python3 native/tests/files_session.py build-arm64 8962 4362
       - name: "Always available after an update: the new version's agent runs"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 6
         run: |
           # (2.2.147 as it was released, built into the repository: the last version whose login item was the app itself)
@@ -1371,6 +1454,7 @@ jobs:
           mkdir earlier && git archive FETCH_HEAD "macOS/Screen Share.app" | tar -x -C earlier
           bash native/tests/mac_agent_update.sh "dist/Screen Share.app" "earlier/macOS/Screen Share.app"
       - name: "Remote control from this Mac: the raw keyboard and mouse reading starts and stops"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           "dist/Screen Share.app/Contents/MacOS/Screen Share" --smoke-capture "$PWD/capture.log"
@@ -1379,6 +1463,7 @@ jobs:
           grep -q '^CAPTURE raw=' capture.log
           node -e 'const l=require("fs").readFileSync("capture.log","utf8"); const stop=Number(/stop-ms=([0-9.]+)/.exec(l)[1]); if (!(stop < 100)) { console.error("stopping took", stop, "ms"); process.exit(1); }'
       - name: "WebSocket round trips: NSURLSession and ours"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           node -e "const {WebSocketServer}=require('ws'); const s=new WebSocketServer({port:8095}); s.on('connection',w=>w.on('message',(d,b)=>w.send(d,{binary:b})));" &
