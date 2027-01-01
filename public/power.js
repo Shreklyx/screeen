@@ -3,7 +3,8 @@
 // asked for once and never again by itself; what has become of it is told only from what the computer says, or from its silence.
 //
 // Otherwise than in the apps: a browser sends nothing into a network, so another of the account's computers does the waking,
-// always; and what was found out about a computer is kept in the browser's storage.
+// always; what was found out about a computer is kept in the browser's storage; and a restart is followed on the next page of
+// the same tab too (going home loads the page anew).
 //
 // No page, no socket in here: messages are handed over, and what is known of a computer is told (exchange.js, power-view.js;
 // the tests: test/power.test.js).
@@ -14,6 +15,7 @@
   const CLOCK_MS = 5000; // two clocks, or one before and after a start, may differ by so much
   const MOST_TEXT = 160, MOST_VALUES = 200, MOST_NETS = 16, MOST_HOSTS = 64, MOST_ROWS = 16, MOST_STEPS = 40;
   const MOST_VALUE_BYTES = 24 * 1024; // (all of it goes in one message: 64 KiB)
+  const OLD_WAY_MS = 12 * 3600e3; // (a tab that is opened again so much later: what ran there is over)
 
   const isObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
   const list = (x) => (Array.isArray(x) ? x : []);
@@ -102,7 +104,15 @@
 
   /* ---- a restart, and being woken, as they are seen from here */
 
-  const noWay = () => ({ x: '', how: '', state: '', why: '', times: [] }); // state: sent going waits gone back desk seen · no unsure ('': none)
+  const STEPS = ['sent', 'going', 'waits', 'gone', 'back', 'desk', 'seen', 'no', 'unsure'];
+  const noWay = () => ({ x: '', how: '', state: '', why: '', times: [] }); // state: one of STEPS ('': none)
+  /** One that the page before this one followed; null: none. */
+  function tidyWay(w) {
+    if (!isObject(w) || !STEPS.includes(w.state) || !['windows', 'firmware'].includes(w.how)) return null;
+    const times = list(w.times).filter((t) => Array.isArray(t) && STEPS.includes(t[0]) && num(t[1]) > 0).slice(0, MOST_STEPS).map(([step, at]) => [step, at]);
+    if (!times.length || Math.abs(Date.now() - times[times.length - 1][1]) > OLD_WAY_MS) return null;
+    return { x: tidy(w.x), how: w.how, state: w.state, why: tidy(w.why), times };
+  }
   const noWake = () => ({ // state: sent asked here · no
     x: '', state: '', why: '', by: '', at: 0, here: 0, nets: [],
     asked: 0, help: 0, waits: new Set(), timer: 0, // so many others were asked for it; so many are still to come, and these channels' answers
@@ -116,14 +126,20 @@
 
   class Power {
     /** tell(of): what is known of a computer has changed: { host, open, can, why, os, name, locked, checking, report, way, wake }
-     *  – as the words take it (power-words.js) –, never at once. load(), save(known): what outlives the page.
-     *  silentMs: a computer that does not answer for so long has an app from before all this; helpMs: another of the owner's
-     *  computers that is to wake one is waited for so long. */
-    constructor({ tell, load = () => null, save = () => {}, silentMs = 6000, helpMs = 20000 }) {
-      Object.assign(this, { out: tell, load, save, silentMs, helpMs });
+     *  – as the words take it (power-words.js) –, never at once. load(), save(known): what was found out, and outlives the page;
+     *  ways.load(), ways.save(ways): the restarts that are followed, as long as the tab is there. silentMs: a computer that does
+     *  not answer for so long has an app from before all this; helpMs: another of the owner's computers that is to wake one is
+     *  waited for so long. */
+    constructor({ tell, load = () => null, save = () => {}, ways = { load: () => null, save() {} }, silentMs = 6000, helpMs = 20000 }) {
+      Object.assign(this, { out: tell, load, save, ways, silentMs, helpMs });
       this.peers = new Map(); // channel → { say, host, picture, told (it has said what it can), timer }
       this.hosts = new Map();
       this.recall();
+      const kept = ways.load();
+      for (const [host, way] of Object.entries(isObject(kept) ? kept : {}).slice(0, MOST_HOSTS)) {
+        const w = tidyWay(way);
+        if (w) this.cutOff(Object.assign(this.at(host), { way: w })); // (the connection went with the page)
+      }
     }
 
     at(host) {
@@ -172,9 +188,13 @@
       if (this.peerOf(p.host)) return; // (another session with it)
       const h = this.at(p.host);
       Object.assign(h, { open: false, can: false, checking: false, asked: false, why: 'offline' });
+      this.cutOff(h);
+      this.tell(p.host);
+    }
+    /** No connection with it any more, while it is being started again. */
+    cutOff(h) {
       if (h.way.state === 'sent') this.step(h, 'unsure'); // (nobody can say whether it got there: it is not asked again)
       else if (['going', 'waits', 'back', 'desk'].includes(h.way.state)) this.step(h, 'gone');
-      this.tell(p.host);
     }
 
     /** This session's first picture is here. */
@@ -244,7 +264,9 @@
       h.way.why = tidy(why);
       h.way.times.push([state, Date.now()]);
       if (h.way.times.length > MOST_STEPS) h.way.times.splice(1, 1); // (the first one stays: when it was asked for)
+      this.keepWays();
     }
+    keepWays() { this.ways.save(Object.fromEntries([...this.hosts].filter(([, h]) => h.way.state).map(([host, h]) => [host, h.way]))); }
 
     /** The first picture of a session that began after the start: that is what was waited for. */
     follow(p, h) {
@@ -265,6 +287,7 @@
         if (r.forget === true) {
           for (const h of this.hosts.values()) this.putAway(h);
           this.hosts.clear();
+          this.keepWays();
           return this.save({ hosts: {} });
         }
         this.recall();
@@ -275,6 +298,7 @@
         this.recall(); // (what the others have found out stays)
         this.putAway(this.at(host));
         this.hosts.delete(host);
+        this.keepWays();
         return this.store();
       }
       const h = this.at(host), p = this.peerOf(host);
@@ -302,6 +326,7 @@
         h.wake.here = Date.now(); // (the account says that it is there; what woke it, it says itself when there is a session)
       } else if (r.done === true) {
         if (['no', 'seen', 'unsure', 'desk', 'gone'].includes(h.way.state)) h.way = noWay();
+        this.keepWays();
         if (h.wake.state !== 'asked') this.putAway(h);
       } else return;
       this.tell(host);

@@ -33,7 +33,8 @@ function page(t, { storage = { known: null }, now = T0, ...limits } = {}) {
   let channels = 0;
   const power = new Power({
     tell: (of) => { (told.get(of.host) || told.set(of.host, []).get(of.host)).push(of); },
-    load: () => copy(storage.known), save: (known) => { storage.known = copy(known); }, ...limits,
+    load: () => copy(storage.known), save: (known) => { storage.known = copy(known); },
+    ways: { load: () => copy(storage.ways ?? null), save: (ways) => { storage.ways = copy(ways); } }, ...limits,
   });
   return {
     power, storage, told,
@@ -209,6 +210,66 @@ test('when it started is only compared with what it has said before', async (t) 
   await s.cut();
   s = await p.open('pc', there({ started: T0 + 60000 }));
   assert.equal(p.way(), 'desk', 'a word without it made it forget');
+});
+
+test('going home loads the page anew: the restart that runs is followed on, and never asked for again', async (t) => {
+  const storage = { known: null };
+  let p = page(t, { storage });
+  const s = await p.open();
+  await p.ask({ restart: 'windows' });
+  const [{ x }] = s.said('restart');
+  await s.say({ power: 'restart', x, stage: 'going' });
+  await after(t, 3000);
+  p = page(t, { storage }); // (the same tab: that page is gone, and its connection)
+  await p.ask({}, '');
+  assert.equal(p.steps(), 'sent going gone');
+  assert.deepEqual(p.last().way.times.map(([, at]) => at), [T0, T0, T0 + 3000]);
+  await p.ask({ restart: 'windows' });
+  assert.equal(p.steps(), 'sent going gone', 'another one was begun');
+  let back = await p.open('pc', there({ started: T0 + 20000, back: { x, how: 'windows' } }));
+  assert.ok(p.steps() === 'sent going gone desk' && !back.said('restart').length);
+  await back.picture();
+  assert.equal(p.steps(), 'sent going gone desk seen');
+  // (what is over is shown until it is read)
+  p = page(t, { storage });
+  await p.ask({}, '');
+  assert.equal(p.steps(), 'sent going gone desk seen');
+  await p.ask({ done: true });
+  assert.ok(p.way() === '' && Object.keys(storage.ways).length === 0);
+  // the page went before the computer answered: nobody knows whether it was asked
+  back = await p.open();
+  await p.ask({ restart: 'firmware', near: true });
+  p = page(t, { storage });
+  await p.ask({}, '');
+  assert.deepEqual([p.steps(), p.last().way.how], ['sent unsure', 'firmware']);
+  // … forgotten with the computer, and with the account
+  await p.ask({ forget: true });
+  assert.deepEqual(storage.ways, {});
+  back = await p.open();
+  await p.ask({ restart: 'windows' });
+  assert.equal(Object.keys(storage.ways).length, 1);
+  p.power.ask({ forget: true });
+  assert.deepEqual(storage.ways, {});
+});
+
+test('a restart kept in the tab is taken only as what it can be, and not for ever', async (t) => {
+  const way = (over) => ({ x: 'a1', how: 'windows', state: 'gone', why: '', times: [['sent', T0 - 5000], ['gone', T0 - 4000]], ...over });
+  const from = async (ways) => {
+    const p = page(t, { storage: { known: null, ways } });
+    await p.ask({}, '');
+    return p;
+  };
+  for (const ways of [null, 5, [], [way()], 'x', { pc: null }, { pc: 5 }, { pc: way({ state: 'kész' }) }, { pc: way({ state: undefined }) }, { pc: way({ how: 'más' }) }, { pc: way({ times: 'x' }) },
+    { pc: way({ times: [['sent']] }) }, { pc: way({ times: [['kész', T0]] }) }, { pc: way({ times: [['sent', -1], 7, null] }) },
+    { pc: way({ times: [['gone', T0 - 13 * 3600e3]] }) }, { pc: way({ times: [['gone', T0 + 13 * 3600e3]] }) }]) {
+    assert.ok(!(await from(ways)).last(), JSON.stringify(ways));
+  }
+  const p = await from({ pc: way({ times: [null, ['sent', T0 - 11 * 3600e3], ...Array(90).fill(['gone', T0 - 4000])], why: '\u202ex', x: 'a1' }) });
+  assert.ok(p.last().way.times.length === 40 && p.last().way.why === 'x' && p.way() === 'gone');
+  await p.open('pc', there({ asked: { x: 'a1', how: 'windows', stage: 'waits' } }));
+  assert.equal(p.way(), 'waits');
+  const many = await from(Object.fromEntries(Array.from({ length: 90 }, (_, i) => [`g${i}`, way()])));
+  assert.equal(many.told.size, 64);
 });
 
 test('two connections with it: it is gone when both are', async (t) => {
