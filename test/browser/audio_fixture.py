@@ -25,6 +25,7 @@ def main():
                 page.goto(f'http://127.0.0.1:{server.server_port}')
                 results = page.evaluate("""async () => {
                   const results = [];
+                  await directReady; // (the page looks at what this browser can do first: DIRECT is there after that)
                   const wasm = await ScreenShareWasm.load();
                   const send = DIRECT.send;
                   try {
