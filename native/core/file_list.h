@@ -52,6 +52,8 @@ class Tree {
   std::map<int64_t, disk::Dir> tops; // of the items at the top: the folder each is in
   /** The folder an item is in. */
   disk::Dir folderOf(size_t index, disk::Error& e);
+  /** None of them is open any more (on Windows nobody could rename or remove it until then). */
+  void letGo() { tops.clear(), lately_.clear(); }
 
  private:
   disk::Dir open(int64_t folder, disk::Error& e, int depth);

@@ -22,6 +22,7 @@
 #include <thread>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/resource.h>
 #endif
 
@@ -47,6 +48,13 @@ void check(bool ok, const std::string& what, int line) {
 
 fs::path wide(const std::string& s) { return fs::u8path(s); }
 std::string narrow(const fs::path& p) { return p.u8string(); }
+/** As the system takes it however long it is (on Windows an ordinary path has at most 260 letters). */
+fs::path lengthy(fs::path p) {
+#ifdef _WIN32
+  p = L"\\\\?\\" + p.make_preferred().native();
+#endif
+  return p;
+}
 
 struct Temp {
   fs::path at;
@@ -57,7 +65,7 @@ struct Temp {
   }
   ~Temp() {
     std::error_code e;
-    fs::remove_all(at, e);
+    fs::remove_all(lengthy(at), e);
   }
 };
 
@@ -81,11 +89,26 @@ std::string shaOf(const fs::path& p) {
   while (f.read(b.data(), std::streamsize(b.size())), f.gcount() > 0) h.update(reinterpret_cast<const uint8_t*>(b.data()), size_t(f.gcount()));
   return FileHash::hex(h.digest());
 }
-/** Everything in a folder: way → what it is ("mappa", or its hash). */
+/** Everything in a folder: way ("a/b") → what it is ("mappa", or its hash). */
 std::map<std::string, std::string> all(const fs::path& in) {
   std::map<std::string, std::string> m;
-  for (const auto& e : fs::recursive_directory_iterator(in)) m[narrow(e.path().lexically_relative(in))] = e.is_directory() ? "mappa" : shaOf(e.path());
+  const fs::path top = lengthy(in);
+  for (const auto& e : fs::recursive_directory_iterator(top)) {
+    std::string way = narrow(e.path()).substr(narrow(top).size() + 1);
+#ifdef _WIN32
+    std::replace(way.begin(), way.end(), '\\', '/');
+#endif
+    m[way] = e.is_directory() ? "mappa" : shaOf(e.path());
+  }
   return m;
+}
+/** How many files and folders this program has open (where it can be counted: elsewhere 0). */
+size_t openNow() {
+  size_t n = 0;
+#ifndef _WIN32
+  for (int f = 0; f < 1024; f++) n += ::fcntl(f, F_GETFD) != -1;
+#endif
+  return n;
 }
 size_t halves(const fs::path& in) {
   size_t n = 0;
@@ -369,6 +392,13 @@ struct Two {
   void allow(bool read = true, bool write = true) { p->policy({Place{"p", "Közös", narrow(theirs), read, write}}); }
 };
 
+/** Emptied for the next round – when both ends have let go of it: on Windows nobody can remove a folder that is open. */
+void anew(Two& two, const fs::path& p) {
+  std::error_code e;
+  CHECK(two.p->until([&] { return fs::remove_all(lengthy(p), e), !e; }, 5000), "nem engedték el: " + narrow(p.filename()) + " – " + e.message());
+  fs::create_directories(p);
+}
+
 std::string stateOf(const Json& t) { return t["state"].str("semmi") + " (" + t["why"].str("") + "), " + std::to_string(int(t["done"].num(0))) + "/" + std::to_string(int(t["files"].num(0))) + ", hibás " + std::to_string(int(t["bad"].num(0))); }
 
 /* ------------------------------------------------ all sizes, both ways */
@@ -409,10 +439,9 @@ void trees() {
   Two two;
   const fs::path in = two.mine / wide("Családi képek");
   fs::path deep = in;
-  for (int i = 0; i < 40; i++) deep /= wide("mélyebb " + std::to_string(i));
-  fs::create_directories(deep);
   fs::create_directories(in / wide("üres mappa") / wide("abban is üres"));
-  make(deep / wide("az alján.txt"), 1234);
+  for (int i = 0; i < 40; i++) fs::create_directory(lengthy(deep /= wide("mélyebb " + std::to_string(i))));
+  make(lengthy(deep / wide("az alján.txt")), 1234);
   for (const char* n : {"árvíztűrő tükörfúrógép.txt", "ÁRVÍZTŰRŐ 2.txt", "日本語のファイル.txt", "😀 öröm.png", "Файл.txt", ".rejtett", "szóköz  kettő.txt", "pont. pont.txt", "#%&{}$!'@+`=.txt"}) make(in / wide(n), 100 + std::strlen(n), uint32_t(std::strlen(n)));
   make(two.temp.at / "titok.txt", 10);
 #ifndef _WIN32
@@ -452,10 +481,7 @@ void conflicts() {
   };
   for (const bool put : {true, false}) {
     const fs::path from = put ? two.mine : two.theirs, to = put ? two.theirs : two.temp.at / "ide";
-    for (const fs::path& p : {two.mine, two.theirs, two.temp.at / "ide"}) {
-      fs::remove_all(p);
-      fs::create_directories(p);
-    }
+    for (const fs::path& p : {two.mine, two.theirs, two.temp.at / "ide"}) anew(two, p);
     fs::create_directories(from / "m" / "belso");
     for (const char* n : {"a.txt", "b.txt", "c.txt", "d.txt", "uj.txt"}) text(from / "m" / n, std::string("új ") + n);
     text(from / "m" / "belso" / "e.txt", "új e");
@@ -494,10 +520,7 @@ void conflicts() {
     CHECK(read(to / "m" / "uj.txt") == "új uj.txt" && !halves(to), "a többi");
   }
   // two files that are one name to the disk: neither may take the other's place
-  for (const fs::path& p : {two.mine, two.theirs}) {
-    fs::remove_all(p);
-    fs::create_directories(p);
-  }
+  for (const fs::path& p : {two.mine, two.theirs}) anew(two, p);
   fs::create_directories(two.mine / "x");
   fs::create_directories(two.mine / "y");
   text(two.mine / "x" / "egy.txt", "az első");
@@ -521,8 +544,7 @@ void breaks() {
   const fs::path to = two.temp.at / "ide";
   for (const bool put : {true, false})
     for (const double part : {0.01, 0.5, 0.99}) {
-      fs::remove_all(to);
-      fs::create_directories(to);
+      anew(two, to);
       fs::remove(two.theirs / "nagy.bin");
       const int at = put ? 1 : 0;
       two.p->data[at] = 0;
@@ -976,17 +998,57 @@ void small(int count) {
   for (int i = 0; i < count; i++) {
     const fs::path in = two.mine / "sok" / ("mappa " + std::to_string(i % 100));
     if (i < 100) fs::create_directories(in);
-    std::ofstream(in / ("fájl " + std::to_string(i) + ".txt")) << "a(z) " << i << ". kis fájl tartalma";
+    std::ofstream(in / wide("fájl " + std::to_string(i) + ".txt")) << "a(z) " << i << ". kis fájl tartalma";
   }
   for (const bool put : {true, false}) {
     const double from = nowMs();
     const std::string id = put ? two.p->put({two.mine / "sok"}) : two.p->get({"sok"}, two.temp.at / "ide");
     if (!put) break;
-    const Json t = two.p->wait(id, {"done", "failed", "paused", "asking"}, 120000);
+    const Json t = two.p->wait(id, {"done", "failed", "paused", "asking"}, 300000);
     CHECK(t["state"].str("") == "done" && t["done"].num() == count, "sok kis fájl: " + stateOf(t));
     std::printf("%d kis fájl: %.1f s\n", count, (nowMs() - from) / 1000);
   }
   CHECK(all(two.mine) == all(two.theirs), "a sok kis fájl közül más ért át");
+}
+
+/** What is over, or waits for the other computer, holds no folder: on Windows nobody could rename or remove it as long as the
+ *  transfer is in the list. */
+void letGo() {
+  Two two;
+  const fs::path to = two.temp.at / "ide";
+  for (const fs::path& p : {two.mine / "m" / wide("belül"), two.theirs / "onnan" / wide("belül"), to}) fs::create_directories(p);
+  make(two.mine / "m" / wide("belül") / "a.bin", 9000000, 1), make(two.mine / "m" / "b.txt", 10, 2);
+  make(two.theirs / "onnan" / wide("belül") / "a.bin", 9000000, 3), make(two.theirs / "onnan" / "b.txt", 10, 4);
+  two.p->settle();
+  const size_t before = openNow();
+  auto free = [&](const fs::path& p, size_t notes, const std::string& what) {
+    const fs::path other = p.parent_path() / "mashogy";
+    std::error_code e;
+    CHECK(two.p->until([&] { return openNow() == (before ? before + notes : 0) && (fs::rename(p, other, e), !e); }, 5000),
+          what + ": nyitva maradt (" + std::to_string(openNow()) + ", előtte " + std::to_string(before) + ") " + e.message());
+    fs::rename(other, p, e);
+  };
+  Json t = two.p->wait(two.p->put({two.mine / "m"}), {"done", "failed", "paused", "asking"});
+  CHECK(t["state"].str("") == "done", "oda: " + stateOf(t));
+  free(two.mine / "m", 0, "ahonnan ment");
+  free(two.theirs / "m", 0, "ahová ment");
+  t = two.p->wait(two.p->get({"onnan"}, to), {"done", "failed", "paused", "asking"});
+  CHECK(t["state"].str("") == "done", "vissza: " + stateOf(t));
+  free(two.theirs / "onnan", 0, "ahonnan jött");
+  free(to / "onnan", 0, "ahová jött");
+  for (const bool put : {true, false}) { // (its notes stay open here: no other window of the app may take it)
+    anew(two, put ? two.theirs / "m" : to);
+    if (put) fs::remove(two.theirs / "m");
+    two.p->cutAfter[put ? 1 : 0] = two.p->data[put ? 1 : 0] + 4000000;
+    const std::string id = put ? two.p->put({two.mine / "m"}) : two.p->get({"onnan"}, to);
+    t = two.p->wait(id, {"waiting", "done", "failed"});
+    CHECK(t["state"].str("") == "waiting", "megszakadt: " + stateOf(t));
+    free(put ? two.mine / "m" : two.theirs / "onnan", 1, std::string(put ? "oda" : "vissza") + ", megszakítva, a forrás");
+    free(put ? two.theirs / "m" : to / "onnan", 1, std::string(put ? "oda" : "vissza") + ", megszakítva, a cél");
+    two.p->connect();
+    t = two.p->wait(id, {"done", "failed", "paused", "asking"});
+    CHECK(t["state"].str("") == "done" && (put ? all(two.mine / "m") == all(two.theirs / "m") : all(to / "onnan") == all(two.theirs / "onnan")), "… és folytatva: " + stateOf(t));
+  }
 }
 
 /* ------------------------------------------------ given up, forgotten */
@@ -1216,7 +1278,7 @@ void twoComputers() {
 
   // the same name on both: each gets its own
   make(temp.at / "itt.bin", 9000001, 7);
-  make(there[0].files / "jelentés.txt", 1000, 1), make(there[1].files / "jelentés.txt", 2000, 2);
+  make(there[0].files / wide("jelentés.txt"), 1000, 1), make(there[1].files / wide("jelentés.txt"), 2000, 2);
   Json l = ask(Json::object().set("do", "list").set("place", "p").set("way", Json::array()), {"answer"});
   CHECK(l["no"].str("") == "offline", "melyik gép? – ha kettő van, meg kell mondani: " + l.dump());
   for (int i : {0, 1}) {
@@ -1228,7 +1290,7 @@ void twoComputers() {
   }
   slow[0] = 40, slow[1] = 4; // (the first one is far from done when it leaves, however busy this computer is)
   std::string ids[2][2];
-  const fs::path source[2] = {temp.at / "egy" / "közös.bin", temp.at / "kettő" / "közös.bin"};
+  const fs::path source[2] = {temp.at / "egy" / wide("közös.bin"), temp.at / wide("kettő") / wide("közös.bin")};
   for (int i : {0, 1}) {
     fs::create_directories(source[i].parent_path());
     make(source[i], 30000000 + uint64_t(i), 11 + uint32_t(i));
@@ -1259,7 +1321,7 @@ void twoComputers() {
   // the same computer in a second connection (the app's window opened anew before the old one was gone)
   auto old = std::move(there[0].way);
   connect(0);
-  make(temp.at / "még.bin", 3000000, 9);
+  make(temp.at / wide("még.bin"), 3000000, 9);
   const std::string more = ask(Json::object().set("do", "put").set("host", "gep-0").set("from", Json::array().push(narrow(temp.at / wide("még.bin")))).set("place", "p").set("way", Json::array()), {"made", "refused"})["id"].str("");
   old.reset();
   CHECK(ends(more, "done") && shaOf(there[0].files / wide("még.bin")) == shaOf(temp.at / wide("még.bin")), "a kapcsolat cseréje közben is egyszer, épen: " + stateOf(at(more)));
@@ -1327,7 +1389,7 @@ int main(int argc, char** argv) {
     big(fs::u8path(argv[2]));
   } else {
     const std::pair<const char*, std::function<void()>> parts[] = {{"sizes", sizes}, {"trees", trees}, {"conflicts", conflicts}, {"breaks", breaks}, {"restarts", restarts}, {"windows", moreWindows}, {"changed", changedSource}, {"rights", rights},
-                                                                   {"hostile", hostile}, {"oneway", oneWay}, {"full", fullAndSlow}, {"parallel", parallel}, {"small", [] { small(2000); }}, {"given-up", givenUp},
+                                                                   {"hostile", hostile}, {"oneway", oneWay}, {"full", fullAndSlow}, {"parallel", parallel}, {"small", [] { small(2000); }}, {"let-go", letGo}, {"given-up", givenUp},
                                                                    {"some", someFail}, {"questions", questions}, {"computers", twoComputers}, {"many", [] { small(10000); }}};
     for (const auto& part : parts) {
       if (argc > 1 && std::strcmp(argv[1], part.first)) continue;

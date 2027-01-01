@@ -124,7 +124,7 @@ struct App {
   bool sends = true;
   App(const std::string& name, const std::string& os, const fs::path& folder, Pc* pc = nullptr, bool asks = true) {
     files::Setup s;
-    s.os = os, s.name = name, s.notes = folder.empty() ? "" : folder.string(), s.asks = asks;
+    s.os = os, s.name = name, s.notes = folder.u8string(), s.asks = asks;
     power::Setup p;
     if (pc) p.machine = pc->machine();
     p.lookMs = 5, p.waitsMs = 60, p.notBegunMs = 120, p.silentMs = silentMs, p.helpMs = helpMs;
@@ -154,7 +154,8 @@ struct App {
   std::string way() { return last()["way"]["state"].str(""); }
   std::vector<std::string> steps() {
     std::vector<std::string> all;
-    for (const Json& t : last()["way"]["times"].items()) all.push_back(t.items()[0].str(""));
+    const Json now = last();
+    for (const Json& t : now["way"]["times"].items()) all.push_back(t.items()[0].str(""));
     return all;
   }
   void ask(Json r, const char* host = "pc") { x->ask(r.set("do", "power").set("host", host)); }
@@ -367,17 +368,17 @@ void kept() { // … also after the app has started again; and it goes with the 
 void atItself() {
   Pc pc;
   const fs::path here = testFolder();
-  CHECK(power::kept(here.string()).size() == 0 && power::kept("").size() == 0, "van jelentés, pedig senki se nézte meg");
+  CHECK(power::kept(here.u8string()).size() == 0 && power::kept("").size() == 0, "van jelentés, pedig senki se nézte meg");
   App win("PC", "windows", here, &pc, false);
   auto look = [&] { win.x->ask(Json::object().set("do", "power").set("look", true)); };
   look();
-  CHECK(until([&] { return power::kept(here.string())["report"].isObject(); }), "nem nézte meg");
-  const Json first = power::kept(here.string())["report"];
+  CHECK(until([&] { return power::kept(here.u8string())["report"].isObject(); }), "nem nézte meg");
+  const Json first = power::kept(here.u8string())["report"];
   CHECK(first["rows"].size() == 8 && first["facts"]["biosVersion"].str() == "1.2" && first["facts"]["at"].num() > wall() - 60e3, "a jelentés: " + first.dump());
   pc.lookMs = 30;
   pc.set([&] { pc.is.set("biosVersion", "1.3"); });
   look(), look();
-  CHECK(until([&] { return power::kept(here.string())["report"]["facts"]["biosVersion"].str() == "1.3"; }), "másodszorra nem nézte meg");
+  CHECK(until([&] { return power::kept(here.u8string())["report"]["facts"]["biosVersion"].str() == "1.3"; }), "másodszorra nem nézte meg");
   rest(60);
   CHECK(pc.looked == 2, "egyszerre kétszer nézte: " + std::to_string(pc.looked));
   CHECK(pc.restarts.empty() && !pc.cancelled, "a nézés változtatott valamin");

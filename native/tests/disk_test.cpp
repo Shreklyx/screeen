@@ -297,6 +297,12 @@ void deep() {
   std::vector<Dir> chain{Dir::open(temp.at.u8string(), e)};
   for (int i = 0; i < 60 && chain.back(); i++) chain.push_back(chain.back().makeFolder("egy hosszabb nevű almappa " + std::to_string(i), e));
   CHECK(chain.size() == 61 && chain.back(), std::string("60 szint mélyen: ") + disk::word(e));
+  { // … and by its whole path, longer than the 260 letters that an ordinary one may have on Windows
+    const std::string whole = chain[12].path();
+    const Dir there = Dir::open(whole, e);
+    Entry one;
+    CHECK(whole.size() > 300 && there && there.look("egy hosszabb nevű almappa 12", one) == Error::None && one.kind == Kind::Folder && there.path() == whole, std::string("hosszú útvonal: ") + disk::word(e) + " " + whole);
+  }
   disk::File f = chain.back().create("alján.txt", e);
   CHECK(bool(f), std::string("fájl az alján: ") + disk::word(e));
   int found = 0;

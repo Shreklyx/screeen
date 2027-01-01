@@ -903,6 +903,7 @@ void Asker::suspend(Transfer& t, State s, const std::string& why) {
   t.sending.reset();
   t.walk.reset();
   t.hereDir = disk::Dir();
+  t.tree.letGo(); // (opened again when it goes on: startPut)
   if (t.wire && t.x) {
     t.wire->drop(t.x);
     t.wire->talk(Json::object().set("x", double(t.x)).set("do", "leave"));

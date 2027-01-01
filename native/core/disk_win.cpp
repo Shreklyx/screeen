@@ -173,13 +173,23 @@ constexpr DWORD kFolder = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONI
 constexpr DWORD kAnybody = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 }
 
+/** One that is too long for an ordinary path: made plain (after the sign no name in it has a meaning of its own), then signed. */
+static std::wstring signedPath(const std::wstring& w) {
+  if (w.size() < 248 || w.compare(0, 4, L"\\\\?\\") == 0 || w.compare(0, 4, L"\\\\.\\") == 0) return w;
+  std::wstring whole(w.size() + MAX_PATH, L'\0');
+  const DWORD n = GetFullPathNameW(w.c_str(), DWORD(whole.size()), &whole[0], nullptr);
+  if (!n || n >= whole.size()) return w;
+  whole.resize(n);
+  return whole.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC\\" + whole.substr(2) : L"\\\\?\\" + whole;
+}
+
 Dir Dir::open(const std::string& path, Error& e) {
   Dir d;
   std::wstring w;
   if (!wide(path, w)) return e = Error::Name, d;
   std::replace(w.begin(), w.end(), L'/', L'\\');
   if (w.size() == 2 && w[1] == L':') w += L'\\'; // (C: alone would be wherever the program is on it)
-  const HANDLE h = CreateFileW(w.c_str(), kFolder, kPinned, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  const HANDLE h = CreateFileW(signedPath(w).c_str(), kFolder, kPinned, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (h == INVALID_HANDLE_VALUE) return e = of(GetLastError()), d;
   // where that really is, whatever links led there
   std::wstring real(MAX_PATH, L'\0');
@@ -259,7 +269,14 @@ Error Dir::look(const std::string& name, Entry& entry) const {
 }
 
 namespace {
-/** Only a real file. While it is looked at, and until it is open, nobody can put a link in its place. (Not opened as the
+/** Whether both are one file. */
+bool same(HANDLE a, HANDLE b) {
+  BY_HANDLE_FILE_INFORMATION x, y;
+  return GetFileInformationByHandle(a, &x) && GetFileInformationByHandle(b, &y) && x.dwVolumeSerialNumber == y.dwVolumeSerialNumber && x.nFileIndexHigh == y.nFileIndexHigh &&
+         x.nFileIndexLow == y.nFileIndexLow;
+}
+
+/** Only a real file: what is opened is what was looked at, nothing that was put in its place in between. (Not opened as the
  *  reparse point it may be: a file that is only in the cloud comes down when it is read.) */
 HANDLE openFile(const std::wstring& path, DWORD how, DWORD share, DWORD flags, Error& e) {
   const Closer c{CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
@@ -270,8 +287,10 @@ HANDLE openFile(const std::wstring& path, DWORD how, DWORD share, DWORD flags, E
                                                        : Error::None;
   if (e != Error::None) return INVALID_HANDLE_VALUE;
   const HANDLE h = CreateFileW(path.c_str(), how, share, nullptr, OPEN_EXISTING, flags, nullptr);
-  if (h == INVALID_HANDLE_VALUE) e = of(GetLastError());
-  return h;
+  if (h == INVALID_HANDLE_VALUE) return e = of(GetLastError()), h;
+  if (same(c.h, h)) return h;
+  CloseHandle(h);
+  return e = Error::Busy, INVALID_HANDLE_VALUE;
 }
 }  // namespace
 
@@ -316,8 +335,14 @@ Error Dir::place(const std::string& from, const std::string& to, bool replace) c
   const DWORD was = GetFileAttributesW(source.c_str());
   if (was == INVALID_FILE_ATTRIBUTES) return of(GetLastError());
   SetFileAttributesW(source.c_str(), FILE_ATTRIBUTE_NORMAL); // (it was hidden until now)
-  if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) return Error::None;
-  const DWORD e = GetLastError();
+  // (a virus scanner may be looking at it just now, or another window of the app reading the one it replaces: only for a moment)
+  DWORD e = ERROR_SUCCESS;
+  for (const DWORD rest : {DWORD(1), DWORD(10), DWORD(20), DWORD(40), DWORD(80), DWORD(0)}) {
+    if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) return Error::None;
+    e = GetLastError();
+    if (!rest || (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED)) break;
+    Sleep(rest);
+  }
   SetFileAttributesW(source.c_str(), was);
   return of(e);
 }

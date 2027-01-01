@@ -57,6 +57,15 @@ void rest(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); 
 fs::path testFolder() {
   return fs::canonical(fs::temp_directory_path()) / ("zeylu-vagolap-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
 }
+/** A link to a folder; false: this user may not make one (on Windows that takes a right of its own). */
+bool link(const fs::path& to, const fs::path& at) {
+  std::error_code e;
+  fs::create_directory_symlink(to, at, e);
+#ifndef _WIN32
+  CHECK(!e, "a link could not be made: " + e.message());
+#endif
+  return !e;
+}
 void put(const fs::path& p, const std::string& what) {
   fs::create_directories(p.parent_path());
   std::ofstream(p, std::ios::binary) << what;
@@ -773,10 +782,11 @@ void copiedFiles() {
       CHECK(!p.go && no["no"].str("") == c.why && no["name"].str("") == c.name, std::string("a folder that is not for it: ") + c.why + " – " + no.dump());
       CHECK(mac.said("made", "files").empty(), "… nothing is copied");
     }
-    fs::create_directory_symlink(outside, shared / "kifele");
-    pc.paper->open(s8(shared / "kifele"));
-    p = s.paste();
-    CHECK(mac.last("into")["no"].str("") == "link", "… nor through a link out of it: " + mac.last("into").dump());
+    if (link(outside, shared / "kifele")) {
+      pc.paper->open(s8(shared / "kifele"));
+      p = s.paste();
+      CHECK(mac.last("into")["no"].str("") == "link", "… nor through a link out of it: " + mac.last("into").dump());
+    }
     CHECK(fs::exists(outside / "jelszavak.txt") && std::distance(fs::directory_iterator(outside), fs::directory_iterator()) == 1, "… nothing got there");
     pc.x->policy(Json(policy).set("files", false));
     pc.paper->open(s8(shared));
@@ -825,7 +835,7 @@ void fetched() {
   put(shared / fs::u8path("nagy mappa/benne.bin"), std::string(66u << 20, 'x')), put(top / "titkos.txt", "nem");
   // what an app that ended left there: too old, a link in it is not followed; one of today stays
   put(notes / "paste/regi/V/a/b.txt", "x"), put(notes / "paste/mai/V/a.txt", "x"), put(top / "kint/marad.txt", "x");
-  fs::create_directory_symlink(top / "kint", notes / "paste/regi/V/ki");
+  link(top / "kint", notes / "paste/regi/V/ki");
   fs::last_write_time(notes / "paste/regi", fs::file_time_type::clock::now() - std::chrono::hours(50));
   auto s8 = [](const fs::path& p) { return p.u8string(); };
   auto folders = [&] { return fs::exists(notes / "paste") ? std::distance(fs::directory_iterator(notes / "paste"), fs::directory_iterator()) : 0; };
