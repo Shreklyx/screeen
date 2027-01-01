@@ -33,6 +33,7 @@ const STATIC_FILES = {
   '/bulk.js': ['bulk.js', 'text/javascript; charset=utf-8'], // ... the sure channel beside the picture
   '/power-words.js': ['power-words.js', 'text/javascript; charset=utf-8'], // another computer's start and BIOS, in words
   '/power.js': ['power.js', 'text/javascript; charset=utf-8'], // … asked for, and followed
+  '/exchange.js': ['exchange.js', 'text/javascript; charset=utf-8'], // ... who gets what comes on the sure channel; a connection for nothing else
   '/sound-state.js': ['sound-state.js', 'text/javascript; charset=utf-8'], // where the sound is on its way, in words
   '/capture-audio.js': ['capture-audio.js', 'text/javascript; charset=utf-8'], // sharing sound without MediaStreamTrackProcessor
   '/room-key.js': ['room-key.js', 'text/javascript; charset=utf-8'], // the room's own key in the link (end to end)
