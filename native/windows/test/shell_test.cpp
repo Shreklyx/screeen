@@ -133,14 +133,25 @@ void computers() {
   check(press(t, L"Nézés") && t.has("watch abc123"), "Nézés only watches");
   t.stopToHome();
   t.picks = L"Megnyitás teljes képernyőn";
-  check(pressIcon(t, L"További műveletek") && t.opensFull("mac"), "a computer can open over the whole screen");
+  check(pressIcon(t, L"További műveletek", 1) && t.opensFull("mac"), "a computer can open over the whole screen");
+  check(t.opened.size() == 3, "(a Mac: nothing of a PC's start in its menu)");
   t.did.clear();
   press(t, L"Nézés");
   check(t.has("watch abc123 full"), "… and does");
   t.stopToHome();
   t.picks = L"Megnyitás teljes képernyőn";
-  pressIcon(t, L"További műveletek");
+  pressIcon(t, L"További műveletek", 1);
   check(!t.opensFull("mac") && !t.opened.empty() && t.opened[0].checked, "… until it is taken back");
+  // „Indítás és BIOS”: of every PC – one that is off may be woken –, and of this one
+  t.did.clear();
+  t.picks = L"Indítás és BIOS…";
+  check(pressIcon(t, L"További műveletek", 2) && t.has("start iroda") && t.opened.size() == 5, "a PC's start and its firmware, from its row");
+  t.picks = L"Indítás és BIOS…";
+  check(pressIcon(t, L"További műveletek", 4) && t.has("start regi"), "… one that is not there, too");
+  t.picks = L"Indítás és BIOS…";
+  check(pressIcon(t, L"További műveletek") && t.has("start here") && t.opened.size() == 1, "… and this one, looked at right here");
+  t.did.clear();
+  check(pressIcon(t, L"További műveletek", 2) && t.did.empty(), "a menu closed without choosing does nothing");
   // the one that is off: it says why
   t.draw();
   int off = 0;
@@ -148,7 +159,7 @@ void computers() {
   check(off == 2, "a computer that is off: neither button is one, and both say what helps");
 
   t.picks = L"Eltávolítás a fiókból…";
-  pressIcon(t, L"További műveletek", 3);
+  pressIcon(t, L"További műveletek", 4);
   check(t.modal.open && t.modal.title == L"Eltávolítod a fiókból: Régi laptop?" && t.sent.empty(), "a computer is removed after a yes: " + narrow(t.modal.title));
   look(t, "gepek-eltavolitas");
   press(t, L"Eltávolítás");

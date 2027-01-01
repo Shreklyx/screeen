@@ -127,13 +127,15 @@ if(SS_TESTS)
     target_link_libraries(windows_${t}_test PRIVATE sscore "-framework AppKit" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
   endforeach()
   add_test(NAME windows_shell_test COMMAND windows_shell_test)
-  # … and its „Fájlok” window
-  add_executable(windows_files_test ../windows/test/files_test.cpp ../windows/test/canvas_mac.mm ../windows/look.cpp ../windows/widgets.cpp ../windows/files_screen.cpp)
-  target_include_directories(windows_files_test PRIVATE ../windows ../common)
-  target_compile_definitions(windows_files_test PRIVATE SS_ICON="${CMAKE_CURRENT_SOURCE_DIR}/icon.png")
-  target_compile_options(windows_files_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
-  target_link_libraries(windows_files_test PRIVATE sscore "-framework AppKit" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
-  add_test(NAME windows_files_test COMMAND windows_files_test)
+  # … and its other windows: „Fájlok”, „Indítás és BIOS”
+  foreach(t files start)
+    add_executable(windows_${t}_test ../windows/test/${t}_test.cpp ../windows/test/canvas_mac.mm ../windows/look.cpp ../windows/widgets.cpp ../windows/${t}_screen.cpp $<$<STREQUAL:${t},start>:../windows/starts.cpp>)
+    target_include_directories(windows_${t}_test PRIVATE ../windows ../common)
+    target_compile_definitions(windows_${t}_test PRIVATE SS_ICON="${CMAKE_CURRENT_SOURCE_DIR}/icon.png")
+    target_compile_options(windows_${t}_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    target_link_libraries(windows_${t}_test PRIVATE sscore "-framework AppKit" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
+    add_test(NAME windows_${t}_test COMMAND windows_${t}_test WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+  endforeach()
 
   # the app itself, compiled into its tests: where a click on the picture lands, the always-available Mac's
   # question about a device that wants to be paired, the account gate and the control panel, the picture over the whole

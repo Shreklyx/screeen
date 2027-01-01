@@ -46,7 +46,7 @@ struct Point {
 };
 
 enum class Icon { Monitor, Eye, Play, FullScreen, Volume, Mute, Info, Copy, Check, Back, Pause, Stop, Download, Link, Users, Lock, Sound, Close, Refresh, Bolt, Plus, Chat, Send, Headphones,
-                  Sliders, Laptop, Mouse, Keyboard, Pad, Shield, Picture, User, More, Remote, Warning, Next, Folder, NewFolder, File, Drive, Up, ToLeft, ToRight, Search };
+                  Sliders, Laptop, Mouse, Keyboard, Pad, Shield, Picture, User, More, Remote, Warning, Next, Folder, NewFolder, File, Drive, Up, ToLeft, ToRight, Search, Chip, Sunrise };
 
 enum Align { Left, Center, Right };
 

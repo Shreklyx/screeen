@@ -9,6 +9,7 @@
 #include "bytes.h"
 #include "channel.h"
 #include "clock.h"
+#include "power_words.h"
 #include "room_code.h"
 #include "text.h"
 
@@ -33,7 +34,7 @@ std::wstring again(const std::wstring& wrong, const std::wstring& text) { return
 const Box kPasswordBox{Typed::Secret, L"a fiókod jelszava"}, kCodeBox{Typed::Number, L"hitelesítő kód: 6 számjegy"};
 
 // (the menus' entries, each in its own)
-enum { kFull = 1, kRemoveComputer };
+enum { kFull = 1, kRemoveComputer, kStart };
 enum { kTotp = 1, kPasskey, kPassword, kEverywhere };
 enum { kDeleteRoom = 1 };
 
@@ -476,8 +477,14 @@ void Shell::askPassword(const std::wstring& title, const std::wstring& text, con
 
 /* ---- Gépek, Eszközök */
 
+/** What else there is to a computer. (Its start: a PC's – also when it is not there: it can be woken, and what it said last is
+ *  kept.) Of this one only that: the others' reach is set in the profile. */
 std::vector<MenuItem> Shell::computerMenu(const home::Computer& c) {
-  return {{kFull, L"Megnyitás teljes képernyőn", opensFull(c.id)}, {}, {kRemoveComputer, L"Eltávolítás a fiókból…"}};
+  const MenuItem start{kStart, widen(powerwords::kName) + L"…"};
+  if (c.own) return {start};
+  std::vector<MenuItem> all = {{kFull, L"Megnyitás teljes képernyőn", opensFull(c.id)}, {}, {kRemoveComputer, L"Eltávolítás a fiókból…"}};
+  if (c.os == "windows") all.insert(all.begin(), {start, {}});
+  return all;
 }
 
 void Shell::askRemoveComputer(const home::Computer& c) {
@@ -522,7 +529,8 @@ void Shell::rowClicked(RowDoes what, const std::string& item) {
         if (c.id != item) continue;
         if (what == RowDoes::ComputerMenu) {
           const int chosen = menu(computerMenu(c), id);
-          if (chosen == kRemoveComputer) askRemoveComputer(c);
+          if (chosen == kStart) openStart(c.own ? "" : c.id);
+          else if (chosen == kRemoveComputer) askRemoveComputer(c);
           else if (chosen == kFull && opensFull(c.id)) drop(Keep::FullScreen, c.id);
           else if (chosen == kFull) put(Keep::FullScreen, c.id, c.name);
         } else {
@@ -886,6 +894,7 @@ bool Shell::click(int id) {
     case B_TAB1:
     case B_TAB2: openPane(id - B_TAB0); break;
     case B_PROFILE: openPane(tab == kProfilePane ? kComputersPane : kProfilePane); break;
+    case B_OWN_START: openStart(""); break;
     case B_DEVICES:
     case B_OWN_SETUP:
     case B_ALWAYS_SETUP: openPane(kProfilePane); break;

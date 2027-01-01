@@ -496,30 +496,15 @@ void FilesScreen::show(bool there, size_t row) {
 void FilesScreen::scrollTo(int which, float at) {
   Scroll& s = scrolls_[which];
   if (which <= kThere) s.whole = float(lists_[which].rows.size()) * kRow; // (more may have come than was drawn)
-  s.target = std::clamp(at, 0.0f, std::max(0.0f, s.whole - s.view.h));
+  s.to(at);
 }
 
 /** Where it stands in this frame: the thing is so tall, and seen through there. */
-void FilesScreen::scrollIn(int which, const Rect& view, float whole) {
-  Scroll& s = scrolls_[which];
-  s.view = view, s.whole = whole;
-  s.target = std::clamp(s.target, 0.0f, std::max(0.0f, whole - view.h));
-  const std::string name = ui::key("scroll", which);
-  if (bar_ == which) anim.set(name, s.target); // (held: at once)
-  s.at = std::clamp(anim.to(name, s.target, 90), 0.0f, std::max(0.0f, whole - view.h));
-  s.track = {view.right() - 10, view.y + 2, 9, view.h - 4};
-  s.thumb = {};
-  if (whole <= view.h + 0.5f || view.h < 24) return;
-  const float h = std::max(28.0f, s.track.h * view.h / whole);
-  s.thumb = {s.track.x, s.track.y + (s.track.h - h) * s.at / (whole - view.h), s.track.w, h};
-}
+void FilesScreen::scrollIn(int which, const Rect& view, float whole) { scrolls_[which].in(ui::key("scroll", which), view, whole, bar_ == which); }
 
 void FilesScreen::drawBar(int which) {
   const Scroll& s = scrolls_[which];
-  if (s.thumb.h <= 0) return;
-  const bool on = bar_ == which || (bar_ < 0 && s.track.contains(mx_, my_));
-  const float k = A().to(ui::key("bar", which), on ? 1.0f : 0.0f, 120), w = 5 + 2 * k;
-  C().fillRound({s.thumb.right() - w - 1, s.thumb.y, w, s.thumb.h}, w / 2, rgb(0xFFFFFF, 0.24f + 0.2f * k));
+  s.bar(ui::key("bar", which), bar_ == which || (bar_ < 0 && s.track.contains(mx_, my_)));
 }
 
 /** The places that were added since, only where they can be seen. */
@@ -619,9 +604,7 @@ void FilesScreen::moved(float x, float y) {
   const bool wasSplit = cursor() == Cursor::Split;
   mx_ = x, my_ = y;
   if (bar_ >= 0) {
-    const Scroll& s = scrolls_[bar_];
-    const float room = s.track.h - s.thumb.h;
-    if (room > 0) scrollTo(bar_, (y - hold_ - s.track.y) / room * (s.whole - s.view.h));
+    scrollTo(bar_, scrolls_[bar_].under(y - hold_));
     return redraw();
   }
   if (splitting_) {
@@ -919,15 +902,6 @@ std::wstring FilesScreen::fitted(const std::wstring& s, float room, float size, 
   }
   if (fitted_.size() > 4000) fitted_.clear();
   return fitted_[k] = with(least);
-}
-
-/** Text in so many lines as it takes; returns how tall it is. */
-float FilesScreen::words(const std::wstring& s, float x, float y, float w, float size, int weight, const Color& c) {
-  float h = 0;
-  C().measure(s, size, weight, w, &h);
-  h = std::ceil(h);
-  if (!measuring) C().text(s, {x, y, w, h + 2}, size, weight, c, Left, false, true);
-  return h;
 }
 
 /** A small button with an icon only. */
@@ -1319,20 +1293,7 @@ void FilesScreen::drawNotice(float W) {
 void FilesScreen::drawOver(float W, float H) {
   const float k = A().to("over", over_ != Over::None ? 1.0f : 0.0f, 150);
   if (over_ == Over::None) return;
-  Canvas& c = C();
-  clearPlaces(); // (only it answers)
-  c.fillRect({0, 0, W, H}, rgb(0x000000, 0.5f * k));
-  const float w = std::min(over_ == Over::Details ? 580.0f : over_ == Over::Taken ? 480.0f : 380.0f, W - 40), in = w - 48;
-  measuring = true;
-  const float h = std::ceil(over(0, 0, in)) + 24 + 22;
-  measuring = false;
-  const Rect r{std::floor((W - w) / 2), std::max(8.0f, std::floor((H - h) / 2)), w, h};
-  c.pushAlpha(k);
-  c.shadow(r, 14, 1.4f);
-  c.fillRound(r, 14, rgb(0x2E2E33));
-  c.strokeRound(r, 14, rgb(0xFFFFFF, 0.12f), 1);
-  over(r.x + 24, r.y + 24, in);
-  c.popAlpha();
+  questionCard(W, H, over_ == Over::Details ? 580.0f : over_ == Over::Taken ? 480.0f : 380.0f, k, [this](float x, float y, float w) { return over(x, y, w); });
 }
 
 float FilesScreen::over(float x, float y, float w) {
@@ -1385,18 +1346,8 @@ float FilesScreen::overTaken(float x, float y, float w) {
     y += 10;
   }
   if (const std::wstring rest = widen(q->forRest()); !rest.empty()) {
-    const bool can = ways[size_t(way_)].id != "name";
     y += 4;
-    if (!measuring) {
-      if (!can) c.pushAlpha(0.45f);
-      const Rect box{x + 1, y + 1, 15, 15};
-      c.fillRound(box, 4, rest_ ? cAccent : cField);
-      c.strokeRound(box, 4, rgb(0xFFFFFF, rest_ ? 0.9f : 0.35f), 1);
-      if (rest_) c.icon(Icon::Check, box.cx(), box.cy(), 12, cOnAccent, 2.4f);
-      if (can) hit(F_REST, {x, y - 2, w, 22});
-    }
-    y += std::max(17.0f, words(rest, x + 26, y, w - 26, 13, Regular, cText)) + 10;
-    if (!measuring && !can) c.popAlpha();
+    y += checkBox(F_REST, x, y, w, rest, rest_, ways[size_t(way_)].id != "name") + 10;
   }
   y += ways.empty() ? 6.0f : 8.0f;
   return y + buttons(x, y, w, widen(q->goOn()), Style::Primary, L"Később", L"Az átvitel megszakítása") - top;
@@ -1452,10 +1403,7 @@ float FilesScreen::buttons(float x, float y, float w, const std::wstring& yes, S
     button(F_YES, {x + w - a, y, a, 30}, yes, style);
     return 30;
   }
-  // side by side, as wide as each other where both have room
-  const float room = w - 10, half = room / 2, yesW = a > half ? std::min(a, room - b) : b > half ? room - b : half;
-  button(F_NO, {x, y, room - yesW, 30}, no, Style::Secondary);
-  button(F_YES, {x + room - yesW + 10, y, yesW, 30}, yes, style);
+  answers(x, y, w, F_YES, yes, style, F_NO, no);
   if (stop.empty()) return 30;
   button(F_STOP, {x, y + 38, w, 30}, stop, Style::Danger);
   return 68;

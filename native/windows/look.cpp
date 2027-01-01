@@ -231,6 +231,19 @@ void Canvas::icon(Icon i, float cx, float cy, float size, const Color& c, float 
       strokeCircle(X(10.5f), Y(10.5f), 6.2f * s, c, width);
       L(15.2f, 15.2f, 20, 20);
       break;
+    case Icon::Chip: // the computer's own, under Windows: a chip with its legs
+      box(6, 6, 12, 12, 2, false);
+      box(9.7f, 9.7f, 4.6f, 4.6f, 1, true);
+      for (float at : {9.5f, 14.5f}) L(at, 2.8f, at, 6), L(at, 18, at, 21.2f), L(2.8f, at, 6, at), L(18, at, 21.2f, at);
+      break;
+    case Icon::Sunrise: // woken
+      L(2.5f, 19, 21.5f, 19);
+      arc(X(12), Y(19), 5 * s, 180, 180, c, width);
+      L(12, 9.4f, 12, 3.4f);
+      poly({{9.2f, 6}, {12, 3.2f}, {14.8f, 6}}, false, false);
+      L(4.2f, 11.4f, 5.9f, 13);
+      L(19.8f, 11.4f, 18.1f, 13);
+      break;
   }
 }
 

@@ -966,6 +966,7 @@ jobs:
         run: |
           build-arm64/mac/windows_shell_test
           build-arm64/mac/windows_files_test
+          build-arm64/mac/windows_start_test
           bash native/tests/windows_screens_session.sh build-arm64 8168 3568 "$PWD/mac-shots/windows"
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         run: native/tests/input_bench.sh build-arm64 8124 3524

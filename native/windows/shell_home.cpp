@@ -5,6 +5,7 @@
 
 #include "channel.h"
 #include "clock.h"
+#include "power_words.h"
 #include "shell.h"
 #include "text.h"
 
@@ -208,7 +209,7 @@ float Shell::computersPane(float x, float y, float w) {
     row.state = widen(c.state);
     row.help = widen(c.help);
     if (c.own) {
-      row.buttons = {{B_OWN_SETUP, L"Beállítás…"}};
+      row.buttons = {{B_OWN_SETUP, L"Beállítás…"}, {rowId(RowDoes::ComputerMenu, c.id), L"", Style::Secondary, true, L"További műveletek", true}};
     } else {
       others = true;
       row.buttons = {{rowId(RowDoes::Watch, c.id), L"Nézés", Style::Secondary, !c.watch.empty(), row.help},
@@ -426,9 +427,10 @@ float Shell::agentRows(float x, float y, float w) {
   const std::wstring old = agent.old.empty() ? L"" : L"most még a régi (" + agent.old + L") fut; a Windows rendszergazdai engedélyt kér hozzá";
   const std::wstring mine = L"amelyeket a fiókodban jóváhagytál", asks = L"kikapcsolva itt, ezen a gépen kell igent mondani";
   const std::wstring see = widen(places::kViewHint), drive = widen(places::kControlHint), copy = widen(places::kFilesHint);
+  const std::wstring start = L"ébreszthető-e, újraindítható-e távolról, és mit közöl a BIOS-áról";
   const bool own = ownDevicesComeIn(), view = agentViewOn(), control = agentControlOn(), files = agentFilesOn(), without = control || files;
-  const float oldH = old.empty() ? 0 : rowHeight(old, tw, 54), mainH = rowHeight(said, tw, 54);
-  float all = oldH + mainH;
+  const float oldH = old.empty() ? 0 : rowHeight(old, tw, 54), mainH = rowHeight(said, tw, 54), startH = rowHeight(start, tw, 48);
+  float all = oldH + mainH + startH;
   if (agent.on) all += rowHeight(mine, sw, 48) + rowHeight(see, sw, 48) + rowHeight(drive, sw, 48) + rowHeight(copy, sw, 48) + (without ? rowHeight(asks, sw, 48) : 0);
   group({x, y, w, all});
   if (oldH > 0) {
@@ -455,6 +457,11 @@ float Shell::agentRows(float x, float y, float w) {
       y = switchRow(B_AGENT_UNATTENDED, x, y, w, L"Kérdés nélkül", asks, number(L"AgentUnattended", 1) != 0);
     }
   }
+  // (on or off: this computer can be looked at here)
+  rowLine(x, y, w);
+  wrappedRow({x, y, w, startH}, tw, widen(powerwords::kName), start);
+  button(B_OWN_START, {x + w - 12 - bw, std::floor(y + startH / 2 - 12), bw, 24}, L"Megnyitás…", Style::Secondary);
+  y += startH;
   // (off: what it will be like, turned on – the first time the account's own devices come in with it: agentTurnOn)
   const bool comeIn = agent.on || !agentFirstTime() ? own : true;
   y += 6;

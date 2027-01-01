@@ -87,6 +87,7 @@ struct TestShell : Shell {
     did.push_back("watch " + room + (control ? " control" : "") + (full ? " full" : ""));
     screen = Screen::Viewing;
   }
+  void openStart(const std::string& computer) override { did.push_back("start " + (computer.empty() ? "here" : computer)); }
   void stopToHome() override {
     forgetSaved();
     endSession();

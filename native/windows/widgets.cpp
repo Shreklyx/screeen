@@ -400,4 +400,80 @@ float choice(int id, float x, float y, float w, Icon icon, const std::wstring& t
   return y + h;
 }
 
+/* ---- what the windows beside the main one are made of */
+
+float words(const std::wstring& s, float x, float y, float w, float size, int weight, const Color& c, Align align) {
+  float h = 0;
+  C().measure(s, size, weight, w, &h);
+  h = std::ceil(h);
+  if (!stage->measuring) C().text(s, {x, y, w, h + 2}, size, weight, c, align, false, true);
+  return h;
+}
+
+void Scroll::to(float where) { target = std::clamp(where, 0.0f, std::max(0.0f, whole - view.h)); }
+
+void Scroll::in(const std::string& key, const Rect& through, float tall, bool held) {
+  view = through, whole = tall;
+  to(target);
+  if (held) A().set(key, target); // (at once)
+  at = std::clamp(A().to(key, target, 90), 0.0f, std::max(0.0f, whole - view.h));
+  track = {view.right() - 10, view.y + 2, 9, view.h - 4};
+  thumb = {};
+  if (whole <= view.h + 0.5f || view.h < 24) return;
+  const float h = std::max(28.0f, track.h * view.h / whole);
+  thumb = {track.x, track.y + (track.h - h) * at / (whole - view.h), track.w, h};
+}
+
+float Scroll::under(float top) const {
+  const float room = track.h - thumb.h;
+  return room > 0 ? (top - track.y) / room * (whole - view.h) : target;
+}
+
+void Scroll::bar(const std::string& key, bool on) const {
+  if (thumb.h <= 0) return;
+  const float k = A().to(key, on ? 1.0f : 0.0f, 120), w = 5 + 2 * k;
+  C().fillRound({thumb.right() - w - 1, thumb.y, w, thumb.h}, w / 2, rgb(0xFFFFFF, 0.24f + 0.2f * k));
+}
+
+float checkBox(int id, float x, float y, float w, const std::wstring& label, bool on, bool enabled) {
+  Canvas& c = C();
+  const bool drawn = !stage->measuring;
+  if (drawn) {
+    if (!enabled) c.pushAlpha(0.45f);
+    const Rect box{x + 1, y + 1, 15, 15};
+    c.fillRound(box, 4, on ? cAccent : cField);
+    c.strokeRound(box, 4, rgb(0xFFFFFF, on ? 0.9f : 0.35f), 1);
+    if (on) c.icon(Icon::Check, box.cx(), box.cy(), 12, cOnAccent, 2.4f);
+  }
+  const float h = std::max(17.0f, words(label, x + 26, y, w - 26, 13, Regular, cText));
+  if (drawn && enabled) hit(id, {x, y - 2, w, h + 5});
+  if (drawn && !enabled) c.popAlpha();
+  return h;
+}
+
+void questionCard(float W, float H, float w, float k, const std::function<float(float x, float y, float w)>& in) {
+  Canvas& c = C();
+  stage->clearPlaces(); // (only it answers)
+  c.fillRect({0, 0, W, H}, rgb(0x000000, 0.5f * k));
+  w = std::min(w, W - 40);
+  stage->measuring = true;
+  const float h = std::ceil(in(0, 0, w - 48)) + 24 + 22;
+  stage->measuring = false;
+  const Rect r{std::floor((W - w) / 2), std::max(8.0f, std::floor((H - h) / 2)), w, h};
+  c.pushAlpha(k);
+  c.shadow(r, 14, 1.4f);
+  c.fillRound(r, 14, rgb(0x2E2E33));
+  c.strokeRound(r, 14, rgb(0xFFFFFF, 0.12f), 1);
+  in(r.x + 24, r.y + 24, w - 48);
+  c.popAlpha();
+}
+
+float answers(float x, float y, float w, int yesId, const std::wstring& yes, Style style, int noId, const std::wstring& no, bool on) {
+  const float a = buttonWidth(yes), b = buttonWidth(no), room = w - 10, half = room / 2;
+  const float yesW = a > half ? std::min(a, room - b) : b > half ? room - b : half;
+  button(noId, {x, y, room - yesW, 30}, no, Style::Secondary);
+  button(yesId, {x + room - yesW + 10, y, yesW, 30}, yes, style, false, Icon::Play, on);
+  return 30;
+}
+
 }  // namespace ss::ui

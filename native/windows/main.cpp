@@ -77,10 +77,13 @@
 #include "player.h"
 #include "pointer.h"
 #include "power_rules.h"
+#include "power_words.h"
 #include "room_code.h"
 #include "service.h"
 #include "shell.h"
 #include "sound_json.h"
+#include "start_window.h"
+#include "starts.h"
 #include "text.h"
 #include "ui.h"
 #include "update.h"
@@ -116,12 +119,14 @@ const UINT WM_UPDATE_PROGRESS = WM_APP + 3;
 const UINT WM_UPDATE_DONE = WM_APP + 4; // wParam: ok
 const UINT WM_ACCOUNT = WM_APP + 7; // wParam: which connection (accountRun), lParam: std::string* (the account's event as JSON)
 const UINT WM_AGENT_RELOAD = WM_APP + 23; // to the agent's window: its settings changed (it starts sharing again)
+const UINT WM_AGENT_LOOK = WM_APP + 26;   // … what this computer can do around its own start is looked up anew (1: it is)
 const UINT WM_AGENT_SETUP = WM_APP + 8; // wParam: what the setup (as an administrator) returned; lParam: 1 install, 0 remove
 const UINT WM_CLOSE_FOR_UPDATE = WM_APP + 6; // from another window or the installer: end, an update replaces the app
 const UINT WM_CLOSE_QUIT = WM_APP + 9;       // from this or another window: the app quits (asked there)
 const UINT WM_ACCOUNT_KEPT = WM_APP + 10;    // from another window: somebody signed in there – this one's gate opens too
 const UINT WM_FILES = WM_APP + 11;           // lParam: std::string* (what the exchange tells, as JSON)
 const UINT WM_PLACES = WM_APP + 12;          // lParam: std::map<std::string, std::string>* (the folders given that cannot be opened, and why)
+const UINT WM_LATER = WM_APP + 13;           // lParam: std::function<void()>* (what another thread wants done on the window's: later())
 
 const UINT_PTR TIMER_TICK = 1, TIMER_ANIM = 3, TIMER_HID = 4, TIMER_MOUSE_TEST = 5;
 
@@ -150,6 +155,7 @@ struct Over {
   HDC dc = nullptr; // what it shows is in this
   SIZE size{};
   double shownAt = 0; // 0: not up
+  double stays = 6000;
 };
 
 /** The app: its screens (Shell), and what is Windows' own around them. */
@@ -219,6 +225,7 @@ struct App : ss::ui::Shell {
   // each switch is said over the picture for a few seconds, and while the other computer is driven a frame is round it
   Over note;
   int noteSwitch = 0;      // the switch it told last
+  bool noteOfWay = false;  // … or how far that computer's restart is
   HWND frame = nullptr;
   RECT framed{};           // where the frame is now (on the screen)
   bool chatOpen = true;    // the chat at the right of the picture (kept)
@@ -233,7 +240,18 @@ struct App : ss::ui::Shell {
   std::shared_ptr<FilesWindow> files; // the „Fájlok” window, while it is open
   bool placesTrying = false, placesAgain = false;
   std::string shotFolder;             // (--ui-shot: this computer's folder in it)
+  std::shared_ptr<Exchange> exchangeNow();
+  EngineConfig watching();
   void endFiles();
+
+  // „Indítás és BIOS”: its windows, from the first time on that one is looked at; and the computer that is watched being
+  // started again from here: this window stays, and is where its desktop comes back
+  std::unique_ptr<Starts> starts;
+  Json way;                           // how far that is (exchange.h: of)
+  std::string viewText;               // what the engine says while there is no picture
+  bool refused = false;               // … for good: this connection does not come back by itself
+  std::vector<std::string> shotAsked; // (--ui-shot: what would have been asked of a computer)
+  Starts& startsNow();
 
   Over pop;                // … closed: the newest message over the picture for a few seconds (in full screen too)
 
@@ -294,6 +312,7 @@ struct App : ss::ui::Shell {
   std::string deviceName() override;
   void startSharing(const std::string& code = "", const std::string& token = "") override;
   void watch(const std::string& room, bool control, bool full) override;
+  void openStart(const std::string& computer) override;
   void stopToHome() override;
   void endSession() override;
   void rememberRoom(const std::string& code, bool host, const std::string& token) override;
@@ -332,6 +351,7 @@ void hidePop();
 void showPop(const ChatLine& m);
 void hideNote();
 void showFiles();
+void openDesktop(const std::string& computer);
 void copyText(const std::string& text);
 void openSiteFrom(HWND over);
 std::vector<HWND> otherWindows();
@@ -857,6 +877,10 @@ void controlPanel(const Rect& p) {
     button(B_PANEL_FILES, {x, y, w, 28}, toW(v.files.label), Style::Secondary, true, Icon::Folder);
     y += 28 + 10;
   }
+  if (!v.power.id.empty()) {
+    button(B_PANEL_START, {x, y, w, 28}, toW(v.power.label), Style::Secondary, true, Icon::Chip);
+    y += 28 + 10;
+  }
 
   // what is on and what is off
   static const std::map<std::string, Icon> icons = {{"remote", Icon::Monitor}, {"mouse", Icon::Mouse}, {"keyboard", Icon::Keyboard}, {"pad", Icon::Pad},
@@ -1241,11 +1265,11 @@ void hideOver(Over& o) {
   ShowWindow(o.wnd, SW_HIDE);
 }
 
-/** Up for six seconds, then out over half a second: asked by its timer, and by paint() (see showOver). */
+/** Up for its seconds, then out over half a second: asked by its timer, and by paint() (see showOver). */
 void fadeOver(Over& o) {
-  const double t = nowMs() - o.shownAt;
-  if (o.shownAt == 0 || t < 6000) return;
-  if (t < 6500) updateOver(o, nullptr, 1 - (t - 6000) / 500);
+  const double over = nowMs() - o.shownAt - o.stays;
+  if (o.shownAt == 0 || over < 0) return;
+  if (over < 500) updateOver(o, nullptr, 1 - over / 500);
   else hideOver(o);
 }
 
@@ -1486,13 +1510,16 @@ void paint() {
 
 /** Another window (to watch one more room – on its Szobák tab): this program once more, near this window.
  *  `restore`: that window goes back into this kept room. */
-void newWindow(bool watch = true, const std::string& restore = "") {
+void newWindow(bool watch = true, const std::string& restore = "", const std::string& desktop = "") {
+  // (a computer's key comes from the server: only what cannot end an argument goes on the command line)
+  if (desktop.size() > 200 || !std::all_of(desktop.begin(), desktop.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '+' || c == '/' || c == '=' || c == '.'; })) return;
   wchar_t exe[MAX_PATH];
   if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
   RECT wr;
   GetWindowRect(g.wnd, &wr);
   std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --from " + std::to_wstring(wr.left) + L" " + std::to_wstring(wr.top) + (watch ? L" --watch" : L"");
   if (!restore.empty()) cmd += L" --restore " + widen(restore);
+  if (!desktop.empty()) cmd += L" --desktop " + widen(desktop);
   STARTUPINFOW si{};
   si.cb = sizeof si;
   PROCESS_INFORMATION pi{};
@@ -1585,8 +1612,10 @@ LRESULT CALLBACK popProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 /** Over the top of the picture for a few seconds (only to read: the clicks go through it) … */
 void hideNote() { hideOver(g.note); }
 
-void showNote(const std::wstring& title, const std::wstring& sub, const Color& ink, Icon icon) {
+void showNote(const std::wstring& title, const std::wstring& sub, const Color& ink, Icon icon, int seconds = 6) {
   if (IsIconic(g.wnd) || g.screen != Screen::Viewing) return;
+  g.noteOfWay = false;
+  g.note.stays = seconds * 1000.0;
   if (!g.note.wnd)
     g.note.wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"SSNote", L"", WS_POPUP, 0, 0, 10, 10, g.wnd, nullptr, g.inst, nullptr);
   if (!g.note.wnd) return;
@@ -1626,8 +1655,14 @@ LRESULT CALLBACK noteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 /** What the account's list knows of the computer that shares the room watched (its name, its system). */
 std::string remoteKnown(const char* what) {
-  const Json* c = home::computerSharing(g.account, roomcode::only(g.watchRoom));
+  const Json* c = home::computerWatched(g.account, roomcode::only(g.watchRoom), g.filesHost);
   return c ? (*c)[what].str("") : "";
+}
+
+/** … and what it runs: it told that itself, where it lets this device in. */
+std::string remoteOs() {
+  const std::string os = g.filesThere["os"].str("");
+  return os.empty() ? remoteKnown("os") : os;
 }
 
 /** Is a game controller connected to this PC? Asked every few seconds; while capturing its own reader knows. */
@@ -1663,6 +1698,8 @@ panel::Input panelInput() {
   }
   in.sound = sound::tell(heard, sound::nowMs());
   in.unpaired = g.unpaired;
+  in.known = !g.filesHost.empty();
+  in.start = !g.filesHost.empty() && remoteOs() == "windows";
   in.waiting = g.unpaired && home::waitsForYes(g.account, roomcode::only(g.watchRoom));
   in.control = g.viewControl;
   in.note = g.controlNote;
@@ -1997,13 +2034,14 @@ std::string serviceNow() {
   return s == svc::State::Running || s == svc::State::Starting ? "running" : s == svc::State::NotInstalled ? "none" : s == svc::State::Unknown ? "" : "stopped";
 }
 
-/** Into a room: only to watch it, or asking for control at once; `full`: over the whole screen, once its picture is here. */
-void App::watch(const std::string& given, bool control, bool full) {
-  const std::string room = given; // (a copy: ending the session before may change where it came from)
-  if (room.size() < 4) return;
-  joinErr.clear();
-  endSession();
-  const int run = ++session;
+/** This window's, from the first time on that it is needed. */
+std::shared_ptr<Exchange> App::exchangeNow() {
+  if (!exchange) exchange = makeExchange(true, wnd, WM_FILES, shots ? "" : filesNotes());
+  return exchange;
+}
+
+/** Whatever watches: this window with its picture, and the quiet connections of „Indítás és BIOS”. */
+EngineConfig App::watching() {
   EngineConfig cfg;
   cfg.server = server;
   cfg.webSocket = openAppWebSocket;
@@ -2016,8 +2054,17 @@ void App::watch(const std::string& given, bool control, bool full) {
   cfg.device = deviceIdentity();
   cfg.ownDevices = true;
   cfg.pairedDevice = [](const std::string& pub) { return pairedName(kComputersKey, pub); };
-  if (!exchange) exchange = makeExchange(true, wnd, WM_FILES, filesNotes());
-  cfg.exchange = exchange; // (files, in a control session)
+  cfg.exchange = exchangeNow(); // (files and its own start, in a control session)
+  return cfg;
+}
+
+/** Into a room: only to watch it, or asking for control at once; `full`: over the whole screen, once its picture is here. */
+void App::watch(const std::string& given, bool control, bool full) {
+  const std::string room = given; // (a copy: ending the session before may change where it came from)
+  if (room.size() < 4) return;
+  joinErr.clear();
+  endSession();
+  const int run = ++session;
   player.reset(new VideoPlayer(video));
   audioOut.reset(new AudioPlayer());
   audioOut->setVolume(muted ? 0.0f : volume);
@@ -2029,7 +2076,7 @@ void App::watch(const std::string& given, bool control, bool full) {
     if (m.stream == 0) pictures->push(d, n, m.key, m.capture);
     else sounds->push(m.sub, d, n, m.ts);
   };
-  engine.reset(new Engine(cfg, cb));
+  engine.reset(new Engine(watching(), cb));
   Engine* from = engine.get();
   pictures->clockOffset = [from] { return from->clockOffset(); };
   pictures->needKeyframe = [from] { from->requestKeyframe(); };
@@ -2247,6 +2294,10 @@ void App::endFiles() {
   filesNow.clear();
   filesRunning = 0;
   filesAsked.clear();
+  way = Json();
+  viewText.clear();
+  refused = false;
+  if (starts) starts->settle(account, filesHost); // (one that is looked at there gets a connection of its own)
 }
 
 /** The „Fájlok” window of this connection: one, wherever it is opened from. */
@@ -2277,8 +2328,115 @@ void showFiles() {
   g.animate();
 }
 
-/** What the exchange tells: what is about this window's connection. */
+/* ---- „Indítás és BIOS” of the account's computers */
+
+/** What another thread wants done on the window's. */
+void later(HWND to, std::function<void()> what) {
+  auto* f = new std::function<void()>(std::move(what));
+  if (!PostMessageW(to, WM_LATER, 0, LPARAM(f))) delete f;
+}
+
+double wallMs() { return double(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()); }
+
+/** This computer is looked at (nothing is changed on it): by the program in the background, if that runs and knows how – its
+ *  service can add to what it finds –, else right here. Off this thread: it may take seconds. */
+void lookHere() {
+  std::thread([to = g.wnd, notes = filesNotes()] {
+    Json report;
+    const double asked = wallMs();
+    DWORD_PTR knows = 0;
+    const HWND agent = FindWindowW(kAgentClass, nullptr);
+    if (agent && SendMessageTimeoutW(agent, WM_AGENT_LOOK, 0, 0, SMTO_ABORTIFHUNG, 2000, &knows) && knows == 1)
+      for (int i = 0; i < 100 && !report.isObject(); i++) { // (20 s at most)
+        Sleep(200);
+        const Json now = power::kept(notes)["report"];
+        if (now["facts"]["at"].num(0) >= asked) report = now;
+      }
+    if (!report.isObject()) {
+      const Json facts = machine::facts(serviceNow(), nullptr).set("at", wallMs()), trials = power::kept(notes)["report"]["trials"];
+      report = Json::object().set("facts", facts).set("trials", trials).set("rows", power::rows(facts, trials));
+    }
+    later(to, [text = report.dump()] {
+      if (g.starts) g.starts->looked(Json::object().set("report", Json::parse(text)));
+    });
+  }).detach();
+}
+
+Starts& App::startsNow() {
+  if (starts) return *starts;
+  Starts::Setup s;
+  s.window = [](Starts::Does does, std::function<void()> closed) -> std::shared_ptr<StartScreen> {
+    StartWindow::Setup w;
+    w.inst = g.inst;
+    w.beside = g.wnd;
+    w.does = std::move(does);
+    w.onClosed = std::move(closed);
+    return StartWindow::make(std::move(w));
+  };
+  s.computers = [] { return g.computers(); };
+  s.connect = [](const std::string& room, power::Links::Says says) -> std::shared_ptr<void> {
+    if (g.shots) return nullptr;
+    return power::quietly(g.watching(), room, [to = g.wnd, says = std::move(says)](const std::string& why) { later(to, [says, why] { says(why); }); });
+  };
+  s.ask = [](const Json& request) {
+    if (g.shots) g.shotAsked.push_back(request.dump());
+    else g.exchangeNow()->ask(request);
+  };
+  s.desktop = openDesktop;
+  s.here = computerName();
+  s.kept = [] { return g.shots ? Json::object() : power::kept(filesNotes()); };
+  s.look = [] { if (!g.shots) lookHere(); };
+  starts = std::make_unique<Starts>(std::move(s));
+  starts->settle(account, filesHost);
+  return *starts;
+}
+
+void App::openStart(const std::string& computer) { startsNow().open(computer); }
+
+/** The desktop of one of the account's computers: in this window if it is here or this one is free, else in a new one. */
+void openDesktop(const std::string& computer) {
+  for (const home::Computer& c : g.computers()) {
+    if (c.id != computer) continue;
+    if (g.filesHost != computer && (g.screen != Screen::Home || g.modal.open)) return newWindow(true, "", computer);
+    if (g.filesHost != computer && !c.control.empty()) g.watch(c.control, true, g.opensFull(c.id));
+    if (IsIconic(g.wnd)) ShowWindow(g.wnd, SW_RESTORE);
+    SetForegroundWindow(g.wnd);
+    return;
+  }
+}
+
+/** What the picture's place says while there is none: how far that computer's restart is, else the engine's words. */
+void showWaiting() {
+  if (g.picture) return;
+  const std::string way = g.refused ? "" : powerwords::overPicture(g.way);
+  if (!way.empty() && g.noteOfWay) hideNote(); // (the same is said below it now)
+  if (!way.empty() || !g.viewText.empty()) g.overlayText = toW(way.empty() ? g.viewText : way);
+  g.animate();
+}
+
+/** The computer that is watched is started again from here: how far that is. */
+void wayTold(const Json& way) {
+  const std::string was = g.way["state"].str("");
+  g.way = way;
+  if (was == g.way["state"].str("")) return;
+  showWaiting();
+  updatePanel();
+  const powerwords::Note n = powerwords::noteOf(was, g.way);
+  if (n.title.empty() || g.screen != Screen::Viewing) return;
+  const bool good = n.tone == "good", bad = n.tone == "bad";
+  showNote(toW(n.title), toW(n.text), good ? cOk : bad ? cYellow : cRemote, good ? Icon::Check : bad ? Icon::Warning : Icon::Refresh, n.seconds);
+  g.noteOfWay = true;
+}
+
+void startEvent(const Json& e) {
+  if (e["what"].str("") != "of") return;
+  if (g.starts) g.starts->told(e);
+  if (!g.filesHost.empty() && e["host"].str("") == g.filesHost) wayTold(e["way"]);
+}
+
+/** What the exchange tells: what is about this window's connection – and of any computer's own start. */
 void filesEvent(const Json& e) {
+  if (e["type"].str("") == "power") return startEvent(e);
   if (g.filesHost.empty()) return;
   const std::string what = e["what"].str("");
   const bool ours = e["host"].str("") == g.filesHost;
@@ -2420,10 +2578,11 @@ void viewingEvent(const Json& e) {
   const std::string type = e["type"].str();
   if (type == "view-state") {
     const bool picture = e["picture"].b(false);
-    if (!picture) g.overlayText = toW(e["text"].str(""));
+    g.viewText = e["text"].str("");
     g.unpaired = e["unpaired"].b(false);
     if (!picture && g.picture) stopCapture(panel::Stop::Picture);
     g.picture = picture;
+    showWaiting();
     updatePanel(); // (the picture that cannot be controlled any more is said first)
     if (picture && g.fullWhenPicture) {
       g.fullWhenPicture = false;
@@ -2473,6 +2632,7 @@ void viewingEvent(const Json& e) {
     if (g.filesHost == e["host"].str("")) return;
     g.filesHost = e["host"].str("");
     if (g.exchange) g.exchange->ask(Json::object().set("do", "state")); // (what was going on with it before)
+    if (g.starts) g.starts->settle(g.account, g.filesHost);
     updatePanel();
   } else if (type == "screens") {
     g.viewScreens = int(e["screens"].num(1));
@@ -2484,6 +2644,7 @@ void viewingEvent(const Json& e) {
     if (g.viewKind != kind) stopCapture(panel::Stop::None);
     g.viewKind = kind;
     g.inRoom = true;
+    g.refused = false;
     g.guest = e["guest"].b(false);
     g.guestUntil = e["inviteExpires"].num(0);
     if (roomkey::invitePass(code)) g.forgetSaved(); // (a guest's own code is not written down anywhere)
@@ -2500,6 +2661,7 @@ void viewingEvent(const Json& e) {
     g.pairWhenIn = false;
   } else if (type == "join-error") {
     const std::string code = e["code"].str("");
+    g.refused = code == "device" || code == "owner";
     if (code == "access") {
       // an older app's room with an entry password, or an invitation with a number code: asked here
       const bool invited = e["invite"].b(false), wrong = g.accessAsked;
@@ -2526,6 +2688,7 @@ void viewingEvent(const Json& e) {
     } // (anything else: the picture's place says it – view-state)
   } else if (type == "closed") {
     stopCapture(panel::Stop::Picture);
+    g.refused = true;
     g.picture = false;
     updatePanel();
     g.forgetSaved(); // (the sharer ended it – or put us out: the overlay says which)
@@ -2920,6 +3083,7 @@ void onClick(int id) {
     case B_PANEL_SECOND: panelAction(g.panelView.second.id); break;
     case B_PANEL_FILES:
     case B_FILES: showFiles(); break;
+    case B_PANEL_START: g.openStart(g.filesHost); break;
     case B_PANEL: setPanelOpen(!g.panelOpen); break;
     case B_PANEL_CLOSE: setPanelOpen(false); break;
     case B_PANEL_LEAVE:
@@ -3282,6 +3446,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
       if (int(wp) == g.accountRun) {
         g.accountEvent(Json::parse(*text));
+        if (g.starts) g.starts->settle(g.account, g.filesHost);
         updatePanel(); // (the room's owner, and what waits for a yes, are of the account)
       }
       SecureZeroMemory(text->data(), text->size()); // (a new sign-in's token was in it)
@@ -3295,6 +3460,11 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_FILES: {
       const std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lp));
       filesEvent(Json::parse(*text));
+      return 0;
+    }
+    case WM_LATER: {
+      const std::unique_ptr<std::function<void()>> what(reinterpret_cast<std::function<void()>*>(lp));
+      (*what)();
       return 0;
     }
     case WM_PLACES: {
@@ -3383,10 +3553,13 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp) {
         g.keepRooms = true;
         if (g.engine) g.engine->keepRoom();
+        g.endSession(); // (whoever watches hears of it now: Windows ends the program without a word once this has returned)
+        Sleep(150);
       }
       return 0;
     case WM_DESTROY:
       if (g.keepRooms && g.engine) g.engine->keepRoom(); // (the room is not closed: the app will be back)
+      g.starts.reset();
       g.endSession();
       g.exchange.reset(); // (what is on its way is written down; it goes on in the next connection)
       Sleep(150); // the goodbye to the server leaves before the process ends
@@ -3704,6 +3877,104 @@ void filesShots(const std::function<void(const wchar_t*, HWND)>& snap, const std
   RemoveDirectoryW(top.c_str());
 }
 
+/** … of the „Indítás és BIOS” windows: real ones. The account's other computer in them is made up, and nothing is asked of any;
+ *  this one is really looked at, which changes nothing on it. */
+void startShots(const std::function<void(const wchar_t*, HWND)>& snap, const std::function<void(const char*, bool)>& check) {
+  auto window = [](const char* of) { return g.starts ? std::dynamic_pointer_cast<StartWindow>(g.starts->windowOf(of)) : nullptr; };
+  auto shown = [](const Stage& s, int id) { return std::any_of(s.hits.begin(), s.hits.end(), [id](const Hit& h) { return h.id == id; }); };
+  auto until = [](double ms, const std::function<bool()>& there) {
+    for (const double end = nowMs() + ms; nowMs() < end && !there();) pumpFor(50);
+    return there();
+  };
+  auto press = [](const std::shared_ptr<StartWindow>& w, int id) { // (as the mouse's messages come)
+    if (!w) return;
+    for (const Hit& h : w->hits) {
+      if (h.id != id) continue;
+      const float k = float(GetDpiForWindow(w->handle())) / 96;
+      const LPARAM at = MAKELPARAM(int(h.r.cx() * k), int(h.r.cy() * k));
+      const HWND wnd = w->handle();
+      SendMessageW(wnd, WM_MOUSEMOVE, 0, at);
+      SendMessageW(wnd, WM_LBUTTONDOWN, MK_LBUTTON, at);
+      SendMessageW(wnd, WM_LBUTTONUP, 0, at);
+      pumpFor(250);
+      return;
+    }
+  };
+  auto asked = [] { // (what the windows asked for since)
+    std::string all;
+    for (const std::string& one : std::exchange(g.shotAsked, {}))
+      if (const Json r = Json::parse(one); r.has("check") || r.has("restart") || r.has("done") || r.has("wake")) all += (all.empty() ? "" : " ") + (r.has("restart") ? "restart=" + r["restart"].str("") : r.has("check") ? std::string("check") : r.has("wake") ? "wake" : "done");
+    return all;
+  };
+  const double now = wallMs();
+  Json facts = Json::parse(R"js({"biosDate":"05/12/2026","biosMaker":"LENOVO","biosVersion":"M3GKT42A","board":"3185","boardMaker":"LENOVO","body":"desktop","boot":"uefi","console":{"amt":false,"controller":false},
+    "firmware":true,"maker":"LENOVO","model":"11T5S00000","nets":[{"armed":true,"can":true,"kind":"wire","mac":"A4:BB:6D:01:02:03","name":"Ethernet","up":true,"v4":["192.168.1.0/24"]}],
+    "power":{"fast":true,"hiber":true,"s0ix":false,"s3":true,"s4":true},"right":true,"secure":true,"service":"running","version":"ThinkCentre M70s"})js");
+  facts.set("at", now - 60e3);
+  Json of = Json::parse(R"js({"type":"power","what":"of","host":"iroda","open":true,"can":true,"os":"windows","name":"Irodai gép","locked":false,"checking":false})js");
+  of.set("report", Json::object().set("facts", facts).set("trials", Json::object()).set("rows", power::rows(facts, Json::object())));
+  auto told = [&](const char* state, Json times) {
+    if (*state) of.set("way", Json::object().set("how", "windows").set("state", state).set("why", "").set("times", std::move(times)));
+    filesEvent(of);
+  };
+  auto at = [&](const char* state, double ms) { return Json::array().push(state).push(ms); };
+
+  viewingEvent(Json::object().set("type", "files-with").set("host", "iroda"));
+  filesEvent(Json::parse(R"js({"type":"files","what":"there","host":"iroda","files":false,"os":"windows","name":"Irodai gép"})js"));
+  pumpFor(200);
+  check("start: a button on the panel of a PC that is watched", shown(g, B_PANEL_START));
+  onClick(B_PANEL_START);
+  const std::shared_ptr<StartWindow> w = window("iroda");
+  check("start: a window of its own, in front", w && IsWindowVisible(w->handle()) && GetForegroundWindow() == w->handle());
+  if (!w) return;
+  told("", Json());
+  snap(L"10j-start", w->handle());
+  asked();
+  pressKeys({VK_TAB, VK_RETURN});
+  check("start: looked at again, with the keys", asked() == "check");
+  press(w, S_RESTART);
+  snap(L"10k-start-question", w->handle());
+  pressKeys({VK_RETURN, VK_SPACE});
+  check("start: a restart is asked about first, and a key pressed for something else is no answer", shown(*w, S_YES) && shown(*w, S_NO) && asked().empty());
+  press(w, S_NO);
+  check("start: … Mégse: nothing is asked of the computer", !shown(*w, S_YES) && asked().empty());
+  press(w, S_RESTART);
+  press(w, S_YES);
+  check("start: … and once, when it is said", asked() == "restart=windows");
+  // followed in the window that watches it: the note, then the picture's place, then the picture again
+  g.picture = true;
+  told("sent", Json::array().push(at("sent", now)));
+  SetForegroundWindow(g.wnd);
+  told("going", Json::array().push(at("sent", now)).push(at("going", now + 900)));
+  check("start: accepted: said over the picture", overShows(g.note, cRemote) && g.noteOfWay);
+  viewingEvent(Json::parse(R"js({"type":"view-state","picture":false,"text":"Várakozás a megosztóra…"})js"));
+  told("gone", Json::array().push(at("sent", now)).push(at("going", now + 900)).push(at("gone", now + 9000)));
+  check("start: gone: said in the picture's place, and the note is no longer over it", g.overlayText.find(L"magától visszajön") != std::wstring::npos && !IsWindowVisible(g.note.wnd));
+  snap(L"10l-start-gone", g.wnd);
+  check("start: … its button stays", shown(g, B_PANEL_START));
+  told("back", Json::array().push(at("sent", now)).push(at("going", now + 900)).push(at("gone", now + 9000)).push(at("back", now + 80000)));
+  viewingEvent(Json::parse(R"js({"type":"view-state","picture":true,"text":""})js"));
+  told("seen", Json::array().push(at("sent", now)).push(at("going", now + 900)).push(at("gone", now + 9000)).push(at("back", now + 80000)).push(at("seen", now + 99000)));
+  check("start: its desktop is here again: said", overShows(g.note, cOk));
+  snap(L"10m-start-back", w->handle());
+  check("start: the steps can be put away", shown(*w, S_DONE));
+  PostMessageW(w->handle(), WM_CLOSE, 0, 0);
+  check("start: closed", until(3000, [&] { return !window("iroda"); }) && !w->handle());
+  // this computer itself
+  g.openStart("");
+  const std::shared_ptr<StartWindow> own = window("");
+  lookHere();
+  check("start: this computer, looked at right here", own && until(40000, [&] { return own->page().rows.size() == 8; }) && !shown(*own, S_RESTART) && !shown(*own, S_FIRMWARE));
+  if (own) snap(L"10n-start-own", own->handle());
+  g.starts.reset();
+  check("start: with the app's end its windows go", own && !own->handle() && asked().empty());
+  hideNote();
+  g.endFiles();
+  SetForegroundWindow(g.wnd);
+  updatePanel();
+  pumpFor(200);
+}
+
 /** --ui-shot <folder>: each screen as it looks with made-up content, saved as a PNG, and whether
  *  Direct2D drew it (a frame it refuses – a resource of another factory, say – fails: exit 1) – and what
  *  has to hold on them: without an account only the gate, what is typed goes where it is typed. */
@@ -3716,7 +3987,10 @@ int uiShots(const std::wstring& dir) {
   auto snap = [&](const wchar_t* name, HWND h) {
     pumpFor(hold);
     bool saved = h && shoot(h, dir + L"\\" + name + L".png");
-    HRESULT drawn = (h && h == g.about ? g.aboutCanvas : g.files && h == g.files->handle() ? g.files->canvas : g.canvas).lastResult();
+    const Canvas* on = h && h == g.about ? &g.aboutCanvas : g.files && h == g.files->handle() ? &g.files->canvas : &g.canvas;
+    for (const char* of : {"iroda", ""})
+      if (const auto w = g.starts ? std::dynamic_pointer_cast<StartWindow>(g.starts->windowOf(of)) : nullptr; w && h == w->handle()) on = &w->canvas;
+    HRESULT drawn = on->lastResult();
     char line[200];
     std::snprintf(line, sizeof line, "%s: %s, drawn 0x%08lX\n", narrow(name).c_str(), saved ? "saved" : "not saved", static_cast<unsigned long>(drawn));
     report += line;
@@ -3942,6 +4216,7 @@ int uiShots(const std::wstring& dir) {
   check(("a new window's first picture is seen: " + std::to_string(seen) + " of 10").c_str(), seen == 10);
   filesShots(snap, check);
   check("back: the log tells why", !g.capturing && g.panelLog.size() >= 3 && g.panelLog.front().detail.find(L"megnyomtad") != std::wstring::npos);
+  startShots(snap, check);
   // what is typed in the chat is not a shortcut of the viewer's; without a text box it is
   setChatOpen(true);
   g.panelOpen = true;
@@ -4711,8 +4986,17 @@ LRESULT CALLBACK agentProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_AGENT_RELOAD:
       agentReload();
       return 0;
+    case WM_AGENT_LOOK:
+      if (!agent.exchange || agent.smoke) return 0;
+      agent.exchange->ask(Json::object().set("do", "power").set("look", true));
+      return 1;
     case WM_DISPLAYCHANGE:
       agentScreensChanged();
+      return 0;
+    case WM_ENDSESSION: // (Windows shuts down, starts again, or this user signs out: it ends the program once this has returned)
+      if (!wp) return 0;
+      agentStop(); // whoever watches hears of it now, not when nothing has come for a while
+      Sleep(150);
       return 0;
     case WM_AGENT_STOP: // the service ends it (it is stopping, or another user is at the screen)
     case WM_CLOSE:
@@ -5034,7 +5318,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
   }
   // the command line: --from <x> <y> (another window's corner: this one goes near it), --watch
   // (the Szobák tab), --profile, a room link (screenshare://abc123, or the code)
-  std::wstring link, restore;
+  std::wstring link, restore, desktop;
   bool watch = false, from = false, profile = false;
   POINT at{};
   for (int i = 1; i < argc; i++) {
@@ -5045,6 +5329,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
       i += 2;
     } else if (a == L"--restore" && i + 1 < argc) { // (a kept room to go back into: see restoreRooms)
       restore = argv[++i];
+    } else if (a == L"--desktop" && i + 1 < argc) { // (one of the account's computers, to be driven: see openDesktop)
+      desktop = argv[++i];
     } else if (a == L"--watch") {
       watch = true;
     } else if (a == L"--profile") { // (from the background's icon: a new device waits for a yes)
@@ -5094,6 +5380,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
     };
     if (roomcode::guest(r.code)) back();
     else if (r.code.size() >= 4) g.afterSignIn = back;
+  } else if (!desktop.empty()) {
+    g.afterSignIn = [which = narrow(desktop)] { openDesktop(which); };
   } else if (profile) {
     g.afterSignIn = [] { g.openPane(kProfilePane); };
   } else if (argc == 1) { // (started on its own: the rooms it was in, if they are still kept)

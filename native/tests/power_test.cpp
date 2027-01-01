@@ -363,6 +363,76 @@ void kept() { // … also after the app has started again; and it goes with the 
   CHECK(mac.last().isNull(), "az eltávolított gép jelentése megmaradt");
 }
 
+/** Asked for at the computer itself: looked up by the program that is always there, and read by the app from its notes. */
+void atItself() {
+  Pc pc;
+  const fs::path here = testFolder();
+  CHECK(power::kept(here.string()).size() == 0 && power::kept("").size() == 0, "van jelentés, pedig senki se nézte meg");
+  App win("PC", "windows", here, &pc, false);
+  auto look = [&] { win.x->ask(Json::object().set("do", "power").set("look", true)); };
+  look();
+  CHECK(until([&] { return power::kept(here.string())["report"].isObject(); }), "nem nézte meg");
+  const Json first = power::kept(here.string())["report"];
+  CHECK(first["rows"].size() == 8 && first["facts"]["biosVersion"].str() == "1.2" && first["facts"]["at"].num() > wall() - 60e3, "a jelentés: " + first.dump());
+  pc.lookMs = 30;
+  pc.set([&] { pc.is.set("biosVersion", "1.3"); });
+  look(), look();
+  CHECK(until([&] { return power::kept(here.string())["report"]["facts"]["biosVersion"].str() == "1.3"; }), "másodszorra nem nézte meg");
+  rest(60);
+  CHECK(pc.looked == 2, "egyszerre kétszer nézte: " + std::to_string(pc.looked));
+  CHECK(pc.restarts.empty() && !pc.cancelled, "a nézés változtatott valamin");
+  // a device of its owner's hears of it, too; and one that is no such computer has nothing to look up
+  App mac("Mac", "mac", testFolder());
+  Session s(mac, win);
+  CHECK(until([&] { return mac.last()["report"]["facts"]["biosVersion"].str() == "1.3"; }), "a másik eszköz nem kapta meg");
+  pc.set([&] { pc.is.set("biosVersion", "1.4"); });
+  look();
+  CHECK(until([&] { return mac.last()["report"]["facts"]["biosVersion"].str() == "1.4"; }), "a másik eszköz nem tudta meg, hogy újra megnézték");
+  mac.x->ask(Json::object().set("do", "power").set("look", true));
+  rest(30);
+  CHECK(pc.looked >= 3 && mac.last()["report"]["facts"]["biosVersion"].str() == "1.4", "a másik eszközön is lefutott");
+}
+
+/** Two windows of the app, each with an exchange of its own on the same notes: neither takes back what the other found out. */
+void twoWindows() {
+  Pc one, two;
+  two.is.set("model", "Gep 2");
+  const fs::path here = testFolder();
+  App a("PC", "windows", here), b("PC", "windows", here), first("Egyik", "windows", testFolder(), &one, false), second("Masik", "windows", testFolder(), &two, false);
+  auto of = [](App& app, const char* host) { return app.last(host)["report"]["facts"]; };
+  auto stands = [&](const char* host, const char* key) {
+    App c("PC", "windows", here);
+    c.x->ask(Json::object().set("do", "state"));
+    until([&] { return c.last(host)["report"].isObject(); }, 300);
+    return of(c, host)[key].str("");
+  };
+  {
+    Session s(a, first, "egyik");
+    CHECK(until([&] { return of(a, "egyik")["model"].str("") == "Gep 1"; }), "az első ablak nem kapta meg");
+  }
+  one.set([&] { one.is.set("biosVersion", "1.3"); });
+  rest(3);
+  {
+    Session s(b, first, "egyik");
+    CHECK(until([&] { return of(b, "egyik").isObject(); }), "a második ablak nem kapta meg");
+    b.ask(Json::object().set("check", true), "egyik");
+    CHECK(until([&] { return of(b, "egyik")["biosVersion"].str("") == "1.3"; }), "a második ablak nem nézte meg újra");
+    rest(20);
+  }
+  {
+    Session s(a, second, "masik"); // (the first window writes: what it knows of the other computer is older)
+    CHECK(until([&] { return of(a, "masik")["model"].str("") == "Gep 2"; }), "a másik gép jelentése nem jött meg");
+    rest(20);
+  }
+  CHECK(stands("egyik", "biosVersion") == "1.3", "az első ablak visszaírta a régit: " + stands("egyik", "biosVersion"));
+  CHECK(stands("masik", "model") == "Gep 2", "a másik gép jelentése nincs meg");
+  a.x->ask(Json::object().set("do", "state")); // (and it takes up itself what the other window knows better)
+  CHECK(until([&] { return of(a, "egyik")["biosVersion"].str("") == "1.3"; }), "az első ablak a régit mutatja");
+  a.ask(Json::object().set("forget", true), "egyik");
+  rest(30);
+  CHECK(stands("egyik", "model").empty() && stands("masik", "model") == "Gep 2", "az eltávolítás nem csak azt az egy gépet vitte");
+}
+
 /** The whole way of a restart; the computer's app goes with it, and a new one starts on the same notes. */
 void way(const char* how) {
   Pc pc;
@@ -695,8 +765,8 @@ void hostile() {
     if (FILE* out = std::fopen((odd / name).string().c_str(), "wb")) std::fputs("{\"asked\":{\"x\":\"zz\"},\"hosts\":{\"a\":5,\"b\":{\"report\":[]}}}\n{\"broken", out), std::fclose(out);
   App again("PC", "windows", odd, &pc);
   again.x->ask(Json::object().set("do", "state"));
-  rest(20);
-  CHECK(until([&] { return again.last("b")["open"].isBool(); }), "hibás jegyzetekkel nem indult");
+  again.ask(Json::object().set("done", true), "b");
+  CHECK(until([&] { return again.last("b")["open"].isBool(); }) && !again.last("b").has("report") && again.last("a").isNull(), "hibás jegyzetekkel nem indult, vagy elhitte: " + again.last("b").dump());
 }
 
 void ruleCases() { // what is concluded, one by one
@@ -760,7 +830,7 @@ void silent() {
 
 int main(int argc, char** argv) {
   const std::pair<const char*, std::function<void()>> parts[] = {
-      {"tables", tables}, {"rules", ruleCases}, {"packets", packets}, {"report", report}, {"kept", kept}, {"restart", [] { way("windows"); }}, {"firmware", [] { way("firmware"); }},
+      {"tables", tables}, {"rules", ruleCases}, {"packets", packets}, {"report", report}, {"kept", kept}, {"itself", atItself}, {"windows", twoWindows}, {"restart", [] { way("windows"); }}, {"firmware", [] { way("firmware"); }},
       {"refusals", refusals}, {"broken", brokenOff}, {"replay", replay}, {"wake", waking}, {"proof", notProven}, {"watching", onlyWatching}, {"hostile", hostile}, {"silent", silent}};
   Loop::exactTimers = true;
   for (const auto& p : parts) {

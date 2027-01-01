@@ -130,6 +130,7 @@ struct EngineConfig {
   // tests / troubleshooting (noAcks: a viewer that does not confirm its frames, as an older one)
   bool forceRelay = false, forceTurn = false, forceTcp = false, directOnly = false, noAcks = false;
   bool preferChaCha = false; // (tests: ChaCha20-Poly1305 first – as a browser)
+  bool noPassages = false; // tests: a sharer that does not answer when it is asked for files and the like, as one from before them
   std::string onlyAead;      // measuring: this cipher alone ("aegis-128l", "aes-128-gcm", "chacha20-poly1305")
   // tests only: this viewer sends INPUT packets without having control (a hostile viewer: the sharer must refuse them)
   bool testInputWithoutControl = false;

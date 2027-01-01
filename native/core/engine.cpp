@@ -1797,6 +1797,7 @@ struct Engine::Impl {
 
   // sharer: the device's app asks whether this one can; the channel is open here before it hears so
   void onPassageAsked(Viewer& v) {
+    if (cfg.noPassages) return;
     if (cfg.exchange && controlSession(cfg.sessionType) && v.deviceAuth && !v.guest) openPassage(v.id, true, v.devicePub, v.deviceName, passageAllowed(v), controlGiven());
     ep->sendControl(v.id, Json::object().set("files", Json::object().set("v", passages.count(v.id) ? 1 : 0)));
   }

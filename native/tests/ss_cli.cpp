@@ -44,6 +44,7 @@
 //          it does, as a system does that goes down – exit status 75: whoever runs it starts it again)]
 //         [--nets LIST (192.168.7.5/24,…: the networks this one is on. What wakes a computer is never sent: a line, WAKE …)]
 //         [--chacha] (ChaCha20-Poly1305 first, as a browser – else AEGIS-128L between two apps)
+//         [--no-passages] (host: does not answer when it is asked for files and the like, as an app from before them)
 //         [--aead NAME (measuring: this cipher alone: aegis-128l, aes-128-gcm, chacha20-poly1305)]
 //         [--no-relay (straight to the other end only)] [--relay] [--turn] [--tcp] (that way only)
 //   view: [--quiet (neither picture nor sound: only for what goes beside them)] [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
@@ -596,6 +597,7 @@ static int host(int argc, char** argv) {
   cfg.losslessVideo = lossless;
   cfg.encoderName = !lossless ? "ss-cli H.265" : tiled ? "SLP2 RGB10A2" : "SLP1 BGRA8";
   cfg.preferChaCha = flag(argc, argv, "--chacha"); // (ChaCha20-Poly1305 first, as a browser)
+  cfg.noPassages = flag(argc, argv, "--no-passages");
   routeArgs(argc, argv, cfg);
   Chat chat(argc, argv);
   cfg.sessionType = kindArg(argc, argv);

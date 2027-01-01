@@ -58,6 +58,9 @@ static std::string textOf(std::initializer_list<std::string> parts) {
   std::map<std::string, NSTextField*> _why;
   SSGroup *_way, *_wake, *_rows, *_values;
   std::map<std::string, std::string> _shown; // (each part, as it was built last)
+  Json _of;                                  // what it was given last
+  std::string _called;
+  bool _online;
   NSAlert* _sheet;                           // the question that is being asked,
   std::string _sheetFor;                     // … before what
   NSButton *_sheetYes, *_sheetTick;
@@ -175,6 +178,7 @@ static std::string textOf(std::initializer_list<std::string> parts) {
 
 - (void)show:(const Json&)of name:(const std::string&)name online:(bool)online {
   if (_closed) return;
+  _of = of, _called = name, _online = online;
   _page = powerwords::page(of, name, online, NSDate.date.timeIntervalSince1970 * 1000);
   const Page& p = _page;
   const std::string called = p.name.empty() ? "A másik gép" : p.name;
@@ -200,6 +204,11 @@ static std::string textOf(std::initializer_list<std::string> parts) {
   [self valueRows];
   // what the question is about cannot be done any more: nobody is to answer it
   if (_sheet && !_sheetFor.empty() && !_press[_sheetFor].enabled) [_window endSheet:_sheet.window returnCode:NSModalResponseCancel];
+}
+
+/** In front again: what was „ma” may be „tegnap” by now. */
+- (void)windowDidBecomeKey:(NSNotification*)n {
+  if (_of.isObject()) [self show:_of name:_called online:_online];
 }
 
 /** A restart that was asked for from here: its steps, each with its time. */

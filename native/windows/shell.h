@@ -52,6 +52,7 @@ enum Id {
   B_DISMISS, B_DELETE_ROOM,                               // sharing: everyone out; the permanent room given up
   B_PANEL, B_PANEL_CLOSE, B_PANEL_MAIN, B_PANEL_SECOND, B_PANEL_FILES, B_PANEL_LEAVE, B_QUIT, // the control panel
   B_FILES,                                                // … and the bar's own way to the files
+  B_PANEL_START, B_OWN_START,                             // „Indítás és BIOS”: of the computer that is watched; of this one
   kRowIds = 10000, // (from here on: a list's buttons, by what they are about – Shell::rowId)
 };
 constexpr size_t kMostBoxes = 3; // (a question's: ID_MODAL_EDIT …)
@@ -276,6 +277,7 @@ struct Shell : Stage {
   // the rooms
   virtual void startSharing(const std::string& code = "", const std::string& token = "") = 0;
   virtual void watch(const std::string& room, bool control, bool full) = 0;
+  virtual void openStart(const std::string& computer) = 0; // „Indítás és BIOS” of one of the account's ("": of this one)
   virtual void stopToHome() = 0;
   virtual void endSession() = 0;
   virtual void rememberRoom(const std::string& code, bool host, const std::string& token) = 0;

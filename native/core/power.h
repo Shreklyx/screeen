@@ -50,6 +50,10 @@ struct Setup {
   std::function<bool(const wake::Net&, const uint8_t mac[6])> send;
 };
 
+/** What was found out last about the computer this runs on, as its always-available program keeps it in the notes' folder:
+ *  {report: {facts, trials, rows}}, as in an event about another one; {}: nothing yet. For the app there (common/power_words.h). */
+Json kept(const std::string& folder);
+
 class Power {
  public:
   Power(Loop& loop, files::Tell tell, Setup setup);
@@ -71,7 +75,7 @@ class Power {
   /** {host, check: true}; {host, restart: windows | firmware, near: true (somebody is at it)}; {host, wake: true, help: n
    *  (so many others of the owner's computers are being connected to, which may wake it: start_links.h)};
    *  {host, online: true | false} (as the account has it); {host, done: true} (what became of the last request is read);
-   *  {host, forget: true}; {}: all once more. */
+   *  {host, forget: true}; {}: all once more. {look: true}: this computer itself, asked for at it (kept()). */
   void ask(const Json& request);
 
  private:
@@ -126,6 +130,7 @@ class Power {
   };
   struct Host {
     Json report;
+    double told = 0; // … and when it came (by this device's clock: that computer's may have been set back)
     std::string os, name, why;
     double started = 0;
     bool open = false, can = false, locked = false, checking = false, asked = false; // (asked: a check that has not begun yet)
@@ -142,7 +147,9 @@ class Power {
   void putAway(Host& h);
   std::vector<std::string> sendTo(const Json& nets, std::string& why) const;
   void tell(const std::string& host);
+  void recall();
   void keep();
+  void store();
   std::map<int, Peer> peers_;
   std::map<std::string, Host> hosts_;
 

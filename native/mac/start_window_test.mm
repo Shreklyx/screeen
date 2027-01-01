@@ -176,6 +176,9 @@ int main(int argc, char** argv) {
     show("egy átlagos PC, minden megvan");
     check(row && row == first<NSStackView>(view, ^bool(NSStackView* v) { return [v.accessibilityIdentifier isEqualToString:@"row-wake"]; }), "told the same again: the rows stay");
 
+    [win windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:win.window]];
+    check(row && row == first<NSStackView>(view, ^bool(NSStackView* v) { return [v.accessibilityIdentifier isEqualToString:@"row-wake"]; }) && text(@"name").length && took().empty(), "in front again: the same, and nothing is asked for");
+
     [uefi performClick:nil];
     [win close];
     check(closed == 1 && !up && took().empty(), "closed while it asks: no answer, and said once");

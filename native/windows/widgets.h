@@ -2,6 +2,7 @@
 // click (Stage). While `measuring` they are only laid out. No Windows in it: the tests draw them on a Mac too.
 #pragma once
 
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <string>
@@ -19,6 +20,13 @@ inline constexpr Color cWin1 = rgb(0x2E2E32), cWin2 = rgb(0x222225), cText = rgb
                        cWhite = rgb(0xFFFFFF), cOnAccent = rgb(0x18181B), cRemote = rgb(0xFF9F0A), cYellow = rgb(0xFFD60A);
 
 constexpr int ID_NONE = 0; // (nothing to click there)
+
+/** Keys, by Windows' own numbers (VK_…); letters and figures are their own. */
+enum Vk { VkBack = 0x08, VkTab = 0x09, VkReturn = 0x0D, VkEscape = 0x1B, VkSpace = 0x20, VkPageUp = 0x21, VkPageDown, VkEnd, VkHome, VkLeft, VkUp, VkRight, VkDown, VkDelete = 0x2E, VkApps = 0x5D, VkF5 = 0x74, VkF10 = 0x79 };
+/** … and what is held down with them. */
+struct Mods {
+  bool ctrl = false, shift = false, alt = false;
+};
 
 struct Hit {
   Rect r;
@@ -158,5 +166,30 @@ float list(float x, float y, float w, const std::vector<ListRow>& rows, const st
 
 /** A large choice: what it is, and in a sentence who controls. */
 float choice(int id, float x, float y, float w, Icon icon, const std::wstring& title, const std::wstring& sentence);
+
+/* ---- what the windows beside the main one are made of (files_screen.h, start_screen.h) */
+
+/** Text in so many lines as it takes; returns how tall it is. */
+float words(const std::wstring& s, float x, float y, float w, float size, int weight, const Color& c, Align align = Left);
+
+/** Something longer than its place: where it stands, and its bar. */
+struct Scroll {
+  Rect view, track, thumb;
+  float whole = 0, target = 0, at = 0;
+  void to(float at); // (as far as there is)
+  /** Where it stands in this frame: the thing is so tall, and seen through there. key: its own name; held: its bar is. */
+  void in(const std::string& key, const Rect& view, float whole, bool held);
+  /** … so that its bar's thumb begins here. */
+  float under(float top) const;
+  void bar(const std::string& key, bool on) const;
+};
+
+/** A box to tick, with its words beside it; returns how tall that is. */
+float checkBox(int id, float x, float y, float w, const std::wstring& label, bool on, bool enabled = true);
+/** A question over the window, so wide: the rest is darkened, and only it can be pressed. k: how far it has come in (0 … 1).
+ *  in: what it holds, from there, in this width – returns how tall that is (called twice: it is measured first). */
+void questionCard(float W, float H, float w, float k, const std::function<float(float x, float y, float w)>& in);
+/** The two buttons under it: what goes on at the right, the other beside it – as wide as each other where both have room. */
+float answers(float x, float y, float w, int yesId, const std::wstring& yes, Style style, int noId, const std::wstring& no, bool on = true);
 
 }  // namespace ss::ui

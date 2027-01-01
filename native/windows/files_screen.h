@@ -27,13 +27,6 @@ enum FilesId {
   F_ROW = 1000000, // (what a row says when the mouse rests on it: a million for each side)
 };
 
-/** Keys, by Windows' own numbers (VK_…); letters and figures are their own. */
-enum Vk { VkBack = 0x08, VkTab = 0x09, VkReturn = 0x0D, VkEscape = 0x1B, VkSpace = 0x20, VkPageUp = 0x21, VkPageDown, VkEnd, VkHome, VkLeft, VkUp, VkRight, VkDown, VkDelete = 0x2E, VkApps = 0x5D, VkF5 = 0x74, VkF10 = 0x79 };
-/** … and what is held down with them. */
-struct Mods {
-  bool ctrl = false, shift = false, alt = false;
-};
-
 struct FilesScreen : Stage {
   static constexpr float kFirstW = 1000, kFirstH = 690, kLeastW = 740, kLeastH = 520;
 
@@ -119,11 +112,6 @@ struct FilesScreen : Stage {
     bool fresh = false;              // another folder: its rows have not come yet
     double since = -1;               // (since when it is waited for)
   };
-  /** Something longer than its place. */
-  struct Scroll {
-    Rect view, track, thumb;
-    float whole = 0, target = 0, at = 0;
-  };
   enum { kHere, kThere, kCards, kDetails };
   enum class Over { None, Taken, Cancel, Folder, Details };
   enum class Later { None, Only, Toggle };
@@ -176,7 +164,6 @@ struct FilesScreen : Stage {
   float overTaken(float x, float y, float w);
   float overDetails(float x, float y, float w);
   float buttons(float x, float y, float w, const std::wstring& yes, Style style, const std::wstring& no, const std::wstring& stop = L"");
-  float words(const std::wstring& s, float x, float y, float w, float size, int weight, const Color& c);
   void tool(int id, float x, float y, Icon icon, const wchar_t* says, bool enabled);
   float footOf(bool there, float w);
   void scrollIn(int which, const Rect& view, float whole);

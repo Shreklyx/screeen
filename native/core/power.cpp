@@ -155,6 +155,13 @@ Json stored(const std::string& folder, const char* name) {
 Json of(const char* what) { return Json::object().set("power", what); }
 }  // namespace
 
+Json kept(const std::string& folder) {
+  const Json s = stored(folder, kState), facts = tidyFacts(s["facts"]);
+  if (!facts.isObject()) return Json::object();
+  const Json trials = tidyTrials(s["trials"]);
+  return Json::object().set("report", Json::object().set("facts", facts).set("trials", trials).set("rows", rows(facts, trials)));
+}
+
 Power::Power(Loop& loop, files::Tell tell, Setup setup) : loop_(loop), tell_(std::move(tell)), setup_(std::move(setup)) {
   if (!setup_.send) setup_.send = [](const wake::Net& net, const uint8_t mac[6]) { return wake::send(net, mac); };
   if (!setup_.nets) setup_.nets = [] { return wake::own(); };
@@ -175,15 +182,7 @@ Power::Power(Loop& loop, files::Tell tell, Setup setup) : loop_(loop), tell_(std
       }
     }
   }
-  if (setup_.asks && !setup_.folder.empty()) {
-    const Json known = stored(setup_.folder, kKnown);
-    for (const auto& one : known["hosts"].fields()) {
-      if (hosts_.size() >= kMostHosts || one.first.size() > 200) break;
-      Host& h = hosts_[one.first];
-      h.report = tidyReport(one.second["report"]);
-      h.os = tidy(one.second["os"].str("")), h.name = tidy(one.second["name"].str("")), h.started = one.second["started"].num(0);
-    }
-  }
+  recall();
 }
 
 Power::~Power() {
@@ -445,7 +444,7 @@ void Power::heard(Peer& p, Host& h, const Json& m) {
     h.locked = m["locked"].b(false), h.checking = m["checking"].b(false);
     if (h.checking || !h.can) h.asked = false;
     const Json report = tidyReport(m["report"]);
-    if (report.isObject()) h.report = report;
+    if (report.isObject()) h.report = report, h.told = wall();
     const double before = h.started, now = m["started"].num(0);
     if (now > 0) h.started = now;
     const std::string& way = h.way.state;
@@ -519,17 +518,20 @@ void Power::picture(int channel) {
 void Power::ask(const Json& r) {
   const std::string host = r["host"].str("");
   if (host.empty()) {
+    if (r["look"].b(false)) return setup_.machine.facts && !checking_ ? look() : void();
+    recall();
     for (const auto& h : hosts_) tell(h.first);
+    return;
+  }
+  if (r["forget"].b(false)) {
+    recall(); // (what the others have found out stays)
+    putAway(hosts_[host]);
+    hosts_.erase(host);
+    store();
     return;
   }
   Host& h = hosts_[host];
   Peer* p = peerOf(host);
-  if (r["forget"].b(false)) {
-    putAway(h);
-    hosts_.erase(host);
-    keep();
-    return;
-  }
   if (r["check"].b(false)) {
     if (p && h.can && !h.checking) h.asked = true, p->wire->talk(of("check"));
   } else if (goodHow(r["restart"].str(""))) {
@@ -661,18 +663,40 @@ void Power::tell(const std::string& host) {
   tell_(e);
 }
 
+/** What the notes have of them: another window of the app may have an exchange of its own, and have found out more since. */
+void Power::recall() {
+  if (!setup_.asks || setup_.folder.empty()) return;
+  const Json known = stored(setup_.folder, kKnown);
+  size_t n = 0;
+  for (const auto& one : known["hosts"].fields()) {
+    if (++n > kMostHosts || one.first.size() > 200) break;
+    const Json report = tidyReport(one.second["report"]);
+    const auto there = hosts_.find(one.first);
+    const double told = one.second["told"].num(0);
+    if (!report.isObject() || (there != hosts_.end() && there->second.report.isObject() && there->second.told >= told)) continue;
+    Host& h = hosts_[one.first];
+    h.report = report, h.told = told, h.os = tidy(one.second["os"].str("")), h.name = tidy(one.second["name"].str(""));
+    if (h.way.state.empty()) h.started = one.second["started"].num(0); // (a restart is being followed here: by what was heard here)
+  }
+}
+
 /** What was found out last about each: also there when it is offline, and after the app has started again. */
 void Power::keep() {
+  recall();
+  store();
+}
+
+void Power::store() {
   if (!setup_.asks || setup_.folder.empty()) return;
   std::vector<std::pair<double, std::string>> order;
   for (const auto& h : hosts_)
-    if (h.second.report.isObject()) order.push_back({h.second.report["facts"]["at"].num(0), h.first});
+    if (h.second.report.isObject()) order.push_back({h.second.told, h.first});
   std::sort(order.rbegin(), order.rend());
   if (order.size() > kMostHosts) order.resize(kMostHosts);
   Json all = Json::object();
   for (const auto& one : order) {
     const Host& h = hosts_[one.second];
-    all.set(one.second, Json::object().set("report", h.report).set("os", h.os).set("name", h.name).set("started", h.started));
+    all.set(one.second, Json::object().set("report", h.report).set("told", h.told).set("os", h.os).set("name", h.name).set("started", h.started));
   }
   write(setup_.folder, kKnown, Json::object().set("hosts", all));
 }
