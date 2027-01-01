@@ -64,6 +64,8 @@
 #include "clip_mac.h"
 #include "clip_words.h"
 #include "files_window.h"
+#include "start_links.h"
+#include "start_window.h"
 #include "inject_mac.h"
 #include "layout_mac.h"
 #include "audio_out_mac.h"
@@ -414,70 +416,6 @@ static bool swapAfterQuit(NSString* fresh) {
   return true;
 }
 
-/* ------------------------------------------------ a settings group (as in System Settings) */
-
-@interface SSGroup : NSView
-- (void)setRows:(NSArray<NSView*>*)rows;
-@end
-
-@implementation SSGroup {
-  NSStackView* _stack;
-  BOOL _glass;
-}
-- (instancetype)init {
-  if ((self = [super initWithFrame:NSZeroRect])) {
-    self.translatesAutoresizingMaskIntoConstraints = NO;
-    self.wantsLayer = YES;
-    self.layer.cornerRadius = 12;
-    self.layer.borderWidth = 1;
-    _stack = vstack(@[], 0);
-    // Liquid Glass under the rows on macOS 26 (before: the tinted layer below)
-    Class glass = NSClassFromString(@"NSGlassEffectView");
-    if (glass) {
-      NSView* g = [glass new];
-      @try {
-        [g setValue:@(12) forKey:@"cornerRadius"];
-        g.translatesAutoresizingMaskIntoConstraints = NO;
-        [self addSubview:g];
-        pin(g, self);
-        [g setValue:_stack forKey:@"contentView"];
-        pin(_stack, g);
-        _glass = YES;
-        return self;
-      } @catch (NSException*) {
-        [g removeFromSuperview];
-      }
-    }
-    [self addSubview:_stack];
-    pin(_stack, self);
-  }
-  return self;
-}
-- (BOOL)wantsUpdateLayer {
-  return YES;
-}
-- (void)updateLayer {
-  // the colours follow light and dark mode (updateLayer runs again when it changes)
-  BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]] isEqualToString:NSAppearanceNameDarkAqua];
-  self.layer.backgroundColor = _glass ? NSColor.clearColor.CGColor : [NSColor colorWithWhite:dark ? 1 : 0 alpha:dark ? 0.075 : 0.035].CGColor;
-  self.layer.borderColor = [NSColor colorWithWhite:dark ? 1 : 0 alpha:_glass ? 0.0 : dark ? 0.11 : 0.06].CGColor;
-}
-- (void)setRows:(NSArray<NSView*>*)rows {
-  for (NSView* v in [_stack.arrangedSubviews copy]) [v removeFromSuperview];
-  for (NSUInteger i = 0; i < rows.count; i++) {
-    if (i) {
-      NSBox* line = [NSBox new];
-      line.boxType = NSBoxSeparator;
-      sizeTo(line, 0, 1);
-      [_stack addArrangedSubview:line];
-      stretch(line, _stack, 12);
-    }
-    [_stack addArrangedSubview:rows[i]];
-    stretch(rows[i], _stack);
-  }
-}
-@end
-
 /* ------------------------------------------------ a large choice (Megosztás): a symbol, what it is, one sentence */
 
 @interface SSChoice : NSButton
@@ -601,15 +539,6 @@ static bool swapAfterQuit(NSString* fresh) {
 }
 @end
 
-/** Screens fill their stage, flipped so that content runs top-down. */
-@interface SSFlipped : NSView
-@end
-@implementation SSFlipped
-- (BOOL)isFlipped {
-  return YES;
-}
-@end
-
 /* ------------------------------------------------ one viewer in the sharer's list */
 
 static NSString* pathName(const std::string& p) {
@@ -660,6 +589,7 @@ static NSColor* latencyColor(double ms) {
   NSString* audio = v["audio"].str("") == "opus" ? @" · hang: Opus (veszteséges, gyors)" : v["audio"].str("") == "flac" ? @" · hang: FLAC (veszteségmentes)" : @"";
   if (v["audioWhy"].isString()) audio = [audio stringByAppendingFormat:@" – %@", S(v["audioWhy"].str(""))];
   if (v["guest"].b(false)) audio = [audio stringByAppendingString:@" · vendég (meghívóval), csak néz"];
+  if (v["quiet"].b(false)) audio = @" · a képernyőt nem nézi"; // (it has the window about its start open)
   _sub.stringValue = connected                 ? [[@"közvetlen mód · " stringByAppendingString:pathName(v["path"].str(""))] stringByAppendingString:audio]
                      : state == "unsupported" ? [@"nem tud nézni: " stringByAppendingString:S(v["whyText"].str(""))]
                      : state == "retrying"    ? [@"kapcsolat újra… " stringByAppendingString:S(v["whyText"].str(""))]
@@ -1034,7 +964,7 @@ static void setText(NSTextField* l, const std::string& text) {
 /** Which computer is driven, what is on, the switch back, the log – and the ways out. Its words and its log come
  *  from common/control_panel.h, the same as on Windows. */
 @interface SSControlPanel : NSView
-@property(nonatomic, copy) void (^onAction)(NSString* what); // back, start, ask, cancel, pair, give-up, files, take, paste-plain, clip, shortcuts – close, leave, quit
+@property(nonatomic, copy) void (^onAction)(NSString* what); // back, start, ask, cancel, pair, give-up, files, power, take, paste-plain, clip, shortcuts – close, leave, quit
 - (void)show:(const panel::View&)v log:(const panel::Panel&)p;
 @end
 
@@ -1046,7 +976,7 @@ static void setText(NSTextField* l, const std::string& text) {
   std::vector<std::string> _ids, _optionIds;
   std::map<std::string, SSPanelRow*> _rows;
   std::map<std::string, SSPanelSwitch*> _switches;
-  NSButton *_main, *_second, *_files, *_take, *_plain;
+  NSButton *_main, *_second, *_files, *_power, *_take, *_plain;
   std::string _mainId, _secondId;
   int _revision;
 }
@@ -1089,18 +1019,19 @@ static void setText(NSTextField* l, const std::string& text) {
   _main.controlSize = NSControlSizeLarge;
   _second = button(@"", nil, self, @selector(second));
   _files = button(@"", @"folder", self, @selector(files));
+  _power = button(@"", @"cpu", self, @selector(power));
   _take = button(@"", @"square.and.arrow.down", self, @selector(take));
   _plain = button(@"", @"doc.plaintext", self, @selector(plain));
-  for (NSButton* b in @[ _files, _take, _plain ]) b.imageHugsTitle = YES;
+  for (NSButton* b in @[ _files, _power, _take, _plain ]) b.imageHugsTitle = YES;
   _group = [SSGroup new];
   _options = [SSGroup new];
   NSTextField* logHead = label(@"Napló", 12, NSFontWeightSemibold, NSColor.secondaryLabelColor);
   _log = label(@"", 11.5, NSFontWeightRegular, NSColor.labelColor, wide - 8);
-  NSStackView* all = vstack(@[ _card, _main, _second, _take, _plain, _files, _group, _options, logHead, _log ], 10);
+  NSStackView* all = vstack(@[ _card, _main, _second, _take, _plain, _files, _power, _group, _options, logHead, _log ], 10);
   all.alignment = NSLayoutAttributeLeading;
   all.detachesHiddenViews = YES;
   [all setCustomSpacing:4 afterView:logHead];
-  for (NSView* v in @[ _card, _main, _second, _take, _plain, _files, _group, _options ]) stretch(v, all);
+  for (NSView* v in @[ _card, _main, _second, _take, _plain, _files, _power, _group, _options ]) stretch(v, all);
   NSView* page = [SSFlipped new];
   page.translatesAutoresizingMaskIntoConstraints = NO;
   [page addSubview:all];
@@ -1147,6 +1078,7 @@ static void setText(NSTextField* l, const std::string& text) {
 - (void)main { [self tell:_mainId]; }
 - (void)second { [self tell:_secondId]; }
 - (void)files { [self tell:"files"]; }
+- (void)power { [self tell:"power"]; }
 - (void)take { [self tell:"take"]; }
 - (void)plain { [self tell:"paste-plain"]; }
 - (void)switched:(NSSwitch*)sender { [self tell:U(sender.identifier)]; }
@@ -1188,6 +1120,8 @@ static void setText(NSTextField* l, const std::string& text) {
   _second.title = S(v.second.label);
   _files.hidden = v.files.id.empty();
   _files.title = S(v.files.label);
+  _power.hidden = v.power.id.empty();
+  _power.title = S(v.power.label);
   _take.hidden = _plain.hidden = YES;
   for (const panel::Action& a : v.clip) {
     NSButton* b = a.id == "take" ? _take : _plain;
@@ -1248,6 +1182,7 @@ static void setText(NSTextField* l, const std::string& text) {
 - (void)installUpdate;
 - (void)openWindows;
 - (SSWin*)front; // (where questions go)
+- (void)openDesktop:(const std::string&)computer;
 @end
 
 /** One window: home, sharing, watching. */
@@ -1261,6 +1196,9 @@ static void setText(NSTextField* l, const std::string& text) {
 - (bool)busy;
 - (void)filesEvent:(const Json&)e; // (what the app's exchange tells)
 - (int)filesRunning;
+/** The computer that this window has a control connection with: its key ("": none). */
+- (const std::string&)computer;
+- (void)openDesktop:(const std::string&)computer;
 - (void)leaving:(NSString*)title ok:(NSString*)ok action:(void (^)(void))action otherwise:(void (^)(void))otherwise;
 - (void)ask:(NSString*)title text:(NSString*)text ok:(NSString*)ok cancel:(NSString*)cancel danger:(BOOL)danger action:(void (^)(void))action;
 - (void)ask:(NSString*)title text:(NSString*)text ok:(NSString*)ok cancel:(NSString*)cancel danger:(BOOL)danger action:(void (^)(void))action otherwise:(void (^)(void))otherwise;
@@ -1806,6 +1744,154 @@ static void setOpensFull(const std::string& id, bool on) {
   [NSUserDefaults.standardUserDefaults setObject:all forKey:@"fullScreenComputers"];
 }
 
+/** Everything that watches: a window with its picture, and the quiet connections of „Indítás és BIOS”. */
+static EngineConfig watching(const std::string& server) {
+  EngineConfig cfg;
+  cfg.server = server;
+  cfg.webSocket = openMacWebSocket;
+  cfg.accountToken = U(loadPassword(@"account-token")); // (an account's control room lets in its own devices)
+  cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+  cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
+  // the room decides whether it is a control room; there only our paired computers (and pairing with the link)
+  cfg.followRoomKind = true;
+  cfg.device = macDevice();
+  cfg.ownDevices = true; // (… or the account's own, where both are approved ones and that computer wants them)
+  cfg.pairedDevice = [](const std::string& pub) -> std::optional<std::string> {
+    NSString* name = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"computers"][S(pub)];
+    if (![name isKindOfClass:NSString.class]) return std::nullopt;
+    return U(name);
+  };
+  cfg.exchange = appExchange(); // (files, one clipboard, its own start: in a control session)
+  cfg.ownShortcuts = settingOn(kShortcuts, true);
+  return cfg;
+}
+
+/* ------------------------------------------------ „Indítás és BIOS” of the account's computers */
+
+/** Their windows (start_window.h), and the connections those need (core/start_links.h): one for the app, from the first time
+ *  on that one of them is looked at. */
+@interface SSStarts : NSObject
+- (void)open:(const std::string&)computer;
+/** The account's list, or what the app's windows are connected with, has changed. */
+- (void)settle;
+- (SSStartWindow*)windowOf:(const std::string&)computer; // (tests)
+@end
+
+static SSStarts* gStarts;
+static SSStarts* starts() {
+  if (!gStarts) gStarts = [SSStarts new];
+  return gStarts;
+}
+
+@implementation SSStarts {
+  std::unique_ptr<power::Links> _links;
+  std::map<std::string, SSStartWindow*> _open;
+  std::map<std::string, Json> _told; // what the exchange told of each last
+}
+
+- (instancetype)init {
+  if (!(self = [super init])) return nil;
+  power::Links::Setup s;
+  s.open = [](const std::string& room, power::Links::Says says) {
+    return power::quietly(watching(serverToUse()), room, [says](const std::string why) { dispatch_async(dispatch_get_main_queue(), ^{ says(why); }); });
+  };
+  s.ask = [](const Json& request) { appExchange()->ask(request); };
+  __weak SSStarts* weak = self;
+  s.changed = [weak](const std::string& computer) { [weak show:computer]; };
+  _links = std::make_unique<power::Links>(std::move(s));
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(settle) name:kAccountChanged object:nil];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(told) name:kFilesTold object:nil];
+  appExchange()->ask(Json::object().set("do", "power")); // (what is known of them from before)
+  [self settle];
+  return self;
+}
+
+- (void)dealloc {
+  [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)settle {
+  std::set<std::string> taken;
+  id app = NSApp.delegate;
+  if ([app isKindOfClass:SSApp.class])
+    for (SSWin* w in ((SSApp*)app).windows)
+      if (![w computer].empty()) taken.insert([w computer]);
+  _links->account(gAccount, std::move(taken));
+  for (const auto& w : std::map<std::string, SSStartWindow*>(_open)) { // (a copy: one that goes takes itself out)
+    if ([self known:w.first]) [self show:w.first];
+    else [w.second close];
+  }
+}
+
+/** It is one of the account's others. */
+- (const home::Computer*)known:(const std::string&)computer {
+  static std::vector<home::Computer> all;
+  all = accountComputers();
+  for (const home::Computer& c : all)
+    if (c.id == computer && !c.own) return &c;
+  return nullptr;
+}
+
+- (void)open:(const std::string&)which {
+  const std::string computer = which; // (a copy: the blocks below outlive the call, and of a reference they keep only the address)
+  if (![self known:computer]) return;
+  SSStartWindow* __strong& w = _open[computer];
+  if (!w) {
+    w = [[SSStartWindow alloc] initWithHost:computer];
+    __weak SSStarts* weak = self;
+    w.onAction = ^(const std::string& what, bool near) { [weak asked:what near:near of:computer]; };
+    w.onClosed = ^{ [weak closed:computer]; };
+    _links->look(computer, true);
+  }
+  SSStartWindow* window = w;
+  [self show:computer];
+  [window open];
+}
+
+- (void)closed:(const std::string&)computer {
+  SSStartWindow* window = _open[computer];
+  _open.erase(computer);
+  _links->look(computer, false);
+  dispatch_async(dispatch_get_main_queue(), ^{ (void)window; }); // (once its close has finished)
+}
+
+- (SSStartWindow*)windowOf:(const std::string&)computer {
+  const auto w = _open.find(computer);
+  return w == _open.end() ? nil : w->second;
+}
+
+- (void)show:(const std::string&)computer {
+  const auto w = _open.find(computer);
+  const home::Computer* c = [self known:computer];
+  if (w == _open.end() || !c) return;
+  const auto told = _told.find(computer);
+  Json of = told == _told.end() ? Json::object() : told->second;
+  const std::string says = _links->says(computer);
+  if (!says.empty()) of.set("says", says);
+  [w->second show:of name:c->name online:_links->online(computer)];
+}
+
+- (void)told {
+  if (gFilesTold["type"].str("") != "power" || gFilesTold["what"].str("") != "of") return;
+  const Json e = gFilesTold;
+  const std::string computer = e["host"].str("");
+  _told[computer] = e;
+  _links->told(e);
+  [self show:computer];
+}
+
+- (void)asked:(const std::string&)what near:(bool)near of:(const std::string&)computer {
+  Json r = Json::object().set("do", "power").set("host", computer);
+  if (what == "wake") return _links->wake(computer);
+  if (what == "open") return [(SSApp*)NSApp.delegate openDesktop:computer];
+  if (what == "check" || what == "done") r.set(what, true);
+  else if (what == "restart") r.set("restart", "windows");
+  else if (what == "firmware") r.set("restart", "firmware").set("near", near);
+  else return;
+  appExchange()->ask(r);
+}
+@end
+
 @implementation SSWin {
   NSWindow* _window;
   NSView *_stage, *_current;
@@ -1984,6 +2070,10 @@ static void setOpensFull(const std::string& id, bool on) {
   // … and one clipboard with it, while it is driven from here
   clipwords::State _clip;
   std::string _viewOs; // what it runs: "windows", "mac"; "": not known (yet)
+  // … and its own start: a restart that was asked for from this Mac, as far as it is (common/power_words.h)
+  Json _way;
+  std::string _viewText; // what the engine says while there is no picture
+  bool _refused;         // … for good: this connection does not come back by itself
 }
 
 - (instancetype)initFrom:(SSWin*)from watch:(BOOL)watch {
@@ -3506,6 +3596,11 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   if (const auto c = computerOf(sender)) [self open:c->control of:*c control:true];
 }
 
+- (void)openDesktop:(const std::string&)computer {
+  for (const home::Computer& c : accountComputers())
+    if (c.id == computer) return [self open:c.control of:c control:true];
+}
+
 - (void)enterRoom:(NSButton*)sender {
   [self watch:U(sender.identifier)];
 }
@@ -3513,15 +3608,22 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 /** What else there is to a computer. */
 - (NSMenu*)menuOf:(const home::Computer&)c {
   NSMenu* menu = [NSMenu new];
-  NSMenuItem* full = [menu addItemWithTitle:@"Megnyitás teljes képernyőn" action:@selector(toggleOpensFull:) keyEquivalent:@""];
-  full.state = opensFull(c.id) ? NSControlStateValueOn : NSControlStateValueOff;
+  if (c.os == "windows") { // (also when it is not there: it can be woken, and what it said last is kept)
+    [menu addItemWithTitle:S(powerwords::kName + std::string("…")) action:@selector(openStart:) keyEquivalent:@""];
+    [menu addItem:NSMenuItem.separatorItem];
+  }
+  [menu addItemWithTitle:@"Megnyitás teljes képernyőn" action:@selector(toggleOpensFull:) keyEquivalent:@""].state = opensFull(c.id) ? NSControlStateValueOn : NSControlStateValueOff;
   [menu addItem:NSMenuItem.separatorItem];
-  NSMenuItem* remove = [menu addItemWithTitle:@"Eltávolítás a fiókból…" action:@selector(removeComputer:) keyEquivalent:@""];
-  for (NSMenuItem* i in @[ full, remove ]) {
+  [menu addItemWithTitle:@"Eltávolítás a fiókból…" action:@selector(removeComputer:) keyEquivalent:@""];
+  for (NSMenuItem* i in menu.itemArray) {
     i.target = self;
     i.representedObject = S(c.id);
   }
   return menu;
+}
+
+- (void)openStart:(NSMenuItem*)item {
+  [starts() open:U(item.representedObject)];
 }
 
 - (void)computerMenu:(NSButton*)sender {
@@ -3935,8 +4037,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 
 /** What the account's list knows of the other computer: its "name", its "os" (empty: nothing). */
 - (std::string)remoteKnown:(const char*)what {
-  const std::string code = codeOnly(_watchRoom);
-  const Json* c = home::computerSharing(gAccount, code);
+  const Json* c = home::computerWatched(gAccount, codeOnly(_watchRoom), _filesHost);
   return c ? (*c)[what].str("") : "";
 }
 
@@ -3961,6 +4062,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   }
   in.sound = sound::tell(heard, sound::nowMs());
   in.unpaired = _unpaired;
+  in.known = !_filesHost.empty();
   in.waiting = _unpaired && home::waitsForYes(gAccount, codeOnly(_watchRoom));
   in.control = _viewControl;
   in.note = U(_controlNote);
@@ -3973,6 +4075,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   in.mouseMissing = gaming && _mouseUnavailable;
   in.pad = _pads ? _pads->connected() > 0 : MacPadReader::any();
   in.remotePads = _viewPads;
+  in.start = !_filesHost.empty() && [self otherOs] == "windows";
   if (!_filesHost.empty()) {
     const bool on = _filesThere["files"].b(false);
     in.files = !_filesThere.isObject() ? "offline" : on && !_filesThere["places"].size() ? "none" : on ? "on" : _filesThere["why"].str("offline");
@@ -4081,6 +4184,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   if (what == "leave") return [self leavePressed];
   if (what == "quit") return [NSApp terminate:nil];
   if (what == "files") return [self showFiles:nil];
+  if (what == "power") return _filesHost.empty() ? void() : [starts() open:_filesHost];
   if (what == "take") return [self takeCopied];
   if (what == "access") return openPrivacyPane(@"Pasteboard");
   if (what == "clip" || what == "shortcuts") {
@@ -4204,10 +4308,24 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   return name.empty() ? [self remoteKnown:"name"] : name;
 }
 
+/** … and what it runs. */
+- (std::string)otherOs {
+  const std::string os = _filesThere["os"].str("");
+  return !os.empty() ? os : !_viewOs.empty() ? _viewOs : [self remoteKnown:"os"];
+}
+
+- (const std::string&)computer {
+  return _filesHost;
+}
+
 - (void)filesEvent:(const Json&)e {
   if (_filesHost.empty()) return;
   const std::string& what = e["what"].str();
   const bool ours = e["host"].str("") == _filesHost;
+  if (e["type"].str("") == "power") {
+    if (ours && what == "of") [self startTold:e];
+    return;
+  }
   if (e["type"].str("") == "clip") {
     if (ours) [self clipTold:e];
     return;
@@ -4237,6 +4355,29 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
 
 - (int)filesRunning {
   return _filesRunning;
+}
+
+/* ---- the computer is started again from here: this window stays, and is where its desktop comes back */
+
+- (void)startTold:(const Json&)e {
+  const std::string was = _way["state"].str("");
+  _way = e["way"];
+  if (was == _way["state"].str("")) return;
+  [self showWaiting];
+  [self updatePanel];
+  const powerwords::Note n = powerwords::noteOf(was, _way);
+  if (_current != _viewer || n.title.empty()) return;
+  const bool good = n.tone == "good", bad = n.tone == "bad";
+  [self note:S(n.title) sub:S(n.text) icon:good ? @"checkmark.circle.fill" : bad ? @"exclamationmark.triangle.fill" : @"arrow.clockwise"
+       color:good ? NSColor.systemGreenColor : bad ? NSColor.systemYellowColor : NSColor.systemOrangeColor seconds:n.seconds does:n.steps ? "power" : "" label:n.steps ? @"Lépések" : @""];
+}
+
+/** What the picture's place says while there is none: how far the restart is, else the engine's words. */
+- (void)showWaiting {
+  if (_picture) return;
+  const std::string way = _refused ? "" : powerwords::overPicture(_way);
+  if (!way.empty() && _noteDoes == "power") [self hideNote]; // (the same is said below it now)
+  if (!way.empty() || !_viewText.empty()) _overlayText.stringValue = S(way.empty() ? _viewText : way);
 }
 
 /* ---- one clipboard for the two: its words are common/clip_words.h's */
@@ -4601,6 +4742,10 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _filesAsked.clear();
   _clip = clipwords::State();
   _viewOs.clear();
+  _way = Json();
+  _viewText.clear();
+  _refused = false;
+  [gStarts settle];
   [self refreshArrow];
 }
 
@@ -4711,23 +4856,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
   _joinError.hidden = YES;
   [self endSession];
   int session = ++_session;
-  EngineConfig cfg;
-  cfg.server = [self server];
-  cfg.webSocket = openMacWebSocket;
-  cfg.accountToken = U(loadPassword(@"account-token")); // (an account's control room lets in its own devices)
-  cfg.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
-  cfg.opusDecode = true; // (libopus is built in: gaming sessions' sound)
-  // the room decides whether it is a control room; there only our paired computers (and pairing with the link)
-  cfg.followRoomKind = true;
-  cfg.device = macDevice();
-  cfg.ownDevices = true; // (… or the account's own, where both are approved ones and that computer wants them)
-  cfg.pairedDevice = [](const std::string& pub) -> std::optional<std::string> {
-    NSString* name = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"computers"][S(pub)];
-    if (![name isKindOfClass:NSString.class]) return std::nullopt;
-    return U(name);
-  };
-  cfg.exchange = appExchange(); // (files and one clipboard, in a control session)
-  cfg.ownShortcuts = settingOn(kShortcuts, true);
+  EngineConfig cfg = watching([self server]);
   _player.reset(new MacPlayer(_video.layer));
   _audioOut.reset(new MacAudioOut());
   _audioOut->setVolume(_muted ? 0.0f : float(_volume.doubleValue / 100));
@@ -5180,8 +5309,10 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     [self stopToHome];
     [self setError:_shareError text:deleted ? @"A szobát törölték, ezért a megosztás véget ért." : @"A szobát egy másik ablak vette át."];
   } else if (type == "closed") {
+    _refused = true;
     [self forgetSaved]; // (the sharer ended it)
   } else if (type == "joined") {
+    _refused = false;
     if (roomkey::invitePass(e["code"].str())) [self forgetSaved]; // (a typed invitation: not written down anywhere)
     else [self rememberRoom:e["code"].str() host:false token:""];
     _restoring = false;
@@ -5242,6 +5373,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     _clip.begin("mac", [self otherName]);
     _clip.use(settingOn(kClipUse, true));
     if (gExchange) gExchange->ask(Json::object().set("do", "state")); // (what was going on with it before)
+    [gStarts settle];
     [self updatePanel];
   } else if (type == "paste" && _current == _viewer) {
     [self clipTold:e];
@@ -5274,9 +5406,11 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
     [self homeWith:@"A szerver nem fogadta el a belépésedet. Jelentkezz ki a profilodnál, majd lépj be újra."];
   } else if (type == "join-error" && _restoring && e["code"].str() == "notfound") {
     [self homeWith:S("A szoba (" + codeOnly(_savedCode) + "), amit néztél, közben bezárult.")];
+  } else if (type == "join-error") {
+    _refused = e["code"].str() == "device" || e["code"].str() == "owner";
   } else if (type == "view-state" && _current == _viewer) {
     bool picture = e["picture"].b();
-    if (!picture) _overlayText.stringValue = S(e["text"].str());
+    _viewText = e["text"].str("");
     _unpaired = e["unpaired"].b(false);
     if (picture != _picture) {
       if (!picture) [self stopCapture:panel::Stop::Picture];
@@ -5297,6 +5431,7 @@ static std::optional<home::Computer> computerOf(NSView* sender) {
       }
       [self refreshArrow];
     }
+    [self showWaiting];
     [self updatePanel];
   } else if (type == "view-stats") {
     _viewStats = e;
@@ -6116,6 +6251,21 @@ static void showOwnName() {
   [self newWindowFrom:[self front] watch:YES];
 }
 
+/** The desktop of one of the account's computers: in the window that has it, in one that is free, or in a new one. */
+- (void)openDesktop:(const std::string&)computer {
+  SSWin* free = nil;
+  for (SSWin* w in _windows) {
+    if ([w computer] == computer) return [w.window makeKeyAndOrderFront:nil];
+    if (!free && ![w busy]) free = w;
+  }
+  if (!free) {
+    [self newWindowFrom:[self front] watch:YES];
+    free = _windows.lastObject;
+  }
+  [free.window makeKeyAndOrderFront:nil];
+  [free openDesktop:computer];
+}
+
 - (void)windowClosed:(SSWin*)w {
   // (once its close has finished: the window's object goes with it)
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -6231,6 +6381,7 @@ static void showOwnName() {
     [peer removeObserver:self forKeyPath:@"activationPolicy" context:&menuBarObservation];
   if (_menuBarItem) [NSStatusBar.systemStatusBar removeStatusItem:_menuBarItem];
   for (SSWin* w in [_windows copy]) [w goAway:_keepRooms];
+  gStarts = nil;
   gExchange.reset(); // (what is on its way is written down; it goes on in the next connection)
 }
 
@@ -6696,7 +6847,6 @@ static const NSInteger kFilesTag = 700; // (the menu's lines about files that ar
   bool _smoke;
   std::string _server, _token, _smokeRoom, _code, _link;
   std::string _refused; // the sign-in the server did not take: not tried again (a new one is, as soon as the app has it)
-  int _watching;
   std::shared_ptr<std::map<std::string, std::string>> _smokePaired; // (CI: the paired devices, in memory only)
   FILE* _log;
   NSStatusItem* _item;
@@ -6883,18 +7033,8 @@ static const NSInteger kFilesTag = 700; // (the menu's lines about files that ar
 - (NSString*)onlineAs {
   if (_host && _host->info().ended) return @"A képernyőrögzítés leállt";
   if (_locked) return @"Elérhető, a képernyő zárolva";
-  if (_watching == 1 && !_smoke && !agentViewOn()) return [NSString stringWithFormat:@"Elérhető – %@ kapcsolódott, a képernyőt nem látja", nameOf(_viewers.items().front())];
-  if (_watching > 0 && !_smoke && !agentViewOn()) return [NSString stringWithFormat:@"Elérhető – %d eszköz kapcsolódott, a képernyőt nem látják", _watching];
   if (!_controller.empty()) return [NSString stringWithFormat:@"%@ irányítja ezt a Macet", _controllerName ?: @"Egy eszköz"];
-  if (_watching == 1) return [NSString stringWithFormat:@"Elérhető – most %@ nézi", nameOf(_viewers.items().front())];
-  if (_watching > 0) return [NSString stringWithFormat:@"Elérhető – most %d eszköz nézi", _watching];
-  return @"Elérhető: a fiókod eszközei a Gépek fülön látják";
-}
-
-/** Who that is: the device's own name, kept where it was let in – not the name its user writes in the chat. */
-static NSString* nameOf(const Json& viewer) {
-  const std::string device = viewer["device"].str(""), name = viewer["name"].str("");
-  return S(!device.empty() ? device : !name.empty() ? name : "Egy eszköz");
+  return S(home::lookedAt(_viewers, _smoke || agentViewOn()));
 }
 
 - (void)menuNeedsUpdate:(NSMenu*)menu {
@@ -6902,7 +7042,7 @@ static NSString* nameOf(const Json& viewer) {
   _stateItem.title = _state;
   _unattendedItem.state = [self unattended] ? NSControlStateValueOn : NSControlStateValueOff;
   _takeBackItem.hidden = _controller.empty();
-  _dismissItem.hidden = _watching == 0;
+  _dismissItem.hidden = _viewers.size() == 0;
   _clipItem.hidden = _clipOff.hidden = !_clipWith;
   _clipItem.title = S(clipwords::sharedWith(U(_clipWith)));
   // what is copied now, each with a way to stop it
@@ -6947,7 +7087,6 @@ static NSString* nameOf(const Json& viewer) {
   _injector.reset();
   _controller.clear();
   _connected = false;
-  _watching = 0;
   _viewers = _account = Json();
 }
 
@@ -7131,7 +7270,6 @@ static NSString* nameOf(const Json& viewer) {
     _viewers = Json::array(); // (those who are really in: one who is not let in only shows up here for a moment)
     for (const Json& v : e["list"].items())
       if (v["state"].str("") == "connected") _viewers.push(v);
-    _watching = int(_viewers.items().size());
     if (_connected) [self setState:[self online]];
   } else if (type == "dismissed") {
     [self log:std::string("DISMISSED ") + (e["ok"].b(false) ? "ok" : "failed")];
@@ -7140,7 +7278,7 @@ static NSString* nameOf(const Json& viewer) {
     [self log:std::string("CONTROL ") + (e["on"].b() ? "on" : "off " + e["why"].str(""))];
     if (e["on"].b()) {
       _controller = e["id"].str();
-      _controllerName = nameOf(e);
+      _controllerName = S(home::deviceName(e));
     } else if (e["id"].str() == _controller) {
       _controller.clear();
       [self log:"INPUT " + std::to_string(_injector ? _injector->posted() : 0)];
@@ -7191,7 +7329,7 @@ static NSString* nameOf(const Json& viewer) {
     return;
   }
   NSAlert* a = [NSAlert new];
-  a.messageText = [NSString stringWithFormat:@"%@ szeretné irányítani ezt a Macet", nameOf(e)];
+  a.messageText = [NSString stringWithFormat:@"%@ szeretné irányítani ezt a Macet", S(home::deviceName(e))];
   a.informativeText = @"Ha engeded, az egerét és a billentyűzetét ez a Mac úgy kapja, mintha itt nyomnák. A menüsorból bármikor visszaveheted az irányítást.";
   [a addButtonWithTitle:@"Engedem"];
   [a addButtonWithTitle:@"Nem"];

@@ -32,6 +32,7 @@ struct Input {
   bool window = false;         // the picture is in a window, not over the whole screen
   sound::Told sound;           // the other computer's sound on its way to us (sound::tell)
   bool muted = false;          // our own button, or our volume at zero
+  bool known = false;          // it has let this device in already: without a picture, pairing is not what is missing
   bool unpaired = false;       // the other computer lets in only paired devices, and this one is not –
   bool waiting = false;        // … but a yes in the account would do: this device still waits for it
   std::string control = "off"; // off, asked, granted, denied
@@ -43,6 +44,7 @@ struct Input {
   int remotePads = 0;          // the virtual controllers of the other one (0: ours does not reach it)
   std::string files;           // files between the two: on, or why not (off, control, old, offline); empty: nothing of the kind
   std::string filesText;       // … what is on its way now ("2 átvitel, 34%"), or what stands against it, in words
+  bool start = false;          // its own start can be looked at („Indítás és BIOS”): a Windows computer that lets this device in
   std::string clip;            // one clipboard for the two: on, or why not (clip_words.h, State::state); empty: nothing of the kind
   std::string clipText;        // … what was copied last and where, or what stands against it, in words
   std::string clipTake;        // files that were copied there and can be saved here: what the button for it says
@@ -59,8 +61,8 @@ struct Row {
   Tone tone = Tone::Off;
 };
 
-/** A button: what it does (back, start, ask, cancel, pair, give-up, files, take, paste-plain) and what it says. Empty id: no
- *  button. */
+/** A button: what it does (back, start, ask, cancel, pair, give-up, files, power, take, paste-plain) and what it says. Empty
+ *  id: no button. */
 struct Action {
   std::string id, label;
 };
@@ -79,6 +81,7 @@ struct View {
   std::vector<Row> rows;
   Action main, second;
   Action files; // the window with both computers' files
+  Action power; // … the one with its start and its firmware
   std::vector<Action> clip; // what can be done with what was copied
   std::vector<Option> options;
 };
@@ -215,6 +218,7 @@ class Panel {
                                                      : Row{"files", "Fájlok", "Nem érhető el", in.filesText, Tone::Off});
         v.files = {"files", "Fájlok…"};
       }
+      if (in.start) v.power = {"power", "Indítás és BIOS…"};
       if (!in.clip.empty()) {
         const bool on = in.clip == "on";
         v.rows.push_back(Row{"clip", "Vágólap", on ? "Közös" : "Külön", in.clipText, on ? Tone::On : Tone::Off});
@@ -235,7 +239,8 @@ class Panel {
 
     if (!control || (in.capturing && in.kind == "gaming")) return v; // (a game holds the pointer: the keys give it back)
     if (in.capturing) v.main = {"back", "Vissza a saját gépemre"};
-    else if (!in.picture) (in.unpaired ? v.main : v.second) = {"pair", "Párosítás a géppel"};
+    else if (in.unpaired && !in.picture) v.main = {"pair", "Párosítás a géppel"};
+    else if (!in.picture) v.second = in.known ? Action{} : Action{"pair", "Párosítás a géppel"};
     else if (granted) v.main = {"start", last_.empty() ? "Távoli gép irányítása" : "Irányítás folytatása"};
     else if (asked) v.main = {"cancel", "Kérés visszavonása"};
     else v.main = {"ask", "Irányítás kérése"};

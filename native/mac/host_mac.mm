@@ -181,7 +181,7 @@ struct MacHost::Impl : MacHostImplBase, std::enable_shared_from_this<MacHost::Im
     }
     engine.setSound(now);
   }
-  void tellSound(const sound::Source& now) {
+  void tellSound(const sound::Source now) { // (by value: a block keeps only the address of what is passed by reference)
     auto self = shared_from_this();
     dispatch_async(audioQueue, ^{ self->saySound(now); });
   }

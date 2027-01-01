@@ -28,6 +28,7 @@
 - (void)openPane:(NSInteger)pane;
 - (NSMenu*)menuOf:(const home::Computer&)c;
 - (void)toggleOpensFull:(NSMenuItem*)item;
+- (void)openStart:(NSMenuItem*)item;
 - (void)share;
 - (void)join;
 - (void)stopResuming;
@@ -582,11 +583,121 @@ static void live(const std::string& server, const std::string& room) {
   [NSUserDefaults.standardUserDefaults removePersistentDomainForName:own];
 }
 
+/* ---- a restart of the account's other computer, asked for in the app, on a real server (mac_start_session.sh): that one is
+        ended in the middle and started again, as its system would */
+
+static NSString* computersLog() { // (all of its starts)
+  NSMutableString* all = [NSMutableString string];
+  for (int n = 1; n < 10; n++) [all appendString:logOf([NSString stringWithFormat:@"pc%d.log", n])];
+  return all;
+}
+/** Whether its connections went down and up again since this was made (a moment that a look now and then can miss). */
+static std::string* openOnes() {
+  std::string* all = new std::string; // (the test's own, to its end)
+  [NSNotificationCenter.defaultCenter addObserverForName:kFilesTold object:nil queue:nil usingBlock:^(NSNotification*) {
+    if (gFilesTold["type"].str("") == "power" && gFilesTold["what"].str("") == "of") *all += !gFilesTold["open"].b(false) ? '-' : gFilesTold["can"].b(false) ? '+' : '.';
+  }];
+  return all;
+}
+static int counted(NSString* line) { return int([[@"\n" stringByAppendingString:computersLog()] componentsSeparatedByString:[@"\n" stringByAppendingString:line]].count) - 1; }
+
+static void restarts(const std::string& server, const std::string& room) {
+  NSString* own = NSProcessInfo.processInfo.processName;
+  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:own];
+  NSString* dir = standInKeychain();
+  setenv("SS_SERVER", server.c_str(), 1);
+  power::standInQuietReal = true;
+  SSWin* win = [[SSWin alloc] initFrom:nil watch:NO];
+  SSApp* app = [SSApp new]; // (only holds the windows here)
+  [app setValue:[NSMutableArray arrayWithObject:win] forKey:@"windows"];
+  NSApp.delegate = app;
+  seen = win.window.contentView;
+  auto view = [win](NSString* name) { return (NSView*)[win valueForKey:name]; };
+  auto picture = [win] { return [[win valueForKey:@"picture"] boolValue]; };
+  NSView *panelView = view(@"panelView"), *note = view(@"note");
+  NSTextField* instead = (NSTextField*)view(@"overlayText");
+
+  fillForm(win, 1, @"anna", @"jelszo-12345");
+  check(wait(10, ^{ return named(view(@"computersPane"), @"Irányítás").enabled; }), "signed in: the account's Windows computer is there");
+  const home::Computer pc = home::computers(gAccount)[0].own ? home::computers(gAccount)[1] : home::computers(gAccount)[0];
+  [win watch:room];
+  [win setValue:@YES forKey:@"pairWhenIn"];
+  check(wait(20, ^{ return picture(); }) && wait(5, ^{ return named(panelView, @"Indítás és BIOS…") != nil; }), "paired with it once: its picture, and „Indítás és BIOS” in the panel");
+
+  // what it says of itself: looked up there when this is pressed, and only then
+  [named(panelView, @"Indítás és BIOS…") performClick:nil];
+  SSStartWindow* start = [gStarts windowOf:pc.id];
+  NSView* inStart = start.window.contentView;
+  seen = inStart;
+  check(start && wait(10, ^{ return within(inStart, @"Kapcsolódva. Az asztala elérhető."); }) && power::standInQuiet.empty(), "its window, over the connection that is there");
+  const int looked = counted(@"LOOKED");
+  check(wait(5, ^{ return named(inStart, @"Kompatibilitás ellenőrzése").enabled; }), "it can be looked at");
+  [named(inStart, @"Kompatibilitás ellenőrzése") performClick:nil];
+  check(wait(10, ^{ return counted(@"LOOKED") == looked + 1 && within(inStart, @"Utolsó ellenőrzés: ma"); }) && within(inStart, @"Gep 1") && within(inStart, @"05. 12."), "… what it found out about itself, and when");
+  check(within(inStart, @"Ezen a gépen a Windows indulása előtti kép és vezérlés nem érhető el a Zeyluból.") && !named(inStart, @"BIOS megnyitása távolról").enabled, "… its BIOS cannot be seen from here: said first, and nothing pretends it can");
+  draw(inStart, @"elo-5-inditas");
+
+  // a restart: asked first; the window with its desktop stays, and its picture comes back into it
+  asked = @"";
+  [named(inStart, @"Újraindítás és visszakapcsolódás") performClick:nil];
+  runFor(0.5);
+  check([asked containsString:@"Mentsd el a gépen a nyitott munkáidat"] && counted(@"RESTART") == 0, "Mégse: nothing is asked of it");
+  answer(@[]);
+  [named(inStart, @"Újraindítás és visszakapcsolódás") performClick:nil];
+  seen = win.window.contentView;
+  check(wait(10, ^{ return counted(@"RESTART windows") == 1; }), "yes: it is asked to start again");
+  check(wait(10, ^{ return within(note, @"A gép újraindul"); }) && picture(), "… it took it: said over its picture");
+  check(wait(20, ^{ return !picture() && [instead.stringValue containsString:@"A kapcsolat az újraindítással megszűnt"]; }) && view(@"viewer").superview && !named(panelView, @"Párosítás a géppel"),
+        "its program has ended: why there is no picture, in its place; the window stays, and nobody has to pair again");
+  check(wait(5, ^{ return !home::computerSharing(gAccount, codeOnly(room)) && within(panelView, @"Irodai gép") && named(panelView, @"Indítás és BIOS…"); }), "… it is still said which one it is, and its steps can be opened");
+  [win.window layoutIfNeeded];
+  runFor(0.3);
+  shot(win, @"elo-6-ujraindul");
+  check(wait(40, ^{ return picture(); }), "it is back: its picture, in the same window, by itself");
+  check(wait(5, ^{ return within(note, @"A gép újraindult"); }), "… and it is said");
+  check(counted(@"RESTART") == 1 && counted(@"ROOM ") == 2 && [win computer] == pc.id, "it was asked once, and has the room it had");
+  check(wait(5, ^{ return within(inStart, @"Megérkezett az első friss kép") && within(inStart, @"Kép nélkül:"); }), "its steps, with how long there was no picture");
+  draw(inStart, @"elo-7-visszatert");
+  check(wait(10, ^{ return named(panelView, @"Irányítás kérése") || named(panelView, @"Távoli gép irányítása") || named(panelView, @"Irányítás folytatása"); }), "… and it can be controlled again");
+
+  // the same without its desktop: a connection of its own, that takes no picture – and its firmware's menu, with somebody at it
+  const std::string* open = openOnes();
+  [win endSession];
+  [win show:view(@"home")];
+  seen = inStart;
+  check(wait(10, ^{ return open->find('-') != std::string::npos && open->find('+', open->find('-')) != std::string::npos; }) && power::standInQuiet.size() == 1 && within(inStart, @"Kapcsolódva."),
+        "out of its room: that connection ends, and the window gets one of its own");
+  check(wait(10, ^{ return [computersLog() containsString:@"\"quiet\":true"]; }), "… which that computer knows to need no picture");
+  answers.push_back([](NSAlert* a) {
+    [(NSButton*)a.accessoryView setState:NSControlStateValueOn]; // (somebody is at it)
+    return @[];
+  });
+  asked = @"";
+  check(wait(5, ^{ return named(inStart, @"Újraindítás az UEFI-be – helyi kezeléssel").enabled; }), "its firmware's menu: only with somebody at it");
+  [named(inStart, @"Újraindítás az UEFI-be – helyi kezeléssel") performClick:nil];
+  check([asked containsString:@"A Windows leállásakor megszűnik a távoli kép. A BIOS-ból a PC-nél tudsz kilépni."], "… which is said before");
+  check(wait(10, ^{ return counted(@"RESTART firmware") == 1; }) && wait(20, ^{ return within(inStart, @"A kapcsolat megszűnt. A BIOS-ból a PC-nél tudsz kilépni."); }), "it goes: what is known, and nothing that is not");
+  check(wait(40, ^{ return named(inStart, @"Asztal megnyitása") != nil; }), "it is back: its desktop can be opened from here");
+  check(!view(@"viewer").superview, "(no window took it by itself)");
+  [named(inStart, @"Asztal megnyitása") performClick:nil];
+  seen = win.window.contentView;
+  check(wait(20, ^{ return picture(); }) && counted(@"RESTART") == 2, "… and is: once more its picture, no second request");
+  check(wait(5, ^{ return power::standInQuiet.empty(); }), "one connection with it is enough");
+  [start close];
+  [win endSession];
+  NSApp.delegate = nil;
+  gStarts = nil;
+  gAccountEngine.reset();
+  [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:own];
+}
+
 int main(int argc, char** argv) {
   @autoreleasepool {
     netInit(); // (as main does: a closed pipe is an error, not a signal. The keychain tool's stand-in ends unread)
     failInWords();
-    const bool onServer = argc > 3 && std::string(argv[1]) == "--live";
+    const std::string what = argc > 3 ? argv[1] : "";
+    const bool onServer = what == "--live" || what == "--live-start";
     if (argc > (onServer ? 4 : 1)) folder = @(argv[onServer ? 4 : 1]);
     NSApplication.sharedApplication.activationPolicy = NSApplicationActivationPolicyProhibited;
     NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -599,7 +710,7 @@ int main(int argc, char** argv) {
                                return YES;
                              }));
     if (onServer) {
-      live(argv[2], argv[3]);
+      (what == "--live" ? live : restarts)(argv[2], argv[3]);
       printf("%s\n", failures ? "FAILED" : "all passed");
       return failures ? 1 : 0;
     }
@@ -698,8 +809,12 @@ int main(int argc, char** argv) {
     // its other things: over the whole screen from the next time on (kept on this Mac), and out of the account
     const home::Computer pc = home::computers(gAccount)[1];
     NSMenu* more = [win menuOf:pc];
-    check(more.itemArray.count == 3 && [more.itemArray[0].title isEqualToString:@"Megnyitás teljes képernyőn"] && more.itemArray[0].state == NSControlStateValueOff &&
-              [more.itemArray[2].title isEqualToString:@"Eltávolítás a fiókból…"], "the dots: over the whole screen, and out of the account");
+    check(more.itemArray.count == 5 && [more.itemArray[0].title isEqualToString:@"Indítás és BIOS…"] && [more.itemArray[2].title isEqualToString:@"Megnyitás teljes képernyőn"] && more.itemArray[2].state == NSControlStateValueOff &&
+              [more.itemArray[4].title isEqualToString:@"Eltávolítás a fiókból…"], "the dots: its start and its BIOS, over the whole screen, and out of the account");
+    check([[win menuOf:home::computers(gAccount)[3]].itemArray[0].title isEqualToString:@"Indítás és BIOS…"], "… one that is off as well: it may be woken");
+    home::Computer otherMac = pc;
+    otherMac.os = "mac";
+    check([win menuOf:otherMac].itemArray.count == 3 && ![[win menuOf:otherMac].itemArray[0].title containsString:@"BIOS"], "… another Mac has nothing of the kind");
 
     tabs.selectedSegment = 1;
     [win tabChanged];
@@ -1092,6 +1207,101 @@ int main(int argc, char** argv) {
     [NSUserDefaults.standardUserDefaults removeVolatileDomainForName:NSArgumentDomain];
     [win updatePanel];
 
+    // its own start: one window for each computer, from the row, the panel and the note – and a restart leaves this window open
+    SSApp* app = [SSApp new]; // (only holds the windows here)
+    [app setValue:[NSMutableArray arrayWithObject:win] forKey:@"windows"];
+    NSApp.delegate = app;
+    files("{\"what\":\"there\",\"host\":\"PC\",\"files\":true,\"os\":\"mac\",\"name\":\"Irodai Mac\",\"places\":[]}");
+    check(!named(says_, @"Indítás és BIOS…"), "another Mac: nothing of its start in the panel");
+    tell("{\"type\":\"files-with\",\"host\":\"pc\"}");
+    files("{\"what\":\"there\",\"host\":\"pc\",\"files\":true,\"os\":\"windows\",\"name\":\"ANNA-PC\",\"places\":[]}");
+    check(named(says_, @"Indítás és BIOS…") != nil, "a Windows computer: a button for it");
+    check(!gStarts, "(nothing of it was needed so far)");
+    [named(says_, @"Indítás és BIOS…") performClick:nil];
+    SSStartWindow* start = [gStarts windowOf:"pc"];
+    check(start && [start.window.title containsString:@"ANNA-PC"], "… it opens a window of its own, with that computer's name");
+    [win openStart:[win menuOf:pc].itemArray[0]];
+    check([gStarts windowOf:"pc"] == start, "… the same one from its row");
+    runFor(0.3);
+    check(power::standInQuiet.empty(), "this window has a connection with it: no second one is made");
+    auto power = [&](const std::string& rest) { // (as the exchange tells it: to the app, and to this window)
+      gFilesTold = Json::parse("{\"type\":\"power\",\"what\":\"of\",\"host\":\"pc\"," + rest + "}");
+      [NSNotificationCenter.defaultCenter postNotificationName:kFilesTold object:nil];
+      [win filesEvent:gFilesTold];
+    };
+    auto goes = [&](const char* state, const char* more = "") {
+      power(std::string("\"open\":true,\"can\":true,\"os\":\"windows\",\"name\":\"ANNA-PC\",\"way\":{\"how\":\"windows\",\"state\":\"") + state + "\",\"times\":[[\"sent\",1000],[\"" + state + "\",2000]]" + more + "}");
+    };
+    NSView* inStart = start.window.contentView;
+    seen = inStart;
+    power("\"open\":true,\"can\":true,\"os\":\"windows\",\"name\":\"ANNA-PC\",\"report\":{\"facts\":{\"at\":1000,\"boot\":\"uefi\"},\"rows\":[{\"id\":\"restart\",\"state\":\"yes\"}]}");
+    NSButton* restart = named(inStart, @"Újraindítás és visszakapcsolódás");
+    check(restart && restart.enabled, "it can be asked to start again");
+    gFilesTold = Json();
+    asked = @"";
+    [restart performClick:nil];
+    check([asked containsString:@"Újraindul"] || asked.length > 20, "… which is asked first");
+    runFor(0.3);
+    check(gFilesTold.isNull(), "Mégse: nothing was sent");
+    answer(@[]);
+    [restart performClick:nil];
+    check(wait(5, ^{ return gFilesTold["way"]["state"].str("") == "no"; }) && gFilesTold["way"]["why"].str("") == "offline" && gFilesTold["host"].str("") == "pc",
+          "yes: the app's exchange was asked – which has no connection with it here, and says so");
+    goes("sent");
+    check([[win valueForKey:@"picture"] boolValue] && within(inStart, @"Kérés elküldve") && !restart.enabled, "asked: its picture stays as long as there is one, and it is asked once");
+    seen = win.window.contentView;
+    goes("going");
+    check(within(note, @"A gép újraindul") && within(note, @"magától visszajön"), "it goes: said over its picture");
+    NSButton* steps = (NSButton*)view(@"noteButton");
+    check(!steps.hidden && [steps.title isEqualToString:@"Lépések"], "… with the way to its steps");
+    goes("waits");
+    check(within(note, @"A Windows még nem állt le") && within(note, @"Ezt a gépnél kell eldönteni."), "a program there waits for its user: said too");
+    [win.window layoutIfNeeded];
+    shot(win, @"mac-33-ujrainditas-megy");
+    goes("gone");
+    tell("{\"type\":\"view-state\",\"picture\":false,\"text\":\"Megszakadt a kapcsolat.\"}");
+    NSTextField* instead = (NSTextField*)view(@"overlayText");
+    check([instead.stringValue containsString:@"A kapcsolat az újraindítással megszűnt"] && view(@"viewer").superview, "its picture is gone: why, in its place, and that it comes back; the window stays");
+    check(!named(view(@"panelView"), @"Párosítás a géppel") && view(@"controlButton").hidden, "… and nobody is told to pair with it again");
+    [win.window layoutIfNeeded];
+    runFor(0.3);
+    shot(win, @"mac-34-ujrainditas-kozben");
+    goes("back");
+    check([instead.stringValue containsString:@"A gép újra jelentkezett"] && [instead.stringValue containsString:@"bejelentkezés"], "it is there again, and waits for its user");
+    goes("desk");
+    check([instead.stringValue isEqualToString:@"A gép újra jelentkezett. Kép betöltése…"], "its desktop is open again");
+    tell("{\"type\":\"view-state\",\"picture\":true}");
+    goes("seen");
+    check(within(note, @"A gép újraindult") && within(note, @"Az asztala újra itt van."), "its first new picture: said");
+    goes("no", ",\"why\":\"users\"");
+    check(!within(note, @"elmaradt"), "what is told of a restart that is over already is no news");
+    goes("sent");
+    goes("no", ",\"why\":\"users\"");
+    check(within(note, @"Az újraindítás elmaradt"), "a restart that was not done: why");
+    tell("{\"type\":\"view-state\",\"picture\":false,\"text\":\"Megszakadt a kapcsolat.\"}");
+    check([instead.stringValue isEqualToString:@"Megszakadt a kapcsolat."], "no restart is on its way: what the engine says");
+    goes("gone");
+    tell("{\"type\":\"join-error\",\"code\":\"device\"}");
+    tell("{\"type\":\"view-state\",\"picture\":false,\"text\":\"Ez a gép csak a fiókod saját eszközeit engedi be.\"}");
+    check([instead.stringValue containsString:@"csak a fiókod saját eszközeit"], "refused for good meanwhile: that is said, not that the picture comes back by itself");
+    tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"remote\"}");
+    tell("{\"type\":\"view-state\",\"picture\":true}");
+    goes("seen");
+    // (one that is off, with this Mac on its network or not: its window is there, and what it says is kept)
+    [win openStart:[win menuOf:home::computers(gAccount)[3]].itemArray[0]];
+    SSStartWindow* off = [gStarts windowOf:"old"];
+    check(off && off != start && within(off.window.contentView, @"Ébresztés") && within(off.window.contentView, @"Régi gép"), "a computer that is off: its own window");
+    [start close];
+    [off close];
+    runFor(0.1);
+    check(![gStarts windowOf:"pc"] && ![gStarts windowOf:"old"], "closed: gone");
+    [gStarts open:"old"];
+    account("{\"type\":\"account\",\"user\":\"anna\",\"computer\":\"mac\",\"totp\":false,\"computers\":[{\"id\":\"mac\",\"name\":\"Anna MacBookja\",\"os\":\"mac\",\"online\":true,\"rooms\":[]}]}");
+    check(![gStarts windowOf:"old"], "a computer that is no longer in the account: its window goes");
+    account(anna);
+    tell("{\"type\":\"control\",\"state\":\"granted\",\"pads\":0}");
+    [win updatePanel];
+
     // a double click beside the picture is not for this window while the other computer is driven
     __block int fullScreens = 0;
     method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(toggleFullScreen:)), imp_implementationWithBlock(^(id, id) { ++fullScreens; }));
@@ -1150,6 +1360,32 @@ int main(int argc, char** argv) {
     [named(view(@"panelView"), @"Kilépés a szobából") performClick:nil];
     runFor(0.3);
     check(view(@"home").superview && !view(@"computersPane").hidden && !says(@"Felhasználónév"), "… and leaves the room");
+
+    // the computer's start without its desktop: a connection of its own, as long as that window is open
+    [win openStart:[win menuOf:pc].itemArray[0]];
+    start = [gStarts windowOf:"pc"];
+    check(start && power::standInQuiet.size() == 1 && power::standInQuiet.count("abc123"), "no window is connected with it: a quiet connection, into its control room");
+    power("\"open\":false,\"can\":false,\"why\":\"offline\"");
+    power::standInQuiet["abc123"]("Ez a gép most nem fogad kapcsolatot.");
+    runFor(0.1);
+    seen = start.window.contentView;
+    check(within(seen, @"Ez a gép most nem fogad kapcsolatot."), "… why there is none: said there");
+    power::standInQuiet["abc123"]("");
+    runFor(0.1);
+    check(!within(seen, @"nem fogad kapcsolatot"), "… and not any more");
+    seen = win.window.contentView;
+    start.onAction("open", false);
+    check(view(@"viewer").superview && [win busy], "its desktop: in the window that is free");
+    [win setValue:@([[win valueForKey:@"session"] intValue] + 1000) forKey:@"session"]; // (its own engine is not heard)
+    tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"gaming\"}");
+    tell("{\"type\":\"files-with\",\"host\":\"pc\"}");
+    check(power::standInQuiet.empty() && [gStarts windowOf:"pc"] == start, "… which has the connection now: the quiet one ends");
+    [win endSession];
+    [win show:view(@"home")];
+    check(power::standInQuiet.count("abc123") == 1, "… and comes back when that window leaves it");
+    [start close];
+    check(power::standInQuiet.empty(), "nobody looks: none");
+    NSApp.delegate = nil;
 
     // a computer that opens over the whole screen: once, when its picture is here – not while it is only on its way
     fullScreens = 0;

@@ -192,6 +192,8 @@ Power::~Power() {
   if (timer_) loop_.cancel(timer_);
   for (auto& p : peers_)
     if (p.second.timer) loop_.cancel(p.second.timer);
+  for (auto& h : hosts_)
+    if (h.second.wake.timer) loop_.cancel(h.second.wake.timer);
 }
 
 /* ------------------------------------------------ both */
@@ -210,15 +212,17 @@ void Power::opened(files::Wire& wire, bool keeper, const std::string& peer, cons
     const auto it = peers_.find(channel);
     if (it == peers_.end()) return;
     it->second.timer = 0;
-    if (!it->second.told) tooOld(it->second.host);
+    if (!it->second.told) noPassage(it->second.host, "old");
   });
   tell(peer);
 }
 
-void Power::tooOld(const std::string& host) {
+void Power::noPassage(const std::string& host, const char* why) {
+  for (auto& one : hosts_)
+    if (one.second.wake.state == "asked" && one.first != host && one.second.wake.help > 0) --one.second.wake.help, wakeOver(one.first, one.second);
   Host& h = hosts_[host];
   if (h.can) return; // (another session with it has heard better)
-  h.open = true, h.why = "old";
+  h.open = true, h.why = why;
   tell(host);
 }
 
@@ -236,6 +240,8 @@ void Power::closed(int channel) {
   const std::string host = it->second.host;
   if (it->second.timer) loop_.cancel(it->second.timer);
   peers_.erase(it);
+  for (auto& one : hosts_)
+    if (one.second.wake.waits.erase(channel)) wakeOver(one.first, one.second);
   if (peerOf(host)) return; // (another window's session with it)
   Host& h = hosts_[host];
   h.open = h.can = h.checking = h.asked = false;
@@ -429,6 +435,7 @@ void Power::step(Host& h, const char* state, const char* why) {
 void Power::heard(Peer& p, Host& h, const Json& m) {
   const std::string& what = m["power"].str();
   if (what == "there") {
+    const bool first = !p.told;
     p.told = true;
     if (p.timer) loop_.cancel(p.timer);
     p.timer = 0;
@@ -456,6 +463,12 @@ void Power::heard(Peer& p, Host& h, const Json& m) {
     }
     follow(p, h);
     if (report.isObject()) keep();
+    if (first)
+      for (auto& one : hosts_)
+        if (one.second.wake.state == "asked" && one.first != p.host) {
+          if (one.second.wake.help > 0) --one.second.wake.help;
+          askOthers(one.first, one.second, &p);
+        }
   } else if (what == "restart") {
     if (m["x"].str("") != h.way.x || h.way.x.empty()) return;
     const std::string stage = m["stage"].str(""), &way = h.way.state;
@@ -467,12 +480,16 @@ void Power::heard(Peer& p, Host& h, const Json& m) {
     for (auto& one : hosts_) {
       Woken& w = one.second.wake;
       if (w.state != "asked" || w.x != m["x"].str("")) continue;
-      w.by = h.name;
-      w.nets.clear();
+      if (!w.waits.erase(p.wire->channel)) return;
       for (const Json& n : m["sent"].items())
         if (w.nets.size() < kMostNets) w.nets.push_back(tidy(n.str("")));
-      if (w.nets.empty()) w.state = "no", w.why = m["no"].str("") == "refused" ? "refused" : "elsewhere";
-      else w.state = "sent";
+      if (w.nets.empty()) { // (another one may be on its network)
+        if (m["no"].str("") == "refused") w.why = "refused";
+        return wakeOver(one.first, one.second);
+      }
+      w.by = h.name, w.why = "", w.state = "sent";
+      if (w.timer) loop_.cancel(w.timer);
+      w.timer = 0;
       return tell(one.first);
     }
     return;
@@ -508,6 +525,7 @@ void Power::ask(const Json& r) {
   Host& h = hosts_[host];
   Peer* p = peerOf(host);
   if (r["forget"].b(false)) {
+    putAway(h);
     hosts_.erase(host);
     keep();
     return;
@@ -529,7 +547,7 @@ void Power::ask(const Json& r) {
       p->wire->talk(m);
     }
   } else if (r["wake"].b(false)) {
-    wakeUp(host, h);
+    wakeUp(host, h, int(std::clamp(r["help"].num(0), 0.0, 20.0)));
   } else if (r["online"].isBool()) {
     if (!r["online"].b()) {
       if (p || !h.open) return;
@@ -541,7 +559,7 @@ void Power::ask(const Json& r) {
   } else if (r["done"].b(false)) {
     const std::string& way = h.way.state;
     if (way == "no" || way == "seen" || way == "unsure" || way == "desk" || way == "gone") h.way = Way();
-    if (h.wake.state != "asked") h.wake = Woken();
+    if (h.wake.state != "asked") putAway(h);
   } else {
     return;
   }
@@ -569,28 +587,60 @@ std::vector<std::string> Power::sendTo(const Json& nets, std::string& why) const
   return sent;
 }
 
-void Power::wakeUp(const std::string& host, Host& h) {
-  if (h.wake.state == "asked") return;
-  h.wake = Woken();
-  h.wake.at = wall();
-  Json nets = Json::array(); // its adapters: those that can wake it; when it does not say, all of them
-  for (const Json& n : h.report["facts"]["nets"].items())
+namespace {
+/** A computer's adapters: those that can wake it; when it does not say, all of them. */
+Json adapters(const Json& facts) {
+  Json nets = Json::array();
+  for (const Json& n : facts["nets"].items())
     if (n["can"].b(true) && !n["mac"].str("").empty()) nets.push(Json::object().set("mac", n["mac"].str("")).set("v4", n["v4"].isArray() ? n["v4"] : Json::array()));
-  auto no = [&](const char* why) { h.wake.state = "no", h.wake.why = why; };
-  if (!nets.size()) return no("unknown"); // (it was never looked at: nobody knows its adapter's address)
-  std::string why;
-  h.wake.nets = sendTo(nets, why);
-  if (!h.wake.nets.empty()) return void(h.wake.state = "sent");
-  // another computer of the same owner that there is a session with, and that is there
-  bool any = false;
-  h.wake.x = files::randomHex(8);
+  return nets;
+}
+}  // namespace
+
+void Power::putAway(Host& h) {
+  if (h.wake.timer) loop_.cancel(h.wake.timer);
+  h.wake = Woken();
+}
+
+void Power::wakeUp(const std::string& host, Host& h, int help) {
+  if (h.wake.state == "asked") return;
+  putAway(h);
+  Woken& w = h.wake;
+  w.at = wall();
+  const Json nets = adapters(h.report["facts"]);
+  if (!nets.size()) return void((w.state = "no", w.why = "unknown")); // (it was never looked at: nobody knows its adapter's address)
+  w.nets = sendTo(nets, w.why);
+  if (!w.nets.empty()) return void((w.state = "sent", w.why = ""));
+  // other computers of the same owner, that are there: those with a session already, and those the app connects to now
+  w.x = files::randomHex(8), w.state = "asked", w.help = help;
+  w.timer = loop_.setTimer(setup_.helpMs, [this, host] {
+    const auto it = hosts_.find(host);
+    if (it == hosts_.end()) return;
+    Woken& late = it->second.wake;
+    late.timer = 0, late.help = 0;
+    late.waits.clear();
+    wakeOver(host, it->second);
+  });
+  askOthers(host, h, nullptr);
+}
+
+void Power::askOthers(const std::string& host, Host& h, Peer* one) {
+  const Json nets = adapters(h.report["facts"]);
   for (auto& p : peers_) {
-    if (p.second.host == host || !p.second.told) continue;
-    any = true;
+    if (p.second.host == host || !p.second.told || (one && one != &p.second)) continue;
+    h.wake.waits.insert(p.first), ++h.wake.asked;
     p.second.wire->talk(of("wake").set("x", h.wake.x).set("nets", nets));
   }
-  if (!any) return no(why.c_str());
-  h.wake.state = "asked";
+  if (h.wake.waits.empty()) return wakeOver(host, h);
+  tell(host);
+}
+
+void Power::wakeOver(const std::string& host, Host& h) {
+  Woken& w = h.wake;
+  if (w.state != "asked" || !w.waits.empty() || w.help > 0) return;
+  if (w.timer) loop_.cancel(w.timer);
+  w.timer = 0, w.state = "no";
+  tell(host);
 }
 
 void Power::tell(const std::string& host) {
@@ -606,7 +656,7 @@ void Power::tell(const std::string& host) {
   if (!h.wake.state.empty()) {
     Json nets = Json::array();
     for (const std::string& n : h.wake.nets) nets.push(n);
-    e.set("wake", Json::object().set("state", h.wake.state).set("why", h.wake.why).set("by", h.wake.by).set("at", h.wake.at).set("here", h.wake.here).set("nets", nets));
+    e.set("wake", Json::object().set("state", h.wake.state).set("why", h.wake.why).set("by", h.wake.by).set("asked", h.wake.asked).set("at", h.wake.at).set("here", h.wake.here).set("nets", nets));
   }
   tell_(e);
 }

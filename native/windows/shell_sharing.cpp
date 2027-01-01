@@ -48,6 +48,7 @@ std::wstring viewerText(const Json& v) {
   if (state == "retrying") return L"kapcsolat újra… " + widen(v["whyText"].str(""));
   if (state != "connected") return L"kapcsolódik…";
   std::wstring text = L"közvetlen mód · " + pathName(v["path"].str(""));
+  if (v["quiet"].b(false)) return text + L" · a képernyőt nem nézi"; // (it has the window about its start open)
   text += sound == "opus" ? L" · hang: Opus (veszteséges, gyors)" : sound == "flac" ? L" · hang: FLAC (veszteségmentes)" : L"";
   if (v["audioWhy"].isString()) text += L" – " + widen(v["audioWhy"].str(""));
   if (v["guest"].b(false)) text += L" · vendég (meghívóval), csak néz";

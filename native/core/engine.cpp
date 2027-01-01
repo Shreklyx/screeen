@@ -1436,6 +1436,7 @@ struct Engine::Impl {
     if (on == cfg.controlAllowed) return;
     cfg.controlAllowed = on;
     if (!on) denyControl("disabled");
+    for (const auto& kv : viewers) tellPassage(kv.second);
   }
 
   /** Whether the picture and the sound go out now. */
@@ -1450,7 +1451,7 @@ struct Engine::Impl {
     if (on == cfg.viewingAllowed) return;
     cfg.viewingAllowed = on;
     if (!on) denyControl("view");
-    for (const auto& kv : viewers) tellShown(kv.second);
+    for (const auto& kv : viewers) tellShown(kv.second), tellPassage(kv.second);
     tellLive();
     updateStreaming();
   }
@@ -1646,15 +1647,16 @@ struct Engine::Impl {
     if (!view || yes == view->allowed) return;
     view->allowed = yes;
     if (!yes) view->picture = false;
-    viewState(yes ? viewLive ? "Kép betöltése…" : pausedText() : pausedText());
+    viewState(yes && viewLive ? loadingText() : pausedText());
   }
+  std::string loadingText() const { return cfg.quiet ? "Kapcsolódás a géphez…" : "Kép betöltése…"; }
   std::string pausedText() const {
     return view && !view->allowed ? "A gép tulajdonosa most nem engedi a képernyő nézését. Ha engedi, itt lesz a kép." : "A megosztás szünetel. Amint folytatódik, itt lesz a kép.";
   }
 
   void onViewControl(const Json& c) {
     if (c["sound"].isObject()) return onHostSound(sound::sourceFrom(c["sound"]));
-    if (c["files"].isObject()) return onPassage(c["files"]["v"].num(0) >= 1);
+    if (c["files"].isObject()) return onPassage(c["files"]["v"].num(0) >= 1, true);
     if (c["view"].isBool()) return onShown(c["view"].b());
     if (c["typed"].isNumber()) return emit(Json::object().set("type", "typed").set("pieces", c["typed"].num()));
     if (c["screens"].isNumber()) {
@@ -1740,7 +1742,7 @@ struct Engine::Impl {
     return p == passages.end() || p->second.channel != channel || !ep ? nullptr : &p->second;
   }
 
-  void openPassage(const std::string& id, bool keeper, const std::string& peer, const std::string& name, bool allowed) {
+  void openPassage(const std::string& id, bool keeper, const std::string& peer, const std::string& name, bool allowed, bool control) {
     if (passages.count(id) || !ep || !ep->openBulk(id)) return;
     files::Wire::Out port; // (called on the exchange's thread)
     port.write = [this, id](int channel, Bulk::Stream stream, Bytes record) {
@@ -1759,7 +1761,7 @@ struct Engine::Impl {
     port.pasted = [this, id](int channel, uint32_t p, bool go, const std::string& why) {
       loop.post([this, id, channel, p, go, why] { if (passage(id, channel)) pasteMay(p, go, why); });
     };
-    passages[id].channel = cfg.exchange->open(std::move(port), keeper, peer, name, allowed);
+    passages[id].channel = cfg.exchange->open(std::move(port), keeper, peer, name, allowed, control);
     if (keeper) return tellControls(id);
     setGate();
     tellDriving();
@@ -1795,13 +1797,14 @@ struct Engine::Impl {
 
   // sharer: the device's app asks whether this one can; the channel is open here before it hears so
   void onPassageAsked(Viewer& v) {
-    if (cfg.exchange && controlSession(cfg.sessionType) && v.deviceAuth && !v.guest) openPassage(v.id, true, v.devicePub, v.deviceName, passageAllowed(v));
+    if (cfg.exchange && controlSession(cfg.sessionType) && v.deviceAuth && !v.guest) openPassage(v.id, true, v.devicePub, v.deviceName, passageAllowed(v), controlGiven());
     ep->sendControl(v.id, Json::object().set("files", Json::object().set("v", passages.count(v.id) ? 1 : 0)));
   }
   bool passageAllowed(const Viewer& v) const { return cfg.unattendedControl || v.saidYes; }
+  bool controlGiven() const { return cfg.controlAllowed && cfg.viewingAllowed; } // (its owner's switches: the devices may control it)
   void tellPassage(const Viewer& v) {
     auto p = passages.find(v.id);
-    if (p != passages.end()) cfg.exchange->allowed(p->second.channel, passageAllowed(v));
+    if (p != passages.end()) cfg.exchange->allowed(p->second.channel, passageAllowed(v), controlGiven());
   }
 
   // viewer: asks until it hears (a CTRL packet may be lost); an app from before this never answers
@@ -1814,15 +1817,15 @@ struct Engine::Impl {
     ask();
     passageTimer = loop.setTimer(500, [this, ask, tries = 0]() mutable {
       if (++tries <= 20) return ask();
-      onPassage(false);
+      onPassage(false, false);
     }, true);
   }
-  void onPassage(bool yes) {
+  void onPassage(bool yes, bool answered) {
     if (!passageTimer || !view) return;
     loop.cancel(passageTimer);
     passageTimer = 0;
-    if (yes) openPassage("host", false, view->hostDev, "", true);
-    else cfg.exchange->tooOld(view->hostDev);
+    if (yes) openPassage("host", false, view->hostDev, "", true, true);
+    else cfg.exchange->noPassage(view->hostDev, !answered);
   }
 
   /* ------------------------------------------------ sharer */
@@ -2564,7 +2567,7 @@ struct Engine::Impl {
       chatJoined(msg["id"].str(), msg);
       if (!msg["hostPresent"].b(false)) viewState("A megosztó épp nincs bent. Várakozás…");
       else if (!viewLive) viewState(pausedText());
-      else if (!(view && view->picture)) viewState("Csatlakozva. Kép betöltése…");
+      else if (!(view && view->picture)) viewState(cfg.quiet ? loadingText() : "Csatlakozva. " + loadingText());
     } else if (t == "error" && joinPending) {
       joinPending = false;
       std::string c = msg["code"].str();
@@ -2613,7 +2616,7 @@ struct Engine::Impl {
       viewLive = msg["live"].b(false);
       if (!viewLive) viewState(pausedText());
       else if (view && view->picture) viewState("", true);
-      else viewState("Kép betöltése…");
+      else viewState(loadingText());
     } else if (t == "host-away") {
       pairNonce.clear();
       pairHostDev.clear();

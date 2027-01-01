@@ -98,6 +98,12 @@ int main() {
   // the name in the control panel: by any of the computer's rooms
   CHECK(computerSharing(account, "def456") && (*computerSharing(account, "def456"))["name"].str("") == "ANNA-PC");
   CHECK(computerSharing(account, "abc123") && !computerSharing(account, "zzz999") && !computerSharing(account, "") && !computerSharing(Json(), "abc123"));
+  // one that shares nothing now is still known, by its device – what shares the room goes before it
+  const Json away = Json::parse("{\"computers\": [{\"id\": \"a\", \"name\": \"Irodai gép\", \"os\": \"windows\", \"online\": false},"
+                                "{\"id\": \"b\", \"name\": \"Laptop\", \"os\": \"mac\", \"online\": true, \"rooms\": [{\"code\": \"abc123\", \"kind\": \"remote\"}]}]}");
+  CHECK(!computerSharing(away, "def456") && computerWatched(away, "def456", "a") && (*computerWatched(away, "def456", "a"))["os"].str("") == "windows");
+  CHECK((*computerWatched(away, "abc123", "a"))["name"].str("") == "Laptop");
+  CHECK(!computerWatched(away, "def456", "") && !computerWatched(away, "def456", "c") && !computerWatched(Json(), "def456", "a"));
 
   // who may approve: an approved device, and only the one this app runs on
   const Json two = Json::parse(R"({"device":"b","devices":[{"id":"a","approved":true},{"id":"b","approved":false}]})");
@@ -109,6 +115,17 @@ int main() {
     {"id":"c","online":true,"own":false,"rooms":[{"code":"def456","kind":"remote"}]}]})");
   CHECK(waitsForYes(waits, "abc123") && !waitsForYes(waits, "def456") && !waitsForYes(waits, "zzz999") && !waitsForYes(Json(), "abc123"));
   CHECK(passText("k7x2pq9m4t") == "k7x2p-q9m4t" && passText("abc123") == "abc123");
+
+  // who is connected to an always-available computer: those who see its screen first
+  const auto viewers = [](const char* list) { return Json::parse(list); };
+  const Json phone = viewers(R"([{"device":"Anna telefonja","name":"anna"}])"), quiet = viewers(R"([{"device":"Anna MacBookja","quiet":true}])");
+  const Json both = viewers(R"([{"device":"Anna MacBookja","quiet":true},{"device":"Anna telefonja"}])"), none = Json::array();
+  CHECK(lookedAt(none, true) == lookedAt(none, false) && lookedAt(none, true) == lookedAt(Json(), true) && lookedAt(none, true).find("Gépek fülön") != std::string::npos);
+  CHECK(lookedAt(phone, true) == "Elérhető – most Anna telefonja nézi" && lookedAt(phone, false) == "Elérhető – Anna telefonja kapcsolódott, a képernyőt nem látja");
+  CHECK(lookedAt(quiet, true) == "Elérhető – Anna MacBookja kapcsolódott, a képernyőt nem nézi" && lookedAt(quiet, false) == "Elérhető – Anna MacBookja kapcsolódott, a képernyőt nem látja");
+  CHECK(lookedAt(both, true) == "Elérhető – most Anna telefonja nézi" && lookedAt(both, false) == "Elérhető – 2 eszköz kapcsolódott, a képernyőt nem látják");
+  CHECK(lookedAt(viewers(R"([{"name":"anna"},{}])"), true) == "Elérhető – most 2 eszköz nézi" && lookedAt(viewers(R"([{"quiet":true},{"quiet":true}])"), true) == "Elérhető – 2 eszköz kapcsolódott, a képernyőt nem nézik");
+  CHECK(deviceName(phone.items()[0]) == "Anna telefonja" && deviceName(viewers(R"([{"name":"anna"}])").items()[0]) == "anna" && deviceName(Json::object()) == "Egy eszköz");
 
   // nothing to read: nothing shown
   CHECK(computers(Json()).empty() && openRooms(Json::object()).empty() && devices(Json()).empty() && deviceNotice(Json()).empty());

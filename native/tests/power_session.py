@@ -186,6 +186,23 @@ def wake(dir):
         d.end()
 
 
+def watching(dir):
+    """The devices may watch it, not control it: then they neither look into its start nor start it again – from the moment on."""
+    d = Desk(dir, 'csaknezes', more=['--watch-only-at', 6])
+    try:
+        h = d.start()
+        v = d.phone()
+        check(v.wait(lambda: of(v).get('can'), 5), 'csak nézés: amíg irányíthatják, kérhető', of(v))
+        check(h.line('WATCH-ONLY', 10) == '' and v.wait(lambda: of(v).get('why') == 'control', 10), 'csak nézés: az irányítás kikapcsolása azonnal érvényes', of(v))
+        d.ask(v, restart='windows')
+        check(v.wait(lambda: steps(v) == ['no'], 5) and of(v)['way']['why'] == 'control' and not count(h, 'RESTART'), 'csak nézés: nem indul újra', of(v).get('way'))
+        h = d.home.host(*d.home.files('pc'), '--machine', d.facts, '--watch-only')
+        w = d.home.view(h, *d.home.files('phone'), '--quiet', seconds=8)
+        check(w.wait(lambda: of(w).get('why') == 'control', 8) and not count(h, 'LOOKED'), 'csak nézés: meg sem nézi magát', of(w))
+    finally:
+        d.end()
+
+
 def strangers(dir):
     """Who may not: where its owner wants to be asked first, who is not one of its devices – and an app that has none of this."""
     d = Desk(dir, 'idegenek', more=['--ask-control', 'no'])
@@ -220,6 +237,7 @@ def parts_of(dir):
         'quiet': lambda: quiet(dir),
         'firmware': lambda: firmware(dir),
         'wake': lambda: wake(dir),
+        'watching': lambda: watching(dir),
         'strangers': lambda: strangers(dir),
     }
 

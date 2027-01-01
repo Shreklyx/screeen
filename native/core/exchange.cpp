@@ -75,7 +75,7 @@ void Exchange::stop(const std::string& id) {
   loop_.post([this, id] { keeper_->stop(id); });
 }
 
-int Exchange::open(Wire::Out port, bool keeper, const std::string& peer, const std::string& name, bool allowed) {
+int Exchange::open(Wire::Out port, bool keeper, const std::string& peer, const std::string& name, bool allowed, bool control) {
   int channel;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -104,15 +104,15 @@ int Exchange::open(Wire::Out port, bool keeper, const std::string& peer, const s
     if (keeper) keeper_->opened(*c.wire, peer, name, allowed);
     else asker_->opened(*c.wire, peer);
     clip_->opened(*c.wire, keeper, peer, name);
-    power_->opened(*c.wire, keeper, peer, name, allowed);
+    power_->opened(*c.wire, keeper, peer, name, allowed && control);
   });
   return channel;
 }
 
-void Exchange::allowed(int channel, bool yes) {
+void Exchange::allowed(int channel, bool yes, bool control) {
   loop_.post([=] {
     keeper_->allowed(channel, yes);
-    power_->allowed(channel, yes);
+    power_->allowed(channel, yes && control);
   });
 }
 
@@ -176,10 +176,10 @@ void Exchange::locked(bool yes) {
   loop_.post([=] { power_->locked(yes); });
 }
 
-void Exchange::tooOld(const std::string& host) {
-  loop_.post([this, host] {
-    tell_(Json::object().set("type", "files").set("what", "there").set("host", host).set("files", false).set("why", "old"));
-    power_->tooOld(host);
+void Exchange::noPassage(const std::string& host, bool old) {
+  loop_.post([this, host, why = old ? "old" : "service"] {
+    tell_(Json::object().set("type", "files").set("what", "there").set("host", host).set("files", false).set("why", why));
+    power_->noPassage(host, why);
   });
 }
 

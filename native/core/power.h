@@ -12,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,7 @@ struct Setup {
   double waitsMs = 8000;      // … still here after so long: a program keeps the system waiting
   double notBegunMs = 20000;  // … and the system did not begin at all
   double silentMs = 6000;     // a computer that does not answer for so long has an app from before all this
+  double helpMs = 20000;      // another of the owner's computers that is to wake one is waited for so long
   // tests: this computer's networks, and what goes out on them
   std::function<std::vector<wake::Net>()> nets;
   std::function<bool(const wake::Net&, const uint8_t mac[6])> send;
@@ -65,8 +67,9 @@ class Power {
 
   /* the device that asks */
   void picture(int channel); // this session's first picture is here
-  void tooOld(const std::string& host); // its app is from before there was anything beside the picture
-  /** {host, check: true}; {host, restart: windows | firmware, near: true (somebody is at it)}; {host, wake: true};
+  void noPassage(const std::string& host, const char* why); // old: its app is from before all this; service: see exchange.h
+  /** {host, check: true}; {host, restart: windows | firmware, near: true (somebody is at it)}; {host, wake: true, help: n
+   *  (so many others of the owner's computers are being connected to, which may wake it: start_links.h)};
    *  {host, online: true | false} (as the account has it); {host, done: true} (what became of the last request is read);
    *  {host, forget: true}; {}: all once more. */
   void ask(const Json& request);
@@ -117,6 +120,9 @@ class Power {
     std::string x, state, why, by; // state: sent asked here · no
     double at = 0, here = 0;
     std::vector<std::string> nets;
+    int asked = 0, help = 0; // asked: so many others were asked for it; help: so many are still to come,
+    std::set<int> waits;     // and these sessions' answers
+    int timer = 0;
   };
   struct Host {
     Json report;
@@ -130,7 +136,10 @@ class Power {
   void heard(Peer& p, Host& h, const Json& m);
   void step(Host& h, const char* state, const char* why = "");
   void follow(Peer& p, Host& h);
-  void wakeUp(const std::string& host, Host& h);
+  void wakeUp(const std::string& host, Host& h, int help);
+  void askOthers(const std::string& host, Host& h, Peer* one); // (one: only that one)
+  void wakeOver(const std::string& host, Host& h); // nobody is left that could wake it
+  void putAway(Host& h);
   std::vector<std::string> sendTo(const Json& nets, std::string& why) const;
   void tell(const std::string& host);
   void keep();

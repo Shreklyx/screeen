@@ -299,3 +299,12 @@ static inline NSView* glassCapsule(NSView* content, CGFloat radius) {
   pin(content, v);
   return v;
 }
+
+/** Content that runs top-down (a screen's, what is scrolled). */
+@interface SSFlipped : NSView
+@end
+
+/** A settings group, as in System Settings: its rows one under the other, a line between them. */
+@interface SSGroup : NSView
+- (void)setRows:(NSArray<NSView*>*)rows;
+@end

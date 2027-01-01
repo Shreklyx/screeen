@@ -81,15 +81,18 @@ class Exchange {
 
   /* a session engine's */
   /** The channel is open at both ends; its number here. keeper: this is the computer that is controlled – peer: the key of
-   *  the device that controls it (proven), its name, and whether it may do anything now. Else peer is the computer's key. */
-  int open(files::Wire::Out port, bool keeper, const std::string& peer, const std::string& name = "", bool allowed = true);
-  void allowed(int channel, bool yes);
+   *  the device that came in (proven), its name, whether it may do anything now, and whether it may control this computer: who
+   *  only watches neither looks into its start nor has it start again. Else peer is the computer's key. */
+  int open(files::Wire::Out port, bool keeper, const std::string& peer, const std::string& name = "", bool allowed = true, bool control = true);
+  void allowed(int channel, bool yes, bool control);
+  void allowed(int channel, bool yes) { allowed(channel, yes, yes); }
   void record(int channel, Bulk::Stream stream, Bytes record);
   void room(int channel, uint64_t gone);
   /** … and is no more: when this returns nothing of the port is called again. */
   void close(int channel);
-  /** The other end's app does not have this (yet). */
-  void tooOld(const std::string& host);
+  /** There is no channel with it: its app does not have this yet (old) – or it is only shared by hand now, and what is beside
+   *  the picture belongs to an always-available computer. */
+  void noPassage(const std::string& host, bool old);
   /** The controlled computer: this device controls it now (its keyboard and mouse), or no longer. */
   void controls(int channel, bool yes);
   /** The one that controls: what is pressed goes there now (the window has the keyboard and the mouse), or no longer; a paste

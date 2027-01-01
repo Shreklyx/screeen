@@ -31,7 +31,7 @@ add_library(sscore STATIC
   core/names.cpp core/file_hash.cpp core/disk_$<IF:$<BOOL:${WIN32}>,win,posix>.cpp core/file_list.cpp core/file_move.cpp
   core/files.cpp core/files_keeper.cpp core/files_asker.cpp core/clip.cpp core/exchange.cpp
   # … a computer's own start: what it can, a restart, waking it
-  core/power.cpp core/wake.cpp)
+  core/power.cpp core/wake.cpp core/start_links.cpp)
 target_include_directories(sscore PUBLIC core)
 if(SS_TEST_BUILD)
   target_compile_definitions(sscore PUBLIC SS_TEST_BUILD)
@@ -178,13 +178,14 @@ if(SS_TESTS)
   target_link_libraries(route_test PRIVATE sscore)
   # what must arrive whole (files, the clipboard): the channel on made-up networks; names, hashes and the disk; files between
   # two ends, on real folders and a connection that is cut
-  foreach(t bulk_test disk_test files_test clip_test power_test)
+  foreach(t bulk_test disk_test files_test clip_test power_test start_links_test)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE sscore)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
   target_include_directories(clip_test PRIVATE common) # (what is said of all that)
   target_include_directories(power_test PRIVATE common)
+  target_include_directories(start_links_test PRIVATE common)
   if(WIN32)
     # … and Windows' timers: an app with its window minimized keeps them while somebody watches
     add_executable(win_timers_test tests/win_timers_test.cpp)

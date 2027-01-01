@@ -41,6 +41,7 @@ struct Page {
   std::string wayTitle, wayNote; // a restart that was asked for from here
   std::vector<Step> way;
   bool wayOver = false; // (it can be put away)
+  bool wayOpen = false; // (its desktop can be opened: nobody has looked at it since)
   std::string wake;     // what became of waking it
   bool wakeBad = false;
   std::string valuesTitle;
@@ -142,7 +143,7 @@ inline std::string rowWhy(const Json& r, const Json& facts, double now) {
 /** A restart that did not come about. */
 inline std::string refused(const std::string& why) {
   if (why == "offline") return "A gép most nem érhető el.";
-  if (why == "control") return "Ehhez irányítanod kell a gépet.";
+  if (why == "control") return "Ehhez engedély kell a gép irányítására.";
   if (why == "noright") return "A gépen bejelentkezett felhasználónak nincs joga újraindítani.";
   if (why == "service") return "Ehhez a gépen be kell kapcsolni az állandó elérést.";
   if (why == "legacy") return "Ez a Windows hagyományos BIOS-módban indul, onnan ez nem kérhető.";
@@ -151,7 +152,7 @@ inline std::string refused(const std::string& why) {
   if (why == "users") return "Más felhasználó is be van jelentkezve a gépen, ezért nem indult újra.";
   if (why == "busy") return "A gép már egy másik újraindítást hajt végre.";
   if (why == "near") return "Ehhez meg kell erősíteni, hogy van valaki a gépnél.";
-  if (why == "stopped") return "Az újraindítás elmaradt: a gépnél vagy egy program megállította.";
+  if (why == "stopped") return "A gépnél valaki vagy egy program megállította az újraindítást.";
   if (why == "notbegun") return "A Windows nem kezdte el az újraindítást.";
   if (why == "system") return "Ezen a gépen a Zeylu ezt nem tudja megtenni.";
   if (why == "old") return "Ezen a gépen a Zeylu régebbi változata fut, az ezt még nem ismeri.";
@@ -171,9 +172,45 @@ inline std::string stepText(const std::string& state, const std::string& why, bo
   return "";
 }
 
+/** A note over the computer's picture. tone: busy, good, bad. No title: nothing to say. */
+struct Note {
+  std::string title, text, tone;
+  int seconds = 0;
+  bool steps = false; // … with a button to this view, where the steps are
+};
+
+/** What a window with the computer's picture says when a restart has come further. was: the state before it. */
+inline Note noteOf(const std::string& was, const Json& way) {
+  const std::string state = way["state"].str("");
+  // (the first that is heard of it here may be long over – and what is over already is no news)
+  if (state == was || !(was == "sent" || was == "going" || was == "waits" || was == "gone" || was == "back" || was == "desk")) return {};
+  if (state == "going")
+    return {"A gép újraindul", way["how"].str("") == "firmware" ? "A Windows leáll, és a távoli kép megszűnik. A BIOS-ból a PC-nél tudsz kilépni." : "A Windows leáll. A kép eltűnik, és magától visszajön.", "busy", 8, true};
+  if (state == "waits") return {"A Windows még nem állt le", "Egy program a bezárására vagy a mentésre várhat. Ezt a gépnél kell eldönteni.", "busy", 15, true};
+  if (state == "no") return {"Az újraindítás elmaradt", refused(way["why"].str("")), "bad", 10, true};
+  if (state == "unsure") return {"Nem tudni, újraindul-e a gép", "Megszakadt a kapcsolat, mielőtt válaszolt volna. A Zeylu nem kéri újra.", "bad", 10, true};
+  if (state == "seen") return {"A gép újraindult", "Az asztala újra itt van.", "good", 6, false};
+  return {};
+}
+
+/** What such a window says in the picture's place while a restart runs ("": what it says otherwise). */
+inline std::string overPicture(const Json& way) {
+  const std::string state = way["state"].str("");
+  if (state == "sent") return "Az újraindítás kérése elküldve…";
+  if (state == "going") return "A gép újraindul: a Windows leáll.";
+  if (state == "waits") return "A Windows még nem állt le: egy program a bezárására vagy a mentésre várhat. Ezt a gépnél kell eldönteni.";
+  if (state == "gone")
+    return way["how"].str("") == "firmware" ? "A gép az UEFI menübe indul újra, a távoli kép megszűnt. A BIOS-ból a PC-nél tudsz kilépni. Amint a gép újra jelentkezik, a kép magától visszajön."
+                                            : "A kapcsolat az újraindítással megszűnt. Amint a gép újra jelentkezik, a kép magától visszajön.";
+  if (state == "back") return "A gép újra jelentkezett. A kép a feloldás vagy a bejelentkezés után jön vissza.";
+  if (state == "desk") return "A gép újra jelentkezett. Kép betöltése…";
+  return "";
+}
+
 inline std::string wakeText(const Json& w, double now) {
   const std::string state = w["state"].str(""), why = w["why"].str(""), by = w["by"].str("");
-  if (state == "asked") return "Egy másik géped kapta a kérést, hogy ébressze fel. Még nem válaszolt.";
+  if (state == "asked" && !(w["asked"].num(1) > 0)) return "Ez az eszköz most nem a gép hálózatán van. Kapcsolódás egy másik gépedhez, amelyik felébresztheti…";
+  if (state == "asked") return w["asked"].num(1) > 1 ? "Más gépeid kapták a kérést, hogy ébresszék fel. Még nem válaszoltak." : "Egy másik géped kapta a kérést, hogy ébressze fel. Még nem válaszolt.";
   if (state == "sent" || state == "here") {
     std::string nets;
     for (const Json& n : w["nets"].items()) nets += (nets.empty() ? "" : ", ") + n.str("");
@@ -214,8 +251,9 @@ inline Page page(const Json& of, const std::string& name, bool online, double no
   p.line = local                                    ? "Ez a gép. Az ellenőrzés semmit nem kapcsol be rajta, és nem indítja újra."
            : can && of["locked"].b(false)           ? "Kapcsolódva. Zárolva van, vagy még nem léptek be rajta."
            : can                                    ? "Kapcsolódva. Az asztala elérhető."
-           : open && whyNot == "control"            ? "Ehhez a nézethez irányítanod kell a gépet."
+           : open && whyNot == "control"            ? "Ehhez a nézethez engedély kell a gép irányítására."
            : open && whyNot == "system"             ? "Ezen a gépen a Zeylu ezt nem tudja megnézni."
+           : open && whyNot == "service"            ? "Ehhez a nézethez a gépen be kell kapcsolni az állandó elérést."
            : open && whyNot == "old"                ? "Ezen a gépen a Zeylu régebbi változata fut, az ezt még nem ismeri. Frissítsd ott az alkalmazást, aztán kapcsold be újra az állandó elérést."
            : online && !says.empty()                ? says
            : open || online                         ? "Kapcsolódás…"
@@ -243,6 +281,7 @@ inline Page page(const Json& of, const std::string& name, bool online, double no
     bool address = false;
     for (const Json& n : facts["nets"].items()) address = address || (!n["mac"].str("").empty() && n["can"].b(true));
     button("wake", "Ébresztés", open || online                          ? "A gép elérhető, nem kell ébreszteni."
+                                : running                               ? "A gép most indul újra."
                                 : of["wake"]["state"].str("") == "asked" ? "Az ébresztés folyamatban van."
                                 : !address                              ? wakeText(Json::object().set("why", "unknown"), now)
                                                                         : "");
@@ -272,6 +311,7 @@ inline Page page(const Json& of, const std::string& name, bool online, double no
       p.way.push_back({clock(ms), text, bad ? "bad" : last && running ? "now" : "done"});
     }
     p.wayOver = ws == "no" || ws == "unsure" || ws == "seen" || ws == "desk" || ws == "gone";
+    p.wayOpen = ws == "desk" && can;
     if (ws == "gone") p.wayNote = "Amint a gép újra jelentkezik, itt látszik. A Zeylu nem kéri újra az újraindítást.";
     else if (ws == "back") p.wayNote = "A kép a feloldás vagy a bejelentkezés után jön vissza.";
   }

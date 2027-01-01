@@ -112,7 +112,7 @@ struct Pc {
   }
 };
 
-double silentMs = 6000;
+double silentMs = 6000, helpMs = 20000;
 
 /** An app on a computer, or on a device. */
 struct App {
@@ -127,7 +127,7 @@ struct App {
     s.os = os, s.name = name, s.notes = folder.empty() ? "" : folder.string(), s.asks = asks;
     power::Setup p;
     if (pc) p.machine = pc->machine();
-    p.lookMs = 5, p.waitsMs = 60, p.notBegunMs = 120, p.silentMs = silentMs;
+    p.lookMs = 5, p.waitsMs = 60, p.notBegunMs = 120, p.silentMs = silentMs, p.helpMs = helpMs;
     p.nets = [this] {
       std::lock_guard<std::mutex> lock(m);
       return nets;
@@ -557,6 +557,77 @@ void waking() {
   rest(10);
   phone.ask(Json::object().set("wake", true));
   CHECK(until([&] { return phone.last()["wake"]["state"].str("") == "no"; }) && helper.packets() == 1, "engedély nélkül is küldött");
+
+  // two of them: the one that is not on its network is not the last word – in whichever order they answer
+  helper.x->allowed(over.cb, true);
+  App far1("Harmadik", "windows", testFolder(), nullptr, false);
+  far1.nets = {{"172.16.0.2", 16}};
+  {
+    Session second(phone, far1, "harmadik", true, "eszkoz-2");
+    CHECK(until([&] { return phone.last("harmadik")["open"].b() && phone.last("harmadik")["why"].str("") == "system"; }), "a másik segítő");
+    for (int i = 0; i < 20; ++i) {
+      phone.ask(Json::object().set("wake", true));
+      CHECK(until([&] { return phone.last()["wake"]["state"].str("") == "sent"; }) && phone.last()["wake"]["by"].str() == "Masik" && phone.last()["wake"]["asked"].num() == 2, "két segítővel: " + phone.last()["wake"].dump());
+    }
+    CHECK(!far1.packets(), "idegen hálózatra küldött");
+    helper.nets = {{"10.1.1.1", 8}};
+    phone.ask(Json::object().set("wake", true));
+    CHECK(until([&] { return phone.last()["wake"]["state"].str("") == "no"; }) && phone.last()["wake"]["why"].str() == "elsewhere", "egyik sem ott van: " + phone.last()["wake"].dump());
+    helper.nets = {{"192.168.7.2", 24}};
+  }
+  // one that the app only connects to now: waited for; once it is there it is asked
+  helpMs = 400;
+  App late("Késő", "web", "");
+  {
+    Session seen(late, win, "pc", true, "eszkoz-3");
+    CHECK(until([&] { return late.last()["report"].isObject(); }), "a harmadik eszköz jelentése");
+  }
+  CHECK(until([&] { return !late.last()["open"].b(); }), "a bontás");
+  const size_t had = helper.packets();
+  late.ask(Json::object().set("wake", true).set("help", 1));
+  CHECK(until([&] { return late.last()["wake"]["state"].str("") == "asked"; }) && late.last()["wake"]["asked"].num(-1) == 0, "nem várja meg: " + late.last()["wake"].dump());
+  {
+    Session now(late, helper, "masik", true, "eszkoz-3");
+    CHECK(until([&] { return late.last()["wake"]["state"].str("") == "sent"; }) && helper.packets() == had + 1, "a később jött segítővel: " + late.last()["wake"].dump());
+  }
+  // … and one that never comes, or goes without a word: that is said, too
+  const double t0 = nowMs();
+  late.ask(Json::object().set("wake", true).set("help", 1));
+  CHECK(until([&] { return late.last()["wake"]["state"].str("") == "no"; }) && nowMs() - t0 > 350, "sosem jött segítő: " + late.last()["wake"].dump());
+  helpMs = 20000;
+  App left("Elmenő", "web", "");
+  {
+    Session seen(left, win, "pc", true, "eszkoz-4");
+    CHECK(until([&] { return left.last()["report"].isObject(); }), "a negyedik eszköz jelentése");
+  }
+  Session dead(left, helper, "masik", true, "eszkoz-4");
+  CHECK(until([&] { return left.last("masik")["why"].str("") == "system"; }), "a segítő");
+  {
+    std::lock_guard<std::mutex> lock(dead.m);
+    dead.held = true; // (what is asked does not get there any more)
+  }
+  left.ask(Json::object().set("wake", true));
+  CHECK(until([&] { return left.last()["wake"]["state"].str("") == "asked"; }), "nem kérte meg");
+  rest(20);
+  dead.cut();
+  CHECK(until([&] { return left.last()["wake"]["state"].str("") == "no"; }), "a segítő elment, mégis várja: " + left.last()["wake"].dump());
+}
+
+void onlyWatching() { // the owner lets the devices watch, not control: nothing of this is theirs then
+  Pc pc;
+  App mac("Mac", "mac", testFolder()), win("PC", "windows", testFolder(), &pc, false);
+  Session s(mac, win);
+  CHECK(until([&] { return mac.last()["report"].isObject(); }), "nem jött meg a jelentés");
+  win.x->allowed(s.cb, true, false);
+  CHECK(until([&] { return !mac.last()["can"].b(true) && mac.last()["why"].str() == "control"; }), "a kikapcsolt irányítás nem látszik: " + mac.last().dump());
+  mac.ask(restart("windows"));
+  CHECK(until([&] { return mac.way() == "no"; }) && mac.last()["way"]["why"].str() == "control", "nem mondta meg: " + mac.last()["way"].dump());
+  s.say(1, Json::object().set("power", "restart").set("x", "00112233445566aa").set("how", "windows")); // (an app that asks all the same)
+  s.say(1, Json::object().set("power", "check"));
+  rest(30);
+  CHECK(pc.restarts.empty() && pc.looked == 1, "irányítás nélkül is újraindult vagy megnézte");
+  win.x->allowed(s.cb, true, true);
+  CHECK(until([&] { return mac.last()["can"].b(); }), "a visszakapcsolás nem látszik");
 }
 
 void notProven() { // it came back by itself, by its button, or much later: that proves nothing
@@ -673,7 +744,9 @@ void silent() {
     rest(80);
     CHECK(mac.last()["can"].b(false) && mac.last()["why"].str("x").empty(), mac.last().dump());
   }
-  mac.x->tooOld("regi"); // (there is not even a channel with it)
+  mac.x->noPassage("kezi", false); // (shared by hand, no channel with it)
+  CHECK(until([&] { return mac.last("kezi")["why"].str("") == "service" && mac.last("kezi")["open"].b(); }), mac.last("kezi").dump());
+  mac.x->noPassage("regi", true); // (not even an answer)
   CHECK(until([&] { return mac.last("regi")["why"].str("") == "old"; }), mac.last("regi").dump());
   mac.ask(Json::object().set("online", true), "regi");
   rest(10);
@@ -688,7 +761,7 @@ void silent() {
 int main(int argc, char** argv) {
   const std::pair<const char*, std::function<void()>> parts[] = {
       {"tables", tables}, {"rules", ruleCases}, {"packets", packets}, {"report", report}, {"kept", kept}, {"restart", [] { way("windows"); }}, {"firmware", [] { way("firmware"); }},
-      {"refusals", refusals}, {"broken", brokenOff}, {"replay", replay}, {"wake", waking}, {"proof", notProven}, {"hostile", hostile}, {"silent", silent}};
+      {"refusals", refusals}, {"broken", brokenOff}, {"replay", replay}, {"wake", waking}, {"proof", notProven}, {"watching", onlyWatching}, {"hostile", hostile}, {"silent", silent}};
   Loop::exactTimers = true;
   for (const auto& p : parts) {
     if (argc > 1 && std::strcmp(argv[1], p.first)) continue;

@@ -243,6 +243,26 @@ inline std::vector<Device> devices(const Json& account) {
   return out;
 }
 
+/** Who is connected to this computer, as the engine lists its viewers: the device's own name, kept where it was let in – not
+ *  the one its user writes in the chat. */
+inline std::string deviceName(const Json& viewer) {
+  const std::string device = viewer["device"].str(""), name = viewer["name"].str("");
+  return !device.empty() ? device : !name.empty() ? name : "Egy eszköz";
+}
+
+/** What an always-available computer says of itself while nobody controls it. viewers: those who are in now; seen: its owner
+ *  lets its screen be seen. */
+inline std::string lookedAt(const Json& viewers, bool seen) {
+  std::vector<std::string> watch, rest; // (… and those who only look at something else of it: power.h)
+  for (const Json& v : viewers.items()) (seen && !v["quiet"].b(false) ? watch : rest).push_back(deviceName(v));
+  const std::vector<std::string>& who = watch.empty() ? rest : watch;
+  if (who.empty()) return "Elérhető: a fiókod eszközei a Gépek fülön látják";
+  const bool one = who.size() == 1;
+  const std::string names = one ? who[0] : std::to_string(who.size()) + " eszköz";
+  if (!watch.empty()) return "Elérhető – most " + names + " nézi";
+  return "Elérhető – " + names + " kapcsolódott, a képernyőt nem " + (seen ? one ? "nézi" : "nézik" : one ? "látja" : "látják");
+}
+
 /** What the owner has to know about the devices, above the lists (empty: nothing). */
 inline std::string deviceNotice(const Json& account) {
   const auto list = devices(account);
@@ -266,6 +286,16 @@ inline const Json* computerSharing(const Json& account, const std::string& code)
   for (const Json& c : account["computers"].items())
     for (const Room& r : roomsOf(c))
       if (r.code == code) return &c;
+  return nullptr;
+}
+
+/** The one that is watched in this room – or, while it shares nothing (it starts again, its network is away), the one it is
+ *  known to be: `id`, its device. (none: nullptr) */
+inline const Json* computerWatched(const Json& account, const std::string& code, const std::string& id) {
+  if (const Json* c = computerSharing(account, code)) return c;
+  if (id.empty() || !account["computers"].isArray()) return nullptr;
+  for (const Json& c : account["computers"].items())
+    if (c["id"].str("") == id) return &c;
   return nullptr;
 }
 

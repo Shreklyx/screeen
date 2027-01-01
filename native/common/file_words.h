@@ -64,6 +64,7 @@ inline std::string noFiles(const std::string& why) {
   if (why == "off") return "Ezen a gépen nincs engedélyezve a fájlátvitel. A gép tulajdonosa a Zeylu beállításaiban, a „Fájlátvitel” kapcsolóval engedélyezheti.";
   if (why == "control") return "Ennek a gépnek a tulajdonosát minden alkalommal megkérdezzük. Kérj irányítást: ha engedélyezi, a fájlok is elérhetők.";
   if (why == "old") return "A másik gépen régebbi Zeylu fut, amely még nem tud fájlokat átvinni. Frissítsd ott az alkalmazást.";
+  if (why == "service") return "Fájlokat az állandó elérésen át lehet másolni. Ezen a gépen ez most nincs bekapcsolva.";
   if (why == "none") return "A gép tulajdonosa egyetlen mappát sem jelölt ki.";
   return "Most nincs kapcsolat ezzel a géppel.";
 }

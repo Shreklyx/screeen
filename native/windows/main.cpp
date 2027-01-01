@@ -4453,21 +4453,10 @@ void agentSignedOut(const std::string& why) {
              L"Az állandó elérés szünetel: lépj be újra a Zeylu appban.");
 }
 
-/** Who it is: the device's own name, kept where it was let in – not the one its user writes in the chat. */
-std::wstring agentName(const Json& v) {
-  const std::string device = v["device"].str(""), name = v["name"].str("");
-  return toW(!device.empty() ? device : !name.empty() ? name : "Egy eszköz");
-}
-
 std::wstring agentOnlineAs() {
   if (agent.locked) return L"Elérhető, a képernyő zárolva";
   if (!agent.controlId.empty()) return agent.controlBy + L" irányítja ezt a gépet";
-  const size_t n = agent.viewers.size();
-  if (n && !agent.smoke && !g.agentViewOn())
-    return n == 1 ? L"Elérhető – " + agentName(agent.viewers.items().front()) + L" kapcsolódott, a képernyőt nem látja" : L"Elérhető – " + std::to_wstring(n) + L" eszköz kapcsolódott, a képernyőt nem látják";
-  if (n == 1) return L"Elérhető – most " + agentName(agent.viewers.items().front()) + L" nézi";
-  if (n > 1) return L"Elérhető – most " + std::to_wstring(n) + L" eszköz nézi";
-  return L"Elérhető: a fiókod eszközei a Gépek fülön látják";
+  return toW(home::lookedAt(agent.viewers, agent.smoke || g.agentViewOn()));
 }
 
 /** … and files go on whatever else there is: said beside it. */
@@ -4504,7 +4493,7 @@ void agentAskControl(const Json& e) {
   }
   agent.askId = id;
   agent.askPrompt = prompt;
-  const std::wstring title = agentName(e) + L" szeretné irányítani ezt a gépet";
+  const std::wstring title = toW(home::deviceName(e)) + L" szeretné irányítani ezt a gépet";
   const wchar_t* text = L"Ha engeded, az egerét és a billentyűzetét ez a gép úgy kapja, mintha itt nyomnák. Az óra melletti ikonnál bármikor visszaveheted az irányítást.";
   int answer = IDNO;
   typedef HRESULT(WINAPI * AskFn)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
@@ -4595,7 +4584,7 @@ void agentEvent(const Json& e) {
     const std::string id = e["id"].str("");
     if (e["on"].b(false)) {
       agent.controlId = id;
-      agent.controlBy = agentName(e);
+      agent.controlBy = toW(home::deviceName(e));
       agentLog("CONTROL on");
       agentState(agentOnline(), agent.controlBy + L" átvette a gép irányítását.");
     } else {

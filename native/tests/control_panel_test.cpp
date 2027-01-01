@@ -46,7 +46,11 @@ int main() {
   p.update(in, day);
   CHECK(p.view().title == "A saját gépedet irányítod" && p.view().tone == Tone::On);
   CHECK(p.view().main.id.empty() && p.view().second.id == "pair"); // (still connecting: pairing is there if it has to be)
+  in.known = true;
+  CHECK(p.describe(in, day).main.id.empty() && p.describe(in, day).second.id.empty()); // (it let this one in before: its picture is only late)
   in.unpaired = true;
+  CHECK(p.describe(in, day).main.id == "pair" && p.describe(in, day).sub == "Az első alkalommal párosítani kell a két gépet."); // (… and does not any more)
+  in.known = false;
   CHECK(p.describe(in, day).main.id == "pair" && p.describe(in, day).sub == "Az első alkalommal párosítani kell a két gépet.");
   in.waiting = true; // (it would let us in, were this device approved)
   CHECK(p.describe(in, day).main.id == "pair" && p.describe(in, day).sub.find("még jóváhagyásra vár") != std::string::npos);
@@ -228,6 +232,12 @@ int main() {
   in.filesText = "Ezen a gépen nincs engedélyezve a fájlátvitel.";
   p.update(in, at + 95000);
   CHECK(p.log().size() == entries + 2 && p.log()[0].text == "A fájlátvitelt kikapcsolták" && p.log()[0].detail == in.filesText);
+
+  // its own start: a button where there is something to ask for
+  CHECK(p.view().power.id.empty());
+  in.start = true;
+  p.update(in, at + 95500);
+  CHECK(p.view().power.id == "power" && p.view().power.label == "Indítás és BIOS…" && p.log().size() == entries + 2);
 
   // one clipboard: only while this one drives the other, by both sides' switches; what stands against it, what can be done
   auto has = [](const View& v, const std::string& id) {

@@ -36,7 +36,7 @@ if(SS_TEST_BUILD)
 endif()
 
 add_executable(ScreenShareMac MACOSX_BUNDLE
-  main_mac.mm files_window.mm clip_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm audio_out_mac.mm ws_mac.mm ../common/pixel_lossless.cpp sign_local.sh
+  main_mac.mm views_mac.mm files_window.mm start_window.mm clip_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm audio_out_mac.mm ws_mac.mm ../common/pixel_lossless.cpp sign_local.sh
   ${SS_LOGIN_ITEMS} ${SS_STARTER} MenuBarTemplate.png MenuBarTemplate@2x.png app.icns ${SS_STRINGS})
 # the icon (icon.png is the same picture at 1024 px), its one-coloured form for the menu bar, and the name shown
 set_source_files_properties(MenuBarTemplate.png MenuBarTemplate@2x.png app.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
@@ -69,7 +69,7 @@ set_target_properties(ScreenShareMac PROPERTIES
   MACOSX_BUNDLE_SHORT_VERSION_STRING ${SS_VERSION})
 target_include_directories(ScreenShareMac PRIVATE . ../common)
 target_compile_definitions(ScreenShareMac PRIVATE SS_VERSION="${SS_VERSION}" SS_BUILD="${SS_BUILD}")
-set_source_files_properties(main_mac.mm files_window.mm clip_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm audio_out_mac.mm ws_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+set_source_files_properties(main_mac.mm views_mac.mm files_window.mm start_window.mm clip_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm audio_out_mac.mm ws_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_compile_options(ScreenShareMac PRIVATE -Wall -Wno-missing-field-initializers)
 set(SS_MAC_FRAMEWORKS
   "-framework CoreGraphics" "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
@@ -139,7 +139,7 @@ if(SS_TESTS)
   # question about a device that wants to be paired, the account gate and the control panel, the picture over the whole
   # screen and back (none shows a window)
   foreach(t picture_click agent account_panel full_screen)
-    add_executable(mac_${t}_test ${t}_test.mm files_window.mm clip_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm audio_out_mac.mm ws_mac.mm
+    add_executable(mac_${t}_test ${t}_test.mm views_mac.mm files_window.mm start_window.mm clip_mac.mm host_mac.mm inject_mac.mm layout_mac.mm capture_mac.mm player_mac.mm audio_out_mac.mm ws_mac.mm
       ../common/pixel_lossless.cpp)
     set_source_files_properties(${t}_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     target_include_directories(mac_${t}_test PRIVATE . ../common)
@@ -153,6 +153,13 @@ if(SS_TESTS)
   target_compile_options(mac_files_window_test PRIVATE -Wall -Wno-missing-field-initializers)
   target_link_libraries(mac_files_window_test PRIVATE sscore "-framework AppKit" "-framework QuartzCore" "-framework CoreImage" "-framework UniformTypeIdentifiers")
   add_test(NAME mac_files_window_test COMMAND mac_files_window_test)
+  # … and the „Indítás és BIOS” window: what is told of a computer is shown, a restart is asked about first (nothing is restarted)
+  add_executable(mac_start_window_test start_window_test.mm start_window.mm views_mac.mm)
+  set_source_files_properties(start_window_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+  target_include_directories(mac_start_window_test PRIVATE . ../common)
+  target_compile_options(mac_start_window_test PRIVATE -Wall -Wno-missing-field-initializers)
+  target_link_libraries(mac_start_window_test PRIVATE sscore "-framework AppKit" "-framework QuartzCore" "-framework CoreImage")
+  add_test(NAME mac_start_window_test COMMAND mac_start_window_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../..")
   # what is on a clipboard, read and written (on pasteboards of the test's own)
   add_executable(mac_clip_test clip_test.mm clip_mac.mm)
   set_source_files_properties(clip_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)

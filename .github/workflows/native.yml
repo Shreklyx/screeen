@@ -54,6 +54,7 @@ jobs:
           build/key_gate_test
           build/clip_words_test
           build/power_test
+          build/start_links_test
           build/power_words_test
           build/pc_text_test
           build/file_places_test
@@ -456,6 +457,7 @@ jobs:
           build/key_gate_test.exe
           build/clip_words_test.exe
           build/power_test.exe
+          build/start_links_test.exe
           build/power_words_test.exe
           build/pc_text_test.exe
           build/file_places_test.exe
@@ -909,6 +911,7 @@ jobs:
           build-arm64/key_gate_test
           build-arm64/clip_words_test
           build-arm64/power_test
+          build-arm64/start_links_test
           build-arm64/power_words_test
           build-arm64/pc_text_test
           build-arm64/file_places_test
@@ -927,6 +930,7 @@ jobs:
           mkdir -p mac-shots
           build-arm64/mac/mac_account_panel_test "$PWD/mac-shots"
           build-arm64/mac/mac_files_window_test "$PWD/mac-shots"
+          build-arm64/mac/mac_start_window_test "$PWD/mac-shots"
           # (clipboards of its own: this computer's is not looked at)
           build-arm64/mac/mac_clip_test
       # a pretended sound system (no device is touched, nothing is heard): a shared Windows computer's sound up to the
@@ -941,6 +945,10 @@ jobs:
       - name: "Mac app: a new account, the account's computers, pairing and control on a server that wants accounts"
         timeout-minutes: 4
         run: bash native/tests/mac_account_session.sh build-arm64 8160 3560 "$PWD/mac-shots"
+      # (a made-up computer: nothing is started again on this one)
+      - name: "Mac app: another computer started again from here, on a real server – its picture back in the window that stayed"
+        timeout-minutes: 4
+        run: bash native/tests/mac_start_session.sh build-arm64 8168 3568 "$PWD/mac-shots"
       - name: "The always-available Mac on a server that wants accounts: who comes in, what they may do, its sign-in and its room"
         timeout-minutes: 4
         run: bash native/tests/mac_agent_session.sh build-arm64 8164 3564

@@ -24,7 +24,7 @@ static Json toJson(const powerwords::Page& p) {
   if (!p.wayTitle.empty()) {
     Json way = Json::array();
     for (const auto& s : p.way) way.push(Json::array().push(s.time).push(s.text).push(s.kind));
-    j.set("way", way).set("wayTitle", p.wayTitle).set("wayNote", p.wayNote).set("wayOver", p.wayOver);
+    j.set("way", way).set("wayTitle", p.wayTitle).set("wayNote", p.wayNote).set("wayOver", p.wayOver).set("wayOpen", p.wayOpen);
   }
   if (!p.wake.empty()) j.set("wake", p.wake).set("wakeBad", p.wakeBad);
   for (const char* id : {"restart", "firmware"}) {
@@ -60,12 +60,24 @@ int main(int argc, char** argv) {
       if (!print) differ(c, "a sorok", rows.dump(), of["report"]["rows"].dump());
       of.set("report", Json(of["report"]).set("rows", rows));
     }
-    const Json now = toJson(powerwords::page(of, c["name"].str(""), c["online"].b(false), c["now"].num(0)));
+    Json now = toJson(powerwords::page(of, c["name"].str(""), c["online"].b(false), c["now"].num(0)));
+    if (of["way"].isObject()) {
+      now.set("over", powerwords::overPicture(of["way"]));
+      Json notes = Json::object(); // (after these states)
+      for (const char* was : {"", "sent", "seen"}) {
+        const powerwords::Note n = powerwords::noteOf(was, of["way"]);
+        if (!n.title.empty()) notes.set(was, Json::array().push(n.title).push(n.text).push(n.tone).push(n.seconds).push(n.steps));
+      }
+      now.set("notes", notes);
+    }
     if (print) out.push(Json(c).set("of", of).set("page", now));
     else
       for (const auto& part : now.fields()) differ(c, part.first.c_str(), part.second.dump(), c["page"][part.first].dump());
     if (!print && now.size() != c["page"].size()) differ(c, "a részek száma", std::to_string(now.size()), std::to_string(c["page"].size()));
   }
+  const Json seen = Json::object().set("state", "seen"); // (a note after every state of one that runs, and after no other)
+  for (const char* was : {"sent", "going", "waits", "gone", "back", "desk"}) bad += powerwords::noteOf(was, seen).title.empty();
+  for (const char* was : {"no", "unsure", "seen", "", "x"}) bad += !powerwords::noteOf(was, seen).title.empty();
   if (print) {
     std::printf("[\n");
     for (size_t i = 0; i < out.size(); i++) std::printf("  %s%s\n", out.items()[i].dump().c_str(), i + 1 < out.size() ? "," : "");

@@ -40,6 +40,8 @@
 //          looked at or started: what it says of itself (common/power_rules.h: facts). A restart is a line, RESTART windows or
 //          RESTART firmware, and who reads it ends this program; on the standard input: {"machine": {"refuses": why}} it does
 //          not, {"machine": {"ending": false}} somebody has stopped it, {"machine": {"facts": {…}}}, {"locked": true})]
+//         [--restarts MS (with --machine: so long after a restart was asked for this program is ended in the middle of whatever
+//          it does, as a system does that goes down – exit status 75: whoever runs it starts it again)]
 //         [--nets LIST (192.168.7.5/24,…: the networks this one is on. What wakes a computer is never sent: a line, WAKE …)]
 //         [--chacha] (ChaCha20-Poly1305 first, as a browser – else AEGIS-128L between two apps)
 //         [--aead NAME (measuring: this cipher alone: aegis-128l, aes-128-gcm, chacha20-poly1305)]
@@ -283,6 +285,7 @@ struct MadeUp {
   Json facts;
   std::string refuses;
   bool ending = false;
+  int restarts = 0; // (--restarts)
 };
 static power::Setup powerArg(int argc, char** argv, const std::shared_ptr<MadeUp>& pc) {
   power::Setup s;
@@ -309,6 +312,12 @@ static power::Setup powerArg(int argc, char** argv, const std::shared_ptr<MadeUp
     if (!pc->refuses.empty()) return pc->refuses;
     pc->ending = true;
     line(firmware ? "RESTART firmware" : "RESTART windows");
+    if (pc->restarts > 0)
+      std::thread([after = pc->restarts] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(after));
+        line("DOWN");
+        std::_Exit(75);
+      }).detach();
     return "";
   };
   s.machine.ending = [pc] {
@@ -341,6 +350,7 @@ static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
     std::ifstream in(arg(argc, argv, "--machine"), std::ios::binary);
     pc = std::make_shared<MadeUp>();
     pc->facts = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+    pc->restarts = std::atoi(arg(argc, argv, "--restarts", "0").c_str());
   }
   auto exchange = std::make_shared<Exchange>(s, [](const Json& e) {
     const std::string type = e["type"].str("");

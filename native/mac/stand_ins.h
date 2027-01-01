@@ -24,6 +24,7 @@
 #include "files_window.h"
 #include "host_mac.h"
 #include "inject_mac.h"
+#include "start_links.h"
 
 /* ---- the keychain: /usr/bin/false until standInKeychain() */
 
@@ -180,6 +181,19 @@ static bool standInTrusted(CFDictionaryRef = nullptr) { return standInAccess; }
 #define CGRequestScreenCaptureAccess standInScreenAccess
 #define AXIsProcessTrusted standInTrusted
 #define AXIsProcessTrustedWithOptions standInTrusted
+
+/* ---- the quiet connections of „Indítás és BIOS”: written down – and made only where a test has somebody to connect with */
+
+namespace ss::power {
+static bool standInQuietReal = false;
+static std::map<std::string, Links::Says> standInQuiet; // those that are on: the room, and who hears why there is none yet
+static std::shared_ptr<void> standInQuietly(EngineConfig config, const std::string& room, Links::Says says) {
+  standInQuiet[room] = says;
+  const std::shared_ptr<void> real = standInQuietReal ? quietly(std::move(config), room, std::move(says)) : nullptr;
+  return std::shared_ptr<void>(&standInQuiet, [room, real](void*) { standInQuiet.erase(room); });
+}
+}  // namespace ss::power
+#define quietly standInQuietly
 
 /* ---- the folders: this one's, gone with the test – and what the app would keep about its transfers, in there too */
 

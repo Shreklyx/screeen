@@ -52,6 +52,7 @@
     ["noFiles", "off", "Ezen a gépen nincs engedélyezve a fájlátvitel. A gép tulajdonosa a Zeylu beállításaiban, a „Fájlátvitel” kapcsolóval engedélyezheti."],
     ["noFiles", "control", "Ennek a gépnek a tulajdonosát minden alkalommal megkérdezzük. Kérj irányítást: ha engedélyezi, a fájlok is elérhetők."],
     ["noFiles", "old", "A másik gépen régebbi Zeylu fut, amely még nem tud fájlokat átvinni. Frissítsd ott az alkalmazást."],
+    ["noFiles", "service", "Fájlokat az állandó elérésen át lehet másolni. Ezen a gépen ez most nincs bekapcsolva."],
     ["noFiles", "none", "A gép tulajdonosa egyetlen mappát sem jelölt ki."],
     ["noFiles", "offline", "Most nincs kapcsolat ezzel a géppel."],
     ["leaving", 1, "Még tart egy átvitel ezzel a géppel. Kapcsolat nélkül megáll, de semmi sem vész el: a következő kapcsolatnál onnan folytatódik, ahol tartott."],
