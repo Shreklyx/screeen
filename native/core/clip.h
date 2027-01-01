@@ -154,6 +154,7 @@ class Clip {
   void tick();
   void copied(int channel, uint32_t n, std::shared_ptr<Content> c, uint32_t p);
   void look(Link& l, bool pressed, Seen then);
+  Then seen(int channel, Seen then, Look what);
   void taken(Link& l, uint64_t number, uint32_t base, std::shared_ptr<Content> c, bool pressed, const Seen& then);
   void send(Link& l, Json head, std::shared_ptr<Content> c);
   void arrived(Link& l, const Json& head, std::shared_ptr<Content> c);

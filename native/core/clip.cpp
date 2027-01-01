@@ -29,7 +29,8 @@ uint32_t whole(const Json& j) { // (0: none)
   const double n = j.num(0);
   return n >= 1 && n <= 4294967295.0 && n == std::floor(n) ? uint32_t(n) : 0;
 }
-Json clip(const char* what) { return Json::object().set("clip", what); }
+/** What is said to the other computer. (Not named as the namespace is: Microsoft's compiler takes that one in a lambda.) */
+Json word(const char* what) { return Json::object().set("clip", what); }
 
 /** As much of it as may go: what the least is lost with goes first. False: nothing of it. */
 bool trim(Content& c) {
@@ -195,7 +196,7 @@ void Clip::note(const Link& l) {
 void Clip::opened(Wire& wire, bool keeper, const std::string& peer, const std::string& name) {
   links_[wire.channel].reset(new Link(wire, keeper, peer, name));
   if (keeper) return tellThere(wire.channel);
-  if (!use_) wire.talk(clip("use").set("on", false));
+  if (!use_) wire.talk(word("use").set("on", false));
   note(*links_[wire.channel]);
 }
 
@@ -229,7 +230,7 @@ void Clip::ask(const Json& r) {
     } else if (l.second->peer == r["host"].str("") && usable(*l.second)) {
       l.second->fetch = ++n_;
       note(*l.second);
-      l.second->wire.talk(clip("get").set("p", l.second->fetch));
+      l.second->wire.talk(word("get").set("p", l.second->fetch));
     }
   }
 }
@@ -259,15 +260,15 @@ void Clip::tellThere(int channel) {
   timer_ = 0;
   if (const Link* now = link(driver_); now && shared(*now)) timer_ = loop_.setTimer(setup_.tickMs, [this] { tick(); }, true);
   const bool on = shared(*l);
-  if (l->waits && !on) l->wire.talk(clip("ready").set("p", std::exchange(l->waits, 0)).set("no", "closed"));
+  if (l->waits && !on) l->wire.talk(word("ready").set("p", std::exchange(l->waits, 0)).set("no", "closed"));
   if (!on) l->in = Bytes(), l->coming = 0;
   tell_(of(*l, "with").set("name", l->name).set("on", on));
-  if (!on) return l->wire.talk(clip("there").set("on", false).set("why", !desk_ ? "none" : !share_ ? "off" : l->apart ? "yours" : "control"));
+  if (!on) return l->wire.talk(word("there").set("on", false).set("why", !desk_ ? "none" : !share_ ? "off" : l->apart ? "yours" : "control"));
   atBoard([this, channel](Desk& d) -> Then {
     d.known = d.seen = d.board->number();
     return [this, channel, own = d.own] {
       Link* l = link(channel);
-      if (l && shared(*l)) l->wire.talk(clip("there").set("on", true).set("n", own));
+      if (l && shared(*l)) l->wire.talk(word("there").set("on", true).set("n", own));
     };
   });
 }
@@ -298,7 +299,7 @@ void Clip::tick() {
 void Clip::copied(int channel, uint32_t n, std::shared_ptr<Content> c, uint32_t p) {
   Link* l = link(channel);
   if (!l || !shared(*l)) return;
-  Json h = clip("set").set("n", n);
+  Json h = word("set").set("n", n);
   if (p) h.set("p", p);
   if (c->files.size() > kMostFiles) {
     c->files.clear();
@@ -357,7 +358,7 @@ void Clip::send(Link& l, Json head, std::shared_ptr<Content> c) {
   const std::pair<const char*, size_t> sizes[] = {{kParts[0], c->text.size()}, {kParts[1], c->html.size()}, {kParts[2], c->rtf.size()}, {kParts[3], c->picture.size()}};
   for (const auto& s : sizes)
     if (s.second) parts.push(Json::array().push(s.first).push(files::text(s.second)));
-  if (c->size()) l.wire.talk(clip("coming").set("n", head["n"]).set("base", head["base"]).set("p", head["p"]));
+  if (c->size()) l.wire.talk(word("coming").set("n", head["n"]).set("base", head["base"]).set("p", head["p"]));
   g->head = head.set("parts", parts).dump();
   putU32(g->length, uint32_t(g->head.size()));
   g->add(g->length, 4), g->add(g->head.data(), g->head.size());
@@ -434,18 +435,18 @@ void Clip::arrived(Link& l, const Json& head, std::shared_ptr<Content> c) {
   c->hidden = head["hidden"].b(false);
   const bool good = n && c->size() <= kMost && sound(*c);
   if (l.keeper) {
-    if (!shared(l)) return l.wire.talk(clip("no").set("n", n).set("why", "closed"));
+    if (!shared(l)) return l.wire.talk(word("no").set("n", n).set("why", "closed"));
     if (n <= l.last) return;
     l.last = n;
     auto answered = [this, channel, n](const std::string& no) {
       Link* l = link(channel);
       if (!l) return;
       l->got = std::max(l->got, n);
-      l->wire.talk(no.empty() ? clip("have").set("n", n) : clip("no").set("n", n).set("why", no));
+      l->wire.talk(no.empty() ? word("have").set("n", n) : word("no").set("n", n).set("why", no));
       if (!l->waits || l->waitsFor > l->got) return;
       // (what is there now is newer: that is pasted. Something else in its place is not)
       if (no.empty() || no == "newer") answer(*l);
-      else l->wire.talk(clip("ready").set("p", std::exchange(l->waits, 0)).set("no", no));
+      else l->wire.talk(word("ready").set("p", std::exchange(l->waits, 0)).set("no", no));
     };
     if (!good || !c->size()) return answered("rules");
     setup_.board->unfit(*c);
@@ -544,19 +545,19 @@ void Clip::said(int channel, const Json& m) {
     }
     if (what == "paste") {
       if (!p) return;
-      if (!shared(*l)) return l->wire.talk(clip("ready").set("p", p).set("no", "closed"));
+      if (!shared(*l)) return l->wire.talk(word("ready").set("p", p).set("no", "closed"));
       l->waits = p, l->waitsFor = n, l->waitsPlain = m["plain"].b(false);
       if (n <= l->got) answer(*l);
     } else if (what == "into") {
       auto say = [this, channel, p](Json m) {
         if (Link* l = link(channel)) l->wire.talk(m.set("p", p));
       };
-      if (!shared(*l)) return say(clip("into").set("no", "closed"));
+      if (!shared(*l)) return say(word("into").set("no", "closed"));
       atBoard([this, say, channel](Desk& d) -> Then {
         return [this, say, channel, path = d.board->front()] {
           files::Where in;
           const char* no = path.empty() ? "front" : rest_.writable ? rest_.writable(channel, path, in) : "off";
-          Json m = clip("into").set("name", in.name);
+          Json m = word("into").set("name", in.name);
           say(*no ? m.set("no", no) : m.set("place", in.place).set("way", files::wayOf(in.way)));
         };
       });
@@ -608,7 +609,7 @@ void Clip::said(int channel, const Json& m) {
 void Clip::answer(Link& l) {
   const int channel = l.wire.channel;
   const uint32_t p = std::exchange(l.waits, 0);
-  if (!l.waitsPlain) return l.wire.talk(clip("ready").set("p", p));
+  if (!l.waitsPlain) return l.wire.talk(word("ready").set("p", p));
   atBoard([this, channel, p](Desk& d) -> Then { // … only as text
     auto c = std::make_shared<Content>();
     const uint64_t now = d.board->number();
@@ -616,7 +617,7 @@ void Clip::answer(Link& l) {
     auto say = [this, channel, p](const char* no) {
       Link* l = link(channel);
       if (!l) return;
-      Json m = clip("ready").set("p", p);
+      Json m = word("ready").set("p", p);
       l->wire.talk(*no ? m.set("no", no) : m);
     };
     if (*no) return [say, no] { say(no); };
@@ -641,7 +642,7 @@ void Clip::use(bool on) {
   for (const auto& one : links_) {
     Link& l = *one.second;
     if (l.keeper) continue;
-    l.wire.talk(clip("use").set("on", on));
+    l.wire.talk(word("use").set("on", on));
     l.on = false, l.why = "yours"; // (until it answers)
     note(l);
     if (l.paste) over(l, true);
@@ -664,21 +665,23 @@ void Clip::driving(int channel, bool yes) {
   });
 }
 
+/** What was seen at the board, for the loop's own thread. */
+Clip::Then Clip::seen(int channel, Seen then, Look what) {
+  return [this, channel, then, what] {
+    if (Link* l = link(channel)) then(*l, what);
+  };
+}
+
 void Clip::look(Link& l, bool pressed, Seen then) {
   std::optional<uint64_t> going;
   if (l.sent > l.settled) going = l.sentNumber;
   atBoard([this, channel = l.wire.channel, peer = l.peer, pressed, then, going](Desk& d) -> Then {
-    auto say = [&](Look what) -> Then {
-      return [this, channel, then, what] {
-        if (Link* l = link(channel)) then(*l, what);
-      };
-    };
     const uint64_t now = d.board->number();
-    if (d.is(d.older, peer, now)) return say(Look::Same);
-    if (going && *going == now) return say(Look::Going);
-    if (!d.board->mayRead(pressed)) return say(Look::Closed);
+    if (d.is(d.older, peer, now)) return seen(channel, then, Look::Same);
+    if (going && *going == now) return seen(channel, then, Look::Going);
+    if (!d.board->mayRead(pressed)) return seen(channel, then, Look::Closed);
     auto c = std::make_shared<Content>();
-    if (!d.board->read(*c)) return say(Look::Closed);
+    if (!d.board->read(*c)) return seen(channel, then, Look::Closed);
     return [this, channel, now, base = d.base[peer], c, pressed, then] {
       if (Link* l = link(channel)) taken(*l, now, base, c, pressed, then);
     };
@@ -695,7 +698,7 @@ void Clip::taken(Link& l, uint64_t number, uint32_t base, std::shared_ptr<Conten
   if (!c->size()) return then(l, c->other ? Look::Other : Look::Nothing);
   l.sent = ++n_, l.sentNumber = number, l.went = about(*c);
   note(l);
-  Json h = clip("set").set("n", l.sent).set("base", base);
+  Json h = word("set").set("n", l.sent).set("base", base);
   if (c->hidden) h.set("hidden", true);
   send(l, h, c);
   then(l, Look::New);
@@ -753,11 +756,11 @@ void Clip::pasteSlowly(int channel, uint32_t p, bool plain) {
       case Look::Closed: return over(l, false, "closed-here");
       case Look::Big: return over(l, false, "big");
       case Look::Other: return over(l, false, "other"); // (what is there is older than that)
-      case Look::Files: return l.wire.talk(clip("into").set("p", p).set("count", l.files.size()));
+      case Look::Files: return l.wire.talk(word("into").set("p", p).set("count", l.files.size()));
       default: break;
     }
     if (!l.plain && l.settled >= l.sent) return over(l, true); // (it has all there is)
-    l.wire.talk(clip("paste").set("p", p).set("n", l.sent > l.settled ? l.sent : 0).set("plain", l.plain));
+    l.wire.talk(word("paste").set("p", p).set("n", l.sent > l.settled ? l.sent : 0).set("plain", l.plain));
   });
 }
 

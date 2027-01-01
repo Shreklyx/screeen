@@ -64,6 +64,7 @@ void fill(const struct stat& s, Entry& e) {
   e.hidden = s.st_flags & UF_HIDDEN;
 #else
   e.modified = int64_t(s.st_mtim.tv_sec) * 1000 + s.st_mtim.tv_nsec / 1000000;
+  e.hidden = false; // (there is only the name's dot here: the one who asks looks at that)
 #endif
   e.id = uint64_t(s.st_ino);
   e.runs = e.kind == Kind::File && (s.st_mode & S_IXUSR);

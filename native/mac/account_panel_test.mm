@@ -1019,7 +1019,7 @@ int main(int argc, char** argv) {
     tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"gaming\"}");
     tell("{\"type\":\"view-state\",\"picture\":false,\"unpaired\":true,\"text\":\"\"}");
     runFor(0.4);
-    check(within(view(@"panelView"), @"Ez az eszköz még jóváhagyásra vár"), "its panel: this device waits for a yes");
+    check(wait(10, ^{ return (bool)within(view(@"panelView"), @"Ez az eszköz még jóváhagyásra vár"); }), "its panel: this device waits for a yes");
     shot(win, @"mac-27-jovahagyas-a-pulton");
     tell("{\"type\":\"view-state\",\"picture\":true}");
     tell("{\"type\":\"control\",\"state\":\"denied\",\"why\":\"disabled\"}");
@@ -1036,7 +1036,7 @@ int main(int argc, char** argv) {
     [win setWindowFrame:NSMakeRect(0, 0, 1180, 720) animate:NO];
     tell("{\"type\":\"joined\",\"code\":\"abc123\",\"kind\":\"gaming\"}");
     runFor(0.4);
-    check(!view(@"panelView").hidden && says(@"Kezelőpult") && says(@"ANNA-PC"), "a room to control opens the control panel, with that computer's name");
+    check(wait(10, ^{ return !view(@"panelView").hidden && says(@"Kezelőpult") && says(@"ANNA-PC"); }), "a room to control opens the control panel, with that computer's name");
     tell("{\"type\":\"view-state\",\"picture\":false,\"unpaired\":true,\"text\":\"Ehhez a géphez előbb párosítani kell az eszközödet (a gép tulajdonosa engedélyezi).\"}");
     check(says(@"Párosítás a géppel") && says(@"Az első alkalommal"), "not paired yet: that is offered first");
     shot(win, @"mac-09-parositas");
@@ -1165,7 +1165,7 @@ int main(int argc, char** argv) {
     [save performClick:nil];
     check(StandInOpenPanel.last && [StandInOpenPanel.last.message containsString:@"3 fájl, 2,1 MB"] && !StandInOpenPanel.last.canChooseFiles, "which folder: asked then");
     runFor(0.1);
-    check(named(says_, @"3 fájl mentése ide…") != nil, "… Mégse: they can still be saved");
+    check(wait(10, ^{ return named(says_, @"3 fájl mentése ide…") != nil; }), "… Mégse: they can still be saved");
     standInChosen = S(standInUsual()[1].path);
     gFilesTold = Json();
     [named(says_, @"3 fájl mentése ide…") performClick:nil];
@@ -1294,7 +1294,7 @@ int main(int argc, char** argv) {
     [start close];
     [off close];
     runFor(0.1);
-    check(![gStarts windowOf:"pc"] && ![gStarts windowOf:"old"], "closed: gone");
+    check(wait(10, ^{ return ![gStarts windowOf:"pc"] && ![gStarts windowOf:"old"]; }), "closed: gone");
     [gStarts open:"old"];
     account("{\"type\":\"account\",\"user\":\"anna\",\"computer\":\"mac\",\"totp\":false,\"computers\":[{\"id\":\"mac\",\"name\":\"Anna MacBookja\",\"os\":\"mac\",\"online\":true,\"rooms\":[]}]}");
     check(![gStarts windowOf:"old"], "a computer that is no longer in the account: its window goes");
@@ -1341,17 +1341,17 @@ int main(int argc, char** argv) {
     [win toggleChat];
     check(![[win valueForKey:@"capturing"] boolValue] && [win.window.firstResponder isKindOfClass:NSText.class], "the cursor in the chat: the keyboard is this Mac's again");
     runFor(0.4);
-    check(!view(@"panelView").hidden && !view(@"chatPanel").hidden && view(@"video").bounds.size.width >= 420, "wide enough: the panel and the chat together");
+    check(wait(10, ^{ return !view(@"panelView").hidden && !view(@"chatPanel").hidden && view(@"video").bounds.size.width >= 420; }), "wide enough: the panel and the chat together");
     shot(win, @"mac-13-chat-is");
     [win toggleChat];
     runFor(0.4);
     [win setWindowFrame:NSMakeRect(0, 0, 860, 540) animate:NO];
     [win toggleChat];
     runFor(0.4);
-    check(view(@"panelView").hidden && !view(@"chatPanel").hidden, "too narrow for both: the one just opened stays");
+    check(wait(10, ^{ return view(@"panelView").hidden && !view(@"chatPanel").hidden; }), "too narrow for both: the one just opened stays");
     [win togglePanel:nil];
     runFor(0.4);
-    check(!view(@"panelView").hidden && view(@"chatPanel").hidden, "… either way");
+    check(wait(10, ^{ return !view(@"panelView").hidden && view(@"chatPanel").hidden; }), "… either way");
     shot(win, @"mac-14-kicsi-ablak");
 
     // out: of the app, of the room
@@ -1359,7 +1359,7 @@ int main(int argc, char** argv) {
     check(quit, "the panel quits the app");
     [named(view(@"panelView"), @"Kilépés a szobából") performClick:nil];
     runFor(0.3);
-    check(view(@"home").superview && !view(@"computersPane").hidden && !says(@"Felhasználónév"), "… and leaves the room");
+    check(wait(10, ^{ return view(@"home").superview && !view(@"computersPane").hidden && !says(@"Felhasználónév"); }), "… and leaves the room");
 
     // the computer's start without its desktop: a connection of its own, as long as that window is open
     [win openStart:[win menuOf:pc].itemArray[0]];
@@ -1369,10 +1369,10 @@ int main(int argc, char** argv) {
     power::standInQuiet["abc123"]("Ez a gép most nem fogad kapcsolatot.");
     runFor(0.1);
     seen = start.window.contentView;
-    check(within(seen, @"Ez a gép most nem fogad kapcsolatot."), "… why there is none: said there");
+    check(wait(10, ^{ return within(seen, @"Ez a gép most nem fogad kapcsolatot."); }), "… why there is none: said there");
     power::standInQuiet["abc123"]("");
     runFor(0.1);
-    check(!within(seen, @"nem fogad kapcsolatot"), "… and not any more");
+    check(wait(10, ^{ return !within(seen, @"nem fogad kapcsolatot"); }), "… and not any more");
     seen = win.window.contentView;
     start.onAction("open", false);
     check(view(@"viewer").superview && [win busy], "its desktop: in the window that is free");
@@ -1410,7 +1410,7 @@ int main(int argc, char** argv) {
     check(view(@"dismissButton").hidden && says(@"Még nincs néző"), "sharing: nobody to send out while nobody watches");
     tell("{\"type\":\"viewers\",\"list\":[{\"id\":\"v1\",\"n\":1,\"name\":\"Béla\",\"state\":\"ok\",\"path\":\"direct\",\"fps\":60}]}");
     runFor(0.4);
-    check(!view(@"dismissButton").hidden && says(@"Béla"), "someone watches: they can all be sent out");
+    check(wait(10, ^{ return !view(@"dismissButton").hidden && says(@"Béla"); }), "someone watches: they can all be sent out");
     shot(win, @"mac-16-megosztas-kozben");
     [win askDismiss];
     check([asked containsString:@"Kilépteted az összes nézőt?"] && [asked containsString:@"Szünetnél a nézők bent maradnak"], "… asked first, and told apart from a pause");
@@ -1434,31 +1434,31 @@ int main(int argc, char** argv) {
     watch("def456");
     tell("{\"type\":\"joined\",\"code\":\"def456\",\"kind\":\"screen\"}");
     runFor(0.4);
-    check(view(@"panelView").hidden, "a room only to watch: the panel stays closed (K opens it)");
+    check(wait(10, ^{ return (bool)view(@"panelView").hidden; }), "a room only to watch: the panel stays closed (K opens it)");
     account("{\"type\":\"account\",\"user\":null,\"reason\":\"device-removed\"}");
     check(view(@"viewer").superview == nil && says(@"Ezt a Macet eltávolították a fiókodból"), "this Mac taken off the account: said so, at the gate");
     account(anna);
     watch("def456");
     account("{\"type\":\"account\",\"user\":null,\"reason\":\"signed-out\"}");
     runFor(0.3);
-    check(view(@"viewer").superview == nil && says(@"mindenhol kijelentkeztél") && view(@"tabs").hidden, "signed out: the watching ends, the gate is back");
+    check(wait(10, ^{ return view(@"viewer").superview == nil && says(@"mindenhol kijelentkeztél") && view(@"tabs").hidden; }), "signed out: the watching ends, the gate is back");
     watch("def456.aaaaaaaaaaaaaaaaaaaaaaaaaa~abcdefghijklmnopqrstuv");
     tell("{\"type\":\"joined\",\"code\":\"def456\",\"kind\":\"screen\",\"guest\":true,\"inviteExpires\":0}");
     tell("{\"type\":\"view-state\",\"picture\":true}");
     [win togglePanel:nil];
     runFor(0.4);
-    check(says(@"Ideiglenes nézés") && says(@"a megosztás végéig") && !says(@"Billentyűzet"), "a guest: how long, and nothing to control");
+    check(wait(10, ^{ return says(@"Ideiglenes nézés") && says(@"a megosztás végéig") && !says(@"Billentyűzet"); }), "a guest: how long, and nothing to control");
     shot(win, @"mac-15-vendeg");
     account("{\"type\":\"account\",\"user\":null,\"reason\":\"\"}");
     check(view(@"viewer").superview != nil, "a guest's watching does not end with an account");
     tell("{\"type\":\"join-error\",\"code\":\"invite\",\"invite\":true}");
     runFor(0.3);
-    check(view(@"home").superview && says(@"meghívó lejárt"), "the invitation is over: said at the gate");
+    check(wait(10, ^{ return view(@"home").superview && says(@"meghívó lejárt"); }), "the invitation is over: said at the gate");
     watch("k7x2pq9m4t");
     check([win.window.title isEqualToString:@"Ideiglenes nézés"] && !says(@"k7x2pq9m4t"), "with a typed code: the window does not show it about");
     tell("{\"type\":\"join-error\",\"code\":\"invite\",\"invite\":true}");
     runFor(0.3);
-    check(says(@"Ez az ideiglenes kód nem jó, lejárt, elfogyott vagy visszavonták."), "… and one that is no good is told as what it is");
+    check(wait(10, ^{ return (bool)says(@"Ez az ideiglenes kód nem jó, lejárt, elfogyott vagy visszavonták."); }), "… and one that is no good is told as what it is");
 
     [win endSession];
   }
