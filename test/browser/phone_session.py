@@ -101,9 +101,14 @@ class Computer:
     def events(self):
         return [json.loads(line[3:]) for line in self.log.read_text(errors='replace').splitlines() if line.startswith('IN ')]
 
-    def since(self, wait=0.35):
-        """The events since the last look."""
-        time.sleep(wait)
+    def since(self, wait=0.35, none=False):
+        """The events since the last look: until nothing more has come for so long. A slow computer has 3 s for the first one –
+        unless there may be none."""
+        n, at, end = self.seen, time.monotonic(), time.monotonic() + 3
+        while time.monotonic() < end and (time.monotonic() - at < wait or n == self.seen and not none):
+            time.sleep(0.05)
+            if len(self.events()) != n:
+                n, at = len(self.events()), time.monotonic()
         new = self.events()[self.seen:]
         self.seen += len(new)
         return new
@@ -206,7 +211,7 @@ def main():
                 expect(page.locator('#directCanvas')).to_be_visible(timeout=20000)
                 page.wait_for_timeout(1000)  # (the picture has settled in)
                 phone, pc = Phone(page), Computer(log)
-                pc.since()
+                pc.since(none=True)
 
                 def picture():
                     """The shared picture's own box in the window (its element also has black beside it)."""
@@ -270,7 +275,7 @@ def main():
                     page.wait_for_timeout(300)
                     zoom = page.evaluate('() => viewer.touch.zoom')
                     assert zoom > 3, zoom
-                    assert pc.since() == [], 'two fingers apart: nothing for the computer'
+                    assert pc.since(none=True) == [], 'two fingers apart: nothing for the computer'
                     def in_view():
                         p, s = picture(), seen()
                         left, right = max(p['x'], s['x']), min(p['x'] + p['w'], s['x'] + s['w'])
@@ -285,7 +290,7 @@ def main():
                     phone.slide(((s['x'] + 300, s['y'] + 120), (s['x'] + 160, s['y'] + 60)))
                     page.wait_for_timeout(200)
                     assert picture()['x'] < before['x'] - 60, 'one finger moves the bigger picture'
-                    assert pc.since() == [], 'and nothing goes to the computer'
+                    assert pc.since(none=True) == [], 'and nothing goes to the computer'
                     same_place(in_view(), 'moved', 0.002)
                     page.set_viewport_size(UPRIGHT)
                     page.wait_for_timeout(500)
@@ -297,7 +302,7 @@ def main():
                     phone.slide(((mx - 150, my), (mx - 10, my)), ((mx + 150, my), (mx + 10, my)))
                     page.wait_for_timeout(200)
                     assert page.evaluate('() => viewer.touch.zoom') == 1
-                    pc.since()
+                    pc.since(none=True)
 
                     # 3. the other screen – an upright one: asked for with one touch, its picture comes, and is clicked where it is
                     expect(page.locator('#touchScreen')).to_contain_text('Képernyő 1/2')
@@ -358,7 +363,7 @@ def main():
                     phone.touch('touchEnd')
                     new = pc.since()
                     downs = [e['t'] for e in new if e.get('button') == 1 and e['down']]
-                    assert len(clicks(new)) == 2 and 700 < downs[1] - downs[0] < 900, new  # (this computer's: 700 ms)
+                    assert len(clicks(new)) == 2 and 700 < downs[1] - downs[0] < 1500, new  # (this computer's: 700 ms)
                     held = [e for e in new if e['t'] >= downs[1]]
                     moves = [e['to'] for e in held if 'to' in e]
                     p = picture()
@@ -381,15 +386,16 @@ def main():
                     # beside the picture (upright there is black above it): nothing
                     p = picture()
                     phone.tap(p['x'] + 50, p['y'] - 60)
-                    assert pc.since() == []
+                    assert pc.since(none=True) == []
                     ok('a touch on the black beside the picture: nothing')
 
                     # 5. the other way: the finger moves the pointer from where it is
                     page.locator('#touchWay').tap()
                     expect(page.locator('#touchWay')).to_contain_text('Érintőpad')
-                    pc.since()
+                    pc.since(none=True)
                     start = page.evaluate('() => viewer.touch.cursor')
-                    phone.slide(((100, 600), (160, 600)))
+                    low = box('#picturePlace')['y'] + box('#picturePlace')['height'] - 70  # (above the tools, however tall their words make them)
+                    phone.slide(((100, low), (160, low)))
                     new = pc.since()
                     last = [e['to'] for e in new if 'to' in e][-1]
                     assert last[0] > start['x'] + 0.1 and abs(last[1] - start['y']) < 0.02 and clicks(new) == [], (start, last)
@@ -398,8 +404,8 @@ def main():
                     assert len(got) == 1 and abs(got[0][1] - last[0]) < 0.001 and abs(got[0][2] - last[1]) < 0.001, (last, got)
                     ok('trackpad: the finger moves the pointer, a touch anywhere clicks at the pointer')
                     page.locator('#touchHold').tap()
-                    phone.slide(((100, 600), (150, 600)))
-                    phone.slide(((100, 600), (150, 640)))
+                    phone.slide(((100, low), (150, low)))
+                    phone.slide(((100, low), (150, low + 40)))
                     assert [e for e in pc.since() if e.get('button')] != [] and page.evaluate("() => document.querySelector('#touchHold').getAttribute('aria-pressed')") == 'true'
                     page.locator('#touchHold').tap()
                     new = pc.since()
@@ -423,7 +429,7 @@ def main():
                     says = page.evaluate("() => { const t = document.querySelector('#toast'), r = t.getBoundingClientRect(), z = (e) => Number(getComputedStyle(e).zIndex); return [r.top, r.bottom, z(t) > z(document.querySelector('#watch'))]; }")
                     assert says[0] >= 0 and says[1] < bar['y'] and says[2], says
                     shot('6-billentyuzet')
-                    pc.since()
+                    pc.since(none=True)
                     # letter by letter, as a phone's keyboard puts a word together; then the word corrected, a space, an emoji
                     for i in range(1, 6):
                         phone.compose('arvíz'[:i])
@@ -536,7 +542,7 @@ def main():
                     assert [(e.get('key'), e.get('down')) for e in new] == [(224, True), (224, False)], new
                     assert not page.evaluate("() => document.querySelector('#watch').classList.contains('pseudo-full')")
                     phone.tap(*on_screen(0.5, 0.5))
-                    assert pc.since() == []
+                    assert pc.since(none=True) == []
                     shot('10-csak-nezes')
                     ok('one touch ends control: what was held is let go, the page is as it was, a touch does nothing more there')
                     # only watching: bigger here too

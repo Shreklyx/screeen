@@ -260,6 +260,7 @@ def main():
                     expect(page.locator('#toast')).to_contain_text('A gép újraindult. Az asztala újra itt van.')
                     expect(page.locator('#viewerLive')).to_have_text('ÉLŐ')
                     shot('3-ujra-itt')
+                    page.mouse.move(600, 420)  # (the page's controls are seen for 2.5 s after the mouse was)
                     page.locator('#btnStart').click()
                     expect(box().locator('#startsWay li')).to_have_count(5)
                     assert steps()[:4] == ['Kérés elküldve', 'A gép elfogadta, a Windows leáll', 'A kapcsolat megszűnt', 'A gép újra jelentkezett, az asztala elérhető'] and re.fullmatch(r'Megérkezett az első friss kép\. Kép nélkül: \d+ mp', steps()[4]), steps()

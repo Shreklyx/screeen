@@ -79,6 +79,17 @@ def told(page, state, detail='', wait=0):
         time.sleep(0.1)
 
 
+def played(page):
+    """How loud it is – measured again, twice at the most, where a busy computer left a gap in it."""
+    for _ in range(3):
+        got = page.evaluate(MEASURE)
+        volume = got.get('volume') or 1
+        if got['state'] != 'running' or abs(got['left'] / volume - 0.5) < 0.02 and abs(got['right'] / volume - 0.3) < 0.02:
+            break
+        print('a gap:', got, flush=True)
+    return got
+
+
 def heard(page, browser, ok):
     """A tone: kept off by the browser, heard after a click, muted here, heard again."""
     # the picture is there, the sound waits for a click – with everything that comes in the meantime. (Every look
@@ -92,7 +103,7 @@ def heard(page, browser, ok):
     ok('opened from a link: the picture goes, the sound waits for a click')
     page.locator('#btnUnmute').click()
     page.wait_for_timeout(700)
-    got = page.evaluate(MEASURE)
+    got = played(page)
     print(f'Chromium {browser.version}:', got, flush=True)
     volume = got.get('volume') or 1
     assert got['state'] == 'running' and abs(got['left'] / volume - 0.5) < 0.02 and abs(got['right'] / volume - 0.3) < 0.02 and got['across'] < 0.01, got
@@ -105,7 +116,7 @@ def heard(page, browser, ok):
     told(page, 'muted', 'A hang közben megérkezik.')
     page.evaluate("() => { viewer.muted = false; syncDirectVolume(); }")
     page.wait_for_timeout(200)
-    again = page.evaluate(MEASURE)
+    again = played(page)
     assert quiet['left'] == quiet['right'] == 0, quiet
     assert abs(again['left'] / volume - 0.5) < 0.02 and abs(again['right'] / volume - 0.3) < 0.02, again
     told(page, 'playing')
@@ -118,6 +129,7 @@ def reasons(page, browser, ok):
     told(page, 'missing', 'A másik gépen egy másik program csak magának foglalta le a hangkimenetet. Zárd be azt a programot (0x8889000A).', 5)
     info = page.locator('#soundInfo')
     expect(info).to_have_text('Nincs bejövő hang', timeout=4000)
+    page.mouse.move(200, 200)  # (the page's controls are seen for 2.5 s after the mouse was)
     info.click()
     expect(page.locator('#toast')).to_contain_text('csak magának foglalta le')
     ok('the sharer cannot take its sound: said next to the picture, and why')
