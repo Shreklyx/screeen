@@ -4,6 +4,22 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
+## 2027-01-01 (noon) — the page's „Indítás és BIOS”; GitHub's run 161 and its repair (Claude Code)
+
+**Run 161 (`e81623a`) published nothing**: the server's and the website's checks were green, the apps' build failed in all three jobs, so the released version stays 2.2.160. What was wrong, and is put right here:
+
+- **Linux:** `disk_test` – a file that got its final name still counted as hidden there (`disk_posix.cpp`, `fill()`; only the Mac clears it by its own flag).
+- **Windows:** Microsoft's compiler, without `/permissive-`, took a function in a lambda for the namespace of the same name (`clip.cpp`), and stumbled over a lambda with a capture of its own inside two others. Written plainly now; the compile mode stays.
+- **Mac:** `mac_account_panel_test` waited 0.4 s for an animation that GitHub's slower Mac ends later. It waits for what it looks for.
+- **Found by reading the rest with Windows' eyes**, before it is run there for the first time: a transfer that was over, or waited, kept its source folders open – on Windows nobody could have renamed or removed them (`Tree::letGo`; `files_test let-go`, 8 of its 16 checks fail without it); folders deeper than 260 letters; a file exchanged between being looked at and opened; a virus scanner that holds a new file for a moment. And in the tests themselves: accented names as narrow literals, folders emptied while still held, links a user may not make.
+- **One run shows every fault now** (`.github/workflows/native.yml`): the compilers go on after an error, the steps go on after a failed one, and lists of checks run to their end through `native/tests/each.sh` (each at most five minutes). When something is published is unchanged: packages and `publish` need everything before them to be right.
+
+**The page's view** (`public/power-view.js`; the channel, words and logic are `bulk.js`, `exchange.js`, `power-words.js`, `power.js`): Gépek → a PC's card → „Indítás és BIOS…”, and the button beside the picture (on a phone in the bar). The same rows, sentences and questions as in the apps, held to the same fixture. A restart is followed in the box and over the picture, and the room's picture comes back into the open page. For a PC that is not being watched the page opens a connection for nothing else (`quiet`). A device that waits for approval is let in as soon as it is approved – in the page and in both apps.
+
+**Tried here (Apple M4), on a clean copy of this state:** `npm test` 388: 387 passed, 1 skipped. C++ server 60/60. CTest 63/63 (`files_test` 362 checks, `disk_test` 203, `power_test` 1845, `clip_test` about 2000: some of them are asked until they come true). `files_session.py` 35, `clip_session.py` 62, `power_session.py` 79, `mac_start_session.sh` 25, `mac_account_session.sh` 87, `mac_agent_session.sh` 68, `windows_screens_session.sh` 56, own devices 36, control 31, audio 12, invite 14, account 17, pairing 4, sharing 5; in Chrome 159 phone 31, control_native 15, **start_native 15 (new: from the list, beside the picture, waking, on a phone's screen)**, home 13, sound_native 7, own_native 6, sharing 4, to_native 2, pixel, account, audio_fixture. Windows x64 cross build only, without a warning.
+
+**Not tried:** anything of it on a real Windows, a real restart, a real phone, Safari, Firefox, Edge; the changed workflow on GitHub.
+
 ## 2027-01-01 — a computer's own start: „Indítás és BIOS” (Claude Code)
 
 In the engine and in both apps; the page has the channel, the words and the asking logic (`public/bulk.js`, `power-words.js`, `power.js`), its view comes next. **Nothing of it has met a real PC yet**: every trial below is against a made-up computer (`ss-cli --machine`).
