@@ -47,21 +47,26 @@ jobs:
           cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release > /dev/null
           cmake --build build-native --target ss-cli -j4 > /dev/null
           python test/browser/control_native.py "$PWD/build-native/ss-cli"
+      # (what follows is tried also after a fault above: one run shows all of them)
       # … and between the account's approved devices without pairing: one click, a waiting browser gets nothing, one taken
       # off the account is out at once
       - name: The account's own computer from a browser, without pairing
+        if: ${{ !cancelled() && hashFiles('build-native/ss-cli') != '' }}
         run: python test/browser/own_native.py "$PWD/build-native/ss-cli"
       # … its start („Indítás és BIOS”): what it can do, a restart and its way back, woken through another one – the computer
       # is made up, nothing is started again
       - name: The start of the account's computer from a browser
+        if: ${{ !cancelled() && hashFiles('build-native/ss-cli') != '' }}
         run: python test/browser/start_native.py "$PWD/build-native/ss-cli"
       # … and from a phone's browser (its size, its fingers, its keyboard's way of writing): where each touch lands, what
       # it means, what is typed; the tools and the keyboard never cover the picture
       - name: A phone as the computer's mouse and keyboard
+        if: ${{ !cancelled() && hashFiles('build-native/ss-cli') != '' }}
         run: python test/browser/phone_session.py "$PWD/build-native/ss-cli"
       # … and the computer's sound, with the time a Windows computer tells: measured where it leaves the page for the
       # speakers, left and right (that packets come says nothing: for four weeks every one of them was thrown away)
       - name: The computer's sound is heard in the browser
+        if: ${{ !cancelled() && hashFiles('build-native/ss-cli') != '' }}
         run: python test/browser/sound_native.py "$PWD/build-native/ss-cli"
 
   # The native server (server-cpp – not deployed yet, the Node server stays until this matches it):

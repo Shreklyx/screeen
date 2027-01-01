@@ -26,6 +26,9 @@ instead of 0.25), the repaired one passes; `clip_test` with a clock of 15.6 ms s
 side. What is **not** proven here: the Windows app's timers (read in the source, checked by GitHub's run) and `clip_test` on a real
 Windows. Nothing was tried on the owner's PC.
 
+The website's run ends no more with its first fault: the four checks after `control_native.py` (among them the new
+`start_native.py`) had been skipped in run 86, and run in any case now (`.github/workflows/web.yml`).
+
 ## 2027-01-01 (noon) — the page's „Indítás és BIOS”; GitHub's run 161 and its repair (Claude Code)
 
 **Run 161 (`e81623a`) published nothing**: the server's and the website's checks were green, the apps' build failed in all three jobs, so the released version stays 2.2.160. What was wrong, and is put right here:

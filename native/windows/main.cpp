@@ -4228,7 +4228,7 @@ int uiShots(const std::wstring& dir) {
   turns = 0;
   g.animate();
   const UINT_PTR beside = SetTimer(nullptr, 0, 50, [](HWND, UINT, UINT_PTR, DWORD) { turns++; });
-  pumpFor(600);
+  for (const double end = nowMs() + 3000; nowMs() < end && turns < 4;) pumpFor(50); // (some 60 ms each, where a frame is drawn quickly)
   KillTimer(nullptr, beside);
   check(("waiting for the picture: a timer gets its turn beside the circle, " + std::to_string(turns) + " times").c_str(), g.animTimer && turns >= 4);
   filesShots(snap, check);
