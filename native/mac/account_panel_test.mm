@@ -503,14 +503,15 @@ static void live(const std::string& server, const std::string& room) {
   check(wait(5, ^{ return within(note, @"Beillesztve ide: Irodai gép") && within(note, @"Innen: ez a Mac"); }), "… said where from and where to");
   check([logOf(@"pc.log") containsString:@"\"key\":224"] && ![logOf(@"pc.log") containsString:@"\"key\":227"], "… it got its own Ctrl for our ⌘");
   there(@"{\"board\":{\"text\":\"ott másoltam: ékezet és 😀\"}}");
-  check(wait(10, ^{ return [copied() isEqualToString:@"ott másoltam: ékezet és 😀"]; }) && within(note, @"Másolva innen: Irodai gép"), "copied there: it is on this Mac's clipboard");
+  check(wait(10, ^{ return [copied() isEqualToString:@"ott másoltam: ékezet és 😀"]; }), "copied there: it is on this Mac's clipboard");
+  check(wait(5, ^{ return within(note, @"Másolva innen: Irodai gép"); }), "… and it is said where from");
   [win press:paste];
   check(wait(10, ^{ return pastes() == 2; }) && pasted(@"ott másoltam"), "… and is still theirs, too: pasted there it is the same");
 
   // files copied there: into a folder chosen here – and by themselves, for ⌘V in the Finder, once this Mac is driven again
   NSString *photos = [shared stringByAppendingPathComponent:@"Nyári képek.zip"], *desk = S(standInUsual()[1].path);
   there([NSString stringWithFormat:@"{\"board\":{\"files\":[\"%@\"]}}", realPath(photos)]);
-  check(wait(10, ^{ return named(note, @"Mentés ide…") != nil; }) && named(panelView, @"1 fájl mentése ide…"), "a file copied there: it can be saved here");
+  check(wait(10, ^{ return named(note, @"Mentés ide…") && named(panelView, @"1 fájl mentése ide…"); }), "a file copied there: it can be saved here");
   standInChosen = desk;
   [named(note, @"Mentés ide…") performClick:nil];
   check(wait(20, ^{ return [[fm contentsAtPath:[desk stringByAppendingPathComponent:@"Nyári képek.zip"]] isEqualToData:big]; }), "… into the folder that is chosen, byte for byte");
@@ -535,14 +536,14 @@ static void live(const std::string& server, const std::string& room) {
   runFor(0.3);
   [win press:paste];
   check(wait(20, ^{ return [[NSString stringWithContentsOfFile:[shared stringByAppendingPathComponent:@"Ide/levél.txt"] encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"tőlem, neked\n"]; }), "a folder in front there: the file is in it");
-  check(within(note, @"Másolás ide: Irodai gép, Ide") && pastes() == 2, "… said where to; its apps get no paste of their own");
+  check(wait(5, ^{ return within(note, @"Másolás ide: Irodai gép, Ide"); }) && pastes() == 2, "… said where to; its apps get no paste of their own");
 
   // kept apart: with this Mac's switch, and by the other computer's owner
   [switched(panelView, @"Közös vágólap") performClick:nil];
   copyHere(@"ez itt marad");
   there(@"{\"board\":{\"text\":\"ez ott marad\"}}");
   [win press:paste];
-  check(wait(10, ^{ return pastes() == 3; }) && pasted(@"ez ott marad") && [copied() isEqualToString:@"ez itt marad"] && within(panelView, @"Ezen a gépen kikapcsoltad"), "switched off here: each has its own, and a paste there is that computer's");
+  check(wait(10, ^{ return pastes() == 3 && within(panelView, @"Ezen a gépen kikapcsoltad"); }) && pasted(@"ez ott marad") && [copied() isEqualToString:@"ez itt marad"], "switched off here: each has its own, and a paste there is that computer's");
   [switched(panelView, @"Közös vágólap") performClick:nil];
   check(wait(5, ^{ return [win panelInput].clip == "on"; }), "on again: the two agree on it once more");
   copyHere(@"ez már átmehet");

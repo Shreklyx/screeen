@@ -30,8 +30,8 @@
 //         [--input-blocked WHY (input not allowed here now, as a Mac without the Accessibility permission: control
 //          is refused with WHY, e.g. "permission")]
 //   both: [--files NOTES (files beside a control session: exchange.h. Asked on the standard input, a JSON a line – {"policy": …}
-//          at the computer they are on, a request at the one that controls –, told as FILES lines; NOTES: a folder for what
-//          outlives this run)] [--disk-mbps N (as if the disk took no more)]
+//          at the computer they are on, a request at the one that controls –, told as FILES lines; {"end": true}: that was
+//          all, its RESULT is told and it ends; NOTES: a folder for what outlives this run)] [--disk-mbps N (as if the disk took no more)]
 //         [--clip (with --files: a clipboard of its own, made up – never the real one. On the standard input: {"board": {"text",
 //          "html", "hidden", "picture": bytes, "files": [paths]}} its computer's apps copy that; {"front": folder}; {"asks": true}
 //          its system would ask before it is read; and at the one that controls: {"keys": "+224 +25 -25 -224"}, {"drive": true},
@@ -329,6 +329,11 @@ static power::Setup powerArg(int argc, char** argv, const std::shared_ptr<MadeUp
   return s;
 }
 
+/** A run is over before its time, cleanly – its results are still told: a host's by Ctrl+C / SIGTERM, with --files either's
+ *  by {"end": true}. */
+static volatile std::sig_atomic_t gStop = 0;
+static void onStopSignal(int) { gStop = 1; }
+
 /** --files NOTES (see above). */
 static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
   if (!flag(argc, argv, "--files")) return nullptr;
@@ -370,7 +375,8 @@ static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
         const Json j = Json::parse(rest.substr(0, at));
         const auto x = to.lock();
         if (!x) return;
-        if (clipLine(j)) continue;
+        if (j.has("end")) gStop = 1;
+        if (j.has("end") || clipLine(j)) continue;
         if (pc && j.has("machine")) {
           std::lock_guard<std::mutex> lock(pc->m);
           const Json& now = j["machine"];
@@ -529,10 +535,6 @@ struct Applied {
     return j;
   }
 };
-
-/** Ctrl+C / SIGTERM ends a host run early, cleanly: its SENT and INPUT lines still printed. */
-static volatile std::sig_atomic_t gStop = 0;
-static void onStopSignal(int) { gStop = 1; }
 
 static int host(int argc, char** argv) {
   const std::string hevcFile = arg(argc, argv, "--hevc");
@@ -1368,7 +1370,7 @@ static int view(int argc, char** argv) {
       if (!flag(argc, argv, "--keep-control")) engine.requestControl(false);
     }
   }
-  while (nowMs() - start < seconds * 1000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  while (nowMs() - start < seconds * 1000 && !gStop) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   {
     std::lock_guard<std::mutex> lock(engineMu);
     engineNow = nullptr;

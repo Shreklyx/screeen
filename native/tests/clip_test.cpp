@@ -74,6 +74,13 @@ std::string has(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
   return std::string(std::istreambuf_iterator<char>(f), {});
 }
+/** … and away with them: all that was open there is closed by now (on Windows something else may still look into a file for a
+ *  moment: a virus scanner). */
+void away(const fs::path& top) {
+  std::error_code e;
+  const bool gone = until([&] { return fs::remove_all(top, e), !e && !fs::exists(top, e); });
+  CHECK(gone, "something is still open in the test's folder: " + e.message());
+}
 
 /** Something done on a loop's thread, and waited for. */
 void on(Loop& loop, const std::function<void()>& fn) {
@@ -261,6 +268,13 @@ struct Session {
     a.x->paste(ca, ++p, plain);
     return p;
   }
+  /** Copied there, and that computer has seen it: what it says of it is on its way. */
+  void copyThere(const std::string& words) {
+    const int looked = b.paper->looked();
+    b.paper->copy(words);
+    CHECK(until([&] { return b.paper->looked() > looked; }), "what was copied there is not even looked at: " + words);
+    settle();
+  }
   size_t done() {
     std::lock_guard<std::mutex> lock(m);
     return pastes.size();
@@ -407,9 +421,7 @@ void crossing() {
 
   // copied here while theirs was on its way: that one is of no use any more, when we are not there to see it
   s.hold(1, true);
-  pc.paper->copy("onnan, lassan");
-  rest(30);
-  s.settle();
+  s.copyThere("onnan, lassan");
   s.drive(false);
   mac.paper->copy("itt, közben");
   s.hold(1, false);
@@ -418,10 +430,8 @@ void crossing() {
   // … and nothing was copied here since: it is still what the hand copied last
   s.drive(true);
   s.settle();
-  pc.paper->copy("Ctrl+C, és már kint is vagyok");
   s.hold(1, true);
-  rest(30);
-  s.settle();
+  s.copyThere("Ctrl+C, és már kint is vagyok");
   s.drive(false);
   s.hold(1, false);
   CHECK(until([&] { return mac.paper->words() == "Ctrl+C, és már kint is vagyok"; }), "copied there, and the window left at once: it is here");
@@ -594,7 +604,7 @@ void breaks() {
 }
 
 void hidden() {
-  Computer mac("mac", "", 80), pc("windows", "", 80);
+  Computer mac("mac", "", 400), pc("windows", "", 400);
   pc.paper->copy("ami ott volt");
   Session s(mac, pc);
   Content secret = text("Tit0k!");
@@ -615,7 +625,7 @@ void hidden() {
   mac.paper->copy(secret);
   CHECK(s.paste().go, "another one");
   pc.paper->copy("fontos, ott másolva");
-  rest(160);
+  rest(600);
   CHECK(pc.paper->words() == "fontos, ott másolva", "what was copied there since stays");
   // from there
   secret.text = "onnan-Tit0k";
@@ -824,7 +834,7 @@ void copiedFiles() {
     pc.paper->copy(some);
     CHECK(until([&] { return mac.last("came")["why"].str("") == "many"; }), "thousands of them: only that");
   }
-  fs::remove_all(top);
+  away(top);
 }
 
 /** Copied there, pasted here – in this computer's own file manager. */
@@ -944,7 +954,7 @@ void fetched() {
     t.settle();
     CHECK(mac.said("made", "files").empty() && mac.said("came").empty(), "switched off here: nothing comes");
   }
-  fs::remove_all(top);
+  away(top);
 }
 
 void hostile() {
@@ -1135,7 +1145,7 @@ void anyOrder(int rounds, unsigned seed) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  std::setvbuf(stdout, nullptr, _IONBF, 0); // (line by line is not for every system: Windows' C library ends the program for it)
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> all[] = {
       {"texts", texts}, {"asks", asks}, {"crossing", crossing}, {"while", onlyWhile}, {"pictures", pictures}, {"breaks", breaks}, {"hidden", hidden}, {"rights", rights},
@@ -1146,7 +1156,11 @@ int main(int argc, char** argv) {
     any = true;
     const double from = nowMs();
     const int before = failures;
-    one.second();
+    try {
+      one.second();
+    } catch (const std::exception& e) {
+      CHECK(false, std::string(one.first) + " ended early: " + e.what());
+    }
     std::printf("%s %s (%.0f ms)\n", failures == before ? "ok" : "HIBÁS", one.first, nowMs() - from);
   }
   std::printf("clip_test: %d ellenőrzés, %d hiba\n", checks, failures);

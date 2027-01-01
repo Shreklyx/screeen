@@ -4,6 +4,28 @@ See `RELEASE_VALIDATION.md` and `test/release/results/` for the actual new chang
 
 # Screeen Lossless Engine — Codex handoff (V0.3)
 
+## 2027-01-01 (evening) — GitHub's runs 162 (apps) and 86 (website): seven faults found and repaired (Claude Code)
+
+Both runs of `93a11a0` were red; nothing was published, the release stayed at 2.2.160. Everything had been compiled on all three
+systems. Two of the seven were faults of the product, one a test that had never run on Windows, four tests that measured a slow
+computer instead of the app.
+
+| Where | What was wrong | Repair |
+|---|---|---|
+| Windows, `--ui-shot` „files: a name typed is looked for in the folder” | **the app**: `paint()` asked for the next frame by invalidating its own window, so a paint was always due and Windows handed out no timer of any of its windows while something moved there (waiting for the picture, connecting again): the „Fájlok” search, the seconds of a wait, a note's end stood still | `native/windows/main.cpp`: `App::keepFrames()` – frames are asked for by the timer only; a new check counts a timer's turns beside the circle |
+| Website, `control_native.py` | **the page**: in full screen the opened bar squeezed the way back („vissza: bal Ctrl + bal Alt”) to nothing where letters are wider, since the „Indítás és BIOS” button; the words of „⤢ Kilépés” ran out of their button | `public/style.css`: the bar takes a second line, what is said of the picture gives way first, that button is as wide as its words |
+| Windows, `clip_test` (ended at once, 127) | `setvbuf(…, _IOLBF, 0)` ends a program of Microsoft's C library: the test had never run there | unbuffered; waits for what has to happen instead of 30 ms, its folder removed without exceptions |
+| Windows, `--ui-shot` „back: the log tells why” | looked at the log after another trial had written into it | looked at before |
+| Linux, `power_session.py` (`wake`) | read the answer in the same moment as the packet's line | waits for it |
+| Mac, `windows_sound_test viewer` | the made-up output took the sound little by little; Windows' engine takes a whole period at its turn. Woken 2–4 ms late the test itself put silence in | `native/windows/test/wasapi/play.cpp`: by whole periods |
+| Mac, `mac_account_session.sh` / `files_session.py` | looked at a note in the moment the clipboard changed / six parts at once on three processors, a viewer that lived 13 s, a copy that was over before the kill | waits; half as many parts at once as there are processors, the viewer ends when it is asked to (`{"end": true}`), a slower made-up disk |
+
+Proof here (Apple M4, macOS 27.3; **no Windows computer**): the page's fault came with Verdana as its font and is gone with it; the
+old made-up sound output with signals heard 2–4 ms late fails in the same scenes and with the same numbers as GitHub's Mac (0.08–0.19
+instead of 0.25), the repaired one passes; `clip_test` with a clock of 15.6 ms steps (as Windows') passed three times side by
+side. What is **not** proven here: the Windows app's timers (read in the source, checked by GitHub's run) and `clip_test` on a real
+Windows. Nothing was tried on the owner's PC.
+
 ## 2027-01-01 (noon) — the page's „Indítás és BIOS”; GitHub's run 161 and its repair (Claude Code)
 
 **Run 161 (`e81623a`) published nothing**: the server's and the website's checks were green, the apps' build failed in all three jobs, so the released version stays 2.2.160. What was wrong, and is put right here:

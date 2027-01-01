@@ -83,7 +83,7 @@ struct Client : Counted<IAudioClient3> {
   std::vector<uint8_t> buffer;
   UINT32 out = 0;          // the frames of the packet the app holds
   std::vector<float> queue; // (playing) what waits there, every channel
-  double drawnAt = 0;
+  int64_t turns = 0;       // (playing) how often the engine has come for it
 
   explicit Client(Place o) : at(std::move(o)) {}
   ~Client() override {
@@ -199,8 +199,8 @@ struct Client : Counted<IAudioClient3> {
     if (wantsEvent && !event) return AUDCLNT_E_EVENTHANDLE_NOT_SET;
     if (started) return AUDCLNT_E_NOT_STOPPED;
     count(true);
-    startedAt = drawnAt = nowMs();
-    taken = signalled = 0;
+    startedAt = nowMs();
+    taken = signalled = turns = 0;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE Stop() override {
@@ -227,18 +227,20 @@ struct Client : Counted<IAudioClient3> {
   /** (loopback) Something is played there: a program's sound, or the app's own silent stream. */
   bool playing() const { return !at->stuck && (!at->tones.empty() || at->playing > 0); }
 
-  /** (playing) What the speakers took since the last time. */
+  /** (playing) What Windows' engine took since the last time. It comes once in a period, takes a whole one – silence for what
+   *  is not there by then – and says so (the event): whoever plays has until its next turn to bring more, however late in
+   *  between it gets to it. */
   void draw() {
     if (!started || loopback || at->stuck) return;
-    const double t = nowMs();
-    const size_t n = size_t((t - drawnAt) * rate / 1000);
-    if (!n) return;
-    drawnAt += double(n) * 1000 / rate;
-    at->heardRate = rate;
-    const size_t ch = size_t(channels), have = std::min(n, queue.size() / ch);
-    for (size_t i = 0; i < n && at->heard.size() < 2u * 1000000; ++i)
-      for (size_t c = 0; c < 2; ++c) at->heard.push_back(i < have && c < ch ? queue[i * ch + c] : 0.0f);
-    queue.erase(queue.begin(), queue.begin() + long(have * ch));
+    const int64_t due = int64_t((nowMs() - startedAt) * rate / 1000 / period + 1e-6);
+    const size_t ch = size_t(channels);
+    for (; turns < due; ++turns) {
+      at->heardRate = rate;
+      const size_t have = std::min(size_t(period), queue.size() / ch);
+      for (size_t i = 0; i < period && at->heard.size() < 2u * 1000000; ++i)
+        for (size_t c = 0; c < 2; ++c) at->heard.push_back(i < have && c < ch ? queue[i * ch + c] : 0.0f);
+      queue.erase(queue.begin(), queue.begin() + long(have * ch));
+    }
   }
 
   /** When the event is signalled next (ms). */

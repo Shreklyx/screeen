@@ -177,7 +177,7 @@ def wake(dir):
         check(v.wait(lambda: of(v).get('open') is False, 15), 'ébresztés: a gép eltűnt', of(v))
         d.ask(v, wake=True)
         check(v.wait(lambda: count(v, 'WAKE ') == 1, 5) and v.line('WAKE ') == '192.168.7.0/24 A4:BB:6D:01:02:03', 'ébresztés: a közös hálózaton, a gép saját címére', v.line('WAKE ', 1))
-        check(of(v)['wake']['state'] == 'sent' and not of(v)['wake']['here'], 'ébresztés: elküldve – a gép még nem jelent meg', of(v).get('wake'))
+        check(v.wait(lambda: of(v).get('wake', {}).get('state') == 'sent', 5) and not of(v)['wake']['here'], 'ébresztés: elküldve – a gép még nem jelent meg', of(v).get('wake'))
         d.is_({**PC, 'woke': {'at': time.time() * 1000, 'by': 'lan', 'from': 'sleep'}})
         d.start()
         check(v.wait(lambda: of(v).get('wake', {}).get('state') == 'here', 30), 'ébresztés: megjelent', of(v).get('wake'))
