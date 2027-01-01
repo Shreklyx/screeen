@@ -36,10 +36,15 @@
 //          "html", "hidden", "picture": bytes, "files": [paths]}} its computer's apps copy that; {"front": folder}; {"asks": true}
 //          its system would ask before it is read; and at the one that controls: {"keys": "+224 +25 -25 -224"}, {"drive": true},
 //          {"paste": "plain"}. Told: BOARD {…} what came onto it, PASTED {…} what is on it when a paste is pressed)]
+//         [--machine FILE (with --files: this is a computer that can be asked to start again – made up, nothing of this one's is
+//          looked at or started: what it says of itself (common/power_rules.h: facts). A restart is a line, RESTART windows or
+//          RESTART firmware, and who reads it ends this program; on the standard input: {"machine": {"refuses": why}} it does
+//          not, {"machine": {"ending": false}} somebody has stopped it, {"machine": {"facts": {…}}}, {"locked": true})]
+//         [--nets LIST (192.168.7.5/24,…: the networks this one is on. What wakes a computer is never sent: a line, WAKE …)]
 //         [--chacha] (ChaCha20-Poly1305 first, as a browser – else AEGIS-128L between two apps)
 //         [--aead NAME (measuring: this cipher alone: aegis-128l, aes-128-gcm, chacha20-poly1305)]
 //         [--no-relay (straight to the other end only)] [--relay] [--turn] [--tcp] (that way only)
-//   view: [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
+//   view: [--quiet (neither picture nor sound: only for what goes beside them)] [--tcp] [--no-acks (frames not confirmed)] [--access PASSWORD (the room's entry password)]
 //         [--verify-pattern [--bars] (every picture exactly the host's fixture)]
 //         [--verify-card RUN (every picture exactly the card it says it is; missing, repeated ones counted)]
 //         [--decode (with it: H.265 too, by this computer's own decoder – how close each picture came)]
@@ -272,6 +277,48 @@ static bool clipLine(const Json& j) {
   return true;
 }
 
+/** --machine and --nets: a computer that is not this one. */
+struct MadeUp {
+  std::mutex m;
+  Json facts;
+  std::string refuses;
+  bool ending = false;
+};
+static power::Setup powerArg(int argc, char** argv, const std::shared_ptr<MadeUp>& pc) {
+  power::Setup s;
+  std::vector<wake::Net> nets;
+  std::istringstream list(arg(argc, argv, "--nets"));
+  for (std::string one; std::getline(list, one, ',');) nets.push_back({one.substr(0, one.find('/')), std::atoi(one.substr(one.find('/') + 1).c_str())});
+  s.nets = [nets] { return nets; };
+  s.send = [](const wake::Net& net, const uint8_t mac[6]) {
+    char b[40];
+    std::snprintf(b, sizeof b, " %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    line("WAKE " + net.name() + b);
+    return true;
+  };
+  if (!pc) return s;
+  const double started = double(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+  s.machine.started = [started] { return started; };
+  s.machine.facts = [pc] {
+    line("LOOKED");
+    std::lock_guard<std::mutex> lock(pc->m);
+    return pc->facts;
+  };
+  s.machine.restart = [pc](bool firmware) -> std::string {
+    std::lock_guard<std::mutex> lock(pc->m);
+    if (!pc->refuses.empty()) return pc->refuses;
+    pc->ending = true;
+    line(firmware ? "RESTART firmware" : "RESTART windows");
+    return "";
+  };
+  s.machine.ending = [pc] {
+    std::lock_guard<std::mutex> lock(pc->m);
+    return pc->ending;
+  };
+  s.machine.cancel = [] { line("CANCEL"); };
+  return s;
+}
+
 /** --files NOTES (see above). */
 static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
   if (!flag(argc, argv, "--files")) return nullptr;
@@ -289,8 +336,17 @@ static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
     clipboard.board = paper;
     clipboard.onBoard = [](std::function<void()> fn) { desk.post(std::move(fn)); };
   }
-  auto exchange = std::make_shared<Exchange>(s, [](const Json& e) { line((e["type"].str("") == "clip" ? "CLIP " : "FILES ") + e.dump()); }, clipboard);
-  std::thread([to = std::weak_ptr<Exchange>(exchange)] {
+  std::shared_ptr<MadeUp> pc;
+  if (flag(argc, argv, "--machine")) {
+    std::ifstream in(arg(argc, argv, "--machine"), std::ios::binary);
+    pc = std::make_shared<MadeUp>();
+    pc->facts = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+  }
+  auto exchange = std::make_shared<Exchange>(s, [](const Json& e) {
+    const std::string type = e["type"].str("");
+    line((type == "clip" ? "CLIP " : type == "power" ? "POWER " : "FILES ") + e.dump());
+  }, clipboard, powerArg(argc, argv, pc));
+  std::thread([to = std::weak_ptr<Exchange>(exchange), pc] {
     std::string rest;
     char b[4096];
 #ifdef _WIN32
@@ -304,7 +360,15 @@ static std::shared_ptr<Exchange> exchangeArg(int argc, char** argv) {
         const auto x = to.lock();
         if (!x) return;
         if (clipLine(j)) continue;
-        if (j.has("policy")) x->policy(j["policy"]);
+        if (pc && j.has("machine")) {
+          std::lock_guard<std::mutex> lock(pc->m);
+          const Json& now = j["machine"];
+          if (now.has("refuses")) pc->refuses = now["refuses"].str("");
+          if (now.has("ending")) pc->ending = now["ending"].b(false);
+          if (now.has("facts")) pc->facts = now["facts"];
+        }
+        else if (j.has("locked")) x->locked(j["locked"].b());
+        else if (j.has("policy")) x->policy(j["policy"]);
         else if (j.has("stop")) x->stop(j["stop"].str(""));
         else if (j.isObject()) x->ask(j);
       }
@@ -983,6 +1047,7 @@ static int view(int argc, char** argv) {
   if (!trusted.path.empty()) cfg.pairedDevice = [&trusted](const std::string& pub) { return trusted.find(pub); };
   cfg.testInputWithoutControl = flag(argc, argv, "--spoof-input");
   cfg.exchange = exchangeArg(argc, argv);
+  cfg.quiet = flag(argc, argv, "--quiet");
   const int controlMoves = std::atoi(arg(argc, argv, "--control", "0").c_str());
   const bool pair = flag(argc, argv, "--pair");
   std::atomic<bool> granted{false};

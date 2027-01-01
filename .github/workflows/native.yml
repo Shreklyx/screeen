@@ -53,6 +53,9 @@ jobs:
           build/clip_test
           build/key_gate_test
           build/clip_words_test
+          build/power_test
+          build/power_words_test
+          build/pc_text_test
           build/file_places_test
           build/file_panel_test
           build/route_test
@@ -84,6 +87,10 @@ jobs:
       - name: "One clipboard for the two computers: every way, everything that can be copied, what its owner allows"
         timeout-minutes: 4
         run: python3 native/tests/clip_session.py build 8964 4364
+      # (a made-up computer: nothing is started again here, and what would wake one is not sent)
+      - name: "A computer's own start: looked at without its picture, started again once and followed until it is back, woken"
+        timeout-minutes: 4
+        run: python3 native/tests/power_session.py build 8968 4368
       # The sound paths measured on this machine: raw PCM, FLAC, Opus 2.5 / 5 ms (delay, bitrate, CPU)
       - name: "Sound paths: PCM / FLAC / Opus measured"
         run: build/audio_bench 10
@@ -448,6 +455,9 @@ jobs:
           build/clip_test.exe
           build/key_gate_test.exe
           build/clip_words_test.exe
+          build/power_test.exe
+          build/power_words_test.exe
+          build/pc_text_test.exe
           build/file_places_test.exe
           build/file_panel_test.exe
           # (both mostly wait: side by side, and with nothing else going on)
@@ -466,6 +476,26 @@ jobs:
         timeout-minutes: 5
         shell: bash
         run: python native/tests/clip_session.py build 8964 4364
+      - name: "A computer's own start: looked at without its picture, started again once and followed until it is back, woken"
+        timeout-minutes: 5
+        shell: bash
+        run: python native/tests/power_session.py build 8968 4368
+      # (read only, a virtual machine here: what it can is not what the owner's own computer can)
+      - name: "Indítás és BIOS: what the app finds out about a real Windows"
+        shell: bash
+        run: |
+          build/windows/ScreenShare.exe --machine machine.json
+          python - <<'PY'
+          import json
+          j = json.load(open('machine.json', encoding='utf-8'))
+          f, rows = j['facts'], {r['id']: r['state'] + ' ' + r['why'] for r in j['rows']}
+          print(json.dumps(j, ensure_ascii=False, indent=1))
+          assert f['boot'] in ('uefi', 'legacy') and f['started'] > 1.7e12 and f['service'] == 'none', f
+          assert set(f['power']) >= {'s3', 's4', 'hiber', 's0ix'} and isinstance(f['right'], bool), f
+          assert f.get('maker') and f.get('biosVersion') and 'console' in f, 'the firmware tables were not read'
+          assert f['nets'] and all(len(n['mac']) == 17 for n in f['nets']), f['nets']
+          assert list(rows) == ['wake', 'poweron', 'restart', 'firmware', 'bios', 'picture', 'keys', 'back'], rows
+          PY
       - name: "Input latency: this computer's part and the whole way, measured under three loads"
         shell: bash
         run: native/tests/input_bench.sh build 8124 3524
@@ -878,6 +908,9 @@ jobs:
           build-arm64/clip_test
           build-arm64/key_gate_test
           build-arm64/clip_words_test
+          build-arm64/power_test
+          build-arm64/power_words_test
+          build-arm64/pc_text_test
           build-arm64/file_places_test
           build-arm64/file_panel_test
           build-arm64/route_test
@@ -917,6 +950,9 @@ jobs:
       - name: "One clipboard for the two computers: every way, everything that can be copied, what its owner allows"
         timeout-minutes: 4
         run: python3 native/tests/clip_session.py build-arm64 8964 4364
+      - name: "A computer's own start: looked at without its picture, started again once and followed until it is back, woken"
+        timeout-minutes: 4
+        run: python3 native/tests/power_session.py build-arm64 8968 4368
       - name: "The Windows app's screens on a server that wants accounts (drawn and pressed on this Mac: a simulation)"
         timeout-minutes: 4
         run: |

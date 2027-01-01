@@ -388,6 +388,7 @@ struct Engine::Impl {
     bool saidYes = false;      // … and the owner said yes to its control in this connection
     bool guest = false;    // came in with a temporary invitation: it only ever watches
     std::string invite;    // (which one)
+    bool quiet = false;    // one of our own devices that takes neither picture nor sound (EngineConfig::quiet)
   };
   std::string inviteToken, guestToken, inviteAccess; // (viewer) the invitation in the link; ours from the server
   bool passCode = false;   // (viewer) the code is an invitation's own, not a room's
@@ -1762,6 +1763,11 @@ struct Engine::Impl {
     if (keeper) return tellControls(id);
     setGate();
     tellDriving();
+    if (view && view->picture) tellPicture();
+  }
+  void tellPicture() { // (viewer: a computer that was started again is back when it can be seen)
+    auto p = passages.find("host");
+    if (p != passages.end()) cfg.exchange->picture(p->second.channel);
   }
 
   void closePassage(const std::string& id) {
@@ -2206,7 +2212,9 @@ struct Engine::Impl {
         v.devicePub = dpub;
         v.deviceName = *name;
       }
+      v.quiet = v.deviceAuth && data["quiet"].b(false);
       ep->connectPeer(v.id, Offer::fromJson(data), psk);
+      ep->setQuiet(v.id, v.quiet);
     } else if (type == "pair-request") {
       onPairRequest(v, data);
     } else if (type == "direct-fail") {
@@ -2234,7 +2242,7 @@ struct Engine::Impl {
       applyBitrate(!moved);
       updateStreaming();
       // (a new way while the old one still worked: nothing is lost, the picture just goes on)
-      if (!moved || info["gap"].b(false)) encoderKeyframe();
+      if (!v.quiet && (!moved || info["gap"].b(false))) encoderKeyframe();
       if (!moved) tellSound(v);
       if (!moved && !cfg.viewingAllowed) tellShown(v);
     } else if (state == "failed") {
@@ -2290,7 +2298,7 @@ struct Engine::Impl {
     if (!lossless) {
       for (auto& kv : viewers) {
         const Viewer& v = kv.second;
-        if (v.direct && v.state == "connected" && v.capKbps > 0) k = std::min(k, v.capKbps);
+        if (v.direct && v.state == "connected" && v.capKbps > 0 && !v.quiet) k = std::min(k, v.capKbps);
       }
     }
     return k;
@@ -2354,7 +2362,7 @@ struct Engine::Impl {
     bool any = false;
     int mask = 0;
     for (auto& kv : viewers)
-      if (kv.second.direct && kv.second.state == "connected") {
+      if (kv.second.direct && kv.second.state == "connected" && !kv.second.quiet) {
         any = true;
         mask |= kv.second.profile == kHevcOpusProfile ? kAudioOpus : kAudioFlac;
       }
@@ -2371,7 +2379,7 @@ struct Engine::Impl {
     if (++hostTick % 2 == 0) {
       for (auto& kv : viewers) {
         Viewer& v = kv.second;
-        if (!v.direct || v.state != "connected") continue;
+        if (!v.direct || v.state != "connected" || v.quiet) continue;
         Json data = Json::object();
         data.set("type", "stats").set("session", v.session).set("hw", cfg.hardware).set("encoder", Json(cfg.encoderName)).set("codec", codecOf(v.profile));
         data.set("encodeMs", std::isnan(encodeMs) ? Json() : Json(encodeMs));
@@ -2391,6 +2399,7 @@ struct Engine::Impl {
       o.set("id", v.id).set("n", v.n).set("name", v.name);
       if (v.guest) o.set("guest", true).set("invite", v.invite);
       if (v.deviceAuth) o.set("device", v.deviceName).set("own", v.ownDevice);
+      if (v.quiet) o.set("quiet", true); // (it does not see the screen)
       std::string state = v.unsupported ? "unsupported" : !v.direct ? "retrying" : v.state;
       o.set("state", state).set("path", v.path);
       if (v.direct && !v.profile.empty()) {
@@ -2770,6 +2779,7 @@ struct Engine::Impl {
     answer.set("type", "direct-answer").set("codec", codecOf(profile)).set("profile", profile);
     if (proveRoom) answer.set("proof", roomkey::proof(roomKey, "viewer", viewSession, view->mine.pub));
     if (view->deviceAuth) answer.set("device", device::pubOf(cfg.device->key)).set("deviceProof", deviceProof);
+    if (view->deviceAuth && cfg.quiet) answer.set("quiet", true);
     sendToHost(answer);
     if (!view->picture) viewState("Közvetlen kapcsolat…");
   }
@@ -2785,6 +2795,7 @@ struct Engine::Impl {
     }
     if (state == "connected" && !wasConnected && wantControl) askControl();
     if (state == "connected" && !wasConnected) askPassage();
+    if (state == "connected" && !wasConnected && cfg.quiet) viewState("", true); // (no picture is waited for)
     view->path = info["path"].str("");
     view->aead = info["aead"].str(view->aead);
     if (info["rtt"].isNumber()) view->rtt = info["rtt"].num();
@@ -2833,6 +2844,7 @@ struct Engine::Impl {
       if (!view->picture) {
         view->picture = true;
         viewState("", true);
+        tellPicture();
       }
     }
     if (!cb.media) return;

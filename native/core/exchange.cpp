@@ -6,7 +6,7 @@ namespace ss {
 
 using files::Wire;
 
-Exchange::Exchange(files::Setup setup, files::Tell tell, clip::Setup clip) : setup_(std::move(setup)), tell_(std::move(tell)) {
+Exchange::Exchange(files::Setup setup, files::Tell tell, clip::Setup clip, power::Setup power) : setup_(std::move(setup)), tell_(std::move(tell)) {
   clip::Clip::Rest rest;
   rest.readable = [this](int c, const std::string& path) { return keeper_->readable(c, path); };
   rest.writable = [this](int c, const std::string& path, files::Where& at) { return keeper_->writable(c, path, at); };
@@ -28,8 +28,10 @@ Exchange::Exchange(files::Setup setup, files::Tell tell, clip::Setup clip) : set
   };
   if (setup_.asks) clip.folder = setup_.notes;
   clip_.reset(new clip::Clip(loop_, tell_, std::move(clip), std::move(rest)));
+  power.folder = setup_.notes, power.os = setup_.os, power.name = setup_.name, power.asks = setup_.asks;
   loop_.start(false);
-  loop_.post([this] {
+  loop_.post([this, power = std::move(power)] {
+    power_.reset(new power::Power(loop_, tell_, power));
     keeper_.reset(new files::Keeper(loop_, tell_, setup_));
     asker_.reset(new files::Asker(loop_, [this](const Json& e) {
       tell_(e);
@@ -44,6 +46,7 @@ Exchange::~Exchange() {
     ports_.clear();
   }
   loop_.post([this] {
+    power_.reset();
     clip_.reset();
     asker_.reset();
     keeper_.reset();
@@ -55,8 +58,9 @@ Exchange::~Exchange() {
 void Exchange::ask(const Json& request) {
   loop_.post([this, request] {
     if (request["do"].str("") == "clip") return clip_->ask(request);
+    if (request["do"].str("") == "power") return power_->ask(request);
     asker_->ask(request);
-    if (request["do"].str("") == "state") keeper_->tellApp(), clip_->ask(Json::object());
+    if (request["do"].str("") == "state") keeper_->tellApp(), clip_->ask(Json::object()), power_->ask(Json::object());
   });
 }
 
@@ -100,12 +104,16 @@ int Exchange::open(Wire::Out port, bool keeper, const std::string& peer, const s
     if (keeper) keeper_->opened(*c.wire, peer, name, allowed);
     else asker_->opened(*c.wire, peer);
     clip_->opened(*c.wire, keeper, peer, name);
+    power_->opened(*c.wire, keeper, peer, name, allowed);
   });
   return channel;
 }
 
 void Exchange::allowed(int channel, bool yes) {
-  loop_.post([=] { keeper_->allowed(channel, yes); });
+  loop_.post([=] {
+    keeper_->allowed(channel, yes);
+    power_->allowed(channel, yes);
+  });
 }
 
 void Exchange::record(int channel, Bulk::Stream stream, Bytes record) {
@@ -116,6 +124,7 @@ void Exchange::record(int channel, Bulk::Stream stream, Bytes record) {
     const Json m = Json::parse(std::string(record.begin(), record.end()));
     if (!m.isObject()) return;
     if (m.has("clip")) clip_->said(channel, m);
+    else if (m.has("power")) power_->said(channel, m);
     else if (it->second.keeper) keeper_->said(channel, m);
     else asker_->said(channel, m);
   });
@@ -137,6 +146,7 @@ void Exchange::close(int channel) {
     auto it = channels_.find(channel);
     if (it == channels_.end()) return;
     it->second.wire->takeRest();
+    power_->closed(channel);
     clip_->closed(channel);
     if (it->second.keeper) keeper_->closed(channel);
     else asker_->closed(channel);
@@ -158,8 +168,19 @@ void Exchange::pasteOver(int channel, uint32_t p) {
   loop_.post([=] { clip_->pasteOver(channel, p); });
 }
 
+void Exchange::picture(int channel) {
+  loop_.post([=] { power_->picture(channel); });
+}
+
+void Exchange::locked(bool yes) {
+  loop_.post([=] { power_->locked(yes); });
+}
+
 void Exchange::tooOld(const std::string& host) {
-  loop_.post([this, host] { tell_(Json::object().set("type", "files").set("what", "there").set("host", host).set("files", false).set("why", "old")); });
+  loop_.post([this, host] {
+    tell_(Json::object().set("type", "files").set("what", "there").set("host", host).set("files", false).set("why", "old"));
+    power_->tooOld(host);
+  });
 }
 
 }  // namespace ss

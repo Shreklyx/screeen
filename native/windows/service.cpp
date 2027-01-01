@@ -2,6 +2,7 @@
 #include "service.h"
 
 #include "channel.h"
+#include "firmware_desk.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -115,8 +117,9 @@ DWORD WINAPI handler(DWORD control, DWORD type, LPVOID data, LPVOID) {
   }
 }
 
-/** The agent in that session, as the user signed in there (their desktop, their settings and keys). */
-HANDLE startAgent(DWORD session, const std::wstring& exe) {
+/** The agent in that session, as the user signed in there (their desktop, their settings and keys) – and what this service does
+ *  for it, and for no other program (firmware_desk.h). */
+HANDLE startAgent(DWORD session, const std::wstring& exe, std::unique_ptr<desk::Desk>& desk) {
   HANDLE user = nullptr;
   if (!WTSQueryUserToken(session, &user)) {
     if (noUserSession != session) log(L"a " + std::to_wstring(session) + L". munkamenetben nincs bejelentkezett felhasználó (" + std::to_wstring(GetLastError()) + L")");
@@ -135,16 +138,20 @@ HANDLE startAgent(DWORD session, const std::wstring& exe) {
   STARTUPINFOW si{sizeof si};
   si.lpDesktop = const_cast<wchar_t*>(L"winsta0\\default");
   PROCESS_INFORMATION pi{};
+  desk.reset(new desk::Desk(primary));
   std::wstring cmd = L"\"" + exe + L"\" --agent";
+  if (!desk->name().empty()) cmd += L" --desk " + desk->name();
   std::wstring dir = exe.substr(0, exe.find_last_of(L'\\'));
   ok = CreateProcessAsUserW(primary, exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT, env, dir.c_str(), &si, &pi);
   const DWORD err = GetLastError();
   if (env) DestroyEnvironmentBlock(env);
   CloseHandle(primary);
   if (!ok) {
+    desk.reset();
     log(L"az ügynök nem indult (" + std::to_wstring(err) + L")");
     return nullptr;
   }
+  desk->open(pi.dwProcessId); // (its number is its own as long as we hold the process)
   CloseHandle(pi.hThread);
   log(L"ügynök elindítva a " + std::to_wstring(session) + L". munkamenetben (pid " + std::to_wstring(pi.dwProcessId) + L")");
   return pi.hProcess;
@@ -181,6 +188,7 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
   report(SERVICE_RUNNING);
 
   HANDLE agent = nullptr;
+  std::unique_ptr<desk::Desk> desk; // (the agent's)
   DWORD agentSession = 0xFFFFFFFF;
   int failures = 0;
   ULONGLONG retryAt = 0;
@@ -195,6 +203,7 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
     if (w == WAIT_OBJECT_0) break;
     if (agent && w == WAIT_OBJECT_0 + 2) { // the agent ended
       DWORD code = 0;
+      desk.reset();
       GetExitCodeProcess(agent, &code);
       CloseHandle(agent);
       agent = nullptr;
@@ -212,18 +221,20 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
     if (agent && agentSession != console) { // another user at the screen: this one's agent ends there
       log(L"a képernyőnél most másik munkamenet van: az ügynök leáll");
       stopAgent(agent, stopEvent);
+      desk.reset();
       failures = 0;
     }
     const bool noConsole = console == 0xFFFFFFFF || console == 0;
     if (noConsole && !toldNoConsole) log(L"most senki nincs bejelentkezve a képernyőnél: az ügynök a bejelentkezéskor indul");
     toldNoConsole = noConsole;
     if (!agent && !noConsole && console != idleSession && console != noUserSession && GetTickCount64() >= retryAt) {
-      agent = startAgent(console, exe);
+      agent = startAgent(console, exe, desk);
       if (agent) agentSession = console;
       else if (noUserSession != console) retryAt = GetTickCount64() + 10000;
     }
   }
   stopAgent(agent, stopEvent);
+  desk.reset();
   if (stopEvent) CloseHandle(stopEvent);
   log(L"szolgáltatás leállt");
   report(SERVICE_STOPPED);

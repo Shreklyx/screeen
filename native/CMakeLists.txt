@@ -29,7 +29,9 @@ add_library(sscore STATIC
   core/clock.cpp core/crypto.cpp core/crypto_core.cpp core/json.cpp core/net.cpp core/ws_plain.cpp core/ws_bench.cpp core/routes.cpp core/bulk.cpp core/direct.cpp core/engine.cpp
   # files and the clipboard: their names, their hash, the disk (each step from an open folder), what goes and how
   core/names.cpp core/file_hash.cpp core/disk_$<IF:$<BOOL:${WIN32}>,win,posix>.cpp core/file_list.cpp core/file_move.cpp
-  core/files.cpp core/files_keeper.cpp core/files_asker.cpp core/clip.cpp core/exchange.cpp)
+  core/files.cpp core/files_keeper.cpp core/files_asker.cpp core/clip.cpp core/exchange.cpp
+  # … a computer's own start: what it can, a restart, waking it
+  core/power.cpp core/wake.cpp)
 target_include_directories(sscore PUBLIC core)
 if(SS_TEST_BUILD)
   target_compile_definitions(sscore PUBLIC SS_TEST_BUILD)
@@ -176,12 +178,13 @@ if(SS_TESTS)
   target_link_libraries(route_test PRIVATE sscore)
   # what must arrive whole (files, the clipboard): the channel on made-up networks; names, hashes and the disk; files between
   # two ends, on real folders and a connection that is cut
-  foreach(t bulk_test disk_test files_test clip_test)
+  foreach(t bulk_test disk_test files_test clip_test power_test)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE sscore)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
   target_include_directories(clip_test PRIVATE common) # (what is said of all that)
+  target_include_directories(power_test PRIVATE common)
   if(WIN32)
     # … and Windows' timers: an app with its window minimized keeps them while somebody watches
     add_executable(win_timers_test tests/win_timers_test.cpp)
@@ -235,16 +238,22 @@ if(SS_TESTS)
   add_executable(clip_words_test tests/clip_words_test.cpp)
   target_include_directories(clip_words_test PRIVATE common)
   target_link_libraries(clip_words_test PRIVATE sscore)
+  add_executable(power_words_test tests/power_words_test.cpp)
+  target_include_directories(power_words_test PRIVATE common)
+  target_link_libraries(power_words_test PRIVATE sscore)
+  # … and what a Windows PC writes of itself as text
+  add_executable(pc_text_test tests/pc_text_test.cpp)
+  target_include_directories(pc_text_test PRIVATE common)
   # … what is typed as a room's code (test/room-codes.test.js: the page's), and the QR codes made where the system makes none
   add_executable(room_code_test tests/room_code_test.cpp)
   target_include_directories(room_code_test PRIVATE common)
   target_link_libraries(room_code_test PRIVATE sscore)
   add_executable(qr_test tests/qr_test.cpp)
   target_include_directories(qr_test PRIVATE common)
-  foreach(t pixel_lossless_test lossless_test audio_ring_test opus_test spatial_test crypto_test crypto_portable_test sscore_test input_test keys_test vinput_test control_panel_test pointer_test shown_pace_test sound_state_test computers_test file_panel_test file_places_test key_gate_test clip_words_test room_code_test qr_test frame_pacer_test route_test)
+  foreach(t pixel_lossless_test lossless_test audio_ring_test opus_test spatial_test crypto_test crypto_portable_test sscore_test input_test keys_test vinput_test control_panel_test pointer_test shown_pace_test sound_state_test computers_test file_panel_test file_places_test key_gate_test clip_words_test power_words_test pc_text_test room_code_test qr_test frame_pacer_test route_test)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
-  set_tests_properties(computers_test file_panel_test key_gate_test clip_words_test room_code_test sound_state_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+  set_tests_properties(computers_test file_panel_test key_gate_test clip_words_test power_words_test room_code_test sound_state_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
   # (real UDP against the clock: beside other tests it would measure how busy the computer is)
   set_tests_properties(route_test PROPERTIES RUN_SERIAL TRUE)
 endif()

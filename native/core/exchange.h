@@ -1,6 +1,6 @@
 // Screen Share native core – what goes between two computers in a control session besides its picture, its sound and the
-// input: files (files.h) and the clipboard (clip.h). One of it for the whole app: it outlives the sessions, a transfer goes on
-// in the next one.
+// input: files (files.h), the clipboard (clip.h) and the computer's own start (power.h). One of it for the whole app: it
+// outlives the sessions, a transfer goes on in the next one, and a computer that starts again is followed until it is back.
 //
 // It has a thread of its own: the disk may take its time, the picture and the mouse do not wait for it. The app asks and is
 // told from any thread's point of view the same way: requests are handed over, events come from that thread. A session's
@@ -18,6 +18,7 @@
 #include "files.h"
 #include "json.h"
 #include "net.h"
+#include "power.h"
 
 namespace ss {
 
@@ -49,8 +50,16 @@ class Exchange {
    *                 ask "clip"), or why not: front outside denied off control
    *    fetched    {host, kind: files, count, no}  files that were copied there can be pasted here now, by any app (small ones:
    *                 they came by themselves, as a transfer asked for with "paste"); no: newer big failed board
-   *    with       {device, name, on}          the controlled computer: this device's clipboard is this one's now */
-  Exchange(files::Setup setup, files::Tell tell, clip::Setup clip = {});
+   *    with       {device, name, on}          the controlled computer: this device's clipboard is this one's now
+   *  {type: "power", what: …}, of the computers' own start:
+   *    of         {host, open, can, why, os, name, locked, checking, report: {facts, rows, trials}, way: {how, state, why, times:
+   *                 [[state, ms]…]}, wake: {state, why, by, at, here, nets}}   all there is to know of that computer, each time
+   *                 something of it changes. report: what it can (common/power_rules.h), as it was looked up last – also when
+   *                 it is not there now; can false – why: offline control system (its app has nothing to look up) old (its app is from before this). way: a
+   *                 restart that was asked for from here – sent going waits gone back (locked, or nobody signed in) desk seen ·
+   *                 no unsure; wake: sent asked (another computer does it) here · no
+   *    asked      {device, name, how}         the controlled computer: this device has it start again now */
+  Exchange(files::Setup setup, files::Tell tell, clip::Setup clip = {}, power::Setup power = {});
   ~Exchange();
   Exchange(const Exchange&) = delete;
   Exchange& operator=(const Exchange&) = delete;
@@ -62,7 +71,8 @@ class Exchange {
    *  {do: choose, id, one: [[i, skip | replace | both, name?]…], rest: skip | replace | both};
    *  {do: pause | go | cancel | retry | forget | details, id}; {do: sums, id, to: path};
    *  {do: state}: there, transfers, ask and host once more, as they are now;
-   *  {do: clip, use: true | false}: this device's own switch; {do: clip, get: true, host}: what is on that one's clipboard */
+   *  {do: clip, use: true | false}: this device's own switch; {do: clip, get: true, host}: what is on that one's clipboard;
+   *  {do: power, host, check | restart | wake | online | done | forget}: Power::ask */
   void ask(const Json& request);
   /** What this computer's owner lets the devices that come in do: {files, places: [{id, name, path, read, write}], clipboard}. */
   void policy(const Json& p);
@@ -87,6 +97,10 @@ class Exchange {
   void driving(int channel, bool yes);
   void paste(int channel, uint32_t p, bool plain);
   void pasteOver(int channel, uint32_t p);
+  /** … this session's first picture has come. */
+  void picture(int channel);
+  /** The controlled computer: its desktop cannot be shown now (locked, nobody signed in), or it can again. */
+  void locked(bool yes);
 
   Loop& loop() { return loop_; } // (tests)
 
@@ -101,6 +115,7 @@ class Exchange {
   std::unique_ptr<files::Keeper> keeper_;
   std::unique_ptr<files::Asker> asker_;
   std::unique_ptr<clip::Clip> clip_;
+  std::unique_ptr<power::Power> power_;
   std::map<int, Channel> channels_;
   std::mutex mu_; // (ports_, last_: any thread's)
   std::map<int, files::Wire::Out> ports_;

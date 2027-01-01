@@ -72,9 +72,11 @@
 #include "inject.h"
 #include "local_hid.h"
 #include "local_mouse.h"
+#include "machine_win.h"
 #include "pads_win.h"
 #include "player.h"
 #include "pointer.h"
+#include "power_rules.h"
 #include "room_code.h"
 #include "service.h"
 #include "shell.h"
@@ -1972,19 +1974,27 @@ void App::startSharing(const std::string& code, const std::string& token) {
   engine->host("", resumeAt, resumeWith);
 }
 
-/** Files between two of the account's computers. asks: this one's user may copy from here, too (the program in the
- *  background only does what its owner's other devices ask for). What it tells goes to that window, as text. notes: the
- *  folder where it keeps what it is doing. */
-std::shared_ptr<Exchange> makeExchange(bool asks, HWND to, UINT message, const std::string& notes) {
+/** Files between two of the account's computers, and their own start. asks: this one's user may copy from here, too (the program
+ *  in the background only does what its owner's other devices ask for). What it tells goes to that window, as text. notes: the
+ *  folder where it keeps what it is doing. machine: this computer, where its owner's devices may start it again. */
+std::shared_ptr<Exchange> makeExchange(bool asks, HWND to, UINT message, const std::string& notes, power::Machine machine = {}) {
   files::Setup s;
   s.notes = notes;
   s.os = "windows";
   s.name = computerName();
   s.asks = asks;
+  power::Setup start;
+  start.machine = std::move(machine);
   return std::make_shared<Exchange>(s, [to, message](const Json& e) {
     auto* text = new std::string(e.dump());
     if (!PostMessageW(to, message, 0, LPARAM(text))) delete text;
-  });
+  }, clip::Setup{}, std::move(start));
+}
+
+/** The always-available one's service, as the look-up of this computer has it (common/power_rules.h). */
+std::string serviceNow() {
+  const svc::State s = svc::query();
+  return s == svc::State::Running || s == svc::State::Starting ? "running" : s == svc::State::NotInstalled ? "none" : s == svc::State::Unknown ? "" : "stopped";
 }
 
 /** Into a room: only to watch it, or asking for control at once; `full`: over the whole screen, once its picture is here. */
@@ -4310,6 +4320,13 @@ bool agentScreenLocked() {
   return !ours;
 }
 
+/** Its desktop cannot be shown, or it can again: who controls it waits, who had it start again hears how far that is. */
+void agentLocked(bool yes) {
+  agent.locked = yes;
+  if (agent.engine) agent.engine->setControlLocked(yes);
+  if (agent.exchange) agent.exchange->locked(yes);
+}
+
 /** Which folders, and which direction – in force at once, for what is on its way, too. */
 void agentTellPlaces() {
   if (!agent.exchange) return;
@@ -4394,8 +4411,7 @@ void agentStart() {
   agent.engine->setName(me.name);
   agent.engine->setRoomOptions(true, "");
   agent.engine->host("", semi == std::string::npos ? "" : room.substr(0, semi), semi == std::string::npos ? "" : room.substr(semi + 1));
-  agent.locked = agentScreenLocked();
-  if (agent.locked) agent.engine->setControlLocked(true);
+  agentLocked(agentScreenLocked());
   agentState(L"Kapcsolódás a szerverhez…");
 }
 
@@ -4689,10 +4705,9 @@ LRESULT CALLBACK agentProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
   }
   switch (msg) {
     case WM_WTSSESSION_CHANGE:
-      if (wp == WTS_SESSION_LOCK || wp == WTS_CONSOLE_DISCONNECT || wp == WTS_REMOTE_CONNECT) agent.locked = true;
-      else if (wp == WTS_SESSION_UNLOCK || wp == WTS_CONSOLE_CONNECT) agent.locked = agentScreenLocked();
+      if (wp == WTS_SESSION_LOCK || wp == WTS_CONSOLE_DISCONNECT || wp == WTS_REMOTE_CONNECT) agentLocked(true);
+      else if (wp == WTS_SESSION_UNLOCK || wp == WTS_CONSOLE_CONNECT) agentLocked(agentScreenLocked());
       else return 0;
-      if (agent.engine) agent.engine->setControlLocked(agent.locked);
       if (agent.connected) agentState(agentOnline());
       return 0;
     case WM_TIMER:
@@ -4726,7 +4741,7 @@ LRESULT CALLBACK agentProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(wnd, msg, wp, lp);
 }
 
-/** --agent (from the service) and --smoke-agent <server> <token file> <seconds> <log> [a folder for files] (CI). */
+/** --agent [--desk <name>] (from the service) and --smoke-agent <server> <token file> <seconds> <log> [a folder for files] (CI). */
 int runAgent(int argc, wchar_t** argv) {
   agent.smoke = (argc == 6 || argc == 7) && std::wstring(argv[1]) == L"--smoke-agent";
   agent.server = g.server;
@@ -4748,6 +4763,7 @@ int runAgent(int argc, wchar_t** argv) {
     HANDLE one = CreateMutexW(nullptr, TRUE, SS_PICK(L"Local\\ScreeenAgent", L"Local\\ZeyluTesztAgent"));
     if (!one || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     if (loadDword(L"AgentEnabled", 0) == 0) return 0;
+    SetProcessShutdownParameters(0x100, 0); // (when Windows starts again it asks this one last: until then it can tell how far that is)
   }
   WNDCLASSEXW wc{sizeof wc};
   wc.lpfnWndProc = agentProc;
@@ -4762,7 +4778,9 @@ int runAgent(int argc, wchar_t** argv) {
   agentLog("DEVICE " + base64Encode(deviceIdentity().key.pub.data(), 32));
   agentState(L"Indul…");
   if (!agent.smoke || !agent.smokeFiles.empty()) {
-    agent.exchange = makeExchange(false, agent.wnd, WM_AGENT_FILES, agent.smoke ? "" : filesNotes());
+    power::Machine pc;
+    if (!agent.smoke) pc = machine::here(serviceNow, std::make_shared<desk::Client>(argc == 4 ? argv[3] : L""));
+    agent.exchange = makeExchange(false, agent.wnd, WM_AGENT_FILES, agent.smoke ? "" : filesNotes(), std::move(pc));
     agentTellPlaces();
   }
   // the service's signal to end (set when it stops, or when another user is at the screen)
@@ -4988,7 +5006,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int showCmd) {
     std::fclose(log);
     return 0;
   }
-  if ((argc == 2 && std::wstring(argv[1]) == L"--agent") || ((argc == 6 || argc == 7) && std::wstring(argv[1]) == L"--smoke-agent")) {
+  if (argc == 3 && std::wstring(argv[1]) == L"--machine") { // what this computer can do around its own start: looked up, nothing changed
+    const Json facts = machine::facts(serviceNow(), nullptr);
+    FILE* log = _wfopen(argv[2], L"wb");
+    if (!log) return 1;
+    std::fprintf(log, "%s\n", Json::object().set("facts", facts).set("rows", power::rows(facts, Json::object())).dump().c_str());
+    std::fclose(log);
+    return 0;
+  }
+  if (((argc == 2 || (argc == 4 && std::wstring(argv[2]) == L"--desk")) && std::wstring(argv[1]) == L"--agent") || ((argc == 6 || argc == 7) && std::wstring(argv[1]) == L"--smoke-agent")) {
     int code = runAgent(argc, argv);
     timeEndPeriod(1);
     MFShutdown();

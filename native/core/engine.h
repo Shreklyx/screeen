@@ -94,6 +94,10 @@ struct EngineConfig {
   // viewer: the room's own kind decides (the server says it when we join): a control room makes this a control
   // session (our device key goes with the join), a watching room a watching one. false: sessionType alone.
   bool followRoomKind = false;
+  // Viewer, into one of our own computers' rooms: neither its picture nor its sound – only what goes beside them (exchange):
+  // the computer's own start can be looked at and asked for without watching it. The sharer sends nothing else then, and its
+  // owner sees which device it is.
+  bool quiet = false;
   std::string server = kDefaultServer; // http(s)://host[:port]
   // The account this app is signed in to: the token a sign-in gave (kept by the app, encrypted – DPAPI / the
   // Keychain). Every connection to the server resumes it first, before the room: a computer's room is then its

@@ -154,6 +154,8 @@ class DirectEndpoint {
   std::optional<Bulk::Stats> bulkStats(const std::string& id) const;
   /** Host: a viewer's sound format: Opus (true) or FLAC – it gets only that kind of sound packet. */
   void setAudio(const std::string& id, bool opus);
+  /** Host: this viewer takes neither picture nor sound (EngineConfig::quiet). */
+  void setQuiet(const std::string& id, bool quiet);
   /** Host: one encoded frame (video) or sound packet (FLAC / Opus – see setAudio) to every connected viewer. */
   void sendMedia(const MediaMeta& meta, const uint8_t* data, size_t n);
 

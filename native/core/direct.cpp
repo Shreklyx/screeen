@@ -697,6 +697,7 @@ struct DirectEndpoint::Peer {
   bool tailDue = false;
   uint64_t droppedVideo = 0, droppedAudio = 0;
   bool opusAudio = false; // (host) its sound: Opus packets only (else FLAC only)
+  bool quiet = false;     // (host) neither picture nor sound
   std::deque<std::pair<uint8_t, std::shared_ptr<const Bytes>>> out; // (type, payload)
   // The packets in `out` are every viewer's (ring_) and carry the common number. On its way each gets this viewer's own
   // one: only what really goes to it over UDP takes a number, so a gap is a loss – not a frame that went through the
@@ -1996,6 +1997,11 @@ void DirectEndpoint::setAudio(const std::string& id, bool opus) {
   if (it != peers_.end()) it->second->opusAudio = opus;
 }
 
+void DirectEndpoint::setQuiet(const std::string& id, bool quiet) {
+  auto it = peers_.find(id);
+  if (it != peers_.end()) it->second->quiet = quiet;
+}
+
 void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_t n) {
   if (role_ != Role::Host || n > kMaxFrame || (n && !data)) return;
   if (meta.independent && meta.stream == 0) {
@@ -2010,7 +2016,7 @@ void DirectEndpoint::sendMedia(const MediaMeta& meta, const uint8_t* data, size_
   std::vector<Peer*> ready;
   for (auto& kv : peers_) {
     Peer& p = *kv.second;
-    if (p.state != "connected" || !p.path) continue;
+    if (p.state != "connected" || !p.path || p.quiet) continue;
     if (!video && p.opusAudio != (meta.sub == ((2 << 4) | 4))) continue; // (not this viewer's sound format: Opus / FLAC)
     if (p.path->kind == "tcp") sendWhole(p, meta, frameId, data, n);
     else if (!video && count > 1) p.droppedAudio++; // UDP audio has one packet per block
@@ -2080,7 +2086,7 @@ void DirectEndpoint::sendIndependent(const MediaMeta& meta, std::shared_ptr<cons
   const uint32_t id = videoFrame_++;
   for (auto& kv : peers_) {
     Peer& p = *kv.second;
-    if (p.state != "connected" || !p.path) continue;
+    if (p.state != "connected" || !p.path || p.quiet) continue;
     if (p.path->kind == "tcp") {
       sendWhole(p, meta, id, frame->data(), frame->size());
       continue;
