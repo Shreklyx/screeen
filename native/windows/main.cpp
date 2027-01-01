@@ -292,6 +292,7 @@ struct App : ss::ui::Shell {
   void placeBoxes() override;
   void relayout() override;
   void animate() override;
+  void keepFrames();
   void show(Screen s) override;
   void setTitle(const std::wstring& what) override;
   void flash() override;
@@ -1233,8 +1234,8 @@ void updateOver(Over& o, POINT* at, double seen) {
 }
 
 /** Puts one up at a point of the app's window, drawn into a bitmap first. (Drawn onto the window itself, the first picture
- *  of a new one was lost now and then, and a black box stayed there; its WM_PAINT, like a timer, gets no turn while the app's
- *  window moves something: until then it told what it had told before.) */
+ *  of a new one was lost now and then, and a black box stayed there; and until its WM_PAINT got its turn it told what it had
+ *  told before.) */
 void showOver(Over& o, POINT at, int w, int tall, const std::function<void(Canvas&)>& draw) {
   if (!o.dc) o.dc = CreateCompatibleDC(nullptr);
   BITMAPINFO bi{};
@@ -1266,7 +1267,7 @@ void hideOver(Over& o) {
   ShowWindow(o.wnd, SW_HIDE);
 }
 
-/** Up for its seconds, then out over half a second: asked by its timer, and by paint() (see showOver). */
+/** Up for its seconds, then out over half a second: asked by its timer, and with each frame of the app's window. */
 void fadeOver(Over& o) {
   const double over = nowMs() - o.shownAt - o.stays;
   if (o.shownAt == 0 || over < 0) return;
@@ -1379,12 +1380,17 @@ void App::relayout() {
   animate();
 }
 
-/** Frames keep coming while something moves. */
+/** Frames keep coming while something moves: each asked for by a timer, never by the one before it. (A window that asks for
+ *  its next paint while it paints always has one due, and Windows hands out no timer of any window of ours before that: the
+ *  seconds of a wait, the search in „Fájlok”, a note's end all stood still until the movement was over.) */
+void App::keepFrames() {
+  if (animTimer) return;
+  animTimer = true;
+  SetTimer(wnd, TIMER_ANIM, 15, nullptr);
+}
+
 void App::animate() {
-  if (!animTimer) {
-    animTimer = true;
-    SetTimer(wnd, TIMER_ANIM, 15, nullptr);
-  }
+  keepFrames();
   invalidate();
 }
 
@@ -1498,7 +1504,7 @@ void paint() {
     PostMessageW(g.wnd, WM_FIT, 0, 0);
   }
   if (A().active()) {
-    g.animate();
+    g.keepFrames();
   } else if (g.animTimer) {
     KillTimer(g.wnd, TIMER_ANIM);
     g.animTimer = false;
@@ -3708,7 +3714,7 @@ void dispatch(MSG& msg) {
 void pumpFor(double ms) {
   double end = nowMs() + ms;
   MSG m;
-  while (nowMs() < end) { // (the clock checked after each message: while something moves, a paint is always due)
+  while (nowMs() < end) { // (the clock checked after each message: there may always be one more)
     if (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
       dispatch(m);
     } else {
@@ -3819,7 +3825,8 @@ void filesShots(const std::function<void(const wchar_t*, HWND)>& snap, const std
   // typed in its text boxes; the keys of the lists
   g.files->focusBox(ID_FIND_HERE);
   pressKeys({'S', 'Z', VK_OEM_MINUS, VK_BACK});
-  check("files: a name typed is looked for in the folder", g.files->boxText(ID_FIND_HERE) == L"sz" && until([&] { return names() == "számla.pdf"; }));
+  const bool found = until([&] { return names() == "számla.pdf"; });
+  check(("files: a name typed is looked for in the folder (\"" + narrow(g.files->boxText(ID_FIND_HERE)) + "\": " + names() + ")").c_str(), g.files->boxText(ID_FIND_HERE) == L"sz" && found);
   snap(L"10f-files-search", w);
   pressKeys({VK_ESCAPE});
   check("files: Escape: the folder again, the keys are the list's", until([&] { return names() == "Nyaralás 2026|előadás.pptx|számla.pdf"; }) && g.files->boxText(ID_FIND_HERE).empty() && GetFocus() == w);
@@ -4215,8 +4222,16 @@ int uiShots(const std::wstring& dir) {
     pumpFor(50);
   }
   check(("a new window's first picture is seen: " + std::to_string(seen) + " of 10").c_str(), seen == 10);
-  filesShots(snap, check);
   check("back: the log tells why", !g.capturing && g.panelLog.size() >= 3 && g.panelLog.front().detail.find(L"megnyomtad") != std::wstring::npos);
+  // no picture has come yet, its circle turns: every window's timers get their turn beside it
+  static int turns;
+  turns = 0;
+  g.animate();
+  const UINT_PTR beside = SetTimer(nullptr, 0, 50, [](HWND, UINT, UINT_PTR, DWORD) { turns++; });
+  pumpFor(600);
+  KillTimer(nullptr, beside);
+  check(("waiting for the picture: a timer gets its turn beside the circle, " + std::to_string(turns) + " times").c_str(), g.animTimer && turns >= 4);
+  filesShots(snap, check);
   startShots(snap, check);
   // what is typed in the chat is not a shortcut of the viewer's; without a text box it is
   setChatOpen(true);
