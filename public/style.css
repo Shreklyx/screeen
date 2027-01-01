@@ -1356,6 +1356,9 @@ p.starts-list, .starts-way { padding: 12px 14px; }
  * the pointer. (Over the picture, seen or not, they took the clicks meant for what is at the bottom there.) */
 @media (min-width: 721px) { .player:not(.ui-visible):not(:focus-within) .controls { pointer-events: none; } }
 .control-hint { min-width: 0; overflow: hidden; font-size: 13px; color: #f2f2f5; white-space: nowrap; text-overflow: ellipsis; }
+/* (the way back can be read before anything else beside it: what is said of the picture gives way first) */
+.controls:has(> .control-hint:not([hidden])) > #viewerInfo { display: block; flex-shrink: 1000; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.controls:has(> .control-hint:not([hidden])) > #viewerInfo:empty { display: none; }
 @media (min-width: 721px) and (min-height: 521px) {
   .watch.control-room:not(.touching):not(:fullscreen):not(.pseudo-full) > .player { overflow: visible; max-height: calc(100vh - 212px); margin-bottom: 62px; }
   .watch.control-room:not(.touching):not(:fullscreen):not(.pseudo-full) > .player > :is(.picture-place, .overlay) { border-radius: inherit; }
@@ -1363,6 +1366,7 @@ p.starts-list, .starts-way { padding: 12px 14px; }
 }
 .watch.controlling:is(:fullscreen, .pseudo-full) .controls {
   top: 0; bottom: auto; left: 50%; right: auto; width: max-content; max-width: calc(100% - 24px); transform: translateX(-50%);
+  flex-wrap: wrap; justify-content: center; /* (opened, with more in it than one line has room for) */
   padding: 5px 12px; border-radius: 0 0 14px 14px; opacity: 1; pointer-events: auto;
 }
 .watch.controlling:is(:fullscreen, .pseudo-full) .controls:not(:hover):not(:has(:focus-visible)) { padding: 1px 12px 2px; opacity: 0.6; }
@@ -1370,7 +1374,7 @@ p.starts-list, .starts-way { padding: 12px 14px; }
 .watch.controlling:is(:fullscreen, .pseudo-full) .controls:not(:hover):not(:has(:focus-visible)) .control-hint { font-size: 11px; }
 
 /* the computer's other screen: which one it is, of how many */
-.controls .screen-btn { width: auto; min-width: 36px; padding: 0 11px; font: inherit; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.controls :is(.screen-btn, #btnExitFullscreen) { width: auto; min-width: 36px; padding: 0 11px; font: inherit; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* ---------- A phone as the computer's mouse and keyboard (touch-control.js) ----------
  * The picture and, under it, the tools have the part of the window that can be seen: not the part under the on-screen
