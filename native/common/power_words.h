@@ -221,6 +221,7 @@ inline std::string wakeText(const Json& w, double now) {
   if (why == "unknown") return "A gép hálózati címe még nem ismert. Csatlakozz hozzá egyszer, amikor be van kapcsolva.";
   if (why == "elsewhere") return "Ez az eszköz most nem a gép hálózatán van. Egy ott lévő, bekapcsolt másik gépeden át lehet felébreszteni.";
   if (why == "refused") return "A rendszer nem engedte elküldeni az ébresztést. Ellenőrizd a helyi hálózat engedélyét ennél az alkalmazásnál.";
+  if (why == "refusedthere") return "A másik géped rendszere nem engedte elküldeni az ébresztést. Ellenőrizd azon a gépen a Zeylu helyi hálózati engedélyét.";
   if (why == "control") return "A másik géped nem engedte, hogy rajta keresztül ébressz.";
   return "";
 }

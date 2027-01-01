@@ -483,7 +483,8 @@ void Power::heard(Peer& p, Host& h, const Json& m) {
       for (const Json& n : m["sent"].items())
         if (w.nets.size() < kMostNets) w.nets.push_back(tidy(n.str("")));
       if (w.nets.empty()) { // (another one may be on its network)
-        if (m["no"].str("") == "refused") w.why = "refused";
+        const std::string no = m["no"].str("");
+        if (w.why != "refused" && (no == "refused" || (no == "control" && w.why != "refusedthere"))) w.why = no == "refused" ? "refusedthere" : "control";
         return wakeOver(one.first, one.second);
       }
       w.by = h.name, w.why = "", w.state = "sent";

@@ -47,6 +47,13 @@ for (const c of here) {
   });
 }
 
+test('waking from a page: a browser sends nothing by itself', () => {
+  const wake = (w) => words.wakeText({ why: 'browser', ...w }, 0);
+  assert.equal(wake({ state: 'asked', asked: 0 }), 'Böngészőből nem küldhető ébresztés. Kapcsolódás egy másik gépedhez, amelyik felébresztheti…');
+  assert.equal(wake({ state: 'asked', asked: 1 }), 'Egy másik géped kapta a kérést, hogy ébressze fel. Még nem válaszolt.');
+  assert.equal(wake({ state: 'no' }), 'Böngészőből nem küldhető ébresztés. Egy bekapcsolt másik gépeden át lehet felébreszteni, amelyik a gép hálózatán van.');
+});
+
 test('a note comes after every state of a restart that runs, and after no other', () => {
   for (const was of ['sent', 'going', 'waits', 'gone', 'back', 'desk']) assert.ok(words.noteOf(was, { state: 'seen' }));
   for (const was of ['no', 'unsure', 'seen', '', 'x']) assert.equal(words.noteOf(was, { state: 'seen' }), null);

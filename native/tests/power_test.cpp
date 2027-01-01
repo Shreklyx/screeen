@@ -627,9 +627,14 @@ void waking() {
   rest(10);
   phone.ask(Json::object().set("wake", true));
   CHECK(until([&] { return phone.last()["wake"]["state"].str("") == "no"; }) && helper.packets() == 1, "engedély nélkül is küldött");
+  CHECK(phone.last()["wake"]["why"].str() == "control", "nem mondja meg, hogy a segítő nem engedte: " + phone.last()["wake"].dump());
+  helper.x->allowed(over.cb, true);
+  helper.sends = false;
+  phone.ask(Json::object().set("wake", true));
+  CHECK(until([&] { return phone.last()["wake"]["why"].str("") == "refusedthere"; }), "a segítő rendszere nem engedte: " + phone.last()["wake"].dump());
+  helper.sends = true;
 
   // two of them: the one that is not on its network is not the last word – in whichever order they answer
-  helper.x->allowed(over.cb, true);
   App far1("Harmadik", "windows", testFolder(), nullptr, false);
   far1.nets = {{"172.16.0.2", 16}};
   {

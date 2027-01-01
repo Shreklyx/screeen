@@ -32,6 +32,7 @@ const STATIC_FILES = {
   '/direct-web.js': ['direct-web.js', 'text/javascript; charset=utf-8'], // direct mode in the browser (WebSocket)
   '/bulk.js': ['bulk.js', 'text/javascript; charset=utf-8'], // ... the sure channel beside the picture
   '/power-words.js': ['power-words.js', 'text/javascript; charset=utf-8'], // another computer's start and BIOS, in words
+  '/power.js': ['power.js', 'text/javascript; charset=utf-8'], // … asked for, and followed
   '/sound-state.js': ['sound-state.js', 'text/javascript; charset=utf-8'], // where the sound is on its way, in words
   '/capture-audio.js': ['capture-audio.js', 'text/javascript; charset=utf-8'], // sharing sound without MediaStreamTrackProcessor
   '/room-key.js': ['room-key.js', 'text/javascript; charset=utf-8'], // the room's own key in the link (end to end)

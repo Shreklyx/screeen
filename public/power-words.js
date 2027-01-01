@@ -167,7 +167,7 @@
   function wakeText(w, now) {
     const state = str(w?.state), by = str(w?.by), asked = num(w?.asked, 1);
     if (state === 'asked') {
-      if (!(asked > 0)) return 'Ez az eszköz most nem a gép hálózatán van. Kapcsolódás egy másik gépedhez, amelyik felébresztheti…';
+      if (!(asked > 0)) return `${w.why === 'browser' ? 'Böngészőből nem küldhető ébresztés.' : 'Ez az eszköz most nem a gép hálózatán van.'} Kapcsolódás egy másik gépedhez, amelyik felébresztheti…`;
       return asked > 1 ? 'Más gépeid kapták a kérést, hogy ébresszék fel. Még nem válaszoltak.' : 'Egy másik géped kapta a kérést, hogy ébressze fel. Még nem válaszolt.';
     }
     if (state === 'sent' || state === 'here') {
@@ -177,7 +177,9 @@
     return {
       unknown: 'A gép hálózati címe még nem ismert. Csatlakozz hozzá egyszer, amikor be van kapcsolva.',
       elsewhere: 'Ez az eszköz most nem a gép hálózatán van. Egy ott lévő, bekapcsolt másik gépeden át lehet felébreszteni.',
+      browser: 'Böngészőből nem küldhető ébresztés. Egy bekapcsolt másik gépeden át lehet felébreszteni, amelyik a gép hálózatán van.', // (here only)
       refused: 'A rendszer nem engedte elküldeni az ébresztést. Ellenőrizd a helyi hálózat engedélyét ennél az alkalmazásnál.',
+      refusedthere: 'A másik géped rendszere nem engedte elküldeni az ébresztést. Ellenőrizd azon a gépen a Zeylu helyi hálózati engedélyét.',
       control: 'A másik géped nem engedte, hogy rajta keresztül ébressz.',
     }[str(w?.why)] || '';
   }
