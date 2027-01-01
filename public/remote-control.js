@@ -632,7 +632,11 @@
       wheelX -= wx;
       if (wy || wx) push({ type: EV.wheel, a: wy, b: wx });
     };
-    const onKey = (ev) => { if (!editable(ev.target)) key(ev); };
+    const onKey = (ev) => {
+      if (doc.querySelector('dialog[open]')) { // (a box of this page is open: the keys are its – and what was held when it opened is let go)
+        if (keys.some((byte) => byte)) releaseAll();
+      } else if (!editable(ev.target)) key(ev);
+    };
     /** A real keyboard's key: it goes as the key it is (true), and does nothing here. */
     function key(ev) {
       const u = hidUsage(ev.code);

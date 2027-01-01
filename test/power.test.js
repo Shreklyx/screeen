@@ -608,6 +608,25 @@ test('a connection with the computer that is looked at: as long as somebody look
   assert.ok(!a.open.length, 'connected to itself');
 });
 
+test('not let in, and then approved by another device of the account: it is asked again by itself', () => {
+  const a = around(), devices = (here) => ({ ...account(mac, pc), devices: [{ id: 'pc', approved: true }, { id: 'mac', approved: here }] });
+  a.links.look('pc', true);
+  a.links.account(devices(false));
+  const first = a.says.szoba1;
+  first('Ez a gép nem engedi be ezt az eszközt.');
+  a.links.account(devices(false));
+  assert.ok(a.says.szoba1 === first && a.open.length === 1, 'the same list: it waits');
+  a.links.account(devices(true));
+  assert.ok(a.says.szoba1 !== first && a.open.length === 1 && a.links.says('pc') === '' && a.changed.length === 2);
+  first('egy régi szó');
+  assert.equal(a.links.says('pc'), '');
+  // … and one that is there is left alone
+  const second = a.says.szoba1;
+  second('');
+  a.links.account(devices(false));
+  assert.ok(a.says.szoba1 === second && a.open.length === 1);
+});
+
 test('waking: others are connected to for it, four at most, and no longer than that', () => {
   const home1 = computer('otthoni', [['otthon1', 'remote']]), home2 = computer('garazs', [['garazs1', 'remote']]), seen = computer('tv', [['tv1', 'screen']]);
   let a = around();

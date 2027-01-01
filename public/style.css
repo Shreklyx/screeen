@@ -479,6 +479,7 @@ input[type="password"] {
 #btnMute.muted .ico-on { display: none; }
 #btnMute.muted .ico-off { display: block; }
 .volume { width: 110px; accent-color: var(--accent); }
+#displayHz { margin: 0; white-space: nowrap; }
 .latency { padding: 7px 8px; font-size: 13px; background: rgba(0, 0, 0, 0.55); border-color: rgba(255, 255, 255, 0.15); }
 
 .stats {
@@ -1244,21 +1245,72 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
 #totpLink { color: var(--text); }
 
 /* ---------- A question over the page ---------- */
-.ask {
-  width: min(430px, calc(100vw - 32px));
-  padding: 24px;
+.ask { width: min(430px, calc(100vw - 32px)); padding: 24px; }
+.ask, .starts {
   color: var(--text);
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.03)), rgba(36, 36, 40, 0.94);
   border: 1px solid var(--glass-border);
   border-radius: 22px;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 30px 80px rgba(0, 0, 0, 0.6);
 }
-.ask::backdrop { background: rgba(0, 0, 0, 0.5); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
-.ask[open] { animation: rise 0.5s var(--spring) both, fade-in 0.25s var(--ease) both; }
+:is(.ask, .starts)::backdrop { background: rgba(0, 0, 0, 0.5); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+:is(.ask, .starts)[open] { animation: rise 0.5s var(--spring) both, fade-in 0.25s var(--ease) both; }
 .ask h2 { margin: 0; font-size: 19px; }
 .ask .hint { font-size: 14px; }
-.ask input { width: 100%; margin-top: 16px; font-size: 16px; }
+.ask > form > input { width: 100%; margin-top: 16px; font-size: 16px; }
+.ask .check { margin-top: 18px; font-size: 15px; }
+.ask .check input { flex: none; }
+.ask .btn:disabled { opacity: 0.45; }
 .ask-buttons { display: flex; flex-flow: row-reverse wrap; gap: 10px; margin-top: 22px; }
+
+/* ---------- „Indítás és BIOS” of one of the account's computers (power-view.js) ---------- */
+.state-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: #98989f; }
+.state-dot:is([data-state="yes"], [data-state="done"]) { background: var(--ok); }
+.state-dot[data-state="set"] { background: var(--warn); }
+.state-dot:is([data-state="new"], [data-state="now"]) { background: #6cb4ff; }
+.state-dot[data-state="bad"] { background: var(--danger); }
+.starts { width: min(700px, calc(100vw - 32px)); max-height: min(880px, calc(100dvh - 40px)); padding: 0; overflow: hidden; }
+.starts[open] { display: flex; flex-direction: column; }
+.starts-head { flex: none; display: flex; align-items: center; gap: 14px; padding: 16px 16px 14px 20px; border-bottom: 1px solid rgba(255, 255, 255, 0.1); }
+.starts-head > div { flex: 1; min-width: 0; }
+.starts-head h2 { margin: 0; overflow: hidden; font-size: 20px; line-height: 1.25; text-overflow: ellipsis; white-space: nowrap; }
+.starts-head > svg, .starts-asks svg { flex: none; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.starts-head > svg { width: 30px; height: 30px; color: var(--warn); }
+.starts-kind { color: var(--text-muted); font-size: 13px; }
+.starts-page { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 14px; padding: 16px 20px 22px; overflow: hidden auto; overscroll-behavior: contain; outline: none; }
+.starts-page > * { scroll-margin-top: 12px; }
+.starts-page .hint { margin: 0; }
+.starts-page h3 { margin: 8px 0; font-size: 15px; }
+.starts-line, .starts-verdict { display: flex; align-items: center; gap: 10px; margin: 0; }
+.starts-look { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.starts-list { margin: 0; padding: 0 14px; list-style: none; border-radius: 16px; background: rgba(0, 0, 0, 0.24); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25); }
+.starts-list > * + :is(li, div) { border-top: 1px solid rgba(255, 255, 255, 0.09); }
+p.starts-list, .starts-way { padding: 12px 14px; }
+.starts-verdict { padding: 12px 14px; border-radius: 16px; background: rgba(0, 0, 0, 0.24); }
+.starts-asks li { display: grid; grid-template-columns: 362px minmax(0, 1fr); align-items: center; gap: 12px; padding: 8px 0; }
+.starts-asks .btn { display: flex; align-items: center; gap: 10px; text-align: left; line-height: 1.3; white-space: normal; }
+.starts-page .btn[aria-disabled="true"] { opacity: 0.55; cursor: default; transform: none; background: rgba(255, 255, 255, 0.06); }
+.starts-way h3 { margin: 0 0 8px; }
+.starts-way ol { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.starts-way li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 10px; font-size: 14px; }
+.starts-way li .state-dot { align-self: start; margin-top: 6px; }
+.starts-way li[data-kind="bad"] { color: #ff8f8f; }
+.starts-way time { color: var(--text-muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.starts-way .hint { margin-top: 10px; }
+.starts-list.starts-way > .starts-after { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; border: 0; }
+.starts-after:not(:has(.btn:not([hidden]))) { display: none !important; }
+.starts-wake { font-size: 14px; }
+.starts-wake.bad { color: var(--warn); }
+.starts-rows li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 9px 0; }
+.state-badge { color: #b9b9c0; font-size: 13px; }
+.state-badge[data-state="yes"] { color: var(--ok); }
+.state-badge[data-state="set"] { color: var(--warn); }
+.state-badge[data-state="new"] { color: #6cb4ff; }
+.starts-values dl > div { display: grid; grid-template-columns: 172px minmax(0, 1fr) auto; align-items: baseline; gap: 4px 12px; padding: 7px 0; font-size: 14px; }
+.starts-values dt, .starts-values .from { color: var(--text-muted); font-size: 13px; }
+.starts-values dd { margin: 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.starts-values .from { font-size: 12px; text-align: right; }
+.computer-details .computer-buttons { flex-wrap: wrap; }
 
 @media (max-width: 720px) {
   /* a question before the first picture needs its own height here: the player grows with it, above the controls */
@@ -1276,6 +1328,24 @@ input[type="text"], input[type="password"], select { transition: border-color 0.
   .join-row { flex-direction: column; }
   .tabs.home-tabs button { padding: 11px 4px; }
   .ask-buttons .btn { flex: 1 1 auto; }
+  .computer-list .computer-details .computer-buttons { padding-left: 0; }
+}
+/* … on a phone, held either way: the whole window */
+@media (max-width: 720px), (max-height: 500px) {
+  .starts { width: 100vw; max-width: none; height: 100dvh; max-height: none; margin: 0; border: 0; border-radius: 0; background: #1c1c1f; }
+  .starts-head { padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 10px max(16px, env(safe-area-inset-left)); }
+  .starts-head .icon-btn { width: 44px; height: 44px; }
+  .starts-page { flex: 1; padding: 14px max(14px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
+  .starts-page .btn { min-height: 44px; }
+}
+@media (max-width: 720px) {
+  .starts-asks li { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 10px 0; }
+  .starts-after .btn { flex: 1; }
+  .starts-rows li { grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; }
+  .starts-rows .state-dot { align-self: start; margin-top: 7px; }
+  .state-badge { grid-column: 2; }
+  .starts-values dl > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .starts-values .from { text-align: left; }
 }
 @media (prefers-reduced-motion: reduce) {
   .gate.waiting > * { animation: none; }

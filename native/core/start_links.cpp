@@ -35,6 +35,14 @@ void Links::account(const Json& account, std::set<std::string> taken) {
     if (was == computers_.end() || was->second.online != c.second.online) setup_.ask(Json::object().set("do", "power").set("host", c.first).set("online", c.second.online));
   }
   computers_ = std::move(now);
+  std::set<std::string> approved;
+  if (account["devices"].isArray())
+    for (const Json& d : account["devices"].items())
+      if (d["approved"].b(false)) approved.insert(d["id"].str(""));
+  if (approved != approved_)
+    for (auto& l : links_)
+      if (!l.second.says.empty()) l.second.room.clear(); // (who was not let in may be now: anew)
+  approved_ = std::move(approved);
   this->taken(std::move(taken));
 }
 

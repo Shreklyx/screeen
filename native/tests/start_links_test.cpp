@@ -106,6 +106,29 @@ int main() {
     a.links.account(Json(), {});
     CHECK(a.took() == "mac+forget", "kijelentkezés után");
   }
+  { // not let in, and then approved by another device of the account: asked again, by itself
+    auto with = [&](const Json& computers, bool here) {
+      Json devices = Json::array();
+      devices.push(Json::object().set("id", "pc").set("approved", true)).push(Json::object().set("id", "mac").set("approved", here));
+      return Json(computers).set("devices", devices);
+    };
+    App a;
+    a.links.look("pc", true);
+    a.links.account(with(account({mac, pc}), false), {});
+    const auto first = a.says["szoba1"];
+    first("Ez a gép nem engedi be ezt az eszközt.");
+    a.says.clear();
+    a.links.account(with(account({mac, pc}), false), {});
+    CHECK(a.says.empty() && a.open.size() == 1, "ugyanazzal a listával újra próbálta");
+    a.links.account(with(account({mac, pc}), true), {});
+    CHECK(a.says.count("szoba1") && a.open.size() == 1 && a.links.says("pc").empty() && a.changed.size() == 2, "jóváhagyás után újra");
+    first("egy régi szó");
+    CHECK(a.links.says("pc").empty(), "az elutasított kapcsolat még beszél");
+    a.says["szoba1"]("");
+    a.says.clear();
+    a.links.account(with(account({mac, pc}), false), {});
+    CHECK(a.says.empty() && a.open.size() == 1, "ami él, azt nem bontja");
+  }
   { // this very computer is never connected to
     App a;
     a.links.account(account({computer("mac", {{"sajat1", "remote"}})}), {});

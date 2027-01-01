@@ -114,6 +114,7 @@ const store = {
 
 const { base32, unbase32, parseCode, parseRoomKey, parseInvite, isPass, passText, e2eProof, e2eProofOk } = window.RoomKey; // (room-key.js)
 const ACCOUNT = window.ScreenShareAccount; // the gate, the account and its computers (account.js)
+const STARTS = window.ScreenSharePowerView; // „Indítás és BIOS” of those computers (power-view.js)
 
 // remote control from the browser: paired devices only (remote-control.js – the apps' protocol)
 const REMOTE = window.ScreenShareRemote;
@@ -171,24 +172,28 @@ function glassLight() {
 }
 
 let toastTimer;
+let toastAbout = ''; // (what the message is about, where something else may say it instead: untoast)
 /** A message is seen in full screen too: there the browser shows nothing but the element that fills it. */
 function placeToast() {
   const home = document.fullscreenElement || document.webkitFullscreenElement || document.body;
   if ($('#toast').parentNode !== home) home.append($('#toast'));
 }
 
-function toast(message, kind = 'info', ms = 4000) {
+function toast(message, kind = 'info', ms = 4000, about = '') {
   const el = $('#toast');
+  toastAbout = about;
   placeToast();
   el.textContent = message;
   el.className = `toast show ${kind}`;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.className = 'toast'; }, ms);
 }
+function untoast(about) { if (toastAbout === about) $('#toast').className = 'toast'; }
 
 /** A question in a box over the page. With `field` (what to type there) it resolves with what was typed, without it
- *  with true; left (Esc, Mégse): null. */
-function ask({ title, text = '', field = null, secret = false, ok, danger = false }) {
+ *  with true; left (Esc, Mégse): null. tick: what has to be confirmed first; careful: a key that is still down when it
+ *  opens must not answer it – the way out has the focus. */
+function ask({ title, text = '', field = null, secret = false, tick = '', ok, cancel = 'Mégse', danger = false, careful = false }) {
   const box = $('#ask');
   if (box.open) return Promise.resolve(null);
   const input = $('#askInput');
@@ -201,8 +206,15 @@ function ask({ title, text = '', field = null, secret = false, ok, danger = fals
   input.placeholder = field || '';
   input.setAttribute('aria-label', field || title);
   input.value = '';
+  const confirm = $('#askTick input');
+  $('#askTick').hidden = !tick;
+  $('#askTick span').textContent = tick;
+  confirm.checked = false;
+  confirm.onchange = () => { $('#askOk').disabled = Boolean(tick) && !confirm.checked; };
+  confirm.onchange();
   $('#askOk').textContent = ok;
   $('#askOk').className = `btn ${danger ? 'btn-danger' : 'btn-primary'}`;
+  $('#askCancel').textContent = cancel;
   $('#askCancel').onclick = () => box.close('');
   return new Promise((resolve) => {
     box.returnValue = '';
@@ -212,6 +224,7 @@ function ask({ title, text = '', field = null, secret = false, ok, danger = fals
       resolve(box.returnValue !== 'ok' ? null : field === null ? true : typed);
     }, { once: true });
     box.showModal();
+    if (careful) $('#askCancel').focus();
   });
 }
 
@@ -338,6 +351,7 @@ function createSignal({ onMessage, onOpen, onClose }) {
 
 /* ------------------------ the transport ------------------------ */
 
+const TCP_URL = `${location.origin.replace(/^http/, 'ws')}/direct`;
 let DIRECT = null; // direct-web.js, once this browser is known to manage it
 let canDirect = { ok: false }; // what it can do (direct-web.js supported())
 let directReady = Promise.resolve();
@@ -2031,6 +2045,9 @@ const viewer = {
   kind: 'screen', // the room's kind (the server's): remote / gaming – only a paired device, which may control
   device: null, // this browser's device key (remote-control.js), once a control room asked for it
   computer: null, // one of the account's computers (the account's list: name, os), when opened from there
+  host: '', // the computer that proved itself here, in a control room: its device key
+  waits: '', // what stands in the picture's place, while it is only waited for (setOverlay)
+  unapproved: false, // not let in, as long as the account has not approved this browser (onLists)
   wantPair: false, // the owner was asked to pair: the next offer brings the pairing request
   pair: null, // the pairing on its way: { host, nonce, session }
   // remote control: what is wanted, how it stands; request: the number of the question asked last (an answer says which);
@@ -2443,6 +2460,12 @@ function setOverlay(text, { spinner = true, actions = [] } = {}) {
   overlay.hidden = false;
   $('#spinner').hidden = !spinner;
   const line = $('#overlayText');
+  viewer.waits = spinner && !actions.length ? text : '';
+  const start = viewer.waits && STARTS.overPicture(viewer.host); // (it is being started again from here: how far that is says more)
+  if (start) {
+    text = start;
+    untoast('start');
+  }
   if (line.textContent !== text) {
     line.textContent = text;
     replay(line, 'swap'); // (the new words come up)
@@ -2461,6 +2484,7 @@ function setOverlay(text, { spinner = true, actions = [] } = {}) {
 /** The waiting glass melts away (style.css: .overlay.leaving), then it is gone. */
 function hideOverlay() {
   const overlay = $('#overlay');
+  viewer.waits = '';
   if (overlay.hidden || overlay.classList.contains('leaving')) return;
   if (reducedMotion()) { overlay.hidden = true; return; }
   overlay.classList.add('leaving');
@@ -2657,6 +2681,7 @@ function initViewerUi() {
   $('#btnStats').addEventListener('click', toggleStats);
   $('#btnControl').addEventListener('click', () => setControl(!viewer.control.want));
   $('#btnScreen').addEventListener('click', nextScreen);
+  $('#btnStart').addEventListener('click', openStart);
   viewer.touch = window.ScreenShareTouch.create({
     watch: $('#watch'), stage: $('#picturePlace'), bar: $('#touchBar'), field: $('#touchField'), canvas, store,
     control: () => viewer.control.ctl,
@@ -2667,7 +2692,7 @@ function initViewerUi() {
     say: (text) => toast(text, 'info', 4000),
     changed: syncControlHint, // (its tools came up, or went)
     zoomed: () => { if (viewer.direct) viewer.direct.fitAt = 0; }, // (drawn with as many pixels as are seen now)
-    tools: { touchEnd: () => setControl(false), touchScreen: nextScreen, touchMute: toggleMute, touchChat: () => toggleChat(), touchFull: toggleFullscreen },
+    tools: { touchEnd: () => setControl(false), touchScreen: nextScreen, touchMute: toggleMute, touchChat: () => toggleChat(), touchStart: openStart, touchFull: toggleFullscreen },
   });
   $('#touchFull').hidden = !($('#watch').requestFullscreen || $('#watch').webkitRequestFullscreen); // (an iPhone: the window is full already)
   document.addEventListener('fullscreenchange', syncKeyboardLock);
@@ -2778,43 +2803,52 @@ async function onDirectOffer(data) {
     proof = await e2eProof(psk, 'viewer', data.session, res.pub);
     if (viewer.direct !== d) return;
   }
-  // remote desktop / gaming: only a paired computer (its device key), or an approved one of the account – this browser
-  // proves its own, and the two keys' secret goes into the connection's keys (as the apps: engine.cpp)
+  // remote desktop / gaming: only a paired computer (its device key), or an approved one of the account
   let device = null;
   if (CONTROL_KINDS.has(viewer.kind)) {
-    const hostDev = typeof data.device === 'string' ? data.device : '';
-    const pairing = viewer.wantPair && viewer.refused; // (the computer does not take what we have: asked to pair now)
-    const known = REMOTE.isPub(hostDev) && !pairing ? REMOTE.paired.get(hostDev) || await ACCOUNT.trusted(hostDev) : null;
-    if (viewer.direct !== d) return;
-    let c;
-    let secret = null;
+    let c = null;
     try {
       c = await wasmCrypto();
       viewer.device ||= await REMOTE.getDevice(c);
-      if (known) secret = await viewer.device.shared(hostDev);
-    } catch {
-      secret = null;
-    }
+      if (!(viewer.wantPair && viewer.refused)) device = await proveDevice(data, res.pub, psk || null); // (else the computer does not take what we have: asked to pair now)
+    } catch { /* (no key of its own: it cannot be let in) */ }
     if (viewer.direct !== d) return;
-    if (!secret) {
+    if (!device) {
       closeDirectView();
       // (the computer stops offering first: once its owner says yes it offers again – to the paired device)
       sendToHost({ type: 'direct-fail', why: 'device' });
-      if (viewer.wantPair && viewer.key && viewer.device && REMOTE.isPub(hostDev)) { sendPairRequest(c, hostDev); return; }
+      if (viewer.wantPair && viewer.key && viewer.device && REMOTE.isPub(data.device)) { sendPairRequest(c, data.device); return; }
       showPairing(waitingText());
       return;
     }
-    device = { device: viewer.device.pub, deviceProof: REMOTE.protocol.proof(c, secret, 'viewer', data.session, res.pub) };
-    psk = REMOTE.protocol.psk(c, secret, psk || null, data.session, data.pub, res.pub);
-    secret.fill(0);
+    psk = device.psk;
     d.deviceAuth = true;
-    d.computer = known.name;
+    d.computer = device.name;
+    d.passage = STARTS.beside(DIRECT, viewer.host = device.host);
+    STARTS.watching(viewer.host);
   }
   d.negotiated = true;
   d.state = 'connecting';
   DIRECT.connect('host', { pub: data.pub, cands: data.cands, tcp: data.tcp === true, aead: data.aead, psk });
-  sendToHost({ type: 'direct-answer', profile, codec: CODEC_OF[profile], pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, ...(proof ? { proof } : {}), ...(device || {}) });
+  sendToHost({ type: 'direct-answer', profile, codec: CODEC_OF[profile], pub: res.pub, cands: res.cands, tcp: res.tcp === true, aead: res.aead, ...(proof ? { proof } : {}), ...device?.answer });
   if (!hasPicture()) setOverlay('Kapcsolódás a megosztóhoz…');
+}
+
+/** A computer that lets in devices only offers a connection: what this browser proves itself with where it is one – paired with
+ *  it, or both approved in the account (as the apps: engine.cpp). The two keys' secret goes into the connection's keys, beside
+ *  the room's own where there is one. pub: this end's fresh key. null: not known to each other. */
+async function proveDevice(offer, pub, roomKey = null) {
+  const computer = offer.device;
+  const known = REMOTE.isPub(computer) ? REMOTE.paired.get(computer) || await ACCOUNT.trusted(computer) : null;
+  if (!known) return null;
+  const c = await wasmCrypto();
+  const mine = await REMOTE.getDevice(c);
+  const secret = await mine.shared(computer);
+  if (!secret) return null;
+  const answer = { device: mine.pub, deviceProof: REMOTE.protocol.proof(c, secret, 'viewer', offer.session, pub) };
+  const psk = REMOTE.protocol.psk(c, secret, roomKey, offer.session, offer.pub, pub);
+  secret.fill(0);
+  return { host: computer, name: known.name, psk, answer };
 }
 
 function closeDirectView() {
@@ -2822,6 +2856,8 @@ function closeDirectView() {
   if (!d) return;
   stopControl(); // (what is held is let go there first)
   viewer.direct = null;
+  if (d.drawn) setLive(false); // (what is still seen, behind the words over it, is its last picture)
+  d.passage?.close();
   d.codecWorker?.close();
   d.nextPicture = null;
   try { d.decoder?.close(); } catch { /* already closed */ }
@@ -2832,12 +2868,15 @@ function closeDirectView() {
   DIRECT?.remove('host');
 }
 
-function onViewerDirectEvent(name, id, info) {
+function onViewerDirectEvent(name, id, info, more) {
   const d = viewer.direct;
-  if (!d || id !== 'host' || !info) return;
+  if (!d || id !== 'host' || d.passage?.on(name, info, more) || !info) return;
   if (name === 'state') {
     Object.assign(d, { state: info.state, path: info.path, rtt: info.rtt ?? d.rtt, aead: info.aead ?? d.aead });
-    if (info.state === 'connected') d.since ||= performance.now();
+    if (info.state === 'connected') {
+      d.since ||= performance.now();
+      d.passage?.up();
+    }
     if (info.state === 'connected' && viewer.control.want) askControl();
     syncControlUi();
     if (info.state === 'failed') {
@@ -2898,6 +2937,15 @@ function showRefused() {
   showPairing(waitingText());
 }
 
+/** The account's lists are others (null: signed out). The computer that waited for this browser's approval is asked again. */
+function onLists(state) {
+  STARTS.account(state);
+  if (!viewer.unapproved || !state || waitingText() || viewer.direct || viewer.closed || viewer.wantPair) return;
+  viewer.unapproved = false;
+  setOverlay('Kapcsolódás…');
+  sendToHost({ type: 'recall' });
+}
+
 /** How the link that pairs with it is found on the other computer (as the apps say it: control_panel.h). */
 const pairingHelp = (os) => 'Erre csak egyszer van szükség. '
   + (os === 'mac' ? 'A másik Macen kattints a menüsorban a Zeylu ikonjára, és válaszd az Eszköz párosítása… pontot: ez a linket is kimásolja. '
@@ -2907,6 +2955,7 @@ const pairingHelp = (os) => 'Erre csak egyszer van szükség. '
 /** Not paired with this computer: how to pair. Only its full link does it (the key in it proves the computer): the one
  *  this page was opened with, or one pasted here. */
 function showPairing(text = '') {
+  viewer.unapproved = Boolean(waitingText());
   if (viewer.key) {
     setOverlay(text || 'Ezt a gépet csak párosított eszköz irányíthatja. Kérj párosítást: a gépnél hagyják jóvá.', {
       spinner: false,
@@ -3010,7 +3059,28 @@ function syncControlUi() {
   const { screens, screen } = viewer.control;
   $('#btnScreen').hidden = !(st === 'granted' && screens > 1);
   $('#btnScreen').textContent = `${screen + 1}/${screens}`;
+  syncStartUi();
   viewer.touch?.sync();
+}
+
+/* ---- „Indítás és BIOS” (power-view.js) of the computer that is watched here */
+
+const openStart = () => STARTS.open(viewer.host, viewer.direct?.computer || viewer.computer || '');
+
+/** Once it is known that this computer has that; also while it is away. */
+function syncStartUi() {
+  $('#btnStart').hidden = $('#touchStart').hidden = !STARTS.startable(viewer.host);
+}
+
+/** The restart that was asked for from here has come further: said over the picture – or in its place, as long as there is none. */
+function onStartTold(computer, was, way) {
+  if (computer !== viewer.host) return;
+  syncStartUi();
+  if (was === (way?.state ?? '')) return;
+  const waiting = Boolean(viewer.waits) && !$('#overlay').hidden;
+  if (waiting) setOverlay(viewer.waits);
+  const note = window.ScreenSharePowerWords.noteOf(was, way);
+  if (note && !STARTS.shows(computer) && !(waiting && STARTS.overPicture(computer))) toast(`${note.title}. ${note.text}`, note.tone === 'bad' ? 'warn' : 'info', note.seconds * 1000, 'start');
 }
 
 function setControl(want) {
@@ -3385,6 +3455,7 @@ function drawDirectFrame(d, frame) {
       hideOverlay();
       setLive(true);
     }
+    d.passage?.picture();
     requestWakeLock();
   }
 }
@@ -3553,9 +3624,9 @@ function showSound(d) {
   return told;
 }
 
-function onDirectEvent(name, id, info) {
+function onDirectEvent(name, id, info, more) {
   if (host.code) onHostDirectEvent(name, id, info);
-  else onViewerDirectEvent(name, id, info);
+  else onViewerDirectEvent(name, id, info, more);
 }
 
 function renderStatsRows(rows) {
@@ -3881,11 +3952,25 @@ function init() {
     directReady = window.ScreenShareWebDirect.supported().then((s) => {
       canDirect = s;
       if (!s.ok) return;
-      DIRECT = window.ScreenShareWebDirect.create({ tcpUrl: `${location.origin.replace(/^http/, 'ws')}/direct` });
+      DIRECT = window.ScreenShareWebDirect.create({ tcpUrl: TCP_URL });
       DIRECT.onEvent(onDirectEvent);
       DIRECT.onMedia(onDirectMedia);
     }).catch(() => {});
   }
+  const openRoom = (name, room, control) => startViewing(room.code, null, null, name, control);
+  STARTS.init({
+    ready: directReady, onOpen: openRoom, onTold: onStartTold,
+    env: { // (the connections it needs beside the page's own: exchange.js, quietly)
+      createSignal,
+      signIn: (signal) => ACCOUNT.signIn(signal),
+      direct: () => (canDirect.ok ? window.ScreenShareWebDirect.create({ tcpUrl: TCP_URL }) : null),
+      media: (offer) => (strictMedia(offer, offer.profile) ? { profile: offer.profile, codec: CODEC_OF[offer.profile] } : null),
+      prove: (offer, pub) => proveDevice(offer, pub),
+      pub: () => wasmCrypto().then(REMOTE.getDevice).then((mine) => mine.pub, () => { throw Object.assign(new Error('storage'), { code: 'storage' }); }),
+      caps: { direct: true, profile: SLP1_PROFILE, profiles: [HEVC_PROFILE, SLP1_PROFILE] }, // (no picture is played: whichever it has)
+      name: chatName,
+    },
+  });
   initHostUi();
   initViewerUi();
   initHome();
@@ -3917,8 +4002,8 @@ function init() {
   // nothing shows before there is an account: the gate (a kept sign-in opens it by itself). A room's link goes straight
   // there when signed in; a temporary viewing link needs no account
   ACCOUNT.init({
-    onSignedIn, onSignedOut,
-    onOpen: (name, room, control) => startViewing(room.code, null, null, name, control),
+    onSignedIn, onSignedOut, onOpen: openRoom,
+    onStart: (id) => STARTS.open(id), onLists,
     onDevices: () => { showTab('profile'); $('#deviceBox').scrollIntoView({ block: 'center' }); },
   });
   const code = parseCode(location.hash);

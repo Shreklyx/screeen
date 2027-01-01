@@ -108,6 +108,9 @@ window.ScreenShareAccount = (() => {
         : !some ? 'A fiókodban még nincs jóváhagyott eszköz, ezért párosítsd egyszer a teljes linkjével.' : '', room, room);
     },
 
+    /** Another of the account's computers whose start can be looked at from here („Indítás és BIOS”) – when it is off, too. */
+    startable: (c, a) => c.os === 'windows' && c.id !== a.computer,
+
     /** The rooms the account opened – what is shared now, and the permanent ones. (A computer's own background connection
      *  is no room to go in to: that is under Gépek.) */
     rooms(a) {
@@ -149,8 +152,9 @@ window.ScreenShareAccount = (() => {
     },
   };
 
-  // what the page does with it (app.js): onSignedIn(), onSignedOut(text), onOpen(name, room, control), onDevices()
-  let page = { onSignedIn() {}, onSignedOut() {}, onOpen() {}, onDevices() {} };
+  // what the page does with it (app.js): onSignedIn(), onSignedOut(text), onOpen(name, room, control), onDevices(), onStart(id) –
+  // „Indítás és BIOS” of that computer –, onLists(state): the computers, the rooms or the devices are others (null: signed out)
+  let page = { onSignedIn() {}, onSignedOut() {}, onOpen() {}, onDevices() {}, onStart() {}, onLists() {} };
   let signal = null; // the account's own connection
   let state = null; // the last {t: 'account'} from the server: signed in
   let tokenHere = null; // (kept here too: a browser that stores nothing still works until the page closes)
@@ -280,7 +284,11 @@ window.ScreenShareAccount = (() => {
     for (const id of ['#accountUser', '#computerList', '#roomList', '#deviceList', '#deviceNoticeText', '#deviceNoticeButtons', '#passkeyList']) $(id).replaceChildren();
     for (const id of ['#securityPassword', '#securityCode']) $(id).value = '';
     closeTotpSetup();
+    page.onLists(null);
   }
+
+  /** The lists are wanted where the page has not asked for them yet: in a room (onLists, as soon as they are there). */
+  function follow() { if (!state && token()) socket(); }
 
   /** Another connection of the page signs in too (sharing and watching have their own): rooms open to accounts only. */
   async function signIn(connection) {
@@ -494,10 +502,11 @@ window.ScreenShareAccount = (() => {
     }
     const { more, details } = moreOf(c.id, c.name,
       element('span', 'hint', c.added ? `A fiókban ${new Date(c.added).toLocaleDateString('hu-HU')} óta.` : ''),
-      button('Eltávolítás a fiókból', 'btn-danger btn-sm', async () => {
-        if (await ask({ title: `Eltávolítod a fiókból: ${c.name}?`, text: 'A gép újra megjelenik, ha azon ismét belépnek ebbe a fiókba.', ok: 'Eltávolítás', danger: true }))
-          socket().send({ t: 'computer-remove', id: c.id });
-      }));
+      element('div', 'computer-buttons', ...(words.startable(c, state) ? [button('Indítás és BIOS…', 'btn-sm', () => page.onStart(c.id))] : []),
+        button('Eltávolítás a fiókból', 'btn-danger btn-sm', async () => {
+          if (await ask({ title: `Eltávolítod a fiókból: ${c.name}?`, text: 'A gép újra megjelenik, ha azon ismét belépnek ebbe a fiókba.', ok: 'Eltávolítás', danger: true }))
+            socket().send({ t: 'computer-remove', id: c.id });
+        })));
     return element('li', card.look, element('span', 'computer-dot'), text, element('div', 'computer-buttons', watch, control, more), details);
   }
 
@@ -604,6 +613,7 @@ window.ScreenShareAccount = (() => {
     $('#deviceNoticeButtons').replaceChildren(...(waiting.length === 1
       ? [button('Engedélyezés', 'btn-primary', () => approveDevice(waiting[0])), button('Eltávolítás', '', () => removeDevice(waiting[0]))]
       : [button('Eszközök', '', () => page.onDevices())]));
+    page.onLists(state);
   }
 
   async function signOut() {
@@ -763,7 +773,7 @@ window.ScreenShareAccount = (() => {
   }
 
   return {
-    init, open, signIn, ended, forget, trusted, deleteRoom, words,
+    init, open, follow, signIn, ended, forget, trusted, deleteRoom, words,
     get known() { return Boolean(token()); },
     /** What the server said last about the account (none: not signed in here yet). */
     get state() { return state; },

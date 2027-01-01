@@ -65,6 +65,7 @@ class Links {
   std::map<std::string, Link> links_;
   std::set<std::string> looked_, taken_, help_, mayHelp_; // (help: connected to for `waking_`)
   std::string waking_;
+  std::set<std::string> approved_; // the account's approved devices
   int number_ = 0;
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };

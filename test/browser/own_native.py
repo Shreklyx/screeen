@@ -103,14 +103,16 @@ def main():
                 expect(item(other)).to_contain_text('Engedélyezd egy már jóváhagyott eszközödön')
                 other.evaluate('(room) => { location.hash = room; }', code)  # (the page opens it by itself)
                 expect(other.locator('#overlayText')).to_contain_text('Ez az eszköz még jóváhagyásra vár.', timeout=20000)
-                assert other.evaluate('() => viewer.direct === null') and other.locator('#btnControl').is_hidden()
+                assert other.evaluate('() => viewer.direct === null') and other.locator('#btnControl').is_hidden() and other.locator('#btnStart').is_hidden()
                 ok('a new browser with the password alone: no picture and no control before it is approved')
 
-                # 3. approved by the first: it takes control over there, and holds a key
+                # 3. approved by the first: its picture comes by itself; it takes control over there, and holds a key
                 page.bring_to_front()
                 page.goto(url)
                 approve(page, 'Chrome')
                 other.bring_to_front()
+                expect(other.locator('#overlay')).to_be_hidden(timeout=15000)
+                expect(other.locator('#directCanvas')).to_be_visible()
                 other.goto(url)
                 expect(control(other)).to_be_enabled(timeout=10000)
                 control(other).click()

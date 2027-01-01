@@ -454,6 +454,7 @@
       this.help = new Set(); // (connected to for `waking`)
       this.mayHelp = new Set();
       this.waking = '';
+      this.approved = ''; // (the account's approved devices)
     }
 
     /** The account as it is now (null: signed out – what was found out about its computers is forgotten). taken: the computers
@@ -470,6 +471,9 @@
       this.computers = now;
       for (const host of was.keys()) if (!now.has(host)) this.ask({ host, forget: true });
       for (const [host, c] of now) if (was.get(host)?.online !== c.online) this.ask({ host, online: c.online });
+      const approved = list(account?.devices).filter((d) => d?.approved).map((d) => str(d.id)).sort().join(' ');
+      if (approved !== this.approved) for (const l of this.links.values()) if (l.says) l.room = ''; // (who was not let in may be now: anew)
+      this.approved = approved;
       this.taken(taken);
     }
 

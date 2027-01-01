@@ -22,6 +22,8 @@ class Target {
 function page({ ua = 'Mozilla/5.0 (Windows NT 10.0) Chrome/159.0', mode = 'remote', its = [1600, 900], box = [1000, 800], dots = 1 } = {}) {
   const doc = new Target();
   doc.visibilityState = 'visible';
+  doc.box = null; // a box of the page's own (<dialog>) that is open
+  doc.querySelector = (what) => (what === 'dialog[open]' ? doc.box : null);
   doc.pointerLockElement = null;
   doc.exitPointerLock = () => { doc.pointerLockElement = null; doc.emit('pointerlockchange', {}); };
   const win = new Target();
@@ -313,6 +315,32 @@ test('a key held since before control began: its repeats are not typed at the co
   await p.key('keydown', 'KeyK', { repeat: true }); // (the computer repeats it itself)
   await p.key('keyup', 'KeyK');
   assert.deepEqual(p.got.events.map((e) => e[2]), [1, 0]);
+});
+
+test('a box of the page is open: the keys are its, and what was held when it opened is let go – on either side of it', async () => {
+  const p = page();
+  await p.key('keydown', 'ShiftLeft');
+  await p.key('keydown', 'KeyA');
+  assert.equal(p.got.keys.size, 2);
+  p.doc.box = {};
+  await p.key('keydown', 'KeyA', { repeat: true }); // (still held as the box opens)
+  assert.equal(p.got.keys.size, 0);
+  const before = p.got.events.length;
+  for (const code of ['Tab', 'Enter', 'KeyR']) { await p.key('keydown', code); await p.key('keyup', code); }
+  await p.key('keyup', 'KeyA');
+  await p.key('keyup', 'ShiftLeft');
+  assert.equal(p.got.events.length, before, 'nothing of what was pressed in the box has gone');
+  assert.equal(p.back.times, 0);
+
+  // Esc, or Enter on its button, closes it: that key is still down then
+  await p.key('keydown', 'Escape');
+  p.doc.box = null;
+  await p.key('keydown', 'Escape', { repeat: true });
+  await p.key('keyup', 'Escape');
+  assert.equal(p.got.events.length, before);
+  await p.key('keydown', 'KeyB');
+  await p.key('keyup', 'KeyB');
+  assert.equal(p.got.events.length, before + 2, 'the keyboard is the computer\'s again');
 });
 
 test('one pointer over the picture: the computer\'s own, which is in it; beside it this one\'s is seen', async () => {

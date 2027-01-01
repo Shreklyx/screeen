@@ -51,6 +51,10 @@ jobs:
       # off the account is out at once
       - name: The account's own computer from a browser, without pairing
         run: python test/browser/own_native.py "$PWD/build-native/ss-cli"
+      # … its start („Indítás és BIOS”): what it can do, a restart and its way back, woken through another one – the computer
+      # is made up, nothing is started again
+      - name: The start of the account's computer from a browser
+        run: python test/browser/start_native.py "$PWD/build-native/ss-cli"
       # … and from a phone's browser (its size, its fingers, its keyboard's way of writing): where each touch lands, what
       # it means, what is typed; the tools and the keyboard never cover the picture
       - name: A phone as the computer's mouse and keyboard
